@@ -78,7 +78,7 @@ fn add_mesh(store: &mut SmartStore, x: f32, textured: bool) -> ornis_core::Entit
     entity
 }
 
-fn setup(
+pub(super) fn setup(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     forward: bool,
@@ -108,17 +108,7 @@ fn setup(
     );
     add_mesh(store, -1.0, false);
     let textured = add_mesh(store, 1.0, true);
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        width: 64,
-        height: 64,
-        present_mode: wgpu::PresentMode::AutoNoVsync,
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        view_formats: vec![],
-        desired_maximum_frame_latency: 2,
-        color_space: wgpu::SurfaceColorSpace::Auto,
-    };
+    let config = super::tests::surface_config(64);
     let mut renderer = Renderer3D::new(device, &config, 1);
     renderer.set_anti_alias(crate::AntiAliasMode::Off);
     let frame3d = if forward {
@@ -154,7 +144,7 @@ fn setup(
 }
 
 // qual:allow(dry, boilerplate) reason: "the readback copies the surface into a byte buffer the assertions compare"
-fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
+pub(super) fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
     let resources = engine.world().resources();
     let customs = resources
         .get::<GpuCustomMeshes>()
@@ -168,7 +158,7 @@ fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8
         .0
         .lock()
         .unwrap();
-    let (plain, textured) = mixed_draws(&customs, state.instance_count, &state);
+    let (plain, textured) = mixed_draws(&customs, state.instance_count, &state, &|_| true);
     assert!(!textured.is_empty());
     assert_eq!(
         plain.iter().map(|d| d.instance_slot).collect::<Vec<_>>(),

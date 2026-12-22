@@ -64,12 +64,13 @@ use crate::extraction::{
 };
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
+use crate::render_targets::{CameraPass, CameraTextureBindings, CameraTextures, ordered};
 use crate::renderer::{
-    CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceFrame, MaterialIdx, Renderer3D,
-    StagedCustomMesh, TexturedGbufferDraw, custom_draw_items,
+    CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceData, InstanceFrame, MaterialIdx,
+    Renderer3D, StagedCustomMesh, TexturedGbufferDraw, custom_draw_items,
 };
 use ornis_animation::{JointPose, Skeleton, SkinnedMesh};
-use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
+use ornis_assets::scene::{CameraDesc, CameraTextureDesc, MaterialDesc, MeshDesc, TransformDesc};
 
 /// Wrapper over `wgpu::Device` as an ECS resource.
 pub struct GpuDevice(pub wgpu::Device);
@@ -200,6 +201,19 @@ struct TexturedMaterials {
     counts: TexturedDegradeCounts,
     /// Converted static meshes reused while the scene is unchanged.
     geometry: crate::extraction::TexturedGeometryCache,
+    /// Camera output textures by name, bound into material slots.
+    cameras: CameraTextures,
+    /// Texture-camera passes of the frame, in draw order.
+    camera_passes: Vec<CameraPass>,
+    /// Main window camera of the frame, restored after the texture passes.
+    main_camera: Option<(glam::Mat4, Vec3)>,
+    /// Per-object records of the frame (spheres first, customs above), kept
+    /// to filter them per camera and to restore the batch after the passes.
+    frame_instances: Vec<InstanceData>,
+    frame_entities: Vec<ornis_core::Entity>,
+    frame_motion: Vec<MotionValidity>,
+    /// Layer index of every entity drawn this frame.
+    entity_layers: HashMap<ornis_core::Entity, u8>,
 }
 
 impl Default for TexturedMaterials {
@@ -213,6 +227,13 @@ impl Default for TexturedMaterials {
             present_error: None,
             counts: TexturedDegradeCounts::default(),
             geometry: crate::extraction::TexturedGeometryCache::default(),
+            cameras: CameraTextures::new(),
+            camera_passes: Vec::new(),
+            main_camera: None,
+            frame_instances: Vec::new(),
+            frame_entities: Vec::new(),
+            frame_motion: Vec::new(),
+            entity_layers: HashMap::new(),
         }
     }
 }
@@ -373,22 +394,43 @@ fn refresh_uploaded_images(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     images: &[Option<ornis_assets::material_images::MaterialImages>],
+    camera_textures: &[CameraTextureDesc],
 ) -> Result<(), String> {
-    let image_keys = material_image_keys(images);
-    if image_keys == state.image_keys {
+    let TexturedMaterials {
+        cache,
+        cameras,
+        table: last_table,
+        image_keys: last_keys,
+        ..
+    } = state;
+    // Cameras gone from the scene release their textures; survivors age out
+    // of the cache through the normal live-set cycle below.
+    let before = cameras.len();
+    cameras.retain(|id| camera_textures.iter().any(|desc| desc.id == *id));
+    // A removed camera must reach `evict_unused` even when no material named
+    // it (the key comparison below would not notice), or its cache entry
+    // leaks.
+    let removed_camera = cameras.len() != before;
+    cache.textures_mut().begin_use();
+    // Camera textures must exist (and be marked live) before the material
+    // table resolves their handles, and after `begin_use` cleared the set.
+    for desc in camera_textures {
+        let _ = cameras.ensure(device, cache.textures_mut(), desc);
+    }
+    let bindings = cameras.bindings(cache.textures());
+    let image_keys = material_image_keys(images, &bindings);
+    if image_keys == *last_keys && !removed_camera {
         return Ok(());
     }
-    state.cache.textures_mut().begin_use();
     // Eviction renumbers handles only when an image dropped out. The table
     // is resolved again from the keys that survived, which are cache hits.
-    let mut table = state
-        .cache
-        .upload_table(device, queue, images)
+    let mut table = cache
+        .upload_table(device, queue, images, &bindings)
         .map_err(|error| format!("material image upload: {error}"))?;
-    if state.cache.textures_mut().evict_unused() {
-        table = state
-            .cache
-            .upload_table(device, queue, images)
+    if cache.textures_mut().evict_unused() {
+        let bindings = cameras.bindings(cache.textures());
+        table = cache
+            .upload_table(device, queue, images, &bindings)
             .map_err(|error| format!("material image upload: {error}"))?;
     }
     for (entry, images) in table.iter_mut().zip(images) {
@@ -396,21 +438,30 @@ fn refresh_uploaded_images(
             *entry = None;
         }
     }
-    state.table = table;
-    state.image_keys = image_keys;
+    *last_table = table;
+    *last_keys = image_keys;
     Ok(())
 }
 
 fn material_image_keys(
     images: &[Option<ornis_assets::material_images::MaterialImages>],
+    targets: &CameraTextureBindings,
 ) -> Vec<u64> {
     images
         .iter()
-        .map(|entry| entry.as_ref().map(material_image_key).unwrap_or(0))
+        .map(|entry| {
+            entry
+                .as_ref()
+                .map(|images| material_image_key(images, targets))
+                .unwrap_or(0)
+        })
         .collect()
 }
 
-fn material_image_key(images: &ornis_assets::material_images::MaterialImages) -> u64 {
+fn material_image_key(
+    images: &ornis_assets::material_images::MaterialImages,
+    targets: &CameraTextureBindings,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     images.normal_scale.to_bits().hash(&mut hasher);
@@ -426,6 +477,21 @@ fn material_image_key(images: &ornis_assets::material_images::MaterialImages) ->
         image
             .as_ref()
             .map(ornis_texture::TextureImage::content_id)
+            .hash(&mut hasher);
+    }
+    // The camera link hashes by resolved handle, so a renumber or a resize
+    // rebuilds the material table instead of leaving a stale binding.
+    for role in [
+        ornis_texture::TextureRole::BaseColor,
+        ornis_texture::TextureRole::MetallicRoughness,
+        ornis_texture::TextureRole::Emissive,
+        ornis_texture::TextureRole::Normal,
+        ornis_texture::TextureRole::Occlusion,
+    ] {
+        images
+            .render_targets
+            .get(role)
+            .map(|id| (id.as_str(), targets.handle(id)))
             .hash(&mut hasher);
     }
     hasher.finish()
@@ -480,10 +546,14 @@ fn mixed_draws<'a>(
     staged: &'a [StagedCustomMesh],
     base_slot: u32,
     state: &'a TexturedMaterials,
+    visible: &dyn Fn(ornis_core::Entity) -> bool,
 ) -> (Vec<CustomGbufferDraw<'a>>, Vec<TexturedGbufferDraw<'a>>) {
     let mut customs = Vec::new();
     let mut textured = Vec::new();
     for (entry, draw) in staged.iter().zip(custom_draw_items(staged, base_slot)) {
+        if !visible(entry.entity) {
+            continue;
+        }
         if let Some(Some(textures)) = state.table.get(entry.instance.material_index.index()) {
             textured.push(TexturedGbufferDraw {
                 mesh: &entry.mesh,
@@ -497,6 +567,218 @@ fn mixed_draws<'a>(
         }
     }
     (customs, textured)
+}
+
+/// Texture-target cameras of the scene, in draw order, plus their distinct
+/// output textures in first-use order.
+///
+/// Window cameras produce no pass here: the window view stays the orbit
+/// camera (multi-window/multi-viewport cameras are #490/#491).
+fn texture_cameras(store: &SmartStore) -> (Vec<CameraPass>, Vec<CameraTextureDesc>) {
+    let Some(cameras) = store.read_lane::<CameraDesc>() else {
+        return (Vec::new(), Vec::new());
+    };
+    let passes = ordered(
+        cameras
+            .entities
+            .iter()
+            .zip(cameras.iter())
+            .enumerate()
+            .filter_map(|(index, (_, desc))| CameraPass::from_desc(desc, index as u32))
+            .collect(),
+    );
+    let mut textures: Vec<CameraTextureDesc> = Vec::new();
+    for pass in &passes {
+        match textures
+            .iter()
+            .find(|texture| texture.id == pass.texture.id)
+        {
+            Some(known)
+                if known.width != pass.texture.width
+                    || known.height != pass.texture.height
+                    || known.format != pass.texture.format =>
+            {
+                warn_duplicate_camera_output(pass.id());
+            }
+            Some(_) => {}
+            None => textures.push(pass.texture.clone()),
+        }
+    }
+    (passes, textures)
+}
+
+/// Warns once that two cameras render into one output name with different
+/// descriptors: the first in draw order defines the texture, the later one
+/// writes into it at the first one's extent.
+fn warn_duplicate_camera_output(id: &crate::render_targets::RenderTextureId) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "[ornis-render] several cameras share render texture `{id}` with different \
+             descriptors; the first in draw order defines it"
+        );
+    });
+}
+
+/// Whether `entity` is on a layer `pass` draws.
+fn camera_sees(pass: &CameraPass, state: &TexturedMaterials, entity: ornis_core::Entity) -> bool {
+    let layer = state.entity_layers.get(&entity).copied().unwrap_or(0);
+    pass.sees(layer)
+}
+
+/// Whether a material set binds `handle` in any role.
+fn draws_texture(
+    textures: &crate::textures::MaterialTextureSet,
+    handle: crate::textures::TextureHandle,
+) -> bool {
+    [
+        crate::textures::TextureRole::BaseColor,
+        crate::textures::TextureRole::MetallicRoughness,
+        crate::textures::TextureRole::Emissive,
+        crate::textures::TextureRole::Normal,
+        crate::textures::TextureRole::Occlusion,
+    ]
+    .iter()
+    .any(|role| textures.binding(*role) == Some(handle))
+}
+
+/// Instance records of the frame visible to `pass` (the sphere prefix of the
+/// per-object batch, filtered by the camera's layer mask).
+fn camera_instances(pass: &CameraPass, state: &TexturedMaterials) -> Vec<InstanceData> {
+    state
+        .frame_instances
+        .iter()
+        .zip(&state.frame_entities)
+        .take(state.instance_count as usize)
+        .filter(|(_, entity)| camera_sees(pass, state, **entity))
+        .map(|(instance, _)| *instance)
+        .collect()
+}
+
+/// Draw lists of one camera pass: layer-filtered customs and textured draws,
+/// without draws sampling the camera's own output (a feedback loop).
+fn camera_draws<'a>(
+    pass: &CameraPass,
+    state: &'a TexturedMaterials,
+    customs: &'a [StagedCustomMesh],
+    output: crate::textures::TextureHandle,
+) -> (Vec<CustomGbufferDraw<'a>>, Vec<TexturedGbufferDraw<'a>>) {
+    let (customs, mut textured) = mixed_draws(customs, state.instance_count, state, &|entity| {
+        camera_sees(pass, state, entity)
+    });
+    textured.retain(|draw| !draws_texture(draw.textures, output));
+    (customs, textured)
+}
+
+/// Records one camera pass into its output texture and submits it.
+///
+/// The submit is per camera on purpose: the camera uniform is one shared
+/// buffer, so the next camera's upload must not land before this pass runs.
+// qual:allow(srp, max_parameters=8) reason: "the frame context, the staged batch and the camera one pass records"
+#[allow(clippy::too_many_arguments)]
+fn record_camera_pass(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    fs: &mut GpuFrameState,
+    mesh: &Mesh,
+    customs: &[StagedCustomMesh],
+    state: &mut TexturedMaterials,
+    buffers: &FrameCommandBuffers,
+    pass: &CameraPass,
+) {
+    let Some(handle) = state.cameras.handle(state.cache.textures(), pass.id()) else {
+        return;
+    };
+    let Some(output) = state.cache.textures().get(handle) else {
+        return;
+    };
+    let instances = camera_instances(pass, state);
+    let (camera_customs, camera_textured) = camera_draws(pass, state, customs, handle);
+    let GpuFrameState { renderer, frame3d } = &mut *fs;
+    renderer.upload_instances(device, queue, &instances);
+    renderer.set_camera(
+        queue,
+        &pass.view_proj.to_cols_array_2d(),
+        pass.eye.to_array(),
+    );
+    renderer.set_output_format(Some(pass.gpu_format()));
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("camera render target"),
+    });
+    let result = frame3d.render_textured(
+        crate::render_backend::RenderContext {
+            device,
+            queue,
+            encoder: &mut encoder,
+            target: &output.view,
+        },
+        renderer,
+        mesh,
+        instances.len() as u32,
+        &camera_customs,
+        &camera_textured,
+    );
+    renderer.set_output_format(None);
+    match result {
+        Ok(()) => {
+            buffers
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(encoder.finish());
+            buffers.flush(queue);
+        }
+        Err(error) => eprintln!("ornis: camera pass skipped: {error}"),
+    }
+}
+
+/// Renders every texture camera into its output texture before the window
+/// frame, in [`CameraPass`] order.
+///
+/// Each pass re-uploads the instance batch filtered by the camera's layer
+/// mask, sets its camera uniform, records the frame into the camera texture
+/// and submits before the next pass (see [`record_camera_pass`]). The full
+/// batch and the main camera are restored afterwards, leaving the window
+/// frame unchanged.
+// qual:allow(srp, max_parameters=7) reason: "the frame context and the staged batch the cameras record against"
+fn render_camera_passes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    fs: &mut GpuFrameState,
+    mesh: &Mesh,
+    customs: &[StagedCustomMesh],
+    state: &mut TexturedMaterials,
+    buffers: &FrameCommandBuffers,
+) {
+    if state.camera_passes.is_empty() {
+        return;
+    }
+    let passes = std::mem::take(&mut state.camera_passes);
+    // Camera-filtered batches carry no entity identities, so their upload
+    // clears the per-entity motion history. Keep it aside and put it back
+    // before the window batch is uploaded again.
+    let history = {
+        let GpuFrameState { renderer, .. } = &mut *fs;
+        renderer.take_instance_history()
+    };
+    for pass in &passes {
+        record_camera_pass(device, queue, fs, mesh, customs, state, buffers, pass);
+    }
+    state.camera_passes = passes;
+    // Restore the window camera's batch, motion history and view for the
+    // main frame.
+    let GpuFrameState { renderer, .. } = &mut *fs;
+    renderer.restore_instance_history(history);
+    renderer.upload_instances_with_motion_flags(
+        device,
+        queue,
+        &state.frame_instances,
+        &state.frame_motion,
+        &state.frame_entities,
+    );
+    if let Some((view_proj, eye)) = state.main_camera {
+        renderer.set_camera(queue, &view_proj.to_cols_array_2d(), eye.to_array());
+    }
 }
 
 /// Registers [`GpuMesh`] in the world plus its rebuild system (X2).
@@ -629,6 +911,18 @@ fn csm_camera_args(view: &crate::camera::CameraView) -> Option<(f32, f32, [f32; 
 fn report_frame_cull(renderer: &Renderer3D) {
     report_cull_disengaged(renderer.take_frame_cull_notice());
     report_cull_rebuild(renderer);
+}
+
+/// Warns once that texture cameras exist but the host has no textured
+/// material state to render and bind their outputs.
+fn warn_camera_targets_ignored() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "[ornis-render] texture cameras are present but this host does not \
+             install textured materials; their output is not rendered"
+        );
+    });
 }
 
 /// Warns once that decals exist but the active plan does not draw them.
@@ -870,6 +1164,8 @@ impl System for RenderSubmit {
             .reads_lane::<ornis_animation::MorphTargets>()
             .reads_lane::<ornis_assets::scene::MeshAttributes>()
             .reads_lane::<ornis_assets::material_images::MaterialImages>()
+            .reads_lane::<ornis_assets::scene::CameraDesc>()
+            .reads_lane::<crate::extraction::RenderLayer>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<crate::particles::ParticleEmitter>()
             .reads_lane::<crate::particles::ParticleEffect>()
@@ -892,7 +1188,8 @@ impl System for RenderSubmit {
             .reads::<GpuSurfaceState>()
     }
 
-    // qual:allow(complexity, max_cognitive=22) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_cognitive=26) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_function_lines=244) reason: "the submit orchestrates extract, textured table, uploads and staging in frame order; splitting would hide that order"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {
             return;
@@ -952,6 +1249,10 @@ impl System for RenderSubmit {
         }
         let mut degrade_line = None;
         let mut skip_textured_frame = false;
+        // Texture-target cameras of the scene, in draw order. They render
+        // into their own textures before the window camera, and materials
+        // sample those textures by name.
+        let (camera_passes, camera_textures) = texture_cameras(store);
         if let Some(textured) = textured {
             let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cache) = geometry_cache.take() {
@@ -974,9 +1275,13 @@ impl System for RenderSubmit {
             if let Some(error) = compatibility_error {
                 set_textured_error(&mut state, Some(error));
                 skip_textured_frame = true;
-            } else if let Err(error) =
-                refresh_uploaded_images(&mut state, &device.0, &queue.0, &extracted.material_images)
-            {
+            } else if let Err(error) = refresh_uploaded_images(
+                &mut state,
+                &device.0,
+                &queue.0,
+                &extracted.material_images,
+                &camera_textures,
+            ) {
                 set_textured_error(&mut state, Some(error));
                 skip_textured_frame = true;
             } else {
@@ -1113,7 +1418,63 @@ impl System for RenderSubmit {
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = staged;
+        // The present system re-renders the texture cameras from this batch
+        // and restores it afterwards; a frame without texture cameras keeps
+        // the batch untouched and takes no extra path.
+        publish_camera_frame(
+            textured,
+            camera_passes,
+            (view_proj, cam_pos),
+            store,
+            instances,
+            instance_entities,
+            motion_valid,
+        );
     }
+}
+
+/// Publishes the frame's texture-camera passes and the batch they filter to
+/// the present system.
+///
+/// Called after staging so the stored records are the final per-object batch.
+/// Without texture cameras only the pass list is cleared: the batch fields
+/// keep their last value and no frame data is copied.
+// qual:allow(srp, max_parameters=7) reason: "the textured state, the ordered cameras and the frame batch they filter"
+fn publish_camera_frame(
+    textured: Option<&GpuTexturedMaterials>,
+    camera_passes: Vec<CameraPass>,
+    main_camera: (glam::Mat4, Vec3),
+    store: &SmartStore,
+    instances: Vec<InstanceData>,
+    entities: Vec<ornis_core::Entity>,
+    motion: Vec<MotionValidity>,
+) {
+    let Some(textured) = textured else {
+        if !camera_passes.is_empty() {
+            warn_camera_targets_ignored();
+        }
+        return;
+    };
+    let has_cameras = !camera_passes.is_empty();
+    let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
+    state.camera_passes = camera_passes;
+    if !has_cameras {
+        state.main_camera = None;
+        return;
+    }
+    state.main_camera = Some(main_camera);
+    state.entity_layers.clear();
+    if let Some(layers) = store.read_lane::<crate::extraction::RenderLayer>() {
+        for entity in &entities {
+            state.entity_layers.insert(
+                *entity,
+                layers.get(*entity).map_or(0, |layer| layer.index()),
+            );
+        }
+    }
+    state.frame_instances = instances;
+    state.frame_entities = entities;
+    state.frame_motion = motion;
 }
 
 /// Frame present system: acquire → record (E2: encoder as a frame resource).
@@ -1285,7 +1646,20 @@ impl System for RenderPresent {
                     );
                     return;
                 }
-                let (customs, textured_draws) = mixed_draws(&customs_state, instance_count, &state);
+                // Texture cameras draw first, each into its own texture;
+                // the window camera below samples those textures through
+                // the material table, so it must run after them.
+                render_camera_passes(
+                    &device.0,
+                    &queue.0,
+                    &mut fs,
+                    &mesh_state.mesh,
+                    &customs_state,
+                    &mut state,
+                    buffers,
+                );
+                let (customs, textured_draws) =
+                    mixed_draws(&customs_state, instance_count, &state, &|_| true);
                 let GpuFrameState { renderer, frame3d } = &mut *fs;
                 let mut encoder =
                     device
@@ -1420,6 +1794,56 @@ mod tests {
     use ornis_core::Engine;
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    /// Surface configuration the headless textured gates render against.
+    pub(crate) fn surface_config(size: u32) -> wgpu::SurfaceConfiguration {
+        wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: size,
+            height: size,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        }
+    }
+
+    /// Two cameras naming one output keep the first in draw order: its
+    /// descriptor defines the texture (a duplicate is warned about).
+    #[test]
+    fn texture_cameras_keep_the_first_descriptor_per_id() {
+        use ornis_assets::scene::{
+            CameraTarget, CameraTextureDesc, RenderTextureFormat, RenderTextureId,
+        };
+        let mut store = SmartStore::new();
+        let desc = |width, height, order| CameraDesc {
+            output: CameraTarget::Texture {
+                id: RenderTextureId::new("screen").unwrap(),
+                width,
+                height,
+                format: RenderTextureFormat::Rgba8Unorm,
+            },
+            order,
+            ..CameraDesc::default()
+        };
+        let first = store.create_entity();
+        store.insert(first, desc(64, 64, 0));
+        let second = store.create_entity();
+        store.insert(second, desc(32, 32, 1));
+        let (passes, textures) = texture_cameras(&store);
+        assert_eq!(passes.len(), 2);
+        assert_eq!(
+            textures,
+            [CameraTextureDesc {
+                id: RenderTextureId::new("screen").unwrap(),
+                width: 64,
+                height: 64,
+                format: RenderTextureFormat::Rgba8Unorm,
+            }]
+        );
+    }
 
     /// Perspective submit keeps the camera's near, far and view forward.
     /// `-forward` and `far * 0.25` both miss this.
@@ -1612,3 +2036,7 @@ mod tests {
 #[cfg(test)]
 #[path = "gpu_resources_textured_tests.rs"]
 mod textured_tests;
+
+#[cfg(test)]
+#[path = "gpu_resources_camera_tests.rs"]
+mod camera_tests;

@@ -107,6 +107,8 @@ pub mod particles;
 pub mod pass_profiler;
 /// Backend-neutral rendering trait plus its factory.
 pub mod render_backend;
+/// Camera output textures and multi-camera draw order (render to texture).
+pub mod render_targets;
 /// The deferred [`renderer::Renderer3D`] and its passes.
 pub mod renderer;
 /// E1 (S5e) bridge: frame passes projected as ordinary core `Schedule`

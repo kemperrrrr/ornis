@@ -1372,11 +1372,271 @@ impl CameraProjection {
     }
 }
 
+/// Stable name of a camera output texture.
+///
+/// A camera with [`CameraTarget::Texture`] renders into the texture of this
+/// name; a material image slot of [`MaterialImages`] referencing the same
+/// name samples that texture. The name is the link that survives resizes and
+/// scene round trips, so it must be non-empty (enforced on deserialize).
+///
+/// [`MaterialImages`]: crate::material_images::MaterialImages
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct RenderTextureId(String);
+
+impl RenderTextureId {
+    /// Named texture id, `None` for an empty name.
+    pub fn new(name: impl Into<String>) -> Option<Self> {
+        let name = name.into();
+        (!name.is_empty()).then_some(Self(name))
+    }
+
+    /// The name as authored.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for RenderTextureId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::new(name).ok_or_else(|| serde::de::Error::custom("render texture id is empty"))
+    }
+}
+
+impl std::fmt::Display for RenderTextureId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Storage format of a camera output texture.
+///
+/// The camera image is the composited frame, so every variant holds
+/// display-ready values; the format only picks the GPU storage precision and
+/// transfer function. Materials sample all of them as linear color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RenderTextureFormat {
+    /// 8-bit sRGB color: the display-ready default.
+    #[default]
+    Rgba8UnormSrgb,
+    /// 8-bit linear color, for data-like consumers.
+    Rgba8Unorm,
+    /// 16-bit float color: more precision for highlights.
+    Rgba16Float,
+}
+
+/// Offscreen output of a camera: a named texture sized in pixels.
+///
+/// Deserialization rejects zero extents (a GPU texture needs a positive
+/// size); the format defaults to [`RenderTextureFormat::Rgba8UnormSrgb`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CameraTextureDesc {
+    /// Name shared with material image slots.
+    pub id: RenderTextureId,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// GPU storage format.
+    pub format: RenderTextureFormat,
+}
+
+/// Wire form of [`CameraTextureDesc`] with the format defaulted.
+#[derive(Deserialize)]
+struct CameraTextureWire {
+    id: RenderTextureId,
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    format: RenderTextureFormat,
+}
+
+impl TryFrom<CameraTextureWire> for CameraTextureDesc {
+    type Error = String;
+
+    fn try_from(wire: CameraTextureWire) -> Result<Self, Self::Error> {
+        if wire.width == 0 || wire.height == 0 {
+            return Err("camera texture extent must be non-zero".into());
+        }
+        Ok(Self {
+            id: wire.id,
+            width: wire.width,
+            height: wire.height,
+            format: wire.format,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for CameraTextureDesc {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        CameraTextureWire::deserialize(deserializer)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl CameraTextureDesc {
+    /// Texture description of `id` at `width`×`height` with `format`, `None`
+    /// for a zero extent.
+    pub fn new(
+        id: RenderTextureId,
+        width: u32,
+        height: u32,
+        format: RenderTextureFormat,
+    ) -> Option<Self> {
+        (width > 0 && height > 0).then_some(Self {
+            id,
+            width,
+            height,
+            format,
+        })
+    }
+}
+
+/// Where a camera presents its image.
+///
+/// [`Window`](Self::Window) is the default and stays absent on the wire, so
+/// every existing camera payload serializes exactly as before. The texture
+/// variant is a struct variant on purpose: component payloads travel as JSON
+/// values, and a newtype variant around a struct does not round-trip through
+/// that representation.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(try_from = "CameraTargetWire")]
+pub enum CameraTarget {
+    /// The window (default).
+    #[default]
+    Window,
+    /// An offscreen texture shared with materials by name.
+    Texture {
+        /// Name shared with material image slots.
+        id: RenderTextureId,
+        /// Width in pixels (non-zero).
+        width: u32,
+        /// Height in pixels (non-zero).
+        height: u32,
+        /// GPU storage format.
+        #[serde(default)]
+        format: RenderTextureFormat,
+    },
+}
+
+/// Wire form of [`CameraTarget`]: deserialization validates the extent.
+#[derive(Deserialize)]
+enum CameraTargetWire {
+    Window,
+    Texture {
+        id: RenderTextureId,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        format: RenderTextureFormat,
+    },
+}
+
+impl TryFrom<CameraTargetWire> for CameraTarget {
+    type Error = String;
+
+    fn try_from(wire: CameraTargetWire) -> Result<Self, Self::Error> {
+        match wire {
+            CameraTargetWire::Window => Ok(Self::Window),
+            CameraTargetWire::Texture {
+                id,
+                width,
+                height,
+                format,
+            } => {
+                if width == 0 || height == 0 {
+                    return Err("camera texture extent must be non-zero".into());
+                }
+                Ok(Self::Texture {
+                    id,
+                    width,
+                    height,
+                    format,
+                })
+            }
+        }
+    }
+}
+
+impl CameraTarget {
+    /// Wire predicate for `skip_serializing_if`: the window target is the
+    /// default and stays absent.
+    #[allow(dead_code)]
+    pub fn is_window(&self) -> bool {
+        matches!(self, Self::Window)
+    }
+
+    /// The offscreen texture description, `None` for the window target or a
+    /// zero extent.
+    pub fn texture(&self) -> Option<CameraTextureDesc> {
+        match self {
+            Self::Window => None,
+            Self::Texture {
+                id,
+                width,
+                height,
+                format,
+            } => CameraTextureDesc::new(id.clone(), *width, *height, *format),
+        }
+    }
+}
+
+/// Number of object layers a [`CameraLayers`] mask covers (`RenderLayer`
+/// stores four bits).
+const CAMERA_LAYER_COUNT: u8 = 16;
+
+/// Visibility mask of a camera: a camera draws an object whose
+/// `RenderLayer` bit is set.
+///
+/// The bitset is the Bevy `RenderLayers` idea on the existing four-bit layer
+/// range. Absent means every layer (all bits), which keeps pre-layer scenes
+/// unchanged; a camera that must not see an object sets the mask without
+/// that object's bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CameraLayers(u16);
+
+impl CameraLayers {
+    /// Every layer.
+    pub const ALL: Self = Self::from_mask(u16::MAX);
+
+    /// Mask with the given bits.
+    pub const fn from_mask(mask: u16) -> Self {
+        Self(mask)
+    }
+
+    /// Raw bitmask.
+    pub const fn mask(self) -> u16 {
+        self.0
+    }
+
+    /// Whether layer `index` (`0..=15`) is in the mask.
+    pub const fn sees(self, index: u8) -> bool {
+        index < CAMERA_LAYER_COUNT && (self.0 & (1 << index)) != 0
+    }
+
+    /// Wire predicate for `skip_serializing_if`: the all-layers default
+    /// stays absent.
+    #[allow(dead_code)]
+    pub fn is_all(&self) -> bool {
+        *self == Self::ALL
+    }
+}
+
+impl Default for CameraLayers {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// Viewing camera described look-at style.
 ///
 /// Vectors travel as `[f32; 3]`, `fov`/`near`/`far` as `f32`; the additive
-/// `projection` field rides alongside (absent in older payloads, which load
-/// as [`CameraProjection::Perspective`]).
+/// `projection`, `output`, `layers` and `order` fields ride alongside (absent
+/// in older payloads, which load as a perspective camera into the window,
+/// seeing every layer, at order `0`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
 #[component(name = "Camera")]
 pub struct CameraDesc {
@@ -1407,11 +1667,29 @@ pub struct CameraDesc {
     /// serialize exactly like pre-`projection` payloads.
     #[serde(default, skip_serializing_if = "CameraProjection::is_perspective")]
     pub projection: CameraProjection,
+    /// Where the camera presents its image: the window (default) or a named
+    /// offscreen texture a material can sample.
+    #[serde(default, skip_serializing_if = "CameraTarget::is_window")]
+    pub output: CameraTarget,
+    /// Which object layers the camera draws. Absent means every layer.
+    #[serde(default, skip_serializing_if = "CameraLayers::is_all")]
+    pub layers: CameraLayers,
+    /// Draw order among cameras; lower runs first. Cameras rendering into
+    /// textures always run before the window camera in a host that shows
+    /// both.
+    #[serde(default, skip_serializing_if = "is_zero_order")]
+    pub order: i32,
     /// Whether this is the active camera. A scene may carry several
     /// `Camera` components; the active one drives the viewport. Absent
     /// means inactive (and older files never carry it).
     #[serde(default, skip_serializing_if = "is_inactive")]
     pub active: bool,
+}
+
+/// `skip_serializing_if` predicate for [`CameraDesc::order`].
+#[allow(dead_code)]
+fn is_zero_order(order: &i32) -> bool {
+    *order == 0
 }
 
 /// `skip_serializing_if` predicate for [`CameraDesc::active`], referenced by
@@ -1444,6 +1722,9 @@ impl Default for CameraDesc {
             near: Meters::new(DEFAULT_CAMERA_NEAR),
             far: Meters::new(DEFAULT_CAMERA_FAR),
             projection: CameraProjection::Perspective,
+            output: CameraTarget::Window,
+            layers: CameraLayers::ALL,
+            order: 0,
             active: false,
         }
     }
@@ -1547,6 +1828,9 @@ impl CameraDesc {
             near,
             far,
             projection: CameraProjection::Perspective,
+            output: CameraTarget::Window,
+            layers: CameraLayers::ALL,
+            order: 0,
             active: false,
         })
     }
@@ -1575,6 +1859,9 @@ impl CameraDesc {
             near,
             far,
             projection: CameraProjection::Orthographic { half_height },
+            output: CameraTarget::Window,
+            layers: CameraLayers::ALL,
+            order: 0,
             active: false,
         })
     }
@@ -3404,11 +3691,15 @@ Scene(
     }
 
     /// Shipped scene files (the wire contract under test).
-    const SHIPPED_RON: [(&str, &str); 2] = [
+    const SHIPPED_RON: [(&str, &str); 3] = [
         ("scene.ron", include_str!("../../../assets/scene.ron")),
         (
             "demo_scene.ron",
             include_str!("../../../assets/demo_scene.ron"),
+        ),
+        (
+            "render_to_texture.ron",
+            include_str!("../../../assets/render_to_texture.ron"),
         ),
     ];
 
@@ -3559,7 +3850,7 @@ Scene(
             near: Meters::new(0.1),
             far: Meters::new(100.0),
             projection: CameraProjection::Perspective,
-            active: false,
+            ..CameraDesc::default()
         };
         let legacy_camera = legacy::Camera {
             position: [0.0, 2.5, 9.0],
@@ -3903,6 +4194,55 @@ Scene(
         assert!(
             json.contains("\"half_height\":2.0"),
             "unexpected ortho wire form: {json}"
+        );
+    }
+
+    #[test]
+    fn camera_output_layers_and_order_round_trip_and_stay_absent_by_default() {
+        let camera = CameraDesc {
+            output: CameraTarget::Texture {
+                id: RenderTextureId::new("screen").expect("name"),
+                width: 256,
+                height: 128,
+                format: RenderTextureFormat::Rgba16Float,
+            },
+            layers: CameraLayers::from_mask(0b101),
+            order: -1,
+            ..CameraDesc::default()
+        };
+        for text in [
+            ron::ser::to_string(&camera).expect("ron"),
+            serde_json::to_string(&camera).expect("json"),
+        ] {
+            let back: CameraDesc = if text.starts_with('{') {
+                serde_json::from_str(&text).expect("json round-trip")
+            } else {
+                ron::de::from_str(&text).expect("ron round-trip")
+            };
+            assert_eq!(back, camera, "{text}");
+        }
+        // The window default keeps every pre-feature payload's shape.
+        let plain = ron::ser::to_string(&CameraDesc::default()).expect("ron");
+        for field in ["output", "layers", "order"] {
+            assert!(!plain.contains(field), "{field} leaked into {plain}");
+        }
+        assert!(CameraTarget::default().is_window());
+        assert!(CameraLayers::default().is_all());
+        assert!(CameraLayers::default().sees(0) && CameraLayers::default().sees(15));
+        assert!(!CameraLayers::from_mask(0b1).sees(1));
+        // A zero extent is rejected at deserialize time, and an empty name
+        // is not a valid texture id.
+        assert!(
+            ron::de::from_str::<CameraTextureDesc>(r#"(id: "x", width: 0, height: 4)"#).is_err()
+        );
+        assert!(ron::de::from_str::<RenderTextureId>(r#""""#).is_err());
+        assert!(
+            ron::de::from_str::<CameraTarget>(r#"Texture(id: "x", width: 0, height: 4)"#).is_err(),
+            "the camera target validates its extent too"
+        );
+        assert!(
+            serde_json::from_str::<CameraTarget>(r#"{"Texture":{"id":"x","width":4,"height":0}}"#)
+                .is_err()
         );
     }
 

@@ -5,13 +5,108 @@ use std::sync::Arc;
 
 /// Final blend pass mixing deferred HDR, forward HDR and bloom into the output.
 pub struct CompositePass {
-    /// Full-screen triangle-strip pipeline targeting the surface format.
-    pipeline: wgpu::RenderPipeline,
-    /// Same pipeline with a Depth32Float attachment state, for the
-    /// composite+outline pass (the shader itself does not sample depth).
+    /// Same pipeline as the surface one with a Depth32Float attachment
+    /// state, for the composite+outline pass (the shader itself does not
+    /// sample depth).
     pipeline_depth: wgpu::RenderPipeline,
+    /// Pipelines per output format, created on first use: camera render
+    /// targets ([`crate::render_targets`]) can differ from the surface
+    /// format. The surface-format entry is created up front.
+    pipelines:
+        std::sync::Mutex<std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>>,
     /// Bindings: two HDR layers, sampler, bloom view, params buffer.
     bind_group_layout: wgpu::BindGroupLayout,
+    /// Layout shared by every per-format pipeline.
+    pipeline_layout: wgpu::PipelineLayout,
+    /// Vertex stage shared by every per-format pipeline.
+    vs_module: wgpu::ShaderModule,
+    /// Fragment stage shared by every per-format pipeline.
+    fs_module: wgpu::ShaderModule,
+}
+
+/// One composite pipeline writing `format`, with the resource-table layout.
+// qual:allow(srp, max_parameters=6) reason: "device, shared layout, shader stages, format and the optional depth state of one pipeline"
+fn composite_pipeline(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    (vs_module, fs_module): (&wgpu::ShaderModule, &wgpu::ShaderModule),
+    format: wgpu::TextureFormat,
+    label: &'static str,
+    depth_stencil: Option<wgpu::DepthStencilState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: vs_module,
+            entry_point: Some(shaders::hdr_composite_generated::VS_ENTRY),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: fs_module,
+            entry_point: Some(shaders::hdr_composite_generated::FS_ENTRY),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil,
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+impl CompositePass {
+    /// Records the fullscreen mix into `pass`, using the pipeline of `format`
+    /// (created on first use). `with_depth` picks the outline-compatible
+    /// variant, which exists only for the surface format.
+    fn draw(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        bind_group: &wgpu::BindGroup,
+        with_depth: bool,
+        format: wgpu::TextureFormat,
+    ) {
+        if with_depth {
+            pass.set_pipeline(&self.pipeline_depth);
+        } else {
+            let mut pipelines = self
+                .pipelines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let pipeline = pipelines.entry(format).or_insert_with(|| {
+                composite_pipeline(
+                    device,
+                    &self.pipeline_layout,
+                    (&self.vs_module, &self.fs_module),
+                    format,
+                    "composite pipeline (camera target)",
+                    None,
+                )
+            });
+            pass.set_pipeline(pipeline);
+        }
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
+    }
 }
 
 /// Inputs of the composite pass: the two HDR layers plus the bloom
@@ -324,7 +419,6 @@ pub struct CompositeResources {
 
 impl Renderer3D {
     /// Create the composite pipeline against `surface_format`.
-    // qual:allow(complexity, max_function_lines=90) reason: "one pipeline pair: the shader modules, the resource-table layout and the two depth variants"
     pub(super) fn create_composite_pass(
         device: &wgpu::Device,
         surface_format: wgpu::TextureFormat,
@@ -352,49 +446,21 @@ impl Renderer3D {
             immediate_size: 0,
         });
 
-        let create = |label: &'static str, depth_stencil: Option<wgpu::DepthStencilState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &vs_module,
-                    entry_point: Some(shaders::hdr_composite_generated::VS_ENTRY),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &fs_module,
-                    entry_point: Some(shaders::hdr_composite_generated::FS_ENTRY),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil,
-                multisample: wgpu::MultisampleState {
-                    count: 1,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pipeline = create("composite pipeline", None);
+        let pipeline = composite_pipeline(
+            device,
+            &pipeline_layout,
+            (&vs_module, &fs_module),
+            surface_format,
+            "composite pipeline",
+            None,
+        );
         // The composite shader ignores depth; the state only makes the
         // pipeline compatible with the composite+outline pass attachment.
-        let pipeline_depth = create(
+        let pipeline_depth = composite_pipeline(
+            device,
+            &pipeline_layout,
+            (&vs_module, &fs_module),
+            surface_format,
             "composite pipeline (outline depth)",
             Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
@@ -406,9 +472,15 @@ impl Renderer3D {
         );
 
         CompositePass {
-            pipeline,
             pipeline_depth,
+            pipelines: std::sync::Mutex::new(std::collections::HashMap::from([(
+                surface_format,
+                pipeline,
+            )])),
             bind_group_layout,
+            pipeline_layout,
+            vs_module,
+            fs_module,
         }
     }
 
@@ -670,10 +742,15 @@ impl Renderer3D {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        self.draw_composite(&mut rpass, &bind_group, false);
+        let format = self.output_format();
+        self.draw_composite(device, &mut rpass, &bind_group, false, format);
         drop(rpass);
-        self.record_cull_debug(device, encoder, inputs.target);
-        self.record_debug_draw(device, encoder, &inputs);
+        // The cull debug and immediate debug overlays assume the window target
+        // and its depth; a camera texture has neither.
+        if !self.external_output() {
+            self.record_cull_debug(device, encoder, inputs.target);
+            self.record_debug_draw(device, encoder, &inputs);
+        }
     }
 
     /// Composite plus the editor outline overlay in one render pass: the
@@ -712,7 +789,7 @@ impl Renderer3D {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                self.draw_composite(&mut rpass, &bind_group, true);
+                self.draw_composite(device, &mut rpass, &bind_group, true, self.output_format());
                 if let Some(prepared) = prepared {
                     prepared.record(&mut rpass, outline.mesh);
                 }
@@ -792,18 +869,43 @@ impl Renderer3D {
     /// pipeline variant compatible with the composite+outline pass.
     fn draw_composite(
         &self,
+        device: &wgpu::Device,
         pass: &mut wgpu::RenderPass<'_>,
         bind_group: &wgpu::BindGroup,
         with_depth: bool,
+        format: wgpu::TextureFormat,
     ) {
-        let pipeline = if with_depth {
-            &self.composite_pass.pipeline_depth
-        } else {
-            &self.composite_pass.pipeline
-        };
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
+        self.composite_pass
+            .draw(device, pass, bind_group, with_depth, format);
+    }
+
+    /// Format the next composite writes: the camera render target format
+    /// while a texture camera renders (see [`Self::set_output_format`]),
+    /// the surface format otherwise.
+    fn output_format(&self) -> wgpu::TextureFormat {
+        read_lock(&self.output_format).unwrap_or(self.format)
+    }
+
+    /// Overrides the format of the next composite output, `None` to return
+    /// to the surface format.
+    ///
+    /// Used by multi-camera rendering: a camera texture
+    /// ([`crate::render_targets`]) may use another `Rgba8Unorm*`/
+    /// `Rgba16Float` format than the window, and the composite pipeline is
+    /// created per format on first use. The override is scoped state, not a
+    /// frame setting: a render path sets it before recording and resets it
+    /// after.
+    pub fn set_output_format(&self, format: Option<wgpu::TextureFormat>) {
+        *write_lock(&self.output_format) = format;
+    }
+
+    /// Whether the next composite writes an external (camera) target.
+    ///
+    /// Overlays that assume the window's extent or depth (editor outline,
+    /// cull debug, immediate debug draw) are skipped while this holds: the
+    /// camera texture has its own size and no matching depth attachment.
+    pub(crate) fn external_output(&self) -> bool {
+        read_lock(&self.output_format).is_some()
     }
 
     /// Record the opt-in distance-fog mix: `hdr` through the fog blend into

@@ -2,6 +2,7 @@
 
 use ornis_assets::material_images::MaterialImages;
 
+use crate::render_targets::CameraTextureBindings;
 use crate::textures::{MaterialTextureSet, TextureCache, TextureRole, TextureUploadError};
 
 /// GPU texture cache for material-image payloads from scene extraction.
@@ -31,6 +32,10 @@ impl MaterialImageCache {
 
     /// Uploads an extracted material table without changing its index order.
     ///
+    /// `targets` resolves camera output textures referenced by
+    /// [`MaterialImages::render_targets`]; an unknown name leaves that slot
+    /// unbound (neutral fallback), like a missing image.
+    ///
     /// # Errors
     ///
     /// Returns an error when an image cannot be validated, transcoded or uploaded.
@@ -39,13 +44,14 @@ impl MaterialImageCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         images: &[Option<MaterialImages>],
+        targets: &CameraTextureBindings,
     ) -> Result<Vec<Option<MaterialTextureSet>>, TextureUploadError> {
         images
             .iter()
             .map(|entry| {
                 entry
                     .as_ref()
-                    .map(|images| self.upload(device, queue, images))
+                    .map(|images| self.upload(device, queue, images, targets))
                     .transpose()
             })
             .collect()
@@ -54,6 +60,8 @@ impl MaterialImageCache {
     /// Uploads the images of one material and preserves its map factors.
     ///
     /// A missing role stays unbound and uses the renderer's neutral fallback.
+    /// A role naming a camera output texture binds that texture instead of the
+    /// CPU image.
     ///
     /// # Errors
     ///
@@ -63,6 +71,7 @@ impl MaterialImageCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         images: &MaterialImages,
+        targets: &CameraTextureBindings,
     ) -> Result<MaterialTextureSet, TextureUploadError> {
         let mut textures = MaterialTextureSet {
             normal_scale: images.normal_scale,
@@ -77,6 +86,12 @@ impl MaterialImageCache {
             (TextureRole::Normal, &images.normal),
             (TextureRole::Occlusion, &images.occlusion),
         ] {
+            if let Some(id) = images.render_targets.get(role) {
+                if let Some(handle) = targets.handle(id) {
+                    textures.set(role, handle);
+                }
+                continue;
+            }
             if let Some(image) = image {
                 let handle = if role == TextureRole::Normal
                     && images.normal_format
@@ -121,15 +136,16 @@ mod tests {
             ..Default::default()
         };
         let mut cache = MaterialImageCache::new();
-        let first = cache.upload(&device, &queue, &images).unwrap();
-        let second = cache.upload(&device, &queue, &images).unwrap();
+        let none = crate::render_targets::CameraTextureBindings::default();
+        let first = cache.upload(&device, &queue, &images, &none).unwrap();
+        let second = cache.upload(&device, &queue, &images, &none).unwrap();
         assert_eq!(first, second);
         assert_eq!(cache.textures().len(), 2);
         assert_ne!(first.base_color, first.normal);
         assert_eq!((first.normal_scale, first.occlusion_strength), (0.4, 0.7));
         assert!(first.metallic_roughness.is_none());
         let table = cache
-            .upload_table(&device, &queue, &[None, Some(images)])
+            .upload_table(&device, &queue, &[None, Some(images)], &none)
             .unwrap();
         assert_eq!(table, [None, Some(first)]);
     }

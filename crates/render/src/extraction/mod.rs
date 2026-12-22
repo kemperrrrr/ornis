@@ -95,6 +95,7 @@ pub(crate) fn images_have_textures(images: &MaterialImages) -> bool {
         || images.emissive.is_some()
         || images.normal.is_some()
         || images.occlusion.is_some()
+        || !images.render_targets.is_empty()
 }
 
 use self::materials::MaterialKey;
@@ -680,15 +681,33 @@ fn content_changed<T: 'static + Send + Sync>(store: &SmartStore) -> bool {
     let changes = lane.take_changes();
     changes.exhaustive || !changes.ids.is_empty()
 }
-/// Receiver layer of an entity's draws (`0..=15`), for masks such as a
-/// decal's receiver mask. Absent means layer 0.
+/// Layer of an entity's draws (`0..=15`), for masks such as a decal's
+/// receiver mask or a camera's visibility mask. Absent means layer 0.
 ///
 /// The layer rides in the material-id word
 /// ([`MaterialIdx::with_layer`](crate::renderer::MaterialIdx::with_layer)): the
 /// g-buffer stores it, and a pass that wants to exclude receivers (decals over
-/// characters, say) tests it against a bitmask.
+/// characters, say) tests it against a bitmask. A camera sees an object when
+/// its [`CameraLayers`](ornis_assets::scene::CameraLayers) mask contains this
+/// layer's bit, which is how a texture camera excludes the screen showing its
+/// own output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderLayer(u8);
+
+impl serde::Serialize for RenderLayer {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RenderLayer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let index = <u8 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(index).ok_or_else(|| {
+            serde::de::Error::custom(format!("render layer {index} out of range (max 15)"))
+        })
+    }
+}
 
 impl RenderLayer {
     /// Highest valid layer index (four bits in the material id).
