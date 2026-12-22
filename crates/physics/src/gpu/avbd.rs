@@ -1698,14 +1698,14 @@ fn staged_element_tail(
                 words: scene.words.len(),
             },
         )?;
-        if kind != ornis_gpu_avbd::ELEMENT_KIND_EDGE {
+        if !ornis_gpu_avbd::element_kind_ported(kind) {
             return Err(
                 crate::gpu::GpuContactSceneError::UnsupportedElementKind { element, kind }.into(),
             );
         }
         let vertex_count =
             super::avbd_scene::exact_u32(word(super::avbd_scene::ELEMENT_VERTEX_COUNT)?)
-                .filter(|count| *count >= 2 && *count <= ornis_gpu_avbd::SCENE_ELEMENT_MAX_VERTICES)
+                .filter(|count| *count == ornis_gpu_avbd::element_kind_vertices(kind))
                 .ok_or(crate::gpu::GpuContactSceneError::ElementVertexCount {
                     element,
                     vertex_count: scene.words[base + super::avbd_scene::ELEMENT_VERTEX_COUNT]

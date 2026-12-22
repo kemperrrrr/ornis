@@ -93,6 +93,11 @@ name = "recording_bench"
 harness = false
 
 [[bench]]
+name = "particles_bench"
+harness = false
+required-features = ["test-util"]
+
+[[bench]]
 name = "culling_bench"
 harness = false
 required-features = ["test-util"]

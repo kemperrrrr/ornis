@@ -1,7 +1,6 @@
 use super::AvbdEngine;
 use super::ParticleRoster;
 use crate::avbd::ANGULAR_OFFSET;
-use crate::avbd::deform::element::Element;
 use crate::gpu::{GpuAvbdPose, GpuContactPair, GpuContactPoint, GpuContactSceneError};
 use glam::Vec3;
 use ornis_gpu_avbd::MARGIN;
@@ -105,9 +104,10 @@ impl AvbdEngine {
 
     /// Validate the device element region against the registry.
     ///
-    /// M1 element rows are primal-only: the records carry no device-updated
-    /// dual state, so this checks that the readback is the staged region
-    /// (kind, rest data and penalty per record) instead of committing anything.
+    /// Element rows are primal-only through M2: the records carry no
+    /// device-updated dual state, so this checks that the readback is the
+    /// staged region (kind, vertices, rest data, material and penalty per
+    /// record) instead of committing anything.
     #[cfg(feature = "gpu")]
     // qual:allow(iosp) reason: "one validated readback transaction: the record walk and the per-record checks must not be split across a partial apply"
     pub(crate) fn gpu_validate_element_metadata(
@@ -121,91 +121,17 @@ impl AvbdEngine {
         let mut index = 0usize;
         for (body_index, body) in self.deformables.iter().enumerate() {
             for element in &body.elements {
-                let Element::Edge(edge) = element else {
-                    continue;
-                };
                 let base = elements_off
                     .checked_add(index * element_words)
                     .ok_or_else(|| "device element region overflow".to_owned())?;
                 let record = words
                     .get(base..base + element_words)
                     .ok_or_else(|| format!("device element {index} is truncated"))?;
-                let v0 = rigid + base_offsets[body_index] + edge.v[0];
-                let v1 = rigid + base_offsets[body_index] + edge.v[1];
-                if record[ornis_gpu_avbd::SCENE_ELEMENT_V0 as usize] != v0 as f32
-                    || record[ornis_gpu_avbd::SCENE_ELEMENT_V1 as usize] != v1 as f32
-                {
-                    return Err(format!(
-                        "device element endpoint mismatch at element {index}: expected ({v0}, {v1})"
-                    ));
-                }
-                Self::validate_edge_record(index, record, edge.rest_length, edge.stiffness)?;
+                Self::validate_element(index, record, element, rigid + base_offsets[body_index])?;
                 index += 1;
             }
         }
         Ok(())
-    }
-
-    /// Check one packed edge record: kind and vertex count, the payload edge
-    /// words, the unused header slots, and the reserved dual slots (M1 writes
-    /// `pen[0] = stiffness` and zero everywhere else).
-    fn validate_edge_record(
-        index: usize,
-        record: &[f32],
-        rest_length: f32,
-        stiffness: f32,
-    ) -> Result<(), String> {
-        use ornis_gpu_avbd as abi;
-        let word = |offset: u32| record[offset as usize];
-        let kind = word(abi::SCENE_ELEMENT_KIND) as u32;
-        if kind != abi::ELEMENT_KIND_EDGE
-            || word(abi::SCENE_ELEMENT_VERTEX_COUNT) != 2.0
-            || word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_REST) != rest_length
-            || word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_STIFFNESS) != stiffness
-        {
-            return Err(format!(
-                "device element payload mismatch at element {index}: kind {kind}, rest {}, stiffness {}",
-                word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_REST),
-                word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_STIFFNESS),
-            ));
-        }
-        // Unused header slots: v2/v3 and the variadic extra-vertex pair.
-        for slot in 2..abi::SCENE_ELEMENT_VERTEX_SLOTS {
-            if word(abi::SCENE_ELEMENT_V0 + slot) != 0.0 {
-                return Err(format!(
-                    "device element vertex slot {slot} is set at element {index}"
-                ));
-            }
-        }
-        for offset in [
-            abi::SCENE_ELEMENT_VERTEX_COUNT + 1,
-            abi::SCENE_ELEMENT_VERTEX_COUNT + 2,
-        ] {
-            if word(offset) != 0.0 {
-                return Err(format!(
-                    "device element header word {offset} is set at element {index}"
-                ));
-            }
-        }
-        for slot in 0..abi::SCENE_ELEMENT_DUAL_SLOTS {
-            let expected_pen = if slot == 0 { stiffness } else { 0.0 };
-            if word(abi::SCENE_ELEMENT_LAM + slot) != 0.0
-                || word(abi::SCENE_ELEMENT_PEN + slot) != expected_pen
-            {
-                return Err(format!(
-                    "device element dual slot {slot} mismatch at element {index}"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Total particles of the registry.
-    fn deformable_particle_count(&self) -> usize {
-        self.deformables
-            .iter()
-            .map(|body| body.positions.len())
-            .sum()
     }
 
     /// Write `poses` into the registry particle by particle.
@@ -333,6 +259,8 @@ impl AvbdEngine {
     }
 }
 
+/// Check the invariant header words of one packed element record: kind,
+/// vertex count, the unused vertex slots and the variadic extra-vertex pair.
 /// Reject a particle pose staging whose length does not match the registry.
 fn check_particle_count(staged: usize, expected: usize) -> Result<(), String> {
     if staged == expected {

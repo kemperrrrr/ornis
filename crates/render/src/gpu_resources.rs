@@ -825,6 +825,33 @@ fn textured_compatibility_error(fs: &GpuFrameState) -> Option<String> {
     }
 }
 
+/// Base-colour view and sampler of the material the particle texture names.
+///
+/// Resolved through the frame's material table and texture cache (the decal
+/// path), so the handles are live after this frame's eviction; the sampler is
+/// the one uploaded with the image. An absent index, no textured state or an
+/// unbound map leaves the sprite untextured (the renderer's white fallback).
+fn resolve_particle_texture(
+    index: Option<MaterialIdx>,
+    textured: Option<&GpuTexturedMaterials>,
+) -> (Option<wgpu::TextureView>, Option<wgpu::Sampler>) {
+    let Some(index) = index else {
+        return (None, None);
+    };
+    let Some(textured) = textured else {
+        return (None, None);
+    };
+    let state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
+    let set = state.table.get(index.index()).copied().flatten();
+    let map = set
+        .and_then(|set| set.binding(crate::textures::TextureRole::BaseColor))
+        .and_then(|handle| state.cache.textures().get(handle));
+    match map {
+        Some(texture) => (Some(texture.view.clone()), Some(texture.sampler.clone())),
+        None => (None, None),
+    }
+}
+
 impl System for RenderSubmit {
     fn name(&self) -> &'static str {
         "render_submit"
@@ -844,6 +871,8 @@ impl System for RenderSubmit {
             .reads_lane::<ornis_assets::scene::MeshAttributes>()
             .reads_lane::<ornis_assets::material_images::MaterialImages>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
+            .reads_lane::<crate::particles::ParticleEmitter>()
+            .reads_lane::<crate::particles::ParticleEffect>()
             .reads_lane::<Skeleton>()
             .reads_lane::<JointPose>()
             .reads_lane::<ornis_animation::IkLocalPose>()
@@ -852,6 +881,9 @@ impl System for RenderSubmit {
             .reads::<Mutex<crate::camera::OrbitCamera>>()
             .reads::<RenderLights>()
             .reads::<ColorGrading>()
+            .reads::<crate::particles::ParticleForces>()
+            .reads::<ornis_core::Gravity>()
+            .reads::<crate::particles::ParticleTexture>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<GpuCustomMeshes>()
             .writes::<GpuTexturedMaterials>()
@@ -860,8 +892,7 @@ impl System for RenderSubmit {
             .reads::<GpuSurfaceState>()
     }
 
-    // qual:allow(complexity, max_cognitive=26) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
-    // qual:allow(complexity, max_nesting_depth=5) reason: "the textured branch checks the host, then the mesh, then the images"
+    // qual:allow(complexity, max_cognitive=22) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {
             return;
@@ -975,6 +1006,32 @@ impl System for RenderSubmit {
         // before extraction (decal culling).
         fs.renderer
             .set_camera(&queue.0, &view_proj.to_cols_array_2d(), cam_pos.to_array());
+        // Particle emitters extracted this frame advance their spawn
+        // accounting once per submit; the forces are an optional resource.
+        // Without one, an effect's authored forces fill in next (frame-level:
+        // the simulation reads one force set), then the physics world's
+        // gravity so particles fall like the bodies do; without any, the
+        // built-in default stays.
+        let explicit_forces = resources.get::<crate::particles::ParticleForces>().copied();
+        let physics_gravity = resources
+            .get::<ornis_core::Gravity>()
+            .map(|gravity| gravity.get());
+        let particle_forces = crate::particles::ParticleForces::resolved(
+            explicit_forces.or(extracted.particle_forces),
+            physics_gravity,
+        );
+        fs.renderer
+            .set_particles(&extracted.emitters, particle_forces);
+        // Sprite texture of this frame: the base-colour map of the material
+        // the optional `ParticleTexture` resource names, resolved like the
+        // decal maps (after this frame's eviction). Absent, the renderer
+        // binds its white fallback and the disc is unchanged.
+        let particle_texture = resources
+            .get::<crate::particles::ParticleTexture>()
+            .map(|texture| texture.0);
+        let (sprite_view, sprite_sampler) = resolve_particle_texture(particle_texture, textured);
+        fs.renderer
+            .set_particle_texture(sprite_view, sprite_sampler);
         submit_csm(&fs.renderer, &view, &extracted);
         // Typed `Color` / `Lux` stay on the resource. Raw floats exist only
         // in this upload: linear RGB here, renderer exposure inside
@@ -1087,6 +1144,8 @@ impl System for RenderPresent {
             .reads_lane::<ornis_assets::scene::MeshAttributes>()
             .reads_lane::<ornis_assets::material_images::MaterialImages>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
+            .reads_lane::<crate::particles::ParticleEmitter>()
+            .reads_lane::<crate::particles::ParticleEffect>()
             .reads_lane::<Skeleton>()
             .reads_lane::<JointPose>()
             .reads::<Mutex<GpuMesh>>()

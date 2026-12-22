@@ -522,6 +522,9 @@ pub fn install_physics(engine: &mut Engine, gravity: Vec3) {
     let _ = engine
         .world_mut()
         .insert(Mutex::new(PhysicsRuntime::new(gravity)));
+    // One world gravity value for every consumer: the solver above and the
+    // render particle pass, which reads it as the default particle gravity.
+    let _ = engine.world_mut().insert(ornis_core::Gravity(gravity));
     // Prepends land at the front, so registration runs in reverse: the
     // final fixed order is sync-in → soft-sync-in → step → sync-out →
     // soft-sync-out (mesh upload last, reading settled solver state).

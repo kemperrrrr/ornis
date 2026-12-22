@@ -534,7 +534,7 @@ fn widget_for(value: &Value, field_name: &str) -> Widget {
 }
 
 /// The addressable rows of a component: its schema fields with the
-/// current values.
+/// current values, resolved by the field's dotted path.
 ///
 /// An enum component carries its variant tag in the JSON (`{ "Dielectric":
 /// { … } }`); the rows are the fields of that variant, addressed from
@@ -544,36 +544,43 @@ fn schema_rows(value: &Value, schema: Option<&ComponentSchema>) -> Vec<(FieldSch
     let Some(schema) = schema else {
         return Vec::new();
     };
-    let Some(object) = value.as_object() else {
+    if value.as_object().is_none() {
         return Vec::new();
-    };
-    if schema.is_enum() {
-        let Some((tag, variant_value)) = object.iter().next() else {
+    }
+    let fields = if schema.is_enum() {
+        let Some(tag) = value.as_object().and_then(|object| object.keys().next()) else {
             return Vec::new();
         };
         let Some(variant) = schema.variant(tag) else {
             return Vec::new();
         };
-        let Some(fields) = variant_value.as_object() else {
-            return Vec::new();
-        };
-        return variant
-            .fields
-            .iter()
-            .map(|field| {
-                let value = fields.get(&field.name).cloned().unwrap_or(Value::Null);
-                (field.clone(), value)
-            })
-            .collect();
-    }
-    schema
-        .fields
+        variant.fields.as_slice()
+    } else {
+        schema.fields.as_slice()
+    };
+    fields
         .iter()
         .map(|field| {
-            let value = object.get(&field.name).cloned().unwrap_or(Value::Null);
-            (field.clone(), value)
+            let current = value_at_path(value, &field.path)
+                .cloned()
+                .unwrap_or(Value::Null);
+            (field.clone(), current)
         })
         .collect()
+}
+
+/// One value inside `root` by a dotted schema path: object keys and array
+/// indices, the same grammar as [`editor_protocol`] field paths.
+fn value_at_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = root;
+    for segment in path.split('.') {
+        current = match current {
+            Value::Object(map) => map.get(segment)?,
+            Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
 }
 
 /// The active variant tag of an enum component (its JSON key).
@@ -726,6 +733,37 @@ mod tests {
             variant_tag(&value, Some(&schema())).as_deref(),
             Some("Dielectric")
         );
+    }
+
+    #[test]
+    fn nested_field_paths_resolve_from_the_component_root() {
+        let schema = ComponentSchema {
+            name: "ParticleEffect".into(),
+            type_name: "ParticleEffect".into(),
+            fields: vec![
+                FieldSchema {
+                    name: "gravity".into(),
+                    path: "forces.gravity".into(),
+                    type_name: "Vec3".into(),
+                    writable: true,
+                },
+                FieldSchema {
+                    name: "spawn_rate".into(),
+                    path: "emitters.0.spawn_rate".into(),
+                    type_name: "f32".into(),
+                    writable: true,
+                },
+            ],
+            variants: Vec::new(),
+            default: None,
+        };
+        let value = json!({
+            "forces": {"gravity": [0.0, -9.8, 0.0]},
+            "emitters": [{"spawn_rate": 5.0}],
+        });
+        let rows = schema_rows(&value, Some(&schema));
+        assert_eq!(rows[0].1, json!([0.0, -9.8, 0.0]));
+        assert_eq!(rows[1].1, json!(5.0));
     }
 
     #[test]

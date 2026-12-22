@@ -2443,6 +2443,13 @@ impl AvbdEngine {
         })
     }
 
+    /// Stage one gear's device reference tail: coordinated joint indices,
+    /// transmission ratio and step-start phase memory.
+    ///
+    /// Both sides must be live revolute/prismatic records (the shared row
+    /// reads their coordinates). Before the first step (or in a standalone
+    /// staging call) raw coordinates stand in for the phase memory, the same
+    /// fallback `gear_sides` uses.
     #[cfg(feature = "gpu")]
     // qual:allow(iosp) reason: "one record walk packs every joint kind; per-kind splits would duplicate the shared field mapping"
     fn gpu_joint_scene(
@@ -4185,19 +4192,22 @@ mod contact_scene_tests {
         }
     }
 
-    /// A deformable scene is declined by the device path as an unsupported
-    /// scene (#350 seam): one counted fallback per step, and the cloth still
-    /// steps on the CPU.
+    /// A scene with an unported element kind (tet) is declined by the device
+    /// path as an unsupported scene (#350 seam): one counted fallback per
+    /// step, and the body still steps on the CPU. Cloth is ported since M2;
+    /// volumetric tets are M3.
     #[test]
-    fn deformable_scene_declines_device_with_unsupported_reason() {
+    fn unported_element_scene_declines_device_with_unsupported_reason() {
         let Some((device, queue)) = device() else {
             return;
         };
         let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
         engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0));
-        let cloth = engine.add_deformable(super::DeformableBody::cloth_grid(
-            super::ClothDesc::new(Vec3::ZERO, 2, 2),
-        ));
+        let solid = engine.add_deformable(super::DeformableBody::tet_cube(super::TetDesc::new(
+            Vec3::ZERO,
+            1.0,
+            1,
+        )));
         let solver = std::sync::Arc::new(
             crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 4096)
                 .expect("multi solver"),
@@ -4210,8 +4220,8 @@ mod contact_scene_tests {
             Some(super::GpuFallbackReason::UnsupportedScene)
         );
         assert!(
-            engine.deformable(cloth).is_some(),
-            "cloth still steps on the CPU"
+            engine.deformable(solid).is_some(),
+            "the tet solid still steps on the CPU"
         );
     }
 

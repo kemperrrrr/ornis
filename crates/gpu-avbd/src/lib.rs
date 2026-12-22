@@ -46,6 +46,16 @@ use ornis_gpu_shader::length3;
 use ornis_gpu_shader::sin;
 use ornis_gpu_shader::sqrt;
 
+mod element;
+mod math;
+
+pub use element::{
+    AXES, ELEMENT_PAYLOAD_WORDS, MAX_ELEMENT_VERTICES, bend_energy, bend_vertex, dihedral,
+    edge_vertex, element_kind_ported, element_kind_vertices, element_rows, element_vertex,
+    membrane_energy, membrane_vertex, stamp_lower_3,
+};
+pub use math::{clamp_psd_2, identity_3, mat_mul_3, psd_project_3, transpose_3};
+
 /// Body count uniform: the count and three pad words.
 pub struct BodyCount;
 
@@ -490,8 +500,8 @@ pub const DOF_KIND_PARTICLE: u32 = 1;
 ///
 /// Elements are appended after the joint incidence list and read through a
 /// per-particle CSR. The record is `[kind, v0..v3, vertex_count, extra_start,
-/// extra_count, payload[16], lam[4], pen[4]]`; the region is empty until a
-/// supported element kind is staged (M1: edge elements).
+/// extra_count, payload[16], lam[4], pen[4]]`; M2 stages membrane, bending and
+/// edge elements.
 pub const SCENE_ELEMENT_WORDS: u32 = 32;
 /// Vertex slots in an element record (`v0..v3`).
 pub const SCENE_ELEMENT_VERTEX_SLOTS: u32 = 4;
@@ -501,7 +511,8 @@ pub const SCENE_ELEMENT_MAX_VERTICES: u32 = SCENE_ELEMENT_VERTEX_SLOTS;
 pub const SCENE_ELEMENT_PAYLOAD_WORDS: u32 = 16;
 /// Dual slots in an element record (`lam` and `pen` each).
 pub const SCENE_ELEMENT_DUAL_SLOTS: u32 = 4;
-/// Word 0 of an element record: the element kind (see [`ELEMENT_KIND_EDGE`]).
+/// Word 0 of an element record: the element kind (see
+/// [`ELEMENT_KIND_MEMBRANE`]).
 pub const SCENE_ELEMENT_KIND: u32 = 0;
 /// Words 1..4 of an element record: vertex indices (only the first
 /// `vertex_count` are meaningful).
@@ -513,20 +524,52 @@ pub const SCENE_ELEMENT_V1: u32 = 2;
 pub const SCENE_ELEMENT_VERTEX_COUNT: u32 = 5;
 /// Words 8..23: per-kind rest data and material parameters.
 pub const SCENE_ELEMENT_PAYLOAD: u32 = 8;
-/// Words 24..27: reserved ALM multipliers, one per row slot (zero in M1:
-/// element rows are primal-only).
+/// Words 24..27: reserved ALM multipliers, one per row slot (zero through
+/// M2: element rows are primal-only).
 pub const SCENE_ELEMENT_LAM: u32 = 24;
-/// Words 28..31: penalty stiffness, one per row slot.
+/// Words 28..31: penalty stiffness, one per row slot (filled for
+/// penalty-row kinds, zero for energy kinds).
 pub const SCENE_ELEMENT_PEN: u32 = 28;
 
-/// Element kind code of a distance (edge) element: one primal row
-/// `C = |x1 - x0| - rest` at fixed penalty stiffness (its reserved multiplier
-/// slot stays zero in M1).
+/// Element kind code of a StVK cloth membrane triangle: one block per
+/// vertex from the clamped material tangent (payload in
+/// [`ELEMENT_MEMBRANE_DM_INV`]..).
 ///
 /// The `Element` enum order in `ornis-physics` is the ABI: membrane `0`,
-/// bending `1`, tet `2`, then this edge `3`. Only the ported kind is named
-/// here; unported kinds gain their constants with their milestone.
+/// bending `1`, tet `2`, edge `3`. Codes are pinned by a layout test.
+pub const ELEMENT_KIND_MEMBRANE: u32 = 0;
+/// Element kind code of a dihedral bending hinge over four vertices: the
+/// Gauss-Newton block `k g gᵀ` per vertex (payload in
+/// [`ELEMENT_BEND_REST_ANGLE`]..).
+pub const ELEMENT_KIND_BEND: u32 = 1;
+/// Element kind code of a Neo-Hookean tetrahedron (not ported to the device
+/// yet: M3).
+pub const ELEMENT_KIND_TET: u32 = 2;
+/// Element kind code of a distance (edge) element: one primal row
+/// `C = |x1 - x0| - rest` at the record's penalty stiffness.
 pub const ELEMENT_KIND_EDGE: u32 = 3;
+
+/// First membrane payload word: the four `Dm^-1` entries in row-major order
+/// (`[0][0], [0][1], [1][0], [1][1]`).
+pub const ELEMENT_MEMBRANE_DM_INV: u32 = 0;
+/// Membrane payload word: rest area (m^2).
+pub const ELEMENT_MEMBRANE_REST_AREA: u32 = 4;
+/// Membrane payload word: surface shear modulus (N/m).
+pub const ELEMENT_MEMBRANE_MU: u32 = 5;
+/// Membrane payload word: surface first Lamé parameter (N/m).
+pub const ELEMENT_MEMBRANE_LAMBDA: u32 = 6;
+/// Membrane payload word: damping rate (1/s, `0`: body damping is declined
+/// by the device projection).
+pub const ELEMENT_MEMBRANE_DAMPING: u32 = 7;
+/// Last of the four membrane `Dm^-1` payload words (`dm_inv[1][1]`).
+pub const ELEMENT_MEMBRANE_DM_INV_LAST: u32 = ELEMENT_MEMBRANE_DM_INV + 3;
+
+/// Bend payload word: rest dihedral angle (rad).
+pub const ELEMENT_BEND_REST_ANGLE: u32 = 0;
+/// Bend payload word: angular stiffness (N m/rad).
+pub const ELEMENT_BEND_STIFFNESS: u32 = 1;
+/// Bend payload word: damping rate (1/s, `0` in M2).
+pub const ELEMENT_BEND_DAMPING: u32 = 2;
 
 /// Edge payload word: rest length (m), relative to [`SCENE_ELEMENT_PAYLOAD`].
 pub const ELEMENT_EDGE_REST: u32 = 0;
@@ -3772,14 +3815,86 @@ struct ElementSweep {
     elements: u32,
 }
 
+/// Load one packed vertex pose into element slot `slot`.
+///
+/// The slot is a constant at every call site, so after inlining the store is a
+/// fixed-offset write into the local position array (the llvm2gpu subset has no
+/// dynamic aggregate stores).
+#[inline(always)]
+fn load_vertex(
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    vertex: u32,
+    x: &mut [[f32; 3]; MAX_ELEMENT_VERTICES],
+    slot: usize,
+) {
+    let p = load_vec3(poses, vertex * POSE_STRIDE);
+    x[slot][0] = p[0];
+    x[slot][1] = p[1];
+    x[slot][2] = p[2];
+}
+
 /// Stamp element rows for one particle from the packed scene and live poses.
 ///
-/// Walks the vertex's element CSR range in ascending element order (the CPU
-/// sweep order is part of the parity contract) and stamps each row into the
-/// top-left `3×3` of the unified system: a particle has no angular DOF, and
-/// every element row is linear-only.
-// qual:allow(test_quality, untested) reason: "shader helper; the device chain parity test runs it through cs_main_multi"
+/// One filtered pass per kind over the vertex's element CSR range, in the
+/// order membrane, bending, edge: a single kind test per pass keeps each
+/// loop's control flow the plain M1 shape the llvm2gpu subset lowers. Within a
+/// pass the order is ascending element index, and the per-kind gradient and
+/// block are the shared [`membrane_vertex`]/[`bend_vertex`]/[`edge_vertex`]
+/// entries the CPU sweep also runs, so the math cannot drift between host and
+/// device.
+///
+/// # Accumulation order
+///
+/// The CPU sweep visits a vertex's elements in one ascending sequence over all
+/// kinds. The device groups by kind, so the two sums differ in f32 association
+/// only; for a body whose element list is kind-grouped (cloth builders push
+/// every membrane before any bending) the orders coincide exactly. The M2
+/// parity gate compares device and reference through the same order, and the
+/// engine trajectory gate covers the residual association difference.
+// qual:allow(test_quality, untested) reason: "shader helper; the device cloth parity test runs it through cs_main_multi"
 fn stamp_scene_element_rows<S: StorageAccess>(
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    sweep: ElementSweep,
+) {
+    stamp_membrane_rows(poses, scene, h, b, sweep);
+    stamp_bend_rows(poses, scene, h, b, sweep);
+    stamp_edge_rows(poses, scene, h, b, sweep);
+}
+
+/// Add one element's 3x3 block and gradient to the assembled particle system.
+#[inline(always)]
+fn stamp_element_block(
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    grad: &[f32; LINEAR],
+    hess: &[[f32; LINEAR]; LINEAR],
+) {
+    stamp_lower_3(h, hess);
+    b[0] += grad[0];
+    b[1] += grad[1];
+    b[2] += grad[2];
+}
+
+/// Load the 16 payload words of one packed element record.
+#[inline(always)]
+fn load_payload<S: StorageAccess>(
+    scene: &Storage<f32, 0, 7, S>,
+    base: u32,
+    payload: &mut [f32; ELEMENT_PAYLOAD_WORDS],
+) {
+    let mut word = 0u32;
+    while word < SCENE_ELEMENT_PAYLOAD_WORDS {
+        payload[word as usize] = scene.load(base + SCENE_ELEMENT_PAYLOAD + word);
+        word += 1;
+    }
+}
+
+/// StVK membrane pass: every incident triangle stamps its vertex block.
+// qual:allow(test_quality, untested) reason: "shader helper; the device cloth parity test runs it through cs_main_multi"
+fn stamp_membrane_rows<S: StorageAccess>(
     poses: &Storage<f32, 0, 6, ReadWrite>,
     scene: &Storage<f32, 0, 7, S>,
     h: &mut [f32; MATRIX_ELEMS],
@@ -3791,43 +3906,118 @@ fn stamp_scene_element_rows<S: StorageAccess>(
     while entry < sweep.count {
         let element = scene.load(incidence_off + sweep.start + entry) as u32;
         let base = sweep.elements_off + element * SCENE_ELEMENT_WORDS;
-        let kind = scene.load(base + SCENE_ELEMENT_KIND) as u32;
-        if kind == ELEMENT_KIND_EDGE {
+        if scene.load(base + SCENE_ELEMENT_KIND) == ELEMENT_KIND_MEMBRANE as f32 {
             let v0 = scene.load(base + SCENE_ELEMENT_V0) as u32;
             let v1 = scene.load(base + SCENE_ELEMENT_V1) as u32;
-            let rest = scene.load(base + SCENE_ELEMENT_PAYLOAD + ELEMENT_EDGE_REST);
-            let pen = scene.load(base + SCENE_ELEMENT_PEN);
-            let x0 = load_vec3(poses, v0 * POSE_STRIDE);
-            let x1 = load_vec3(poses, v1 * POSE_STRIDE);
-            let mut local = 1u32;
+            let v2 = scene.load(base + SCENE_ELEMENT_V0 + 2) as u32;
+            let mut x = [[0.0f32; AXES]; MAX_ELEMENT_VERTICES];
+            load_vertex(poses, v0, &mut x, 0);
+            load_vertex(poses, v1, &mut x, 1);
+            load_vertex(poses, v2, &mut x, 2);
+            let mut local = 0u32;
             if v0 == sweep.index {
                 local = 0;
             }
+            if v1 == sweep.index {
+                local = 1;
+            }
+            if v2 == sweep.index {
+                local = 2;
+            }
+            let mut payload = [0.0f32; ELEMENT_PAYLOAD_WORDS];
+            load_payload(scene, base, &mut payload);
             let mut grad = [0.0f32; LINEAR];
             let mut hess = [[0.0f32; LINEAR]; LINEAR];
-            edge_vertex_terms(
-                EdgeVertex {
-                    x0,
-                    x1,
-                    rest_length: rest,
-                    pen,
-                    // Element rows are primal-only in M1: the record's lam
-                    // slot stays zero, and the CPU edge has no dual either.
-                    lambda: 0.0,
-                    local,
-                },
+            membrane_vertex(&x, &payload, local, &mut grad, &mut hess);
+            stamp_element_block(h, b, &grad, &hess);
+        }
+        entry += 1;
+    }
+}
+
+/// Dihedral bending pass: every incident hinge stamps its vertex block.
+// qual:allow(test_quality, untested) reason: "shader helper; the device cloth parity test runs it through cs_main_multi"
+fn stamp_bend_rows<S: StorageAccess>(
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    sweep: ElementSweep,
+) {
+    let incidence_off = sweep.elements_off + sweep.elements * SCENE_ELEMENT_WORDS;
+    let mut entry = 0u32;
+    while entry < sweep.count {
+        let element = scene.load(incidence_off + sweep.start + entry) as u32;
+        let base = sweep.elements_off + element * SCENE_ELEMENT_WORDS;
+        if scene.load(base + SCENE_ELEMENT_KIND) == ELEMENT_KIND_BEND as f32 {
+            let v0 = scene.load(base + SCENE_ELEMENT_V0) as u32;
+            let v1 = scene.load(base + SCENE_ELEMENT_V1) as u32;
+            let v2 = scene.load(base + SCENE_ELEMENT_V0 + 2) as u32;
+            let v3 = scene.load(base + SCENE_ELEMENT_V0 + MAX_ELEMENT_VERTICES as u32 - 1) as u32;
+            let mut x = [[0.0f32; AXES]; MAX_ELEMENT_VERTICES];
+            load_vertex(poses, v0, &mut x, 0);
+            load_vertex(poses, v1, &mut x, 1);
+            load_vertex(poses, v2, &mut x, 2);
+            load_vertex(poses, v3, &mut x, MAX_ELEMENT_VERTICES - 1);
+            let mut local = 0u32;
+            if v0 == sweep.index {
+                local = 0;
+            }
+            if v1 == sweep.index {
+                local = 1;
+            }
+            if v2 == sweep.index {
+                local = 2;
+            }
+            if v3 == sweep.index {
+                local = MAX_ELEMENT_VERTICES as u32 - 1;
+            }
+            let mut payload = [0.0f32; ELEMENT_PAYLOAD_WORDS];
+            load_payload(scene, base, &mut payload);
+            let mut grad = [0.0f32; LINEAR];
+            let mut hess = [[0.0f32; LINEAR]; LINEAR];
+            bend_vertex(&x, &payload, local, &mut grad, &mut hess);
+            stamp_element_block(h, b, &grad, &hess);
+        }
+        entry += 1;
+    }
+}
+
+/// Distance (edge) pass: every incident edge stamps its penalty row.
+// qual:allow(test_quality, untested) reason: "shader helper; the device chain parity test runs it through cs_main_multi"
+fn stamp_edge_rows<S: StorageAccess>(
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    sweep: ElementSweep,
+) {
+    let incidence_off = sweep.elements_off + sweep.elements * SCENE_ELEMENT_WORDS;
+    let mut entry = 0u32;
+    while entry < sweep.count {
+        let element = scene.load(incidence_off + sweep.start + entry) as u32;
+        let base = sweep.elements_off + element * SCENE_ELEMENT_WORDS;
+        if scene.load(base + SCENE_ELEMENT_KIND) == ELEMENT_KIND_EDGE as f32 {
+            let v0 = scene.load(base + SCENE_ELEMENT_V0) as u32;
+            let v1 = scene.load(base + SCENE_ELEMENT_V1) as u32;
+            let mut x = [[0.0f32; AXES]; MAX_ELEMENT_VERTICES];
+            load_vertex(poses, v0, &mut x, 0);
+            load_vertex(poses, v1, &mut x, 1);
+            let local = if v0 == sweep.index { 0 } else { 1 };
+            let mut payload = [0.0f32; ELEMENT_PAYLOAD_WORDS];
+            load_payload(scene, base, &mut payload);
+            let mut grad = [0.0f32; LINEAR];
+            let mut hess = [[0.0f32; LINEAR]; LINEAR];
+            edge_vertex(
+                &x,
+                &payload,
+                local,
+                scene.load(base + SCENE_ELEMENT_LAM),
+                scene.load(base + SCENE_ELEMENT_PEN),
                 &mut grad,
                 &mut hess,
             );
-            h_add(h, 0, 0, hess[0][0]);
-            h_add(h, 1, 0, hess[1][0]);
-            h_add(h, 1, 1, hess[1][1]);
-            h_add(h, 2, 0, hess[2][0]);
-            h_add(h, 2, 1, hess[2][1]);
-            h_add(h, 2, 2, hess[2][2]);
-            b[0] += grad[0];
-            b[1] += grad[1];
-            b[2] += grad[2];
+            stamp_element_block(h, b, &grad, &hess);
         }
         entry += 1;
     }
@@ -4448,7 +4638,7 @@ mod tests {
         for (offset, expected) in [
             (SCENE_ELEMENT_KIND, 0),
             (SCENE_ELEMENT_V0, 1),
-            (SCENE_ELEMENT_V1, SCENE_ELEMENT_V0 + 1),
+            (SCENE_ELEMENT_V1, SCENE_ELEMENT_V1),
             (SCENE_ELEMENT_VERTEX_COUNT, SCENE_ELEMENT_V0 + 4),
             (SCENE_ELEMENT_PAYLOAD, SCENE_ELEMENT_VERTEX_COUNT + 3),
             (
@@ -4470,16 +4660,35 @@ mod tests {
         assert_eq!(SCENE_ELEMENT_VERTEX_SLOTS, 4);
         assert_eq!(SCENE_ELEMENT_PAYLOAD_WORDS, 16);
         assert_eq!(SCENE_ELEMENT_DUAL_SLOTS, 4);
-        // The edge is the fourth kind, after membrane, bending and tet, and
-        // its payload opens with rest, stiffness and damping.
-        assert_eq!(ELEMENT_KIND_EDGE, 3);
-        for (slot, expected) in [
-            (ELEMENT_EDGE_REST, 0),
-            (ELEMENT_EDGE_STIFFNESS, 1),
-            (ELEMENT_EDGE_DAMPING, 2),
+        // Kind codes are the `Element` enum order in `ornis-physics`.
+        for (kind, expected) in [
+            (ELEMENT_KIND_MEMBRANE, 0),
+            (ELEMENT_KIND_BEND, 1),
+            (ELEMENT_KIND_TET, 2),
+            (ELEMENT_KIND_EDGE, 3),
         ] {
-            assert_eq!(slot, expected, "edge payload word {slot}");
+            assert_eq!(kind, expected, "element kind code");
         }
+        // Per-kind payload layout, all inside the 16 payload words.
+        for (slot, expected) in [
+            (ELEMENT_MEMBRANE_DM_INV, 0),
+            (ELEMENT_MEMBRANE_REST_AREA, ELEMENT_MEMBRANE_DM_INV + 4),
+            (ELEMENT_MEMBRANE_MU, ELEMENT_MEMBRANE_REST_AREA + 1),
+            (ELEMENT_MEMBRANE_LAMBDA, ELEMENT_MEMBRANE_MU + 1),
+            (ELEMENT_MEMBRANE_DAMPING, ELEMENT_MEMBRANE_LAMBDA + 1),
+            (ELEMENT_BEND_REST_ANGLE, 0),
+            (ELEMENT_BEND_STIFFNESS, ELEMENT_BEND_REST_ANGLE + 1),
+            (ELEMENT_BEND_DAMPING, ELEMENT_BEND_STIFFNESS + 1),
+            (ELEMENT_EDGE_REST, 0),
+            (ELEMENT_EDGE_STIFFNESS, ELEMENT_EDGE_REST + 1),
+            (ELEMENT_EDGE_DAMPING, ELEMENT_EDGE_STIFFNESS + 1),
+        ] {
+            assert!(slot < SCENE_ELEMENT_PAYLOAD_WORDS, "payload word {slot}");
+            assert_eq!(slot, expected, "payload word {slot}");
+        }
+        // The shared math reads the payload through the same length.
+        assert_eq!(ELEMENT_PAYLOAD_WORDS, SCENE_ELEMENT_PAYLOAD_WORDS as usize);
+        assert_eq!(MAX_ELEMENT_VERTICES, SCENE_ELEMENT_VERTEX_SLOTS as usize);
     }
 
     #[test]

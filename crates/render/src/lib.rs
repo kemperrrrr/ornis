@@ -102,6 +102,7 @@ pub mod morph;
 pub mod msaa_edge;
 /// Tangent-space normals: MikkTSpace tangents, normal-map decode, occlusion.
 pub mod normal_map;
+pub mod particles;
 /// Opt-in per-node GPU timestamps for the frame plan (#162).
 pub mod pass_profiler;
 /// Backend-neutral rendering trait plus its factory.

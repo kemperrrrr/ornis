@@ -3,12 +3,13 @@
 use super::bend::Bend;
 use super::builder::{ClothDesc, TetDesc};
 use super::element::Element;
-use super::math::{clamp_psd_2, identity_3, psd_project_3};
+use super::math::psd_project_3;
 use super::membrane::Membrane;
 use super::tet::Tet;
 use super::*;
 use crate::constants::TET_VOLUME_DIVISOR;
 use crate::soft::ClothPin;
+use ornis_gpu_avbd::{clamp_psd_2, identity_3};
 
 fn identity_2() -> [[f32; 2]; 2] {
     [[1.0, 0.0], [0.0, 1.0]]

@@ -56,8 +56,13 @@ pub(super) fn expand_scene_references(
     // Every prefab touched by this load (parsed or not): the host watches
     // them, so an edit re-expands the root scene. Written even on the error
     // path (the caller keeps it for a reload of the current source) so fixing
-    // a broken prefab triggers reload.
-    fresh.reference_paths = expander.visited.into_iter().collect();
+    // a broken prefab triggers reload. Effect files resolved while spawning
+    // are already in the list: keep them.
+    for path in expander.visited {
+        if !fresh.reference_paths.contains(&path) {
+            fresh.reference_paths.push(path);
+        }
+    }
     expanded
 }
 

@@ -2698,6 +2698,21 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
     check_shader_artifact(
         stages,
+        Some("ornis-gpu-particles"),
+        Some("all"),
+        "crates/render/src/shaders/particles_generated.wgsl",
+        "cargo xtask build-shaders --check (particles WGSL drift)",
+    );
+    check_shader_artifact_listed(
+        stages,
+        Some("ornis-gpu-particles"),
+        Some("all"),
+        "crates/render/src/shaders/particles_msaa_generated.wgsl",
+        "cargo xtask build-shaders --check (particles 4x WGSL drift)",
+        "0:6",
+    );
+    check_shader_artifact(
+        stages,
         Some("ornis-gpu-blur"),
         Some("fs_main"),
         "crates/render/src/shaders/ao_blur_generated.wgsl",
