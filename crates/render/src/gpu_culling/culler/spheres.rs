@@ -139,13 +139,15 @@ impl Culler {
         self.write_sphere_runs(queue, records, &runs);
     }
 
-    /// Marks `slots` as decided on the GPU: the kernel fails a negative
-    /// radius open, so a slot whose model the GPU-IK pass patches in place is
-    /// never culled from the host's reference pose. The per-object history
-    /// keeps the drawn matrix; the host only knows the slot number.
+    /// Marks `slots` as decided on the GPU: the slot gets the same
+    /// always-visible radius the CPU frame culler pins with
+    /// ([`PINNED_RADIUS`](crate::gpu_culling::PINNED_RADIUS)), so no
+    /// gate (frustum, detail culling, LOD) can drop an attach object whose
+    /// model the GPU-IK pass patches in place. The per-object history keeps
+    /// the drawn matrix; the host only knows the slot number.
     ///
-    /// Runs after every [`Self::sync_spheres`] of the frame (the sentinel
-    /// must win over the CPU-derived sphere), one write per merged run.
+    /// Runs after every [`Self::sync_spheres`] of the frame (the pin must win
+    /// over the CPU-derived sphere), one write per merged run.
     pub(crate) fn pin_spheres(&self, queue: &wgpu::Queue, slots: &[u32]) {
         if slots.is_empty() {
             return;
@@ -153,7 +155,10 @@ impl Culler {
         let mut slots = slots.to_vec();
         slots.sort_unstable();
         slots.dedup();
-        let sentinel = [0.0f32, 0.0, 0.0, -1.0];
+        // Same sentinel as the CPU mirror: a huge finite radius keeps every
+        // culling gate open (a negative radius only bypasses the frustum
+        // planes and would still lose the detail-culling and LOD gates).
+        let sentinel = [0.0f32, 0.0, 0.0, crate::gpu_culling::PINNED_RADIUS];
         let capacity = self.capacity;
         let mut start = slots[0];
         let mut end = start + 1;

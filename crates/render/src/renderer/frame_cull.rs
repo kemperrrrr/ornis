@@ -24,6 +24,7 @@
 //! none of its triangles can reach a pixel of that view: color and depth
 //! stay bit-identical to the unculled draw. Custom and skinned entries keep
 //! drawing unconditionally (their meshes are not unit-bounded).
+use crate::gpu_culling::PINNED_RADIUS;
 
 mod audit;
 mod gpu;
@@ -99,9 +100,6 @@ fn same_sphere(a: (Vec3, f32), b: (Vec3, f32)) -> bool {
 }
 
 /// Radius of a slot whose pose is decided on the GPU: larger than any scene
-/// extent, finite so the BVH still gets a real (huge) box instead of an
-/// inverted one.
-const PINNED_RADIUS: f32 = 1e30;
 
 /// Bounding sphere of `record` at `slot`, widened to always-visible when the
 /// slot is `pinned`: its model is decided on the GPU (the CPU mirror is the

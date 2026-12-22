@@ -52,6 +52,10 @@ use crate::renderer::PerObjectGpu;
 
 /// Threads per compute workgroup in [`CULL_COMPUTE_WGSL`].
 pub const CULL_WORKGROUP_SIZE: u32 = 64;
+/// Radius of a slot whose pose is decided on the GPU: larger than any scene
+/// extent, finite so the BVH still gets a real (huge) box instead of an
+/// inverted one. Shared by the CPU frame culler and the GPU sphere pin.
+pub(crate) const PINNED_RADIUS: f32 = 1e30;
 
 /// Frustum planes per frame (matches [`Frustum`]).
 pub const FRUSTUM_PLANE_COUNT: usize = 6;
@@ -973,9 +977,9 @@ mod tests {
     #[test]
     fn a_pinned_sphere_is_never_culled() {
         // An attached object's model is written on the GPU after the host
-        // derived its sphere: the host pins the slot with a negative radius,
-        // which the kernel fails open instead of dropping a possibly visible
-        // object.
+        // derived its sphere: the host pins the slot with a huge radius,
+        // that keeps every culling gate open instead of dropping a possibly
+        // visible object.
         let Some((device, queue)) = try_device() else {
             return;
         };

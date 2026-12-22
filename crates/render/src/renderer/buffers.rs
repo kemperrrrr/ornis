@@ -357,6 +357,12 @@ impl Renderer3D {
             *write_lock(&self.attach_model_history) =
                 Self::create_attach_history_buffer(device, slots);
             write_lock(&self.previous_attach_slots).clear();
+            // A slot staged this frame may still carry `Valid` motion: with
+            // the history reset there is no previous model to reproject
+            // from, so the gate must read invalid for one frame.
+            for validity in write_lock(&self.attach_motion).values_mut() {
+                *validity = crate::antialias::MotionValidity::Invalid;
+            }
         }
         replaced
     }
