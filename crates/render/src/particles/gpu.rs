@@ -1,0 +1,1432 @@
+// qual:allow(srp, file_length=1087) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+//! The particle GPU pass: ping-pong list buffers, pipelines and recording.
+//!
+//! One recording of a frame records five kinds of compute work into the
+//! frame encoder and then one indirect draw:
+//!
+//! 1. `clear` zeroes the destination counter word,
+//! 2. `simulate` integrates the source list and appends the survivors,
+//! 3. `spawn` appends each emitter's new particles (its own parameter block),
+//! 4. `args` publishes the clamped live count as the draw-indirect record,
+//! 5. when any emitter blends alpha, `pad` and the bitonic `sort` stages
+//!    reorder the list far-to-near.
+//!
+//! The two list buffers alternate per frame generation: a recording reads
+//! one and writes the other, so recording the same generation twice (two
+//! views of one frame) writes the same result twice instead of advancing the
+//! simulation again.
+
+// qual:allow(srp, file_length=1087) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
+use glam::Mat4;
+use glam::Vec3;
+use ornis_gpu_abi::particles as abi;
+use wgpu::util::DeviceExt as _;
+
+use super::EmitterInstance;
+use super::EmitterRuntimes;
+use super::MIN_CAPACITY;
+use super::ParticleBlend;
+use super::ParticleField;
+use super::ParticleForces;
+use super::ParticleParams;
+use super::ParticleSettings;
+use super::ParticleStyle;
+use super::SpawnBatch;
+use crate::mesh::Mesh;
+use crate::renderer::CameraUniform;
+use crate::renderer::DEFERRED_HDR_FORMAT;
+use crate::renderer::Renderer3D;
+use crate::renderer::read_lock;
+use crate::renderer::write_lock;
+use crate::shaders::particles_generated as shader;
+
+/// Bytes between uniform parameter blocks: the wgpu default
+/// `min_uniform_buffer_offset_alignment` (256) rounded up to cover the
+/// parameter block (`PARAM_COLUMNS` `vec4`s).
+const PARAM_STRIDE: u64 = 512;
+
+/// Parameter blocks one recording needs on top of its emitters: the frame
+/// block (index 0), the deferred billboard block, the mesh block and the
+/// forward additive/alpha blocks (the last four indices of a slot).
+const FIXED_BLOCKS: usize = 5;
+
+/// Distance of the deferred billboard draw block from the end of a slot.
+const DEFERRED_BLOCK: usize = 4;
+/// Distance of the mesh draw block from the end of a slot.
+const MESH_BLOCK: usize = 3;
+/// Distance of the forward additive draw block from the end of a slot.
+const ADDITIVE_BLOCK: usize = 2;
+/// Distance of the forward alpha draw block from the end of a slot.
+const ALPHA_BLOCK: usize = 1;
+
+/// Recordings the parameter ring keeps before reusing a slot (the decal
+/// upload ring's contract).
+const UPLOAD_SLOTS: usize = 4;
+
+/// Counter buffer bytes: the two ping-pong list counts.
+const COUNTER_BYTES: u64 = abi::COUNTER_WORDS as u64 * WORD_BYTES;
+
+/// Indirect args bytes: the billboard record followed by the indexed mesh
+/// record (see [`ornis_gpu_abi::particles::ARGS_WORDS`]).
+const ARGS_BYTES: u64 = abi::ARGS_WORDS as u64 * WORD_BYTES;
+
+/// Bytes of one `f32` word.
+const WORD_BYTES: u64 = 4;
+
+/// Bytes per RGBA8 texel of the fallback sprite.
+const RGBA8_BYTES: u32 = 4;
+
+/// Edge and size of the white fallback sprite: one texel.
+const FALLBACK_EXTENT: wgpu::Extent3d = wgpu::Extent3d {
+    width: 1,
+    height: 1,
+    depth_or_array_layers: 1,
+};
+
+/// Middle of the NDC depth range, used to unproject the camera axes.
+const HALF_NDC: f32 = 0.5;
+
+/// Compute workgroup size of the kernels (threads of the shader entries).
+const WORKGROUP: u32 = abi::WORKGROUP_SIZE;
+
+/// The frame block index inside a recording slot.
+const FRAME_BLOCK: usize = 0;
+
+/// Which HDR layer the billboards composite into: the deferred target (one
+/// premultiplied draw) or the forward target (an additive and an alpha draw).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParticleLayer {
+    /// Blend into the deferred HDR layer, weighted `1` by the composite.
+    Deferred,
+    /// Blend into the forward HDR layer, which the composite multiplies by
+    /// its alpha: additive particles need their own `ONE/ONE` pipeline.
+    Forward,
+}
+
+/// Log2 of a power of two.
+fn log2(value: u32) -> u32 {
+    value.trailing_zeros()
+}
+
+/// Bitonic stages of `capacity` (a power of two): `bits * (bits + 1) / 2`.
+fn sort_stages(capacity: u32) -> u32 {
+    let bits = log2(capacity);
+    bits * (bits + 1) / 2
+}
+
+/// The `(k_shift, j_shift)` pairs of the bitonic network, in dispatch order.
+fn sort_shift_stages(capacity: u32) -> Vec<(u32, u32)> {
+    let mut stages = Vec::new();
+    let bits = log2(capacity);
+    let mut k_shift = 1;
+    while k_shift <= bits {
+        let mut j_shift = k_shift - 1;
+        loop {
+            stages.push((k_shift, j_shift));
+            if j_shift == 0 {
+                break;
+            }
+            j_shift -= 1;
+        }
+        k_shift += 1;
+    }
+    stages
+}
+
+/// GPU list capacity: the sum of the emitters' limits, rounded up to a
+/// power of two (the sort needs one) and at least [`MIN_CAPACITY`].
+fn capacity_of(emitters: &[EmitterFrame]) -> u32 {
+    let total = emitters.iter().fold(0u32, |sum, emitter| {
+        sum.saturating_add(emitter.instance.emitter.max_particles)
+    });
+    total.max(1).next_power_of_two().max(MIN_CAPACITY)
+}
+
+/// One emitter of the current generation: its extracted instance, its spawn
+/// reservation and the emitter-specific parameter columns.
+struct EmitterFrame {
+    instance: EmitterInstance,
+    batch: SpawnBatch,
+    params: ParticleParams,
+}
+
+/// The camera values the particle kernels read, snapshotted from the camera
+/// uniform.
+#[derive(Clone, Copy)]
+pub(crate) struct ParticleCamera {
+    pub(crate) view_proj: Mat4,
+    pub(crate) inv_view_proj: Mat4,
+    pub(crate) position: Vec3,
+    pub(crate) forward: Vec3,
+    pub(crate) right: Vec3,
+    pub(crate) up: Vec3,
+}
+
+impl ParticleCamera {
+    /// Derivies the camera basis from the uploaded uniform.
+    ///
+    /// The basis comes from unprojecting the NDC axes with the inverse
+    /// view-projection already on the uniform, so no extra matrix is stored
+    /// and the result is right for perspective and orthographic cameras.
+    pub(crate) fn from_uniform(uniform: &CameraUniform) -> Self {
+        let view_proj = Mat4::from_cols_array_2d(&uniform.view_proj);
+        let inv_view_proj = Mat4::from_cols_array_2d(&uniform.inv_view_proj);
+        let position = Vec3::new(
+            uniform.camera_pos[0],
+            uniform.camera_pos[1],
+            uniform.camera_pos[2],
+        );
+        let near = inv_view_proj.project_point3(Vec3::new(0.0, 0.0, 0.0));
+        let far = inv_view_proj.project_point3(Vec3::new(0.0, 0.0, 1.0));
+        let left = inv_view_proj.project_point3(Vec3::new(-1.0, 0.0, HALF_NDC));
+        let right = inv_view_proj.project_point3(Vec3::new(1.0, 0.0, HALF_NDC));
+        let bottom = inv_view_proj.project_point3(Vec3::new(0.0, -1.0, HALF_NDC));
+        let top = inv_view_proj.project_point3(Vec3::new(0.0, 1.0, HALF_NDC));
+        Self {
+            view_proj,
+            inv_view_proj,
+            position,
+            forward: (far - near).normalize_or_zero(),
+            right: (right - left).normalize_or_zero(),
+            up: (top - bottom).normalize_or_zero(),
+        }
+    }
+}
+
+/// GPU resources of one particle list capacity.
+pub(crate) struct ParticleGpu {
+    capacity: u32,
+    /// Parameter blocks per recording slot at creation
+    /// (`emitters + FIXED_BLOCKS`, grown when a frame has more emitters).
+    slot_blocks: usize,
+    /// Ping-pong list buffers (`capacity` records each).
+    lists: [wgpu::Buffer; 2],
+    /// Ping-pong list counts.
+    counters: wgpu::Buffer,
+    /// Draw-indirect record.
+    args: wgpu::Buffer,
+    /// Parameter blocks: the recording ring first, then the static sort stages.
+    params: wgpu::Buffer,
+    /// Bitonic stages of this capacity.
+    stages: u32,
+    pipelines: ParticlePipelines,
+}
+
+impl ParticleGpu {
+    /// Byte offset of block `block` of recording slot `slot`.
+    fn ring_offset(&self, slot: usize, block: usize) -> u64 {
+        (slot * self.slot_blocks + block) as u64 * PARAM_STRIDE
+    }
+
+    /// Byte offset of sort stage `stage`.
+    fn sort_offset(&self, stage: u32) -> u64 {
+        ((UPLOAD_SLOTS * self.slot_blocks) as u32 + stage) as u64 * PARAM_STRIDE
+    }
+
+    /// Allocates the buffers and pipelines of `capacity` for at most
+    /// `emitters` emitters per recording and uploads the static sort blocks.
+    // qual:allow(dry, boilerplate) reason: "wgpu descriptors and buffer initializers are struct literals with one non-default field each"
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, capacity: u32, emitters: usize) -> Self {
+        let slot_blocks = emitters + FIXED_BLOCKS;
+        let state_bytes = capacity as u64 * abi::RECORD_WORDS as u64 * WORD_BYTES;
+        let list = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: state_bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let lists = [list("particle list a"), list("particle list b")];
+        let counters = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("particle counters"),
+            contents: &[0u8; COUNTER_BYTES as usize],
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("particle draw args"),
+            contents: &[0u8; ARGS_BYTES as usize],
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let stages = sort_stages(capacity);
+        let params_bytes = ((UPLOAD_SLOTS * slot_blocks) as u64 + stages as u64) * PARAM_STRIDE;
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle params"),
+            size: params_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pipelines = ParticlePipelines::new(device);
+        let sort_base = (UPLOAD_SLOTS * slot_blocks) as u64 * PARAM_STRIDE;
+        for (stage, (k_shift, j_shift)) in sort_shift_stages(capacity).into_iter().enumerate() {
+            let mut block = ParticleParams::new();
+            block.set_lane(abi::COL_LIST, 0, capacity as f32);
+            block.set_lane(abi::COL_LIST, 2, k_shift as f32);
+            block.set_lane(abi::COL_LIST, abi::LANE_W, j_shift as f32);
+            queue.write_buffer(
+                &params,
+                sort_base + stage as u64 * PARAM_STRIDE,
+                bytemuck::bytes_of(&block),
+            );
+        }
+        Self {
+            capacity,
+            slot_blocks,
+            lists,
+            counters,
+            args,
+            params,
+            stages,
+            pipelines,
+        }
+    }
+
+    /// Copies the live list half and counter word of `old` into `self` at
+    /// `parity`, clamped to the smaller capacity.
+    ///
+    /// Called when a capacity or emitter-count change rebuilds the resources.
+    /// `parity` is the half the upcoming recording reads: the ping-pong has
+    /// just flipped, so it is also the half the last recording wrote. A shrunk
+    /// capacity keeps a count above the new list size; the kernels clamp it to
+    /// `capacity`.
+    fn migrate_live_list(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        old: &ParticleGpu,
+        parity: usize,
+    ) {
+        let records = old.capacity.min(self.capacity);
+        let bytes = records as u64 * abi::RECORD_WORDS as u64 * WORD_BYTES;
+        encoder.copy_buffer_to_buffer(&old.lists[parity], 0, &self.lists[parity], 0, bytes);
+        let offset = parity as u64 * WORD_BYTES;
+        encoder.copy_buffer_to_buffer(&old.counters, offset, &self.counters, offset, WORD_BYTES);
+    }
+}
+
+/// Particle pipelines and their bind group layouts.
+struct ParticlePipelines {
+    /// Index `0` is the 1x depth binding, index `1` the multisampled one.
+    compute: [ComputeSet; 2],
+    /// Index `0` is the 1x depth binding, index `1` the multisampled one.
+    draw: [DrawSet; 2],
+}
+
+/// The compute layout and its six kernels of one depth sample count.
+struct ComputeSet {
+    layout: wgpu::BindGroupLayout,
+    clear: wgpu::ComputePipeline,
+    simulate: wgpu::ComputePipeline,
+    spawn: wgpu::ComputePipeline,
+    pad: wgpu::ComputePipeline,
+    sort: wgpu::ComputePipeline,
+    args: wgpu::ComputePipeline,
+}
+
+/// The draw layout and its blend pipelines of one depth sample count.
+struct DrawSet {
+    layout: wgpu::BindGroupLayout,
+    /// Premultiplied alpha, the deferred layer and alpha particles.
+    alpha: wgpu::RenderPipeline,
+    /// Pure add, additive particles on the forward layer (whose composite
+    /// multiplies by the sampled alpha, so `alpha = 0` would erase them).
+    additive: wgpu::RenderPipeline,
+    /// Indexed draw of the frame's shared mesh, one instance per particle.
+    ///
+    /// Mesh particles always use the premultiplied-alpha pipeline: a mesh has
+    /// no radial coverage of its own, and the additive emitters still get
+    /// their `alpha = 0` colour. Only alpha emitters need the sort.
+    mesh: wgpu::RenderPipeline,
+}
+
+impl ParticlePipelines {
+    /// Compiles the particle modules once and builds every pipeline.
+    fn new(device: &wgpu::Device) -> Self {
+        let module = |source: &'static str, label| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(source)),
+            })
+        };
+        let single = module(shader::wgsl_source(), "particle shader");
+        let multisampled = module(
+            shader::wgsl_source_for_samples(crate::renderer::MSAA_SAMPLE_COUNT),
+            "particle shader 4x",
+        );
+        let compute = |module: &wgpu::ShaderModule, sample_count: u32| {
+            let layout = create_compute_layout(device, sample_count);
+            let pipeline = |label, entry| {
+                crate::auto_exposure::compute_pipeline(device, label, &layout, module, entry)
+            };
+            ComputeSet {
+                clear: pipeline("particle clear", shader::CLEAR_ENTRY),
+                simulate: pipeline("particle simulate", shader::SIMULATE_ENTRY),
+                spawn: pipeline("particle spawn", shader::SPAWN_ENTRY),
+                pad: pipeline("particle pad", shader::PAD_ENTRY),
+                sort: pipeline("particle sort", shader::SORT_ENTRY),
+                args: pipeline("particle args", shader::ARGS_ENTRY),
+                layout,
+            }
+        };
+        let variant = |multisampled_depth: bool, module: &wgpu::ShaderModule| {
+            let layout = create_draw_layout(device, multisampled_depth);
+            DrawSet {
+                alpha: create_draw_pipeline(
+                    device,
+                    &layout,
+                    module,
+                    alpha_blend(),
+                    DrawVertex::Billboard,
+                ),
+                additive: create_draw_pipeline(
+                    device,
+                    &layout,
+                    module,
+                    additive_blend(),
+                    DrawVertex::Billboard,
+                ),
+                mesh: create_draw_pipeline(
+                    device,
+                    &layout,
+                    module,
+                    alpha_blend(),
+                    DrawVertex::Mesh,
+                ),
+                layout,
+            }
+        };
+        Self {
+            compute: [
+                compute(&single, 1),
+                compute(&multisampled, crate::renderer::MSAA_SAMPLE_COUNT),
+            ],
+            draw: [variant(false, &single), variant(true, &multisampled)],
+        }
+    }
+
+    /// Compute set for a frame sample count.
+    fn compute_for(&self, sample_count: u32) -> &ComputeSet {
+        &self.compute[if sample_count > 1 { 1 } else { 0 }]
+    }
+
+    /// Draw set for a frame sample count.
+    fn draw_for(&self, sample_count: u32) -> &DrawSet {
+        &self.draw[if sample_count > 1 { 1 } else { 0 }]
+    }
+}
+
+impl ComputeSet {
+    /// The compute bind group of one list parity over the frame's depth.
+    // qual:allow(srp, max_parameters=7) reason: "one argument per binding of the compute group"
+    #[allow(clippy::too_many_arguments)]
+    fn group(
+        &self,
+        device: &wgpu::Device,
+        params: &wgpu::Buffer,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        counters: &wgpu::Buffer,
+        args: &wgpu::Buffer,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let entries = shader::COMPUTE_RESOURCES
+            .iter()
+            .map(|resource| wgpu::BindGroupEntry {
+                binding: resource.binding,
+                resource: match resource.name {
+                    "params" => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: params,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(shader::PARAM_BYTES),
+                    }),
+                    "src" => src.as_entire_binding(),
+                    "dst" => dst.as_entire_binding(),
+                    "counters" => counters.as_entire_binding(),
+                    "args" => args.as_entire_binding(),
+                    _ => wgpu::BindingResource::TextureView(depth),
+                },
+            })
+            .collect::<Vec<_>>();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle compute group"),
+            layout: &self.layout,
+            entries: &entries,
+        })
+    }
+}
+
+/// Bind group layout of the simulation kernels: the parameter binding takes
+/// a dynamic offset (one block per dispatch) and the depth binding is
+/// multisampled when the frame is.
+fn create_compute_layout(device: &wgpu::Device, sample_count: u32) -> wgpu::BindGroupLayout {
+    let entries = shader::COMPUTE_RESOURCES
+        .iter()
+        .map(|resource| {
+            let multisampled = sample_count > 1
+                && matches!(resource.kind, crate::shaders::ResourceKind::TextureDepth);
+            let mut entry = crate::shaders::bgl_entry(resource, multisampled);
+            let dynamic = resource.binding == 0;
+            if let (
+                true,
+                wgpu::BindingType::Buffer {
+                    has_dynamic_offset, ..
+                },
+            ) = (dynamic, &mut entry.ty)
+            {
+                *has_dynamic_offset = true;
+            }
+            entry
+        })
+        .collect::<Vec<_>>();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("particle compute layout"),
+        entries: &entries,
+    })
+}
+
+/// Bind group layout of the billboard draw.
+fn create_draw_layout(device: &wgpu::Device, multisampled_depth: bool) -> wgpu::BindGroupLayout {
+    let entries = shader::DRAW_RESOURCES
+        .iter()
+        .map(|resource| {
+            let multisampled = multisampled_depth
+                && matches!(resource.kind, crate::shaders::ResourceKind::TextureDepth);
+            crate::shaders::bgl_entry(resource, multisampled)
+        })
+        .collect::<Vec<_>>();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("particle draw layout"),
+        entries: &entries,
+    })
+}
+
+/// Premultiplied-alpha blend: the deferred layer and alpha particles.
+// qual:allow(dry, boilerplate) reason: "wgpu blend descriptors are struct literals with one non-default field each"
+fn alpha_blend() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+    }
+}
+
+/// Pure add: additive particles on the forward layer.
+// qual:allow(dry, boilerplate) reason: "wgpu blend descriptors are struct literals with one non-default field each"
+fn additive_blend() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+    }
+}
+
+/// Vertex stage of a particle draw pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawVertex {
+    /// Camera-facing quad: four vertices from `vertex_index`, no buffer.
+    Billboard,
+    /// The frame's shared mesh: indexed, the g-buffer vertex layout.
+    Mesh,
+}
+
+impl DrawVertex {
+    /// The translated vertex entry of the stage.
+    fn entry(self) -> &'static str {
+        match self {
+            Self::Billboard => shader::VS_ENTRY,
+            Self::Mesh => shader::VS_MESH_ENTRY,
+        }
+    }
+
+    /// Primitive topology the entry emits.
+    fn topology(self) -> wgpu::PrimitiveTopology {
+        match self {
+            Self::Billboard => wgpu::PrimitiveTopology::TriangleStrip,
+            Self::Mesh => wgpu::PrimitiveTopology::TriangleList,
+        }
+    }
+}
+
+/// Particle draw pipeline: `vertex` stage, the shared fragment stage and
+/// `blend`.
+fn create_draw_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
+    blend: wgpu::BlendState,
+    vertex: DrawVertex,
+) -> wgpu::RenderPipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("particle draw pipeline layout"),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    // The mesh stage reads the g-buffer's classic vertex layout; the
+    // billboard stage takes no vertex buffer.
+    let mesh_buffers = [Some(crate::mesh::Vertex::desc())];
+    let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = match vertex {
+        DrawVertex::Billboard => &[],
+        DrawVertex::Mesh => &mesh_buffers,
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("particle draw pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(vertex.entry()),
+            buffers,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(shader::FS_ENTRY),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: DEFERRED_HDR_FORMAT,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: vertex.topology(),
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// CPU-side particle state of the renderer: the emitter runtimes, the current
+/// generation's spawn reservations and the lazily created GPU resources.
+#[derive(Default)]
+pub(crate) struct ParticleState {
+    /// Generation of the last non-empty emitter list.
+    generation: u64,
+    /// Generation whose compute was last recorded (one recording per
+    /// generation advances the list ping-pong, later recordings of the same
+    /// generation reuse it).
+    recorded: Option<u64>,
+    /// Read half of the list ping-pong for [`Self::recorded`].
+    parity: usize,
+    /// Frame forces and timing of that generation.
+    settings: ParticleSettings,
+    /// Emitters of that generation.
+    emitters: Vec<EmitterFrame>,
+    /// Spawn accounting per entity, kept across frames.
+    runtimes: EmitterRuntimes,
+    /// GPU resources, created on the first draw and rebuilt on growth.
+    gpu: Option<ParticleGpu>,
+    /// Next parameter ring slot.
+    next_slot: usize,
+    /// Host-provided sprite base-colour view; `None` binds the white
+    /// fallback.
+    texture: Option<wgpu::TextureView>,
+    /// Sampler of [`Self::texture`]; `None` binds the fallback linear sampler.
+    sampler: Option<wgpu::Sampler>,
+    /// Lazily created white 1x1 fallback view of an untextured sprite.
+    fallback: Option<wgpu::TextureView>,
+    /// Lazily created linear clamp sampler of the fallback.
+    fallback_sampler: Option<wgpu::Sampler>,
+}
+
+impl ParticleState {
+    /// Replaces the frame's emitters and advances their spawn accounting.
+    ///
+    /// Emitters that disappeared lose their runtime; disabled ones keep it
+    /// but spawn nothing. An empty enabled set records no work, so the frame
+    /// stays bit-identical to one without the pass.
+    pub(crate) fn update(&mut self, emitters: &[EmitterInstance], settings: ParticleSettings) {
+        let present = emitters
+            .iter()
+            .map(|instance| (instance.entity, instance.slot))
+            .collect::<Vec<_>>();
+        self.runtimes.retain_present(&present);
+        let settings = settings.sanitized();
+        self.emitters.clear();
+        for instance in emitters {
+            if !instance.emitter.enabled {
+                continue;
+            }
+            let batch = self
+                .runtimes
+                .entry(instance.entity, instance.slot)
+                .advance(&instance.emitter, settings.dt);
+            self.emitters.push(EmitterFrame {
+                instance: instance.clone(),
+                batch,
+                params: emitter_params(instance),
+            });
+        }
+        if self.emitters.is_empty() {
+            return;
+        }
+        self.settings = settings;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Whether the current generation records any work.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.emitters.is_empty()
+    }
+
+    /// Sets the sprite base-colour texture and sampler; `None` unbinds them
+    /// and the draw uses the white fallback.
+    pub(crate) fn set_texture(
+        &mut self,
+        texture: Option<wgpu::TextureView>,
+        sampler: Option<wgpu::Sampler>,
+    ) {
+        self.texture = texture;
+        self.sampler = sampler;
+    }
+
+    /// This frame's sprite view and sampler: the host texture or the lazily
+    /// created white fallback with its linear clamp sampler.
+    fn sprite(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> SpriteBinding {
+        let view = match &self.texture {
+            Some(texture) => texture.clone(),
+            None => ensure_white_view(&mut self.fallback, device, queue),
+        };
+        let sampler = match &self.sampler {
+            Some(sampler) => sampler.clone(),
+            None => ensure_linear_sampler(&mut self.fallback_sampler, device),
+        };
+        SpriteBinding { view, sampler }
+    }
+
+    /// Records the simulation, the optional sort and the indirect draws.
+    ///
+    /// `depth` is the frame's hardware depth (multisampled at 4x, where the
+    /// compute kernels read sample 0), `target` the single-sample forward
+    /// HDR layer and `mesh` the frame's shared mesh (the geometry a mesh-style
+    /// emitter instances; `None` draws billboards only).
+    // qual:allow(srp, max_parameters=9) reason: "the frame's inputs: device, queue, encoder, camera, depth, target, sample count, layer and the shared mesh"
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &ParticleCamera,
+        depth: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        sample_count: u32,
+        layer: ParticleLayer,
+        mesh: Option<&Mesh>,
+    ) {
+        if self.is_empty() {
+            return;
+        }
+        let sprite = self.sprite(device, queue);
+        let capacity = capacity_of(&self.emitters);
+        let index_count = mesh.map_or(0, |mesh| mesh.num_indices);
+        // The mesh draw needs both a mesh-style emitter and an indexed mesh:
+        // the shared mesh is the only geometry a mesh particle can instance.
+        let draw_mesh = index_count > 0
+            && self
+                .emitters
+                .iter()
+                .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Mesh);
+        let slot_blocks = self.emitters.len() + FIXED_BLOCKS;
+        let current = self.gpu.as_ref().map(|gpu| (gpu.capacity, gpu.slot_blocks));
+        // The list ping-pong advances once per recorded generation, not per
+        // `set_particles`: a frame that never records (4x plan, forward-only
+        // plan, skipped submit) must not flip the parity, or the next
+        // recorded frame would read the half that was not written and
+        // overwrite the live list.
+        if self.recorded != Some(self.generation) {
+            self.recorded = Some(self.generation);
+            self.parity = 1 - self.parity;
+        }
+        let parity = self.parity;
+        if current != Some((capacity, slot_blocks)) {
+            let next = ParticleGpu::new(device, queue, capacity, self.emitters.len());
+            if let Some(old) = self.gpu.take() {
+                // The flip above points `parity` at the half the last
+                // recording wrote: migrate the live list and its count into
+                // the rebuilt buffers instead of restarting empty.
+                next.migrate_live_list(encoder, &old, parity);
+            }
+            self.gpu = Some(next);
+        }
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let slot = self.next_slot;
+        self.next_slot = (slot + 1) % UPLOAD_SLOTS;
+        let counter_write = if parity == 0 { 1.0 } else { 0.0 };
+        let frame = frame_params(&self.settings, capacity, counter_write, index_count, camera);
+        upload_blocks(queue, gpu, slot, &frame, &self.emitters);
+        record_compute(
+            self,
+            gpu,
+            device,
+            encoder,
+            depth,
+            sample_count,
+            slot,
+            parity,
+        );
+        record_draw(
+            gpu,
+            device,
+            encoder,
+            slot,
+            parity,
+            depth,
+            target,
+            sample_count,
+            layer,
+            &sprite,
+            mesh,
+            draw_mesh,
+        );
+    }
+}
+
+/// Uploads the parameter blocks of one recording: the frame block, one merged
+/// spawn block per emitter and the four draw blocks.
+fn upload_blocks(
+    queue: &wgpu::Queue,
+    gpu: &ParticleGpu,
+    slot: usize,
+    frame: &ParticleParams,
+    emitters: &[EmitterFrame],
+) {
+    // The frame block carries the whole spawn reservation; each emitter block
+    // carries its cumulative offset, so the spawn slots of a frame are a
+    // deterministic (emitter, birth) sequence after the survivors.
+    let total_spawns = emitters
+        .iter()
+        .fold(0u32, |sum, emitter| sum.saturating_add(emitter.batch.count));
+    let mut frame_block = *frame;
+    frame_block.set_lane(abi::COL_SPAWN, 1, f32::from_bits(total_spawns));
+    upload_block(queue, gpu, slot, FRAME_BLOCK, &frame_block);
+    let mut spawn_offset = 0u32;
+    for (index, emitter) in emitters.iter().enumerate() {
+        let mut block = merge_emitter(&frame_block, emitter);
+        block.set_lane(abi::COL_SPAWN, 0, f32::from_bits(spawn_offset));
+        upload_block(queue, gpu, slot, index + 1, &block);
+        spawn_offset = spawn_offset.saturating_add(emitter.batch.count);
+    }
+    // The four draw blocks sit at the end of the slot, so their indices do
+    // not move with the emitter count. Each pipeline draws one style: the
+    // deferred billboard, the mesh, and the forward layer's additive and
+    // alpha billboards. Mode `0` is additive, `1` premultiplied alpha: the
+    // forward vertex stage collapses particles of the other mode, because
+    // the forward layer's composite multiplies by the sampled alpha and one
+    // pipeline cannot serve both blends.
+    let deferred_block = gpu.slot_blocks - DEFERRED_BLOCK;
+    let mesh_block = gpu.slot_blocks - MESH_BLOCK;
+    let additive_block = gpu.slot_blocks - ADDITIVE_BLOCK;
+    let alpha_block = gpu.slot_blocks - ALPHA_BLOCK;
+    let mut deferred_frame = frame_block;
+    deferred_frame.set_lane(abi::COL_VIEW, 0, abi::STYLE_BILLBOARD);
+    upload_block(queue, gpu, slot, deferred_block, &deferred_frame);
+    let mut mesh_frame = frame_block;
+    mesh_frame.set_lane(abi::COL_VIEW, 0, abi::STYLE_MESH);
+    upload_block(queue, gpu, slot, mesh_block, &mesh_frame);
+    let mut additive_frame = frame_block;
+    additive_frame.set_lane(abi::COL_VIEW, 0, abi::STYLE_BILLBOARD);
+    additive_frame.set_lane(abi::COL_VIEW, 2, 0.0);
+    upload_block(queue, gpu, slot, additive_block, &additive_frame);
+    let mut alpha_frame = frame_block;
+    alpha_frame.set_lane(abi::COL_VIEW, 0, abi::STYLE_BILLBOARD);
+    alpha_frame.set_lane(abi::COL_VIEW, 2, 1.0);
+    upload_block(queue, gpu, slot, alpha_block, &alpha_frame);
+}
+
+/// The sprite base-colour view and sampler bound by the billboard draw.
+struct SpriteBinding {
+    /// Base-colour texture of the sprite.
+    view: wgpu::TextureView,
+    /// Sampler of [`Self::view`].
+    sampler: wgpu::Sampler,
+}
+
+/// White 1x1 RGBA8 view bound by an untextured sprite, created once.
+fn ensure_white_view(
+    slot: &mut Option<wgpu::TextureView>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> wgpu::TextureView {
+    if let Some(view) = slot {
+        return view.clone();
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("particle sprite fallback"),
+        size: FALLBACK_EXTENT,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        &[u8::MAX; RGBA8_BYTES as usize],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(RGBA8_BYTES),
+            rows_per_image: Some(1),
+        },
+        FALLBACK_EXTENT,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    *slot = Some(view.clone());
+    view
+}
+
+/// Linear clamp sampler of the fallback sprite, created once.
+fn ensure_linear_sampler(slot: &mut Option<wgpu::Sampler>, device: &wgpu::Device) -> wgpu::Sampler {
+    if let Some(sampler) = slot {
+        return sampler.clone();
+    }
+    let sampler = device.create_sampler(&crate::flags::SamplerKind::LinearClamp.descriptor());
+    *slot = Some(sampler.clone());
+    sampler
+}
+
+/// Fill the frame-wide parameter block: timing, forces, camera and the
+/// destination counter word.
+fn frame_params(
+    settings: &ParticleSettings,
+    capacity: u32,
+    counter_write: f32,
+    index_count: u32,
+    camera: &ParticleCamera,
+) -> ParticleParams {
+    let mut params = ParticleParams::new();
+    params.set_lane(abi::COL_FRAME, 0, settings.dt);
+    params.set_lane(abi::COL_LIST, 0, capacity as f32);
+    params.set_lane(abi::COL_LIST, 1, counter_write);
+    params.set_lane(abi::COL_STEP, 0, settings.drag);
+    params.set_vec3(abi::COL_GRAVITY, 0, settings.gravity);
+    params.set_lane(abi::COL_GRAVITY, abi::LANE_W, settings.soft_distance);
+    params.set_vec3(abi::COL_WIND, 0, settings.wind);
+    params.set_lane(abi::COL_WIND, abi::LANE_W, abi::DEPTH_CLEAR);
+    let (mode, restitution, friction) = settings.collision.lanes();
+    params.set_lane(abi::COL_COLLISION, 0, mode);
+    params.set_lane(abi::COL_COLLISION, 1, restitution);
+    params.set_lane(abi::COL_COLLISION, 2, friction);
+    pack_field(&mut params, settings.field);
+    // Draw mode of the frame block: `-1` draws every particle (the draw
+    // blocks narrow it per style and blend mode); lane 1 is the index count
+    // of the frame's shared mesh as a bitcast `u32`, `0` without one.
+    params.set_lane(abi::COL_VIEW, 0, abi::STYLE_ALL);
+    params.set_lane(abi::COL_VIEW, 1, f32::from_bits(index_count));
+    params.set_lane(abi::COL_VIEW, 2, abi::STYLE_ALL);
+    params.set_vec3(abi::COL_CAMERA, 0, camera.position);
+    params.set_lane(abi::COL_CAMERA, abi::LANE_W, camera.forward.x);
+    params.set_lane(abi::COL_FORWARD, 0, camera.forward.y);
+    params.set_lane(abi::COL_FORWARD, 1, camera.forward.z);
+    params.set_lane(abi::COL_FORWARD, 2, camera.right.x);
+    params.set_lane(abi::COL_FORWARD, abi::LANE_W, camera.right.y);
+    params.set_lane(abi::COL_RIGHT, 0, camera.right.z);
+    params.set_lane(abi::COL_RIGHT, 1, camera.up.x);
+    params.set_lane(abi::COL_RIGHT, 2, camera.up.y);
+    params.set_lane(abi::COL_RIGHT, abi::LANE_W, camera.up.z);
+    params.set_mat4(abi::COL_VIEW_PROJ, camera.view_proj);
+    params.set_mat4(abi::COL_INV_VIEW_PROJ, camera.inv_view_proj);
+    params
+}
+
+/// Packs the force field into its two uniform columns.
+fn pack_field(params: &mut ParticleParams, field: ParticleField) {
+    let (kind, center) = field.kind_and_center();
+    params.set_lane(abi::COL_FIELD, 0, kind as f32);
+    params.set_vec3(abi::COL_FIELD, 1, center);
+    let (strength, radius, frequency, phase) = field.params();
+    params.set_lane(abi::COL_FIELD_PARAMS, 0, strength);
+    params.set_lane(abi::COL_FIELD_PARAMS, 1, radius);
+    params.set_lane(abi::COL_FIELD_PARAMS, 2, frequency);
+    params.set_lane(abi::COL_FIELD_PARAMS, abi::LANE_W, phase);
+}
+
+/// The emitter-specific columns of one spawn block.
+fn emitter_params(instance: &EmitterInstance) -> ParticleParams {
+    let mut params = ParticleParams::new();
+    let emitter = &instance.emitter;
+    params.set_vec3(abi::COL_ORIGIN, 0, instance.origin);
+    params.set_vec3(abi::COL_SHAPE, 0, emitter.shape_extent);
+    params.set_lane(
+        abi::COL_SHAPE,
+        abi::LANE_W,
+        emitter.shape.kernel_id() as f32,
+    );
+    params.set_vec3(abi::COL_EMIT, 0, instance.direction);
+    params.set_lane(abi::COL_STEP, 1, emitter.lifetime[0]);
+    params.set_lane(abi::COL_STEP, 2, emitter.lifetime[1]);
+    params.set_lane(abi::COL_STEP, abi::LANE_W, emitter.spread_cos());
+    params.set_lane(abi::COL_SPEED, 0, emitter.speed[0]);
+    params.set_lane(abi::COL_SPEED, 1, emitter.speed[1]);
+    params.set_lane(abi::COL_SPEED, 2, emitter.size[0]);
+    params.set_lane(abi::COL_SPEED, abi::LANE_W, emitter.size[1]);
+    params.set_lane(abi::COL_ANGULAR, 0, emitter.angular_speed[0]);
+    params.set_lane(abi::COL_ANGULAR, 1, emitter.angular_speed[1]);
+    params.set_column(abi::COL_COLOR_START, emitter.color_start.to_array());
+    params.set_column(abi::COL_COLOR_END, emitter.color_end.to_array());
+    params.set_lane(abi::COL_VIEW, 0, emitter.style.kernel_id() as f32);
+    params.set_lane(abi::COL_VIEW, abi::LANE_W, emitter.blend.alpha_flag());
+    params
+}
+
+/// The frame block with one emitter's spawn fields overlaid.
+fn merge_emitter(frame: &ParticleParams, emitter: &EmitterFrame) -> ParticleParams {
+    let mut params = *frame;
+    let overlay = &emitter.params;
+    params.set_lane(abi::COL_FRAME, 1, emitter.batch.count as f32);
+    params.set_lane(abi::COL_FRAME, 2, f32::from_bits(emitter.batch.first_birth));
+    params.set_lane(
+        abi::COL_FRAME,
+        abi::LANE_W,
+        f32::from_bits(emitter.instance.emitter.seed),
+    );
+    params.set_column(abi::COL_ORIGIN, overlay.column(abi::COL_ORIGIN));
+    params.set_column(abi::COL_SHAPE, overlay.column(abi::COL_SHAPE));
+    params.set_column(abi::COL_EMIT, overlay.column(abi::COL_EMIT));
+    for lane in 1..ornis_gpu_abi::particles::VEC4_LANES {
+        params.set_lane(abi::COL_STEP, lane, overlay.lane(abi::COL_STEP, lane));
+    }
+    params.set_column(abi::COL_SPEED, overlay.column(abi::COL_SPEED));
+    params.set_column(abi::COL_ANGULAR, overlay.column(abi::COL_ANGULAR));
+    params.set_column(abi::COL_COLOR_START, overlay.column(abi::COL_COLOR_START));
+    params.set_column(abi::COL_COLOR_END, overlay.column(abi::COL_COLOR_END));
+    params.set_lane(abi::COL_VIEW, 0, overlay.lane(abi::COL_VIEW, 0));
+    params.set_lane(
+        abi::COL_VIEW,
+        abi::LANE_W,
+        overlay.lane(abi::COL_VIEW, abi::LANE_W),
+    );
+    params
+}
+
+/// Records one compute dispatch as its own pass.
+///
+/// A pass boundary is a usage scope: wgpu inserts the storage barrier, so the
+/// next dispatch sees the atomic counter and list writes of this one. Several
+/// dispatches inside one pass are not ordered against each other on every
+/// backend (Metal runs them without an implicit barrier), which produced stale
+/// counter reads in the parity tests.
+// qual:allow(srp, max_parameters=6) reason: "one argument per dispatch input: encoder, label, pipeline, bind group, dynamic offset and workgroup count"
+fn dispatch_once(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &wgpu::ComputePipeline,
+    group: &wgpu::BindGroup,
+    offset: u32,
+    groups: u32,
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[offset]);
+    pass.dispatch_workgroups(groups, 1, 1);
+}
+
+/// Records the compute chain of one recording into the frame encoder.
+// qual:allow(srp, max_parameters=8) reason: "one argument per dispatch input: the state, the gpu resources, the device, the encoder, the frame depth, the sample count, the ring slot and the parity"
+#[allow(clippy::too_many_arguments)]
+fn record_compute(
+    state: &ParticleState,
+    gpu: &ParticleGpu,
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    depth: &wgpu::TextureView,
+    sample_count: u32,
+    slot: usize,
+    parity: usize,
+) {
+    let compute = gpu.pipelines.compute_for(sample_count);
+    let group = compute.group(
+        device,
+        &gpu.params,
+        &gpu.lists[parity],
+        &gpu.lists[1 - parity],
+        &gpu.counters,
+        &gpu.args,
+        depth,
+    );
+    let groups = capacity_groups(gpu.capacity);
+    let frame_offset = gpu.ring_offset(slot, FRAME_BLOCK) as u32;
+    dispatch_once(
+        encoder,
+        "particle clear",
+        &compute.clear,
+        &group,
+        frame_offset,
+        1,
+    );
+    dispatch_once(
+        encoder,
+        "particle simulate",
+        &compute.simulate,
+        &group,
+        frame_offset,
+        groups,
+    );
+    for (index, emitter) in state.emitters.iter().enumerate() {
+        if emitter.batch.count == 0 {
+            continue;
+        }
+        let offset = gpu.ring_offset(slot, index + 1) as u32;
+        dispatch_once(
+            encoder,
+            "particle spawn",
+            &compute.spawn,
+            &group,
+            offset,
+            emitter.batch.count.div_ceil(WORKGROUP),
+        );
+    }
+    dispatch_once(
+        encoder,
+        "particle args",
+        &compute.args,
+        &group,
+        frame_offset,
+        1,
+    );
+    let alpha = state
+        .emitters
+        .iter()
+        .any(|emitter| emitter.instance.emitter.blend == ParticleBlend::Alpha);
+    if alpha {
+        dispatch_once(
+            encoder,
+            "particle pad",
+            &compute.pad,
+            &group,
+            frame_offset,
+            groups,
+        );
+        let pairs = (gpu.capacity / 2).div_ceil(WORKGROUP);
+        for stage in 0..gpu.stages {
+            let offset = gpu.sort_offset(stage) as u32;
+            dispatch_once(
+                encoder,
+                "particle sort",
+                &compute.sort,
+                &group,
+                offset,
+                pairs,
+            );
+        }
+    }
+}
+
+/// Workgroups covering the capacity once per thread of a list walk.
+fn capacity_groups(capacity: u32) -> u32 {
+    capacity.div_ceil(WORKGROUP)
+}
+
+/// Uploads one parameter block into `slot` of the ring.
+fn upload_block(
+    queue: &wgpu::Queue,
+    gpu: &ParticleGpu,
+    slot: usize,
+    block: usize,
+    params: &ParticleParams,
+) {
+    queue.write_buffer(
+        &gpu.params,
+        gpu.ring_offset(slot, block),
+        bytemuck::bytes_of(params),
+    );
+}
+
+/// Records the indirect billboard draw over the destination list and, when
+/// `draw_mesh`, the indexed mesh draw from the frame's shared geometry.
+// qual:allow(srp, max_parameters=12) reason: "one argument per draw input: the gpu state, device, encoder, ring slot, parity, depth, target, sample count, layer, sprite binding, shared mesh and the mesh-draw flag"
+#[allow(clippy::too_many_arguments)]
+fn record_draw(
+    gpu: &ParticleGpu,
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    slot: usize,
+    parity: usize,
+    depth: &wgpu::TextureView,
+    target: &wgpu::TextureView,
+    sample_count: u32,
+    layer: ParticleLayer,
+    sprite: &SpriteBinding,
+    mesh: Option<&Mesh>,
+    draw_mesh: bool,
+) {
+    let variant = gpu.pipelines.draw_for(sample_count);
+    let group = |block: usize| {
+        let entries = shader::DRAW_RESOURCES
+            .iter()
+            .map(|resource| wgpu::BindGroupEntry {
+                binding: resource.binding,
+                resource: match resource.name {
+                    "params" => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &gpu.params,
+                        offset: gpu.ring_offset(slot, block),
+                        size: std::num::NonZeroU64::new(shader::PARAM_BYTES),
+                    }),
+                    "particles" => gpu.lists[1 - parity].as_entire_binding(),
+                    "sprite" => wgpu::BindingResource::TextureView(&sprite.view),
+                    "sprite_sampler" => wgpu::BindingResource::Sampler(&sprite.sampler),
+                    _ => wgpu::BindingResource::TextureView(depth),
+                },
+            })
+            .collect::<Vec<_>>();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle draw group"),
+            layout: &variant.layout,
+            entries: &entries,
+        })
+    };
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("particle draw"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    let billboard_args = abi::ARGS_BILLBOARD as u64 * WORD_BYTES;
+    match layer {
+        ParticleLayer::Deferred => {
+            pass.set_pipeline(&variant.alpha);
+            pass.set_bind_group(0, &group(gpu.slot_blocks - DEFERRED_BLOCK), &[]);
+            pass.draw_indirect(&gpu.args, billboard_args);
+        }
+        ParticleLayer::Forward => {
+            pass.set_pipeline(&variant.additive);
+            pass.set_bind_group(0, &group(gpu.slot_blocks - ADDITIVE_BLOCK), &[]);
+            pass.draw_indirect(&gpu.args, billboard_args);
+            pass.set_pipeline(&variant.alpha);
+            pass.set_bind_group(0, &group(gpu.slot_blocks - ALPHA_BLOCK), &[]);
+            pass.draw_indirect(&gpu.args, billboard_args);
+        }
+    }
+    if draw_mesh && let Some(mesh) = mesh {
+        pass.set_pipeline(&variant.mesh);
+        pass.set_bind_group(0, &group(gpu.slot_blocks - MESH_BLOCK), &[]);
+        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed_indirect(&gpu.args, abi::ARGS_MESH as u64 * WORD_BYTES);
+    }
+}
+
+impl Renderer3D {
+    /// Replaces the frame's particle emitters and advances their spawn
+    /// accounting by the renderer's measured frame delta
+    /// ([`Renderer3D::set_frame_time`]).
+    /// Call once per frame, after [`Renderer3D::set_camera`] (the pass reads
+    /// the camera uniform for billboarding and depth sorting). An empty list
+    /// disables the pass for the frame, which then records nothing.
+    pub fn set_particles(&self, emitters: &[EmitterInstance], forces: ParticleForces) {
+        let settings = forces.settings(self.frame_dt_seconds());
+        let mut state = write_lock(&self.particle_state);
+        state.update(emitters, settings);
+    }
+
+    /// Sets the base-colour texture the particle sprites sample.
+    ///
+    /// `None` unbinds it: the draw binds a white 1x1 fallback and a linear
+    /// clamp sampler, which leaves the plain radial disc bit-identical. The
+    /// ECS path resolves it from [`ParticleTexture`](super::ParticleTexture)
+    /// in `RenderSubmit`.
+    pub fn set_particle_texture(
+        &self,
+        texture: Option<wgpu::TextureView>,
+        sampler: Option<wgpu::Sampler>,
+    ) {
+        write_lock(&self.particle_state).set_texture(texture, sampler);
+    }
+
+    /// Records one frame of the particle pass into `encoder` for the
+    /// criterion bench: the same record path the frame plan runs, without
+    /// the rest of the frame.
+    ///
+    /// `#[doc(hidden)]`: public only so the bench (a separate crate root
+    /// that never compiles this library under `cfg(test)`) can time it,
+    /// exactly like [`try_headless_device`](crate::try_headless_device).
+    /// Not a stable API.
+    // qual:allow(srp, max_parameters=6) reason: "one argument per frame input: device, queue, encoder, depth, target and the shared mesh"
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn record_particles_for_bench(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        mesh: &Mesh,
+    ) {
+        self.render_particles(device, queue, encoder, depth, target, mesh);
+    }
+
+    /// Records the particle simulation and its indirect billboard/mesh draws
+    /// into the deferred HDR layer.
+    ///
+    /// `mesh` is the frame's shared mesh: a mesh-style emitter instances it
+    /// once per particle.
+    ///
+    /// At most four recordings of one generation before a submit keep their
+    /// own parameter blocks; a fifth reuses the oldest (the decal upload
+    /// ring's contract).
+    // qual:allow(srp, max_parameters=6) reason: "one argument per frame input: device, queue, encoder, depth, target and the shared mesh"
+    pub(crate) fn render_particles(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        mesh: &Mesh,
+    ) {
+        self.render_particles_into(
+            device,
+            queue,
+            encoder,
+            depth,
+            target,
+            ParticleLayer::Deferred,
+            mesh,
+        );
+    }
+
+    /// Records the particle simulation and its indirect billboard/mesh draws
+    /// into the forward HDR layer.
+    ///
+    /// At 4x the forward layer is multisampled; its resolve view is the
+    /// single-sample target this pass draws into (the composite samples it
+    /// too), so the draw pipeline stays at one sample.
+    // qual:allow(srp, max_parameters=6) reason: "one argument per frame input: device, queue, encoder, depth, forward target and the shared mesh"
+    pub(crate) fn render_particles_forward(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        hdr_fwd: &wgpu::TextureView,
+        mesh: &Mesh,
+    ) {
+        let target = if self.sample_count() > 1 {
+            self.forward_resolve_view().unwrap_or(hdr_fwd)
+        } else {
+            hdr_fwd
+        };
+        self.render_particles_into(
+            device,
+            queue,
+            encoder,
+            depth,
+            target,
+            ParticleLayer::Forward,
+            mesh,
+        );
+    }
+
+    /// Shared body of the two particle draw entry points.
+    // qual:allow(srp, max_parameters=7) reason: "the frame inputs: device, queue, encoder, depth, target, layer and the shared mesh"
+    #[allow(clippy::too_many_arguments)]
+    fn render_particles_into(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        layer: ParticleLayer,
+        mesh: &Mesh,
+    ) {
+        let camera = {
+            let uniform = read_lock(&self.camera_cpu);
+            ParticleCamera::from_uniform(&uniform)
+        };
+        let sample_count = self.sample_count();
+        let mut state = write_lock(&self.particle_state);
+        state.record(
+            device,
+            queue,
+            encoder,
+            &camera,
+            depth,
+            target,
+            sample_count,
+            layer,
+            Some(mesh),
+        );
+    }
+}
+
+#[cfg(test)]
+impl ParticleGpu {
+    /// Ping-pong list `parity` of the last generation.
+    pub(crate) fn list(&self, parity: usize) -> &wgpu::Buffer {
+        &self.lists[parity]
+    }
+
+    /// Ping-pong list counts.
+    // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
+    pub(crate) fn counters(&self) -> &wgpu::Buffer {
+        &self.counters
+    }
+
+    /// Draw-indirect record.
+    // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
+    pub(crate) fn args(&self) -> &wgpu::Buffer {
+        &self.args
+    }
+
+    /// List capacity in records.
+    // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
+    pub(crate) fn capacity(&self) -> u32 {
+        self.capacity
+    }
+}
+
+#[cfg(test)]
+impl ParticleState {
+    /// GPU resources of the last generation, if any.
+    pub(crate) fn gpu(&self) -> Option<&ParticleGpu> {
+        self.gpu.as_ref()
+    }
+
+    /// List half the last recording wrote (`1 - parity`).
+    pub(crate) fn written_list(&self) -> usize {
+        1 - self.parity
+    }
+}

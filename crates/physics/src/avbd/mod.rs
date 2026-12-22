@@ -2443,6 +2443,13 @@ impl AvbdEngine {
         })
     }
 
+    /// Stage one gear's device reference tail: coordinated joint indices,
+    /// transmission ratio and step-start phase memory.
+    ///
+    /// Both sides must be live revolute/prismatic records (the shared row
+    /// reads their coordinates). Before the first step (or in a standalone
+    /// staging call) raw coordinates stand in for the phase memory, the same
+    /// fallback `gear_sides` uses.
     #[cfg(feature = "gpu")]
     // qual:allow(iosp) reason: "one record walk packs every joint kind; per-kind splits would duplicate the shared field mapping"
     fn gpu_joint_scene(

@@ -4254,6 +4254,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-gpu-particles"
+version = "0.1.0"
+dependencies = [
+ "ornis-gpu-abi",
+ "ornis-gpu-shader",
+]
+
+[[package]]
 name = "ornis-gpu-pbr"
 version = "0.1.0"
 dependencies = [

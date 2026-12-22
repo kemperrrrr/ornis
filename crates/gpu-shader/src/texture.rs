@@ -54,7 +54,6 @@ impl<const G: u32, const B: u32> Texture2dU32<G, B> {
     /// The operand is the sample index when the bound texture is declared
     /// multisampled and is ignored otherwise, so a kernel passing
     /// `@builtin(sample_index)` serves both builds.
-    // qual:allow(test_quality, untested) reason: "wasm import shim; both builds are pinned by the checked-in artifacts (build-shaders --check)"
     #[inline(always)]
     pub fn load_at_sample(&self, x: u32, y: u32, sample: u32) -> u32 {
         let _ = self;
@@ -516,7 +515,6 @@ impl<const G: u32, const B: u32> DepthTexture2d<G, B> {
     /// multisampled and is ignored on a single-sample image (mip 0 is read).
     /// This is what a kernel passing `@builtin(sample_index)` needs to serve
     /// both builds from one source.
-    // qual:allow(test_quality, untested) reason: "wasm import shim: the host build panics on every texture read, so the method has no host caller; both builds are pinned by the checked-in artifacts (build-shaders --check)"
     #[inline(always)]
     pub fn load_at_sample(&self, x: u32, y: u32, sample: u32) -> f32 {
         let _ = self;

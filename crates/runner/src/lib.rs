@@ -599,16 +599,13 @@ fn pointer_dpr(scale_factor: f64) -> PointerDpr {
     PointerDpr(scale_factor as f32)
 }
 
-/// Publishes the measured frame delta to the renderer's auto-exposure
-/// smoothing (see [`Renderer3D::set_frame_time_if_auto`]).
+/// Publishes the measured frame delta to the renderer.
 ///
-/// Only [`ExposureMode::Auto`] consumes the value: the adapt pass runs in EV
-/// per second, so without the real delta its speed would follow the FPS.
-/// Manual exposure ignores it, and the hook drops it there. A world without
-/// GPU resources (headless tests) is a no-op.
+/// Auto-exposure consumes it for its EV-per-second smoothing (the adapt pass
+/// needs the real delta, or its speed follows the FPS), and the particle pass
+/// integrates and spawns with it. Manual exposure simply ignores it. A world
+/// without GPU resources (headless tests) is a no-op.
 ///
-/// [`Renderer3D::set_frame_time_if_auto`]:
-///     ornis_render::Renderer3D::set_frame_time_if_auto
 /// [`ExposureMode::Auto`]: ornis_render::auto_exposure::ExposureMode::Auto
 fn publish_frame_time(runtime: &mut GameWorld, dt_seconds: f32) {
     let Some(frame_state) = runtime
@@ -623,7 +620,7 @@ fn publish_frame_time(runtime: &mut GameWorld, dt_seconds: f32) {
         .get_mut()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .renderer
-        .set_frame_time_if_auto(dt_seconds);
+        .set_frame_time(dt_seconds);
 }
 
 impl GameApp {

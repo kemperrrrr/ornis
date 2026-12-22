@@ -21,6 +21,7 @@ const HYBRID_BLOOM_PASSES: &[&str] = &[
     "gbuffer",
     "lighting",
     "forward",
+    "particles",
     "bloom_down0",
     "bloom_down1",
     "bloom_down2",

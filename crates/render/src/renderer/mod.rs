@@ -125,12 +125,12 @@ use occlusion::OcclusionPass;
 use shadows::CUBE_FACE_COUNT;
 
 /// Shared read guard that recovers from a poisoned [`std::sync::RwLock`].
-fn read_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+pub(crate) fn read_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Exclusive write guard that recovers from a poisoned [`std::sync::RwLock`].
-fn write_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+pub(crate) fn write_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -440,6 +440,8 @@ pub struct Renderer3D {
     textured_draw_error: std::sync::Mutex<crate::frame_exec::TexturedDrawFault>,
     /// Deferred decal pipeline, storage buffer and the frame's instances.
     decal_state: std::sync::RwLock<crate::renderer::decal::DecalState>,
+    /// GPU particle emitters, their spawn accounting and the simulation lists.
+    pub(crate) particle_state: std::sync::RwLock<crate::particles::ParticleState>,
     /// Transparency mode of the forward pipeline (see
     /// [`TransparencyOptions`]); default off (golden-pinned `REPLACE`).
     transparency: TransparencyOptions,
@@ -644,7 +646,7 @@ pub struct Renderer3D {
     csm_casters: std::sync::RwLock<Option<([f32; 3], [f32; 3])>>,
     /// Last camera uniform on the CPU (written by [`set_camera`](Self::set_camera)):
     /// cascade fitting reads its inverse view-projection.
-    camera_cpu: std::sync::RwLock<CameraUniform>,
+    pub(crate) camera_cpu: std::sync::RwLock<CameraUniform>,
     /// CSM depth pool: one layer per cascade with per-layer views, the
     /// sampling array view, and per-layer VP uniforms (separate limit
     /// from [`SHADOW_LAYERS`], see #121). Shares the depth-only
@@ -923,6 +925,7 @@ impl Renderer3D {
     /// Returns whether the measurement was stored. Hosts call this once per
     /// frame with their measured elapsed time; the clamp and non-finite
     /// contract is [`set_frame_time`](Self::set_frame_time)'s.
+    // qual:api
     pub fn set_frame_time_if_auto(&self, dt_seconds: f32) -> bool {
         if !matches!(
             self.exposure_mode(),

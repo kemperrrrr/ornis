@@ -1,0 +1,1049 @@
+//! GPU particles: emitters, a deterministic CPU reference and the render pass.
+//!
+//! [`ParticleEmitter`] is the ECS component: an emitter shape, a spawn rate
+//! (plus a one-shot burst), lifetime/speed/rotation ranges, linear colour/size
+//! curves, a blend mode, a draw style and a seed. Extraction places it on the
+//! entity transform ([`EmitterInstance`]); the renderer advances one
+//! [`EmitterRuntime`] per entity, spawns the frame's particles with a
+//! stateless hash of `(seed, birth id)`, integrates them in a compute pass and
+//! draws billboards or instances of the frame's shared mesh with draw-indirect
+//! records of the live count.
+//!
+//! [`ParticleEffect`] is the reusable asset (emitters plus shared forces and
+//! field) a scene references with [`ParticleEffectRef`]. The loader parses the
+//! referenced RON file into the effect component next to the entity, and
+//! extraction expands its emitters after the entity's own `ParticleEmitter`
+//! (slots `1..`, see [`EmitterInstance::slot`]); the component path stays
+//! unchanged when no effect is present.
+//!
+//! # Determinism
+//!
+//! A particle's initial state is a pure function of the emitter seed and its
+//! birth id, and the integration of one particle does not depend on its slot
+//! in the list. The GPU list order is therefore not deterministic (the
+//! survivor append counter is atomic) but the *set* of particles is, even
+//! past saturation: survivors keep the first slots, and every spawn takes the
+//! deterministic slot `survivor count + emitter offset + id`, so a full list
+//! keeps the first `capacity` slots in (survivor, then spawn) order instead
+//! of an arbitrary atomic subset. [`reference::simulate`] reproduces the list
+//! on the CPU for tests and tooling.
+//!
+//! # Emitter limits
+//!
+//! [`ParticleEmitter::max_particles`] bounds the spawns one frame reserves for
+//! that emitter; the GPU list capacity is the next power of two of the summed
+//! limits of the frame's emitters (the bitonic sort needs a power of two). The
+//! live count of one emitter can therefore exceed its own limit while the
+//! whole list stays bounded. Changing an emitter set or a limit rebuilds the
+//! list buffers around the new capacity and migrates the live list and its
+//! count into them (clamped when the capacity shrinks): birth ids keep
+//! advancing, and only the records past a smaller capacity drop.
+//!
+//! # Blending
+//!
+//! Additive emitters need no order. Premultiplied-alpha emitters are drawn
+//! with `ONE / ONE_MINUS_SRC_ALPHA`; when any alpha emitter is present the
+//! list is sorted far-to-near by a bitonic network in compute (see the `gpu`
+//! module). The choice over OIT: the sort is one pass over the existing list
+//! with no extra attachments or composite step, and the particle count is
+//! bounded by design, so the `O(n log² n)` network stays cheap; OIT would add
+//! two full-screen targets and a resolve pass to every plan.
+//!
+//! # Depth collision
+//!
+//! [`ParticleCollision`] (a [`ParticleForces`] field) resolves particles
+//! against the scene depth in the simulate kernel: `Kill` drops a particle
+//! behind a surface, `Bounce` pushes it out along the surface normal (recovered
+//! from the depth buffer's neighbouring texels) and reflects its velocity with
+//! a restitution/friction pair. The depth read is GPU-only; the CPU reference
+//! mirrors the response in [`reference::collide`] for a known surface depth and
+//! normal.
+//!
+//! # Off mode
+//!
+//! With no emitters (or all disabled) the pass records nothing: the frame is
+//! bit-identical to a build without the particle pass, which the tests pin.
+
+pub mod params;
+pub mod reference;
+
+mod gpu;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(crate) use gpu::ParticleLayer;
+pub(crate) use gpu::ParticleState;
+
+pub use params::ParticleParams;
+pub use reference::SimParticle;
+pub use reference::collide;
+pub use reference::integrate;
+pub use reference::simulate;
+pub use reference::soft_fade;
+
+use std::collections::HashMap;
+
+use glam::Quat;
+use glam::Vec3;
+use glam::Vec4;
+use ornis_core::Entity;
+use ornis_gpu_abi::particles::COLLISION_BOUNCE;
+use ornis_gpu_abi::particles::COLLISION_KILL;
+use ornis_gpu_abi::particles::COLLISION_NONE;
+use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
+use ornis_gpu_abi::particles::FIELD_NONE;
+use ornis_gpu_abi::particles::FIELD_TURBULENCE;
+use ornis_gpu_abi::particles::MAX_FIELD_FREQUENCY;
+use ornis_gpu_abi::particles::MIN_FIELD_FREQUENCY;
+use ornis_gpu_abi::particles::MIN_FIELD_RADIUS;
+use ornis_macros::RegisterComponent;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::renderer::MaterialIdx;
+
+/// Default upper bound of live particles per emitter.
+pub const DEFAULT_MAX_PARTICLES: u32 = 1024;
+
+/// Hard upper bound of [`ParticleEmitter::max_particles`], so one emitter
+/// cannot allocate an unbounded list.
+pub const MAX_PARTICLES_LIMIT: u32 = 65_536;
+
+/// Smallest GPU list capacity; the sort pads to a power of two at least this.
+pub const MIN_CAPACITY: u32 = 64;
+
+/// Shortest lifetime the simulation accepts, in seconds.
+const MIN_LIFETIME: f32 = 1.0e-3;
+/// Default emission cone half angle, in degrees.
+const DEFAULT_SPREAD_DEGREES: f32 = 20.0;
+/// Widest emission cone: the full sphere.
+const MAX_SPREAD_DEGREES: f32 = 180.0;
+/// Default gravity, world units per second squared (Earth).
+const DEFAULT_GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
+/// Default soft-particle fade distance, in world units.
+const DEFAULT_SOFT_DISTANCE: f32 = 0.1;
+/// Default frame rate of the settings fallback.
+const DEFAULT_FRAME_RATE: f32 = 60.0;
+/// Longest frame step the spawn accounting accepts, in seconds.
+const MAX_FRAME_DT: f32 = 0.25;
+
+/// Shape a spawn point is drawn from.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmitterShape {
+    /// Every particle spawns at the emitter origin.
+    #[default]
+    Point = 0,
+    /// Uniform direction times `u · radius`: a filled ball.
+    Sphere = 1,
+    /// Uniform inside the half-extent box.
+    Box = 2,
+}
+
+impl EmitterShape {
+    /// Shape id the shader reads.
+    pub fn kernel_id(self) -> u32 {
+        self as u32
+    }
+}
+
+/// How particles respond to the scene depth.
+///
+/// The depth read and the surface reconstruction run in the simulate kernel;
+/// [`reference::collide`] mirrors the response math on the host for a known
+/// surface depth and normal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum ParticleCollision {
+    /// Particles pass through geometry (the default).
+    #[default]
+    None,
+    /// A particle behind a surface dies.
+    Kill,
+    /// A particle behind a surface bounces off it.
+    Bounce {
+        /// Fraction of the normal speed kept by the bounce: `0` sticks to the
+        /// surface, `1` is elastic.
+        restitution: f32,
+        /// Fraction of the tangential speed the bounce removes: `0` slides,
+        /// `1` stops.
+        friction: f32,
+    },
+}
+
+impl ParticleCollision {
+    /// The mode id the shader reads ([`COLLISION_NONE`], [`COLLISION_KILL`]
+    /// or [`COLLISION_BOUNCE`]).
+    pub fn kernel_id(self) -> u32 {
+        match self {
+            Self::None => COLLISION_NONE,
+            Self::Kill => COLLISION_KILL,
+            Self::Bounce { .. } => COLLISION_BOUNCE,
+        }
+    }
+
+    /// A copy with non-finite factors replaced and every factor clamped to
+    /// `[0, 1]`.
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::Bounce {
+                restitution,
+                friction,
+            } => Self::Bounce {
+                restitution: finite_or(restitution, 0.0, 0.0).clamp(0.0, 1.0),
+                friction: finite_or(friction, 0.0, 0.0).clamp(0.0, 1.0),
+            },
+            other => other,
+        }
+    }
+
+    /// The uniform lanes `(mode, restitution, friction)` of the response.
+    pub fn lanes(self) -> (f32, f32, f32) {
+        let sanitized = self.sanitized();
+        let mode = sanitized.kernel_id() as f32;
+        match sanitized {
+            Self::Bounce {
+                restitution,
+                friction,
+            } => (mode, restitution, friction),
+            _ => (mode, 0.0, 0.0),
+        }
+    }
+}
+
+/// A force field the particles are driven by, in addition to gravity and
+/// wind.
+///
+/// The field is evaluated at the particle's position every step: an attractor
+/// pulls toward its centre with a distance falloff, turbulence swirls around
+/// it with a cheap sine pseudo-noise. [`ParticleField::None`] adds nothing, so
+/// a frame without a field stays bit-identical. Values are sanitized on use
+/// ([`Self::sanitized`]): a broken scene value degrades to zero instead of
+/// poisoning the simulation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum ParticleField {
+    /// No field (the default).
+    #[default]
+    None,
+    /// Pull toward `center`, strongest at the centre.
+    Attractor {
+        /// World-space centre the particles are pulled toward.
+        #[serde(with = "wire_vec3")]
+        center: Vec3,
+        /// Pull acceleration at the centre, world units per second squared.
+        strength: f32,
+        /// Distance scale of the falloff, in world units (`> 0`).
+        radius: f32,
+    },
+    /// Sine swirl around `center`, local to its neighbourhood.
+    Turbulence {
+        /// World-space centre of the swirl.
+        #[serde(with = "wire_vec3")]
+        center: Vec3,
+        /// Peak swirl acceleration, world units per second squared.
+        strength: f32,
+        /// Spatial frequency of the swirl, radians per world unit.
+        frequency: f32,
+        /// Phase offset of the three sine lanes.
+        phase: f32,
+    },
+}
+
+impl ParticleField {
+    /// The kind id the shader reads ([`FIELD_NONE`], [`FIELD_ATTRACTOR`] or
+    /// [`FIELD_TURBULENCE`]).
+    pub fn kernel_id(self) -> u32 {
+        match self {
+            Self::None => FIELD_NONE,
+            Self::Attractor { .. } => FIELD_ATTRACTOR,
+            Self::Turbulence { .. } => FIELD_TURBULENCE,
+        }
+    }
+
+    /// A copy with non-finite values replaced and the radius/frequency
+    /// clamped to their positive range.
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Attractor {
+                center,
+                strength,
+                radius,
+            } => Self::Attractor {
+                center: finite_vec3(center, Vec3::ZERO),
+                strength: finite_scalar(strength),
+                radius: finite_or(radius, MIN_FIELD_RADIUS, MIN_FIELD_RADIUS),
+            },
+            Self::Turbulence {
+                center,
+                strength,
+                frequency,
+                phase,
+            } => Self::Turbulence {
+                center: finite_vec3(center, Vec3::ZERO),
+                strength: finite_scalar(strength),
+                frequency: finite_or(frequency, MIN_FIELD_FREQUENCY, MIN_FIELD_FREQUENCY)
+                    .min(MAX_FIELD_FREQUENCY),
+                phase: finite_scalar(phase),
+            },
+        }
+    }
+
+    /// `(kind, center)` packed into [`COL_FIELD`](ornis_gpu_abi::particles::COL_FIELD).
+    pub fn kind_and_center(self) -> (u32, Vec3) {
+        let sanitized = self.sanitized();
+        match sanitized {
+            Self::None => (FIELD_NONE, Vec3::ZERO),
+            Self::Attractor { center, .. } | Self::Turbulence { center, .. } => {
+                (sanitized.kernel_id(), center)
+            }
+        }
+    }
+
+    /// `(strength, radius, frequency, phase)` packed into
+    /// [`COL_FIELD_PARAMS`](ornis_gpu_abi::particles::COL_FIELD_PARAMS); lanes
+    /// the kind does not use are zero.
+    pub fn params(self) -> (f32, f32, f32, f32) {
+        match self.sanitized() {
+            Self::None => (0.0, 0.0, 0.0, 0.0),
+            Self::Attractor {
+                strength, radius, ..
+            } => (strength, radius, 0.0, 0.0),
+            Self::Turbulence {
+                strength,
+                frequency,
+                phase,
+                ..
+            } => (strength, 0.0, frequency, phase),
+        }
+    }
+}
+
+/// How the particles of an emitter composite.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ParticleBlend {
+    /// Order independent, pure add (`alpha = 0`).
+    #[default]
+    Additive = 0,
+    /// Premultiplied alpha, sorted far-to-near.
+    Alpha = 1,
+}
+
+impl ParticleBlend {
+    /// Alpha flag the shader and the args kernel read.
+    pub fn alpha_flag(self) -> f32 {
+        self as u32 as f32
+    }
+}
+
+/// How the particles of an emitter are drawn.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ParticleStyle {
+    /// Camera-facing sprite quad (the default).
+    #[default]
+    Billboard = 0,
+    /// One instance of the frame's shared mesh per particle, transformed by
+    /// the particle record.
+    Mesh = 1,
+}
+
+impl ParticleStyle {
+    /// Style id the shader reads.
+    pub fn kernel_id(self) -> u32 {
+        self as u32
+    }
+}
+
+/// The ECS particle emitter.
+///
+/// The entity transform places the emitter: its translation is the spawn
+/// origin and its rotation turns [`Self::direction`]. Ranges are
+/// `[start, end]` pairs sampled uniformly; values are sanitized on use
+/// ([`Self::sanitized`]), so a broken scene value degrades to the default
+/// instead of poisoning the simulation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
+// qual:allow(srp, god_struct) reason: "one emitter description: the shape/emission fields and the look fields are authored and edited together as one component"
+#[component(name = "ParticleEmitter")]
+pub struct ParticleEmitter {
+    /// Spawn shape inside the emitter.
+    pub shape: EmitterShape,
+    /// Sphere radius or box half extents of the spawn shape.
+    #[serde(with = "wire_vec3")]
+    pub shape_extent: Vec3,
+    /// Particles spawned per second.
+    pub spawn_rate: f32,
+    /// One-shot spawns: the count is reserved on the frame this value
+    /// changes (the first use counts as a change from `0`), on top of the
+    /// continuous [`Self::spawn_rate`].
+    pub burst: u32,
+    /// Lifetime range in seconds.
+    pub lifetime: [f32; 2],
+    /// Initial speed range in world units per second.
+    pub speed: [f32; 2],
+    /// Rotation speed range in radians per second: the particle angle
+    /// advances by `angular_speed · dt` every step.
+    pub angular_speed: [f32; 2],
+    /// Central emission direction (in the emitter's local space).
+    #[serde(with = "wire_vec3")]
+    pub direction: Vec3,
+    /// Half angle of the emission cone, in degrees (`0` is a straight beam,
+    /// `180` the full sphere).
+    pub spread_degrees: f32,
+    /// Billboard size range in world units.
+    pub size: [f32; 2],
+    /// Linear RGBA at birth.
+    #[serde(with = "wire_vec4")]
+    pub color_start: Vec4,
+    /// Linear RGBA at death.
+    #[serde(with = "wire_vec4")]
+    pub color_end: Vec4,
+    /// Compositing mode.
+    pub blend: ParticleBlend,
+    /// Draw style: camera-facing billboards or instances of the frame mesh.
+    pub style: ParticleStyle,
+    /// Hash seed of the spawns.
+    pub seed: u32,
+    /// Upper bound of live particles of this emitter.
+    pub max_particles: u32,
+    /// `false` skips the emitter without dropping its runtime state.
+    pub enabled: bool,
+}
+
+impl Default for ParticleEmitter {
+    fn default() -> Self {
+        Self {
+            shape: EmitterShape::Point,
+            shape_extent: Vec3::ONE,
+            spawn_rate: 100.0,
+            burst: 0,
+            lifetime: [1.0, 2.0],
+            speed: [0.2, 1.0],
+            angular_speed: [0.0, 0.0],
+            direction: Vec3::Y,
+            spread_degrees: 20.0,
+            size: [0.05, 0.02],
+            color_start: Vec4::ONE,
+            color_end: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            blend: ParticleBlend::Additive,
+            style: ParticleStyle::Billboard,
+            seed: 0,
+            max_particles: DEFAULT_MAX_PARTICLES,
+            enabled: true,
+        }
+    }
+}
+
+impl ParticleEmitter {
+    /// A copy where every non-finite value is replaced and every range is
+    /// ordered and clamped: the simulation and the shader can rely on it.
+    pub fn sanitized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.shape_extent = finite_vec3(copy.shape_extent, Vec3::ONE).max(Vec3::ZERO);
+        copy.spawn_rate = finite_or(copy.spawn_rate, 0.0, 0.0);
+        copy.lifetime = ordered_range(copy.lifetime, MIN_LIFETIME);
+        copy.speed = ordered_range(copy.speed, 0.0);
+        copy.angular_speed = ordered_range(copy.angular_speed, 0.0);
+        copy.direction = finite_vec3(copy.direction, Vec3::Y);
+        copy.spread_degrees = finite_or(copy.spread_degrees, DEFAULT_SPREAD_DEGREES, 0.0)
+            .clamp(0.0, MAX_SPREAD_DEGREES);
+        copy.size = [
+            finite_or(copy.size[0], 0.0, 0.0),
+            finite_or(copy.size[1], 0.0, 0.0),
+        ];
+        copy.color_start = finite_vec4(copy.color_start, Vec4::ONE);
+        copy.color_end = finite_vec4(copy.color_end, Vec4::new(1.0, 1.0, 1.0, 0.0));
+        copy.max_particles = if copy.max_particles == 0 {
+            DEFAULT_MAX_PARTICLES
+        } else {
+            copy.max_particles.min(MAX_PARTICLES_LIMIT)
+        };
+        copy
+    }
+
+    /// Cosine of the emission cone half angle: `1` is a straight beam.
+    pub fn spread_cos(&self) -> f32 {
+        self.spread_degrees.to_radians().cos()
+    }
+}
+
+/// Frame forces the host applies to every particle emitter.
+///
+/// Inserted as an ECS resource (`Resources`), it reaches the particle pass
+/// through the frame submit; absent, the defaults apply. The frame delta is
+/// not part of it: the submit uses the renderer's measured frame time (the
+/// same value auto-exposure reads).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ParticleForces {
+    /// Constant acceleration (gravity).
+    #[serde(with = "wire_vec3")]
+    pub gravity: Vec3,
+    /// Constant wind acceleration.
+    #[serde(with = "wire_vec3")]
+    pub wind: Vec3,
+    /// Linear drag coefficient, per second.
+    pub drag: f32,
+    /// Soft-particle fade distance in world units (`0` is a hard cutoff).
+    pub soft_distance: f32,
+    /// Depth collision response.
+    pub collision: ParticleCollision,
+    /// Force field driving the particles besides gravity and wind.
+    pub field: ParticleField,
+}
+
+impl Default for ParticleForces {
+    fn default() -> Self {
+        let settings = ParticleSettings::default();
+        Self {
+            gravity: settings.gravity,
+            wind: settings.wind,
+            drag: settings.drag,
+            soft_distance: settings.soft_distance,
+            collision: settings.collision,
+            field: settings.field,
+        }
+    }
+}
+
+impl ParticleForces {
+    /// The default forces with gravity taken from the physics world.
+    #[must_use]
+    pub fn from_physics_gravity(gravity: Vec3) -> Self {
+        Self {
+            gravity,
+            ..Self::default()
+        }
+    }
+
+    /// A copy with non-finite values replaced and negatives clamped: the
+    /// same rules as [`ParticleSettings::sanitized`], which the frame apply
+    /// also uses.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let settings = self.settings(1.0 / DEFAULT_FRAME_RATE).sanitized();
+        Self {
+            gravity: settings.gravity,
+            wind: settings.wind,
+            drag: settings.drag,
+            soft_distance: settings.soft_distance,
+            collision: settings.collision,
+            field: settings.field,
+        }
+    }
+
+    /// The frame's forces: an explicit resource wins, otherwise the physics
+    /// world's gravity fills the default.
+    #[must_use]
+    pub fn resolved(explicit: Option<Self>, physics_gravity: Option<Vec3>) -> Self {
+        explicit
+            .or_else(|| physics_gravity.map(Self::from_physics_gravity))
+            .unwrap_or_default()
+    }
+
+    /// The full settings at frame delta `dt`.
+    #[must_use]
+    pub fn settings(self, dt: f32) -> ParticleSettings {
+        ParticleSettings {
+            gravity: self.gravity,
+            wind: self.wind,
+            drag: self.drag,
+            soft_distance: self.soft_distance,
+            collision: self.collision,
+            field: self.field,
+            dt,
+        }
+    }
+}
+
+/// ECS resource naming the material whose base-colour map the particle
+/// sprites sample (smoke/fire textures).
+///
+/// `RenderSubmit` resolves it through the frame's material table and texture
+/// cache, like the decal material maps; absent, or with an unbound map, the
+/// sprites draw the plain radial disc with the white fallback.
+///
+/// The index addresses the *frame's* deduplicated material table
+/// ([`FrameUpload::materials`](crate::extraction::FrameUpload::materials)),
+/// which is rebuilt every frame: a stored index is only meaningful for the
+/// frame that produced it. Hosts set it from the same extraction they submit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParticleTexture(pub MaterialIdx);
+
+/// Frame-level forces, timing and soft-particle distance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParticleSettings {
+    /// Constant acceleration (gravity).
+    pub gravity: Vec3,
+    /// Constant wind acceleration.
+    pub wind: Vec3,
+    /// Linear drag coefficient, per second.
+    pub drag: f32,
+    /// Soft-particle fade distance in world units (`0` is a hard cutoff).
+    pub soft_distance: f32,
+    /// Depth collision response.
+    pub collision: ParticleCollision,
+    /// Force field driving the particles besides gravity and wind.
+    pub field: ParticleField,
+    /// Frame delta in seconds, for the spawn accounting and integration.
+    pub dt: f32,
+}
+
+impl Default for ParticleSettings {
+    fn default() -> Self {
+        Self {
+            gravity: DEFAULT_GRAVITY,
+            wind: Vec3::ZERO,
+            drag: 0.0,
+            soft_distance: DEFAULT_SOFT_DISTANCE,
+            collision: ParticleCollision::None,
+            field: ParticleField::None,
+            dt: 1.0 / DEFAULT_FRAME_RATE,
+        }
+    }
+}
+
+impl ParticleSettings {
+    /// A copy with non-finite values replaced and negatives clamped.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            gravity: finite_vec3(self.gravity, DEFAULT_GRAVITY),
+            wind: finite_vec3(self.wind, Vec3::ZERO),
+            drag: finite_or(self.drag, 0.0, 0.0),
+            soft_distance: finite_or(self.soft_distance, DEFAULT_SOFT_DISTANCE, 0.0),
+            collision: self.collision.sanitized(),
+            field: self.field.sanitized(),
+            dt: finite_or(self.dt, 1.0 / DEFAULT_FRAME_RATE, 0.0).min(MAX_FRAME_DT),
+        }
+    }
+}
+
+/// One emitter placed in the world by extraction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmitterInstance {
+    /// Entity that owns the emitter: the runtime state is keyed by it.
+    pub entity: Entity,
+    /// Sub-key of the emitter on its entity: `0` for the entity's own
+    /// [`ParticleEmitter`], `1 + index` for the emitters of a
+    /// [`ParticleEffect`]. Runtime spawn accounting is keyed by
+    /// `(entity, slot)`, so several emitters can share one entity.
+    pub slot: u32,
+    /// The component value (sanitized by extraction).
+    pub emitter: ParticleEmitter,
+    /// World-space origin (the entity translation).
+    pub origin: Vec3,
+    /// World-space emission direction (the entity rotation applied).
+    pub direction: Vec3,
+}
+
+impl EmitterInstance {
+    /// Places `emitter` with a world translation and rotation.
+    pub fn placed(entity: Entity, emitter: ParticleEmitter, origin: Vec3, rotation: Quat) -> Self {
+        let emitter = emitter.sanitized();
+        let direction = rotation * emitter.direction;
+        Self {
+            entity,
+            slot: 0,
+            emitter,
+            origin,
+            direction,
+        }
+    }
+
+    /// The same emitter under another sub-key of its entity (see
+    /// [`Self::slot`]).
+    #[must_use]
+    pub fn with_slot(mut self, slot: u32) -> Self {
+        self.slot = slot;
+        self
+    }
+}
+
+/// One frame's spawn reservation of an emitter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpawnBatch {
+    /// Birth id of the first spawn.
+    pub first_birth: u32,
+    /// Number of spawns.
+    pub count: u32,
+}
+
+/// Per-emitter CPU state that survives frames: the fractional spawn carry,
+/// the next birth id and the last reserved burst.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EmitterRuntime {
+    /// Fractional particle carried into the next frame.
+    carry: f32,
+    /// Birth id the next spawn gets.
+    next_birth: u32,
+    /// Authored burst value the last reservation consumed.
+    last_burst: u32,
+}
+
+impl EmitterRuntime {
+    /// Advances the emitter by `dt` and reserves its spawns.
+    ///
+    /// The continuous part is `count = floor(carry + rate · dt)`; the
+    /// fraction stays in `carry`. A changed [`ParticleEmitter::burst`]
+    /// (including the first use, which differs from the initial `0`) reserves
+    /// its increase once: a one-shot burst that re-arms only when the
+    /// authored value moves again. The birth ids advance by the whole
+    /// reservation even for spawns past [`ParticleEmitter::max_particles`]
+    /// (they are dropped, never reissued).
+    pub fn advance(&mut self, emitter: &ParticleEmitter, dt: f32) -> SpawnBatch {
+        let rate = if emitter.spawn_rate.is_finite() {
+            emitter.spawn_rate.max(0.0)
+        } else {
+            0.0
+        };
+        let step = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.carry += rate * step;
+        // Guard against an overflow of the f32 carry before the cast.
+        self.carry = self.carry.min(MAX_PARTICLES_LIMIT as f32);
+        let rate_count = self.carry as u32;
+        self.carry -= rate_count as f32;
+        let reserved = emitter.burst.saturating_sub(self.last_burst);
+        self.last_burst = emitter.burst;
+        let count = rate_count.saturating_add(reserved);
+        let first_birth = self.next_birth;
+        self.next_birth = self.next_birth.wrapping_add(count);
+        SpawnBatch {
+            first_birth,
+            count: count.min(emitter.max_particles),
+        }
+    }
+}
+
+/// Runtime state of every emitter of the scene, keyed by entity and slot
+/// (see [`EmitterInstance::slot`]).
+#[derive(Debug, Default)]
+pub struct EmitterRuntimes {
+    entries: HashMap<(Entity, u32), EmitterRuntime>,
+}
+
+impl EmitterRuntimes {
+    /// Runtime of `(entity, slot)`, created at zero on first use.
+    pub fn entry(&mut self, entity: Entity, slot: u32) -> &mut EmitterRuntime {
+        self.entries.entry((entity, slot)).or_default()
+    }
+
+    /// Runtime of `(entity, slot)` if it ran before.
+    pub fn get(&self, entity: Entity, slot: u32) -> Option<&EmitterRuntime> {
+        self.entries.get(&(entity, slot))
+    }
+
+    /// Drops the state of emitters that are no longer present.
+    pub fn retain_present(&mut self, present: &[(Entity, u32)]) {
+        self.entries.retain(|key, _| present.contains(key));
+    }
+
+    /// Number of tracked emitters.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no emitter is tracked.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// One emitter of a [`ParticleEffect`]: the component value plus a
+/// local-space placement offset.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParticleEffectEmitter {
+    /// Emitter parameters: the same value as the `ParticleEmitter` component.
+    pub emitter: ParticleEmitter,
+    /// Offset from the effect entity's origin, rotated by its rotation.
+    #[serde(with = "wire_vec3", default)]
+    pub offset: Vec3,
+}
+
+impl ParticleEffectEmitter {
+    /// Places this emitter under `slot` of `entity`.
+    pub fn placed(
+        &self,
+        entity: Entity,
+        slot: u32,
+        origin: Vec3,
+        rotation: Quat,
+    ) -> EmitterInstance {
+        EmitterInstance::placed(
+            entity,
+            self.emitter.clone(),
+            origin + rotation * self.offset,
+            rotation,
+        )
+        .with_slot(slot)
+    }
+}
+
+/// Reusable particle-effect asset: a set of emitters plus the forces and
+/// field they share.
+///
+/// The asset file is RON ([`Self::from_ron`] / [`Self::to_ron`]). A scene
+/// references it with [`ParticleEffectRef`]; the loader parses the file into
+/// this value as a component of the referencing entity, and extraction
+/// expands its emitters next to the entity's own [`ParticleEmitter`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParticleEffect {
+    /// Emitters of the effect, in spawn order.
+    #[serde(default)]
+    pub emitters: Vec<ParticleEffectEmitter>,
+    /// Forces and field applied to every emitter of the effect.
+    #[serde(default)]
+    pub forces: ParticleForces,
+}
+
+impl ornis_core::RegisterComponent for ParticleEffect {
+    const COMPONENT_NAME: &'static str = "ParticleEffect";
+    // Nested paths: the inspector addresses the force fields inside the
+    // `forces` object (the emitter list stays one raw value; each emitter is
+    // the `ParticleEmitter` component shape).
+    const FIELDS: &'static [ornis_core::FieldMeta] = &[
+        ornis_core::FieldMeta {
+            name: "emitters",
+            path: "emitters",
+            type_name: "Vec<ParticleEffectEmitter>",
+            writable: true,
+        },
+        ornis_core::FieldMeta {
+            name: "gravity",
+            path: "forces.gravity",
+            type_name: "Vec3",
+            writable: true,
+        },
+        ornis_core::FieldMeta {
+            name: "wind",
+            path: "forces.wind",
+            type_name: "Vec3",
+            writable: true,
+        },
+        ornis_core::FieldMeta {
+            name: "drag",
+            path: "forces.drag",
+            type_name: "f32",
+            writable: true,
+        },
+        ornis_core::FieldMeta {
+            name: "soft_distance",
+            path: "forces.soft_distance",
+            type_name: "f32",
+            writable: true,
+        },
+        ornis_core::FieldMeta {
+            name: "collision",
+            path: "forces.collision",
+            type_name: "ParticleCollision",
+            writable: true,
+        },
+        ornis_core::FieldMeta {
+            name: "field",
+            path: "forces.field",
+            type_name: "ParticleField",
+            writable: true,
+        },
+    ];
+}
+
+impl ParticleEffect {
+    /// A copy with every emitter sanitized and every force value finite.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        Self {
+            emitters: self
+                .emitters
+                .iter()
+                .map(|effect_emitter| ParticleEffectEmitter {
+                    emitter: effect_emitter.emitter.sanitized(),
+                    offset: finite_vec3(effect_emitter.offset, Vec3::ZERO),
+                })
+                .collect(),
+            forces: self.forces.sanitized(),
+        }
+    }
+
+    /// Parses a RON asset file; the result is sanitized.
+    ///
+    /// # Errors
+    ///
+    /// [`ParticleEffectError::Parse`] when the text is not an effect.
+    pub fn from_ron(text: &str) -> Result<Self, ParticleEffectError> {
+        Ok(ron::from_str::<Self>(text)?.sanitized())
+    }
+
+    /// Serializes the effect as pretty RON (the asset file form).
+    ///
+    /// # Errors
+    ///
+    /// [`ParticleEffectError::Serialize`] when the effect cannot be written.
+    pub fn to_ron(&self) -> Result<String, ParticleEffectError> {
+        Ok(ron::ser::to_string_pretty(
+            &self.sanitized(),
+            ron::ser::PrettyConfig::default(),
+        )?)
+    }
+
+    /// Appends the effect's emitters to `out`, placed at `origin`/`rotation`
+    /// under slots `1..=emitters.len()`: slot `0` is the entity's own
+    /// [`ParticleEmitter`], so the two paths never share spawn accounting.
+    ///
+    /// The effect's [`ParticleEffect::forces`] are frame-level (like the
+    /// [`ParticleForces`] resource) and are not carried per emitter.
+    pub fn extend_instances(
+        &self,
+        entity: Entity,
+        origin: Vec3,
+        rotation: Quat,
+        out: &mut Vec<EmitterInstance>,
+    ) {
+        for (index, effect_emitter) in self.emitters.iter().enumerate() {
+            let slot = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            out.push(effect_emitter.placed(entity, slot, origin, rotation));
+        }
+    }
+}
+
+/// Scene reference to a [`ParticleEffect`] asset file.
+///
+/// The path is workspace-relative and sandboxed like scene paths. Loading a
+/// scene parses each referenced file into a [`ParticleEffect`] component on
+/// the same entity; the reference is what a scene file persists, the parsed
+/// effect is runtime state (never saved).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "ParticleEffectRef")]
+pub struct ParticleEffectRef {
+    /// Path of the effect asset, e.g. `assets/particles/spark.particle.ron`.
+    pub path: String,
+}
+
+impl ParticleEffectRef {
+    /// Registry name of the component (matches the derive attribute).
+    pub const NAME: &str = "ParticleEffectRef";
+}
+
+/// Failure parsing or writing a [`ParticleEffect`] asset.
+#[derive(Debug, thiserror::Error)]
+pub enum ParticleEffectError {
+    /// The RON text is not a particle effect.
+    #[error("particle effect RON: {0}")]
+    Parse(#[from] ron::error::SpannedError),
+    /// The effect could not be written as RON.
+    #[error("particle effect RON serialization: {0}")]
+    Serialize(#[from] ron::error::Error),
+}
+
+/// Replaces a non-finite `value` with zero.
+fn finite_scalar(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+/// Replaces non-finite `value` with `fallback` and clamps to `min`.
+fn finite_or(value: f32, fallback: f32, min: f32) -> f32 {
+    if value.is_finite() {
+        value.max(min)
+    } else {
+        fallback
+    }
+}
+
+/// Orders a range pair and raises both ends to `min`.
+fn ordered_range(range: [f32; 2], min: f32) -> [f32; 2] {
+    let first = finite_or(range[0], min, min);
+    let second = finite_or(range[1], min, min);
+    [first.min(second), first.max(second)]
+}
+
+/// Replaces non-finite lanes of `value` with the lanes of `fallback`.
+fn finite_vec3(value: Vec3, fallback: Vec3) -> Vec3 {
+    Vec3::new(
+        if value.x.is_finite() {
+            value.x
+        } else {
+            fallback.x
+        },
+        if value.y.is_finite() {
+            value.y
+        } else {
+            fallback.y
+        },
+        if value.z.is_finite() {
+            value.z
+        } else {
+            fallback.z
+        },
+    )
+}
+
+/// Replaces non-finite lanes of `value` with the lanes of `fallback`.
+fn finite_vec4(value: Vec4, fallback: Vec4) -> Vec4 {
+    Vec4::new(
+        if value.x.is_finite() {
+            value.x
+        } else {
+            fallback.x
+        },
+        if value.y.is_finite() {
+            value.y
+        } else {
+            fallback.y
+        },
+        if value.z.is_finite() {
+            value.z
+        } else {
+            fallback.z
+        },
+        if value.w.is_finite() {
+            value.w
+        } else {
+            fallback.w
+        },
+    )
+}
+
+/// Serializes a `Vec3` as a triple of numbers.
+mod wire_vec3 {
+    use glam::Vec3;
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize as _;
+    use serde::Serializer;
+
+    /// Writes `value` as `(x, y, z)`.
+    // qual:allow(test_quality, untested) reason: "serde field adapter: exercised through the component round-trip test, which the call graph cannot see"
+    pub(crate) fn serialize<S: Serializer>(value: &Vec3, serializer: S) -> Result<S::Ok, S::Error> {
+        (value.x, value.y, value.z).serialize(serializer)
+    }
+
+    /// Reads `(x, y, z)` into a `Vec3`.
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec3, D::Error> {
+        let (x, y, z) = <(f32, f32, f32)>::deserialize(deserializer)?;
+        Ok(Vec3::new(x, y, z))
+    }
+}
+
+/// Serializes a `Vec4` as four numbers.
+mod wire_vec4 {
+    use glam::Vec4;
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize as _;
+    use serde::Serializer;
+
+    /// Writes `value` as `(x, y, z, w)`.
+    // qual:allow(test_quality, untested) reason: "serde field adapter: exercised through the component round-trip test, which the call graph cannot see"
+    pub(crate) fn serialize<S: Serializer>(value: &Vec4, serializer: S) -> Result<S::Ok, S::Error> {
+        (value.x, value.y, value.z, value.w).serialize(serializer)
+    }
+
+    /// Reads `(x, y, z, w)` into a `Vec4`.
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec4, D::Error> {
+        let (x, y, z, w) = <(f32, f32, f32, f32)>::deserialize(deserializer)?;
+        Ok(Vec4::new(x, y, z, w))
+    }
+}

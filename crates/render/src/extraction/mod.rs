@@ -44,6 +44,10 @@ use crate::decal::Decal;
 use crate::decal::DecalInstance;
 use crate::mesh_upload::SoupCache;
 use crate::mesh_upload::UploadCache;
+use crate::particles::EmitterInstance;
+use crate::particles::ParticleEffect;
+use crate::particles::ParticleEmitter;
+use crate::particles::ParticleForces;
 use crate::renderer::InstanceData;
 
 mod cull;
@@ -140,6 +144,17 @@ pub struct FrameUpload {
     /// visible ones. Empty when the scene has none, which keeps the decal
     /// pass a no-op.
     pub decals: Vec<DecalInstance>,
+    /// Particle emitters of this frame placed in the world, in lane order.
+    ///
+    /// Empty when the scene has none, which keeps the particle pass a no-op
+    /// (the frame stays bit-identical to one without it).
+    pub emitters: Vec<EmitterInstance>,
+    /// Forces authored by this frame's [`ParticleEffect`]s, if any.
+    ///
+    /// Frame-level: the simulation reads one force set per frame. With
+    /// several effects the first in extraction order wins (deterministic lane
+    /// order); an explicit [`ParticleForces`] resource still wins over it.
+    pub particle_forces: Option<ParticleForces>,
 }
 /// Tessellation floor when no complete renderable entity asks for more
 /// (the `FrameUpload::default` `mesh_params`).
@@ -155,6 +170,8 @@ impl Default for FrameUpload {
             instance_entities: Vec::new(),
             custom_meshes: Vec::new(),
             decals: Vec::new(),
+            emitters: Vec::new(),
+            particle_forces: None,
         }
     }
 }
@@ -410,6 +427,60 @@ fn extract_decals<'a>(
     // overlap. Stable, so equal priorities keep the lane order.
     placed.sort_by_key(|entry| entry.0);
     placed.into_iter().map(|(_, instance)| instance).collect()
+}
+
+/// Places every particle emitter on its entity transform, then expands the
+/// emitters of every [`ParticleEffect`] component next to them.
+///
+/// Disabled emitters stay in the list (the renderer keeps their runtime and
+/// pauses it instead of resetting), non-finite transforms are dropped, and a
+/// missing transform skips the entity. There is no cap: the renderer sizes the
+/// particle list from the summed limits of the frame's emitters.
+///
+/// With no effect lane the component path is untouched: the list is exactly
+/// the one `ParticleEmitter` entities produced before effects existed.
+fn extract_emitters(store: &SmartStore, extracted: &mut FrameUpload) {
+    let globals = store.read_lane::<GlobalTransform>();
+    let transforms = store.read_lane::<TransformDesc>();
+    let pose = |entity| {
+        world_trs(
+            globals.as_ref().and_then(|lane| lane.get(entity)),
+            transforms.as_ref().and_then(|lane| lane.get(entity)),
+        )
+    };
+    if let Some(emitters) = store.read_lane::<ParticleEmitter>() {
+        extracted
+            .emitters
+            .extend(emitters.entities.iter().zip(emitters.iter()).filter_map(
+                |(&entity, emitter)| {
+                    let (translation, rotation, _scale) = pose(entity)?;
+                    if !translation.is_finite() {
+                        return None;
+                    }
+                    Some(EmitterInstance::placed(
+                        entity,
+                        emitter.clone(),
+                        translation,
+                        rotation,
+                    ))
+                },
+            ));
+    }
+    let Some(effects) = store.read_lane::<ParticleEffect>() else {
+        return;
+    };
+    for (&entity, effect) in effects.entities.iter().zip(effects.iter()) {
+        let Some((translation, rotation, _scale)) = pose(entity) else {
+            continue;
+        };
+        if !translation.is_finite() {
+            continue;
+        }
+        extracted
+            .particle_forces
+            .get_or_insert_with(|| effect.forces.sanitized());
+        effect.extend_instances(entity, translation, rotation, &mut extracted.emitters);
+    }
 }
 fn skin_motion_validity(skinning: SkinningMode) -> MotionValidity {
     match skinning {
@@ -807,6 +878,7 @@ fn extract_with_stats(
         &mut seen,
         &mut stats,
     );
+    extract_emitters(store, &mut extracted);
     let order = posed_entities(store);
     if order.is_empty() {
         return end_frame(extracted, stats, geometry);
@@ -2412,6 +2484,132 @@ mod tests {
         assert!((model.x_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.y_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.z_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
+    }
+
+    #[test]
+    fn emitters_are_placed_on_their_entity_transform() {
+        use crate::particles::ParticleEmitter;
+
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        let handle = store.create_entity();
+        let mut transform = TransformDesc::IDENTITY;
+        transform.translation = glam::Vec3::new(1.0, 2.0, 3.0);
+        store.insert(handle, transform);
+        store.insert(
+            handle,
+            ParticleEmitter {
+                direction: glam::Vec3::Y,
+                ..Default::default()
+            },
+        );
+        let upload = extract_render_data(store);
+        assert_eq!(upload.emitters.len(), 1, "the emitter reaches the frame");
+        assert_eq!(upload.emitters[0].origin, glam::Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(upload.emitters[0].direction, glam::Vec3::Y);
+    }
+
+    #[test]
+    fn a_global_transform_rotates_the_emitter_direction() {
+        use crate::particles::ParticleEmitter;
+        use ornis_core::units::UnitQuat;
+
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        let handle = store.create_entity();
+        store.insert(
+            handle,
+            GlobalTransform {
+                translation: glam::Vec3::new(0.0, 1.0, 0.0),
+                rotation: UnitQuat::normalize(glam::Quat::from_rotation_x(
+                    std::f32::consts::FRAC_PI_2,
+                ))
+                .expect("unit"),
+                scale: glam::Vec3::ONE,
+            },
+        );
+        store.insert(
+            handle,
+            ParticleEmitter {
+                direction: glam::Vec3::Y,
+                ..Default::default()
+            },
+        );
+        let upload = extract_render_data(store);
+        assert_eq!(upload.emitters.len(), 1);
+        assert_eq!(upload.emitters[0].origin, glam::Vec3::new(0.0, 1.0, 0.0));
+        assert!(
+            (upload.emitters[0].direction - glam::Vec3::Z).length() < 1.0e-6,
+            "a 90° X rotation turns +Y into +Z: {:?}",
+            upload.emitters[0].direction
+        );
+    }
+
+    #[test]
+    fn effect_emitters_join_the_component_path() {
+        use crate::particles::{
+            ParticleEffect, ParticleEffectEmitter, ParticleField, ParticleForces,
+        };
+
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        let handle = store.create_entity();
+        let mut transform = TransformDesc::IDENTITY;
+        transform.translation = glam::Vec3::new(2.0, 0.0, 0.0);
+        store.insert(handle, transform);
+        store.insert(
+            handle,
+            ParticleEmitter {
+                spawn_rate: 1.0,
+                ..Default::default()
+            },
+        );
+        let forces = ParticleForces {
+            field: ParticleField::Attractor {
+                center: glam::Vec3::ZERO,
+                strength: 1.0,
+                radius: 1.0,
+            },
+            ..Default::default()
+        };
+        store.insert(
+            handle,
+            ParticleEffect {
+                emitters: vec![
+                    ParticleEffectEmitter {
+                        emitter: ParticleEmitter {
+                            spawn_rate: 2.0,
+                            ..Default::default()
+                        },
+                        offset: glam::Vec3::new(0.0, 1.0, 0.0),
+                    },
+                    ParticleEffectEmitter {
+                        emitter: ParticleEmitter {
+                            spawn_rate: 3.0,
+                            ..Default::default()
+                        },
+                        offset: glam::Vec3::ZERO,
+                    },
+                ],
+                forces,
+            },
+        );
+        let upload = extract_render_data(store);
+        assert_eq!(upload.emitters.len(), 3, "component + two effect emitters");
+        assert_eq!(upload.emitters[0].slot, 0, "the component keeps slot 0");
+        assert_eq!(upload.emitters[0].origin, glam::Vec3::new(2.0, 0.0, 0.0));
+        assert_eq!(upload.emitters[1].slot, 1);
+        assert_eq!(upload.emitters[2].slot, 2);
+        assert_eq!(
+            upload.emitters[1].origin,
+            glam::Vec3::new(2.0, 1.0, 0.0),
+            "the effect emitter offset follows the entity origin"
+        );
+        assert_eq!(
+            upload.particle_forces,
+            Some(forces),
+            "the effect's forces reach the frame"
+        );
     }
 
     #[test]
