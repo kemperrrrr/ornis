@@ -42,63 +42,24 @@ fn camera(name: &str, mask: u16, order: i32, z: f32) -> CameraDesc {
     }
 }
 
-/// Reads a `COPY_SRC` camera texture back as tightly packed RGBA8 rows.
+/// Reads a `COPY_SRC` camera texture back as tightly packed rows.
 fn read_camera_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
 ) -> Vec<u8> {
-    let (width, height) = (texture.width(), texture.height());
     let bytes_per_texel = if texture.format() == wgpu::TextureFormat::Rgba16Float {
         8
     } else {
         4
     };
-    let unpadded = width * bytes_per_texel;
-    let padded = unpadded.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("camera readback buffer"),
-        size: u64::from(padded) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("camera readback encoder"),
-    });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(height),
-            },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit(std::iter::once(encoder.finish()));
-    let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let bytes = slice.get_mapped_range().unwrap();
-    let mut out = Vec::with_capacity((unpadded * height) as usize);
-    for row in 0..height {
-        let start = (row * padded) as usize;
-        out.extend_from_slice(&bytes[start..start + unpadded as usize]);
-    }
-    drop(bytes);
-    buffer.unmap();
-    out
+    crate::renderer::test_util::readback_texture(
+        device,
+        queue,
+        texture,
+        (texture.width(), texture.height()),
+        bytes_per_texel,
+    )
 }
 
 /// Number of clearly red texels (the textured screen object's color).

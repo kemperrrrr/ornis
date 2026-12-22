@@ -60,17 +60,6 @@ impl MaterialRenderTargets {
             TextureRole::Occlusion => self.occlusion.as_ref(),
         }
     }
-
-    /// Names `id` for `role`, replacing a previous target.
-    pub fn set(&mut self, role: TextureRole, id: RenderTextureId) {
-        match role {
-            TextureRole::BaseColor => self.base_color = Some(id),
-            TextureRole::MetallicRoughness => self.metallic_roughness = Some(id),
-            TextureRole::Emissive => self.emissive = Some(id),
-            TextureRole::Normal => self.normal = Some(id),
-            TextureRole::Occlusion => self.occlusion = Some(id),
-        }
-    }
 }
 
 /// Imported images and glTF map factors, independent of GPU texture handles.

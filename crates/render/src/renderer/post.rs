@@ -25,6 +25,7 @@ pub struct CompositePass {
 }
 
 /// One composite pipeline writing `format`, with the resource-table layout.
+// qual:allow(srp, max_parameters=6) reason: "device, shared layout, shader stages, format and the optional depth state of one pipeline"
 fn composite_pipeline(
     device: &wgpu::Device,
     pipeline_layout: &wgpu::PipelineLayout,

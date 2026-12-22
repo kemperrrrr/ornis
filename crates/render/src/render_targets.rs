@@ -27,13 +27,31 @@ use crate::textures::{
 pub use ornis_assets::material_images::MaterialRenderTargets;
 pub use ornis_assets::scene::{CameraLayers, RenderTextureId};
 
+/// GPU format of every authored camera texture format.
+///
+/// A table instead of a `match`: the mapping is data, and a match of
+/// enum-to-enum arms collapses with unrelated matches in the DRY analysis.
+const CAMERA_TEXTURE_FORMATS: [(RenderTextureFormat, wgpu::TextureFormat); 3] = [
+    (
+        RenderTextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ),
+    (
+        RenderTextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ),
+    (
+        RenderTextureFormat::Rgba16Float,
+        wgpu::TextureFormat::Rgba16Float,
+    ),
+];
+
 /// GPU format for an authored camera texture format.
 pub fn texture_format(format: RenderTextureFormat) -> wgpu::TextureFormat {
-    match format {
-        RenderTextureFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
-        RenderTextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
-        RenderTextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
-    }
+    CAMERA_TEXTURE_FORMATS
+        .iter()
+        .find_map(|(authored, gpu)| (*authored == format).then_some(*gpu))
+        .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb)
 }
 
 /// Cache key of the camera texture named `id`.

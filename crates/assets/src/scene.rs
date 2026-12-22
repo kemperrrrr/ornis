@@ -1554,7 +1554,7 @@ pub struct CameraLayers(u16);
 
 impl CameraLayers {
     /// Every layer.
-    pub const ALL: Self = Self(u16::MAX);
+    pub const ALL: Self = Self::from_mask(u16::MAX);
 
     /// Mask with the given bits.
     pub const fn from_mask(mask: u16) -> Self {

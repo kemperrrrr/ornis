@@ -29,6 +29,7 @@ const INSTANCES: u32 = 8;
 #[test]
 #[ignore = "manual timing probe; run with --ignored --nocapture"]
 fn window_camera_frame_cost() {
+    // qual:allow(dry, fragment) reason: "the headless-GPU skip line is the shared shape of every GPU gate"
     let Some((device, queue)) = ornis_render::try_headless_device() else {
         eprintln!("SKIP: no wgpu adapter");
         return;
@@ -46,16 +47,13 @@ fn window_camera_frame_cost() {
     };
     let renderer = Renderer3D::new(&device, &config, 1);
     renderer.set_lights(&queue, [0.2; 3], &[]);
-    let view_proj = glam::camera::rh::proj::directx::perspective(
-        60.0_f32.to_radians(),
-        1.0,
-        0.1,
-        100.0,
-    ) * glam::camera::rh::view::look_at_mat4(
-        glam::Vec3::new(0.0, 0.5, 5.0),
-        glam::Vec3::ZERO,
-        glam::Vec3::Y,
-    );
+    let view_proj =
+        glam::camera::rh::proj::directx::perspective(60.0_f32.to_radians(), 1.0, 0.1, 100.0)
+            * glam::camera::rh::view::look_at_mat4(
+                glam::Vec3::new(0.0, 0.5, 5.0),
+                glam::Vec3::ZERO,
+                glam::Vec3::Y,
+            );
     renderer.set_camera(&queue, &view_proj.to_cols_array_2d(), [0.0, 0.5, 5.0]);
     renderer.upload_materials(&device, &queue, &[OpenPBRMaterial::default()]);
     let instances: Vec<InstanceData> = (0..INSTANCES)

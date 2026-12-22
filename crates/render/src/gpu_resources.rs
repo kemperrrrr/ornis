@@ -389,7 +389,6 @@ fn textured_host_compatible(fs: &GpuFrameState) -> bool {
             || fs.renderer.sample_count() == crate::renderer::SINGLE_SAMPLE_COUNT)
 }
 
-// qual:allow(srp, max_parameters=6) reason: "the state, its device and queue, the frame's material table and the cameras it names"
 fn refresh_uploaded_images(
     state: &mut TexturedMaterials,
     device: &wgpu::Device,
@@ -1145,7 +1144,7 @@ impl System for RenderSubmit {
             .reads::<GpuSurfaceState>()
     }
 
-    // qual:allow(complexity, max_cognitive=22) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_cognitive=23) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {
             return;

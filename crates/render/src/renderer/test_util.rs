@@ -91,9 +91,23 @@ pub(super) fn readback_rgba8(
     width: u32,
     height: u32,
 ) -> Vec<u8> {
-    const BPP: u32 = 4;
+    readback_texture(device, queue, target, (width, height), 4)
+}
+
+/// Reads a `COPY_SRC` target back to tightly-packed rows of
+/// `bytes_per_texel`-byte texels (4 for `Rgba8Unorm*`, 8 for `Rgba16Float`).
+///
+/// Shared by every GPU gate that needs CPU pixels, so the copy/map/poll
+/// boilerplate exists once in the crate.
+pub(crate) fn readback_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::Texture,
+    (width, height): (u32, u32),
+    bytes_per_texel: u32,
+) -> Vec<u8> {
     const PAD_ROW: u32 = 256;
-    let unpadded = width * BPP;
+    let unpadded = width * bytes_per_texel;
     let padded = unpadded.div_ceil(PAD_ROW) * PAD_ROW;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("test readback"),

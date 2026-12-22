@@ -55,7 +55,7 @@ mod post;
 mod shadow_atlas;
 mod shadows;
 #[cfg(test)]
-mod test_util;
+pub(crate) mod test_util;
 mod triangle_cull;
 
 pub(crate) use aa::{AaPipelines, AaState, AaUniform};
