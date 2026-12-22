@@ -100,12 +100,14 @@ impl MeshletGeometry {
 /// testing every pair of a listed instance and a cluster
 /// (`MeshletCull::set_dag_walk`).
 pub(crate) struct DagTree {
-    /// The node records.
-    pub(crate) nodes: wgpu::Buffer,
     /// The nodes' links, the leaves' members, then at word
-    /// [`Self::seeds_at`] the seed count and the seeds.
-    pub(crate) links: wgpu::Buffer,
-    /// The word of the seed count in [`Self::links`].
+    /// [`Self::seeds_at`] the seed count and the seeds, then the node
+    /// records' bits: the walk copies them to the head of its walk buffer
+    /// (a walk stage binds the eight storage buffers it may already).
+    pub(crate) words: wgpu::Buffer,
+    /// Words of [`Self::words`].
+    pub(crate) len: u32,
+    /// The word of the seed count in [`Self::words`].
     pub(crate) seeds_at: u32,
     /// Entries per instance of each walk pass at most: the seeds, then
     /// the nodes of each depth below theirs.
@@ -120,25 +122,31 @@ impl DagTree {
         let rooted = bvh.widths.first() == Some(&1) && !bvh.nodes.is_empty();
         let (seeds, widths) = walk_seeds(&bvh.widths, &bvh.tree).filter(|_| rooted)?;
         let seeds_at = u32::try_from(bvh.tree.len()).ok()?;
-        let words = bvh.tree.len() + 1 + seeds.len();
-        let fits = u32::try_from(bvh.nodes.len().max(words)).is_ok();
-        let upload = |label, contents: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-        };
-        let mut links = bvh.tree.clone();
-        links.push(seeds.len() as u32);
-        links.extend(&seeds);
-        fits.then(|| Self {
-            nodes: upload("cluster DAG nodes", bytemuck::cast_slice(&bvh.nodes)),
-            links: upload("cluster DAG tree", bytemuck::cast_slice(&links)),
+        let words = hierarchy_words(bvh, &seeds);
+        let len = u32::try_from(words.len()).ok()?;
+        let words = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("cluster DAG hierarchy"),
+            contents: bytemuck::cast_slice(&words),
+            usage: wgpu::BufferUsages::COPY_SRC,
+        });
+        Some(Self {
+            words,
+            len,
             seeds_at,
             widths,
         })
     }
+}
+
+/// The words of `bvh` with its `seeds` as the walk reads them (see
+/// [`DagTree::words`]): the tree, the seed count, the seeds, then the node
+/// records' bits.
+fn hierarchy_words(bvh: &GpuBvh, seeds: &[u32]) -> Vec<u32> {
+    let mut words = bvh.tree.clone();
+    words.push(seeds.len() as u32);
+    words.extend(seeds);
+    words.extend(bvh.nodes.iter().map(|word| word.to_bits()));
+    words
 }
 
 /// Whether every meshlet of `set` lies within its arrays, so

@@ -61,8 +61,10 @@ use crate::lod::{LodView, Model, Sphere, node_misses, selected};
 use crate::{DRAWN, EYE_FIELD, LOD_SCALE_FIELD, LOD_WORDS, WORKGROUP, load_lod, load_model};
 
 mod dispatch;
+mod hierarchy;
 
 pub use dispatch::{dispatch_growth, grow_dispatch, walk_dispatch};
+pub use hierarchy::{Hierarchy, Packed, Split};
 
 /// The pass record (`48` bytes, laid out like the host struct): the eye
 /// as a `vec4`, the LOD scale, then `u32`s up to [`DEPTH_FIELD`] (padded
@@ -202,25 +204,24 @@ pub struct Expanded {
 }
 
 /// Expands node `node` of an instance with model `model` under `view`
-/// (see [`Expanded`]), writing nothing: [`walk_node`] queues the children
-/// itself, the meshlet culling's walk gathers its workgroup's first. Any
-/// bindings.
+/// (see [`Expanded`]) in `hierarchy`, writing nothing: [`walk_node`]
+/// queues the children itself, the meshlet culling's walk gathers its
+/// workgroup's first.
 #[inline(always)]
-pub fn expand_node<const NODES: u32, const TREE: u32>(
+pub fn expand_node<H: Hierarchy>(
     (model, node, view): (Model, u32, LodView),
-    nodes: &Storage<f32, 0, NODES, ReadOnly>,
-    tree: &Storage<u32, 0, TREE, ReadOnly>,
+    hierarchy: H,
 ) -> Expanded {
     let none = Children { first: 0, count: 0 };
-    if node_misses(model, load_node(nodes, node), view) {
+    if node_misses(model, load_node(hierarchy, node), view) {
         return Expanded {
             children: none,
             members: none,
         };
     }
     let link = node * LINK_WORDS;
-    let first = tree.load(link);
-    let span = tree.load(link + 1);
+    let first = hierarchy.tree_word(link);
+    let span = hierarchy.tree_word(link + 1);
     if span < LEAF_BIT {
         return Expanded {
             children: Children { first, count: span },
@@ -248,30 +249,28 @@ pub fn walk_node<const NODES: u32, const TREE: u32, const QUEUE: u32, const COUN
     queue: &Storage<u32, 0, QUEUE, ReadWrite>,
     counts: &Storage<AtomicU32, 0, COUNTS, ReadWrite>,
 ) -> Children {
-    let expanded = expand_node((visit.model, visit.node, visit.view), nodes, tree);
+    let hierarchy = Split { nodes, tree };
+    let expanded = expand_node((visit.model, visit.node, visit.view), hierarchy);
     if expanded.children.count > 0 {
         queue_children(queue, counts, visit.instance, expanded.children, visit.next);
     }
     expanded.members
 }
 
-/// The LOD sphere of node `node` in the node records (any binding, for
-/// [`walk_node`]).
+/// The LOD sphere of node `node` in `hierarchy`'s node records (for
+/// [`expand_node`]).
 #[inline(always)]
-fn load_node<const GROUP: u32, const BINDING: u32>(
-    nodes: &Storage<f32, GROUP, BINDING, ReadOnly>,
-    node: u32,
-) -> Sphere {
+fn load_node<H: Hierarchy>(hierarchy: H, node: u32) -> Sphere {
     let base = node * NODE_WORDS;
     let center = base + NODE_CENTER_WORD;
     Sphere {
         center: (
-            nodes.load(center),
-            nodes.load(center + 1),
-            nodes.load(center + 2),
+            hierarchy.node_word(center),
+            hierarchy.node_word(center + 1),
+            hierarchy.node_word(center + 2),
         ),
-        radius: nodes.load(base + NODE_RADIUS_WORD),
-        error: nodes.load(base + NODE_ERROR_WORD),
+        radius: hierarchy.node_word(base + NODE_RADIUS_WORD),
+        error: hierarchy.node_word(base + NODE_ERROR_WORD),
     }
 }
 

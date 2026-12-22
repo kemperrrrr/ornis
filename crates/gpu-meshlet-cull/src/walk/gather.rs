@@ -4,7 +4,7 @@
 //! per queue, and each invocation writes its entries from its share of
 //! them.
 
-use ornis_gpu_cluster_lod::walk::{Children, expand_node, grow_dispatch};
+use ornis_gpu_cluster_lod::walk::{Children, Hierarchy, expand_node, grow_dispatch};
 use ornis_gpu_cluster_lod::{LOD_WORDS, LodView, cut_miss, load_lod};
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::ReadOnly;
@@ -13,7 +13,7 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::WorkgroupAtomicU32;
 
-use super::{CONTAINED_BIT, ENTRY_WORDS, OUTSIDE, Visit, node_frustum};
+use super::{CONTAINED_BIT, ENTRY_WORDS, OUTSIDE, Tree, Visit, node_frustum};
 use crate::geometry::Model;
 use crate::{MeshletParams, RECORD_WORDS, load_model};
 
@@ -100,16 +100,13 @@ fn in_cut(visit: Visit, bounds: &Storage<f32, 0, 5, ReadOnly>, meshlet: u32) -> 
 pub(super) fn leaf_hits(
     visit: Visit,
     members: Children,
-    (bounds, tree): (
-        &Storage<f32, 0, 5, ReadOnly>,
-        &Storage<u32, 0, 17, ReadOnly>,
-    ),
+    (bounds, tree): (&Storage<f32, 0, 5, ReadOnly>, Tree<'_>),
 ) -> (u32, u32) {
     let mut hits = 0;
     let mut count = 0;
     let mut member = 0;
     while member < members.count {
-        if in_cut(visit, bounds, tree.load(members.first + member)) {
+        if in_cut(visit, bounds, tree.tree_word(members.first + member)) {
             count += 1;
             if member < MASKED_MEMBERS {
                 hits |= 1 << member;
@@ -153,8 +150,10 @@ pub(super) struct Sizing {
 /// pairs (count word `passes`), each growing the dispatch record of the
 /// pass it queues for by the workgroups its range opens — the next pass's
 /// in the other parity's buffer, the pair pass's (record `passes`) in the
-/// counts. The workgroups' ranges tile the slots from `0` as the
-/// invocations' did, so the records still end exactly sized.
+/// counts, but only with a `pair_pass` to follow: the drawing walk counts
+/// the pairs it finds and writes none. The workgroups' ranges tile the
+/// slots from `0` as the invocations' did, so the records still end
+/// exactly sized.
 #[inline(always)]
 pub(super) fn claim(
     (counts, next): (
@@ -162,6 +161,7 @@ pub(super) fn claim(
         &Storage<AtomicU32, 0, 20, ReadWrite>,
     ),
     sizing: Sizing,
+    pair_pass: bool,
 ) {
     let children = WorkgroupAtomicU32::load(CHILDREN_WORD);
     let pairs = WorkgroupAtomicU32::load(PAIRS_WORD);
@@ -174,8 +174,10 @@ pub(super) fn claim(
     let mut pair_base = 0;
     if pairs > 0 {
         pair_base = counts.atomic_add(sizing.passes, pairs);
-        let found = (pair_base, pairs);
-        grow_dispatch(counts, sizing.passes, found, (sizing.pair_room, sizing.row));
+        if pair_pass {
+            let found = (pair_base, pairs);
+            grow_dispatch(counts, sizing.passes, found, (sizing.pair_room, sizing.row));
+        }
     }
     WorkgroupAtomicU32::store(CHILD_BASE_WORD, child_base);
     WorkgroupAtomicU32::store(PAIR_BASE_WORD, pair_base);
@@ -215,6 +217,23 @@ pub(super) fn write_children(
     }
 }
 
+/// Whether member `member` of the entry's leaf, meshlet `meshlet`, is in
+/// the instance's cut: its bit of [`Share::hits`], or tested again past
+/// [`MASKED_MEMBERS`].
+// qual:allow(test_quality, untested) reason: "reads GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
+#[inline(always)]
+pub(super) fn member_hit(
+    share: Share,
+    bounds: &Storage<f32, 0, 5, ReadOnly>,
+    member: u32,
+    meshlet: u32,
+) -> bool {
+    if member < MASKED_MEMBERS {
+        return (share.hits >> member) & 1 != 0;
+    }
+    in_cut(share.visit, bounds, meshlet)
+}
+
 /// Writes the entry's pairs (the instance with each member in its cut)
 /// from slot `slot` of the pairs (from word `at`, `room` of them); a slot
 /// past the room is dropped as in [`write_children`].
@@ -222,10 +241,7 @@ pub(super) fn write_children(
 #[inline(always)]
 pub(super) fn write_pairs(
     walked: &Storage<u32, 0, 18, ReadWrite>,
-    (bounds, tree): (
-        &Storage<f32, 0, 5, ReadOnly>,
-        &Storage<u32, 0, 17, ReadOnly>,
-    ),
+    (bounds, tree): (&Storage<f32, 0, 5, ReadOnly>, Tree<'_>),
     share: Share,
     (at, room): (u32, u32),
     slot: u32,
@@ -236,13 +252,8 @@ pub(super) fn write_pairs(
     let mut slot = slot;
     let mut member = 0;
     while member < share.members.count {
-        let meshlet = tree.load(share.members.first + member);
-        let hit = if member < MASKED_MEMBERS {
-            (share.hits >> member) & 1 != 0
-        } else {
-            in_cut(share.visit, bounds, meshlet)
-        };
-        if hit {
+        let meshlet = tree.tree_word(share.members.first + member);
+        if member_hit(share, bounds, member, meshlet) {
             if slot < room {
                 walked.store(at + slot * ENTRY_WORDS, share.visit.object);
                 walked.store(at + slot * ENTRY_WORDS + 1, meshlet);
@@ -263,15 +274,12 @@ pub(super) fn write_pairs(
 pub(super) fn visit_entry(
     (word, node): (u32, u32),
     (view, lod_first): (LodView, u32),
-    (params, objects, nodes): (
+    (params, objects, tree): (
         &Uniform<MeshletParams, 0, 0>,
         &Storage<f32, 0, 1, ReadOnly>,
-        &Storage<f32, 0, 16, ReadOnly>,
+        Tree<'_>,
     ),
-    leaves: (
-        &Storage<f32, 0, 5, ReadOnly>,
-        &Storage<u32, 0, 17, ReadOnly>,
-    ),
+    bounds: &Storage<f32, 0, 5, ReadOnly>,
 ) -> Share {
     let object = word & (CONTAINED_BIT - 1);
     let model = load_model(objects, object * RECORD_WORDS);
@@ -281,12 +289,12 @@ pub(super) fn visit_entry(
         object,
         lod_first,
     };
-    let contained = node_frustum(params, nodes, (model, node), word & CONTAINED_BIT);
+    let contained = node_frustum(params, tree, (model, node), word & CONTAINED_BIT);
     if contained == OUTSIDE {
         return Share::idle(visit);
     }
-    let expanded = expand_node((model, node, view), nodes, leaves.1);
-    let (hits, hit_count) = leaf_hits(visit, expanded.members, leaves);
+    let expanded = expand_node((model, node, view), tree);
+    let (hits, hit_count) = leaf_hits(visit, expanded.members, (bounds, tree));
     Share {
         visit,
         instance: object | contained,

@@ -216,7 +216,8 @@ struct StreamSinks {
 
 /// `cs_main_meshlet_stream` over the pairs of the hierarchy walk
 /// ([`crate::walk`]): culls walk pair `y · row · WORKGROUP + id` as
-/// `cs_main_meshlet_pairs` does, then appends it to the stream's pairs or
+/// `cs_main_meshlet` culls a pair past its LOD test (which the walk
+/// ran), then appends it to the stream's pairs or
 /// its meshlet's list as the stream entry does.
 ///
 /// Every uniform is read before the first branch, so no read is sunk into

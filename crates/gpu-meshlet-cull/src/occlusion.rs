@@ -202,7 +202,8 @@ fn defer_or_append(
 
 /// `cs_main_meshlet_early` over the pairs of the hierarchy walk
 /// ([`crate::walk`]): culls walk pair `y · row · WORKGROUP + id` as
-/// `cs_main_meshlet_pairs` does, then defers it or appends it to its
+/// `cs_main_meshlet` culls a pair past its LOD test (which the walk
+/// ran), then defers it or appends it to its
 /// meshlet's list as the early entry does.
 ///
 /// Every uniform is read before the first branch, so no read is sunk into
