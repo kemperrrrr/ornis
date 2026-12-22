@@ -413,6 +413,30 @@ impl From<MetersPerSecond> for f32 {
     }
 }
 
+/// World-space gravitational acceleration (m/s²), as an ECS resource.
+///
+/// The physics runtime integrates bodies with it and the render particle
+/// pass reads it as the default particle gravity; hosts insert it next to
+/// their physics runtime so both consumers see one value. Absent, consumers
+/// keep their own default.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Gravity(pub Vec3);
+
+impl Gravity {
+    /// Earth-surface gravity along −Y.
+    pub const EARTH: Self = Self(Vec3::new(0.0, -9.81, 0.0));
+
+    /// Raw acceleration vector.
+    pub const fn get(self) -> Vec3 {
+        self.0
+    }
+
+    /// Whether the acceleration is finite.
+    pub fn is_finite(self) -> bool {
+        self.0.is_finite()
+    }
+}
+
 /// Rejected [`PositiveF32`] input (must be finite and `> 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PositiveF32Error;

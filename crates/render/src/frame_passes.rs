@@ -330,6 +330,7 @@ impl FramePass for GbufferMixedPass {
 /// layer rides in its high bits), and blends into the albedo, normal and
 /// material-parameter layers. An empty decal list records nothing.
 pub struct DecalPass;
+
 impl FramePass for DecalPass {
     type Reads = (Read<Depth>, Read<MaterialId>);
     type Writes = (Write<Albedo>, Write<Normal>, Write<MaterialParams>);
@@ -357,6 +358,71 @@ impl FramePass for DecalPass {
                 normal,
                 material_params,
             },
+        );
+    }
+}
+
+/// Particle pass: simulates the frame's emitters and draws their billboards
+/// into the deferred HDR layer.
+///
+/// The composite weights that layer with `1` in every mode, so additive
+/// (`alpha = 0`) and premultiplied-alpha particles both survive the mix; the
+/// forward layer would multiply them by their alpha. Runs after lighting (it
+/// writes the layer lighting produced) and reads the opaque depth for the
+/// soft fade. Forward-layer geometry still composites over particles (the
+/// forward layer is added on top in hybrid mode) regardless of its depth:
+/// particles are a deferred-layer effect. Billboard and mesh particles are
+/// two draws of the sorted list, so their order across styles is the draw
+/// order (mesh after billboard), not the sorted one; within a style the list
+/// order is kept. With no emitters the pass records nothing, so the frame is
+/// bit-identical to one without it.
+pub struct ParticlesPass;
+impl FramePass for ParticlesPass {
+    type Reads = (Read<Depth>,);
+    type Writes = (Write<Hdr>,);
+    fn name(&self) -> &'static str {
+        "particles"
+    }
+    fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
+        let (Some(depth), Some(hdr)) = (views.reads.0, views.writes.0) else {
+            return;
+        };
+        frame.renderer.render_particles(
+            frame.device,
+            frame.queue,
+            frame.encoder,
+            depth,
+            hdr,
+            frame.mesh,
+        );
+    }
+}
+
+/// Particle pass of a forward-only plan: the billboards blend into the
+/// forward HDR layer.
+///
+/// The composite weights that layer by its sampled alpha, so the draw is
+/// split into an additive (`ONE/ONE`) and a premultiplied-alpha pipeline; the
+/// vertex stage collapses the particles of the other mode. With no emitters
+/// the pass records nothing.
+pub struct ParticlesForwardPass;
+impl FramePass for ParticlesForwardPass {
+    type Reads = (Read<Depth>,);
+    type Writes = (Write<HdrFwd>,);
+    fn name(&self) -> &'static str {
+        "particles_forward"
+    }
+    fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
+        let (Some(depth), Some(hdr_fwd)) = (views.reads.0, views.writes.0) else {
+            return;
+        };
+        frame.renderer.render_particles_forward(
+            frame.device,
+            frame.queue,
+            frame.encoder,
+            depth,
+            hdr_fwd,
+            frame.mesh,
         );
     }
 }

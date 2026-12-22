@@ -19,8 +19,9 @@ use crate::frame_passes::{
     CompositeHybridBloom, DecalPass, Depth, EdgeFilterPass, FogPass, FogPlacement, FogWiring,
     Forward, FromDeferred, FromForward, GbufferMixedPass, GbufferMotionPass, GbufferPass, Hdr,
     HdrFwd, LdrLayer, LightingAoPass, LightingPass, LightingTexturedAoPass, LightingTexturedPass,
-    MaterialAo, MaterialId, MaterialParams, Motion, Normal, OutlineState, OwnsDepth, PreviousDepth,
-    SharedDepth, TaaPass, Target, WorldPosition,
+    MaterialAo, MaterialId, MaterialParams, Motion, Normal, OutlineState, OwnsDepth,
+    ParticlesForwardPass, ParticlesPass, PreviousDepth, SharedDepth, TaaPass, Target,
+    WorldPosition,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::gpu_resources::FrameCommandBuffers;
@@ -1489,6 +1490,16 @@ impl RenderFrame3D {
         ids
     }
 
+    /// Registers the particle pass: the deferred HDR layer for plans with a
+    /// deferred technique, the forward layer for forward-only plans.
+    fn register_particles(systems: &mut SystemSet, technique: Technique) {
+        if technique.has_deferred() {
+            systems.add_system(ParticlesPass);
+        } else if technique.has_forward() {
+            systems.add_system(ParticlesForwardPass);
+        }
+    }
+
     /// Composite pass with the optional outline overlay for this plan.
     fn composite_system<M: crate::frame_passes::CompositeMode, O: crate::system::FrameResource>(
         outline: &Option<(Arc<OutlineState>, wgpu::TextureFormat, u32)>,
@@ -1584,6 +1595,9 @@ impl RenderFrame3D {
                 systems.add_system(Forward::<SharedDepth>::new());
             }
         }
+        // Particles blend into the deferred HDR layer after lighting. With
+        // no emitters the pass records nothing.
+        Self::register_particles(&mut systems, technique);
         if bloom.is_on() {
             // Bright-pass reads the HDR layer produced by this technique.
             if technique.has_deferred() {
@@ -2235,6 +2249,7 @@ mod tests {
                     "ao_raw",
                     "ao_blur",
                     "lighting",
+                    "particles",
                     "composite"
                 ]
             );
@@ -2384,6 +2399,7 @@ mod tests {
             pass_names(Technique::Forward),
             vec![
                 "forward",
+                "particles_forward",
                 "bloom_down0",
                 "bloom_down1",
                 "bloom_down2",
@@ -2397,6 +2413,7 @@ mod tests {
             vec![
                 "gbuffer",
                 "lighting",
+                "particles",
                 "bloom_down0",
                 "bloom_down1",
                 "bloom_down2",
@@ -2411,6 +2428,7 @@ mod tests {
                 "gbuffer",
                 "lighting",
                 "forward",
+                "particles",
                 "bloom_down0",
                 "bloom_down1",
                 "bloom_down2",
@@ -2471,11 +2489,25 @@ mod tests {
         };
         assert_eq!(
             names_with(FogPlacement::BeforeComposite),
-            vec!["gbuffer", "lighting", "forward", "fog", "composite"]
+            vec![
+                "gbuffer",
+                "lighting",
+                "forward",
+                "particles",
+                "fog",
+                "composite"
+            ]
         );
         assert_eq!(
             names_with(FogPlacement::AfterComposite),
-            vec!["gbuffer", "lighting", "forward", "composite", "fog"]
+            vec![
+                "gbuffer",
+                "lighting",
+                "forward",
+                "particles",
+                "composite",
+                "fog"
+            ]
         );
     }
 
@@ -2587,7 +2619,14 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(
                 names,
-                vec!["gbuffer", "ao_raw", "ao_blur", "lighting", "composite"]
+                vec![
+                    "gbuffer",
+                    "ao_raw",
+                    "ao_blur",
+                    "lighting",
+                    "particles",
+                    "composite"
+                ]
             );
         }
     }
@@ -2630,7 +2669,7 @@ mod tests {
         };
         assert_eq!(window("ao_raw"), (1, 2));
         assert_eq!(window("ao"), (2, 3));
-        assert_eq!(window("hdr"), (3, 4));
+        assert_eq!(window("hdr"), (3, 5));
         // Pass cost ledger for the PR: two half-res fullscreen draws plus
         // one lighting sample — 2 × (640×360) AO texels per frame.
         let (w, h) = crate::ao::half_extent(1280, 720);
@@ -2697,23 +2736,44 @@ mod tests {
         };
         assert_eq!(
             names_of(AntiAliasMode::Taa),
-            vec!["gbuffer", "lighting", "forward", "composite", "taa"]
+            vec![
+                "gbuffer",
+                "lighting",
+                "forward",
+                "particles",
+                "composite",
+                "taa"
+            ]
         );
         assert_eq!(
             names_of(AntiAliasMode::Fxaa),
-            vec!["gbuffer", "lighting", "forward", "composite", "edge_filter"]
+            vec![
+                "gbuffer",
+                "lighting",
+                "forward",
+                "particles",
+                "composite",
+                "edge_filter"
+            ]
         );
         assert_eq!(
             names_of(AntiAliasMode::Smaa),
-            vec!["gbuffer", "lighting", "forward", "composite", "edge_filter"]
+            vec![
+                "gbuffer",
+                "lighting",
+                "forward",
+                "particles",
+                "composite",
+                "edge_filter"
+            ]
         );
         assert_eq!(
             names_of(AntiAliasMode::Off),
-            vec!["gbuffer", "lighting", "forward", "composite"]
+            vec!["gbuffer", "lighting", "forward", "particles", "composite"]
         );
         assert_eq!(
             names_of(AntiAliasMode::Msaa),
-            vec!["gbuffer", "lighting", "forward", "composite"]
+            vec!["gbuffer", "lighting", "forward", "particles", "composite"]
         );
     }
 
@@ -2735,15 +2795,29 @@ mod tests {
         };
         assert_eq!(
             names_of(AntiAliasMode::Fxaa),
-            vec!["gbuffer", "lighting", "forward", "composite", "edge_filter"]
+            vec![
+                "gbuffer",
+                "lighting",
+                "forward",
+                "particles",
+                "composite",
+                "edge_filter"
+            ]
         );
         assert_eq!(
             names_of(AntiAliasMode::Taa),
-            vec!["gbuffer", "lighting", "forward", "composite", "taa"]
+            vec![
+                "gbuffer",
+                "lighting",
+                "forward",
+                "particles",
+                "composite",
+                "taa"
+            ]
         );
         assert_eq!(
             names_of(AntiAliasMode::Off),
-            vec!["gbuffer", "lighting", "forward", "composite"]
+            vec!["gbuffer", "lighting", "forward", "particles", "composite"]
         );
     }
 
@@ -3105,6 +3179,15 @@ mod tests {
             };
             pass.write_clear(ids.hdr_fwd, wgpu::Color::TRANSPARENT);
         }
+        // The particle pass blends into the HDR layer of the technique. With
+        // no emitters it records nothing.
+        if technique.has_deferred() {
+            plan.add_pass("particles").read(ids.depth).write(ids.hdr);
+        } else if technique.has_forward() {
+            plan.add_pass("particles_forward")
+                .read(ids.depth)
+                .write(ids.hdr_fwd);
+        }
         if bloom.is_on() {
             let bloom_input = if technique.has_deferred() {
                 ids.hdr
@@ -3254,11 +3337,12 @@ mod tests {
             let rl = &layout.resources[id.0 as usize];
             (rl.first_use, rl.last_use)
         };
-        // gbuffer=0, lighting=1, forward=2, bloom chain 3..8, composite=8.
-        assert_eq!(window(ids.depth), (0, 8), "depth: gbuffer → composite");
-        assert_eq!(window(ids.hdr), (1, 8));
-        assert_eq!(window(ids.hdr_fwd), (2, 8));
-        assert_eq!(window(ids.bloom0), (3, 8));
+        // gbuffer=0, lighting=1, forward=2, particles=3, bloom chain 4..9,
+        // composite=9.
+        assert_eq!(window(ids.depth), (0, 9), "depth: gbuffer → composite");
+        assert_eq!(window(ids.hdr), (1, 9));
+        assert_eq!(window(ids.hdr_fwd), (2, 9));
+        assert_eq!(window(ids.bloom0), (4, 9));
     }
 
     #[test]
@@ -3276,14 +3360,19 @@ mod tests {
         );
         let levels = g3.systems.layout().levels();
         let pass_count = levels.iter().map(|l| l.len()).sum::<usize>();
-        assert_eq!(pass_count, 9, "hybrid + bloom: 9 passes");
+        assert_eq!(pass_count, 10, "hybrid + bloom: 10 passes");
         assert_eq!(levels[0], vec![0], "gbuffer first");
         assert_eq!(
             levels[1],
             vec![1, 2],
             "lighting runs in parallel with forward"
         );
-        for (expected_level, pass) in levels.iter().skip(2).zip(3..9) {
+        assert_eq!(
+            levels[2],
+            vec![3],
+            "particles write the HDR layer bloom reads"
+        );
+        for (expected_level, pass) in levels.iter().skip(3).zip(4..10) {
             assert_eq!(*expected_level, vec![pass], "bloom chain + composite");
         }
     }

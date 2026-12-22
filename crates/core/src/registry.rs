@@ -920,6 +920,22 @@ impl ComponentRegistry {
         self.register_inner::<T>(name, false)
     }
 
+    /// Registers a [`RegisterComponent`] that lives only in the running
+    /// world, with its derived schema: the inspector lists and edits its
+    /// fields, scene serialization skips it and the scene loader rejects it
+    /// in a file (runtime state derived from a persisted reference).
+    ///
+    /// # Panics
+    /// Same duplicate-registration panics as [`ComponentRegistry::register`].
+    pub fn register_transient_component<T: RegisterComponent>(&mut self) -> &mut Self {
+        self.register_transient::<T>(T::COMPONENT_NAME);
+        if let Some(meta) = self.entries.last_mut() {
+            meta.fields = T::FIELDS;
+            meta.variants = T::VARIANTS;
+        }
+        self
+    }
+
     /// Registers a component type with an explicit field schema (for
     /// schema-first types whose derive is unavailable). Navigation works
     /// identically to [`ComponentRegistry::register`].
@@ -1161,6 +1177,30 @@ mod tests {
             .set_json(&mut store, entity, &json!({"x": 1.0, "y": 2.0}))
             .expect("writes like any lane");
         assert!(chrome.get_json(&store, entity).expect("json").is_some());
+    }
+
+    #[test]
+    fn transient_registered_components_keep_their_schema() {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        struct Chrome {
+            visible: bool,
+        }
+        impl RegisterComponent for Chrome {
+            const COMPONENT_NAME: &'static str = "chrome";
+            const FIELDS: &'static [FieldMeta] = &[FieldMeta {
+                name: "visible",
+                path: "visible",
+                type_name: "bool",
+                writable: true,
+            }];
+        }
+
+        let mut registry = ComponentRegistry::new();
+        registry.register_transient_component::<Chrome>();
+        let chrome = registry.by_name("chrome").expect("chrome");
+        assert!(!registry.persists("chrome"), "runtime-only");
+        assert_eq!(chrome.fields().len(), 1, "the schema survives");
+        assert_eq!(chrome.fields()[0].name, "visible");
     }
 
     #[test]

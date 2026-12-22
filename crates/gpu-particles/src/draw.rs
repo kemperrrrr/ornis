@@ -1,0 +1,445 @@
+// qual:allow(srp, file_length=320) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/mesh vertex stages plus the fragment stage"
+//! Particle draw: the indirect args kernel plus the vertex/fragment stages.
+//!
+//! The args kernel publishes two indirect records of the same live count: the
+//! non-indexed billboard record and the indexed mesh record (index count of
+//! the frame's shared mesh). The billboard vertex stage expands one
+//! camera-facing quad per live particle record (four vertices, triangle strip,
+//! no vertex buffer); the mesh vertex stage draws the shared mesh once per
+//! particle (`vs_main_mesh`, indexed, the g-buffer vertex layout), transforming
+//! each vertex by the particle's position and size. Both stages write the same
+//! varyings, so the fragment stage runs unchanged for either: it turns the UV
+//! into a radial sprite, modulates it by the host-provided base-colour texture,
+//! fades it against the scene depth (soft particles: no hard seam where a
+//! sprite intersects geometry) and writes premultiplied colour, so one
+//! pipeline serves additive (`alpha = 0`) and alpha-blended emitters with
+//! `ONE / ONE_MINUS_SRC_ALPHA`.
+
+use ornis_gpu_abi::particles::ARGS_BASE_VERTEX;
+use ornis_gpu_abi::particles::ARGS_FIRST_INDEX;
+use ornis_gpu_abi::particles::ARGS_FIRST_INDEX_INSTANCE;
+use ornis_gpu_abi::particles::ARGS_FIRST_INSTANCE;
+use ornis_gpu_abi::particles::ARGS_FIRST_VERTEX;
+use ornis_gpu_abi::particles::ARGS_INDEX_COUNT;
+use ornis_gpu_abi::particles::ARGS_INDEX_INSTANCE_COUNT;
+use ornis_gpu_abi::particles::ARGS_INSTANCE_COUNT;
+use ornis_gpu_abi::particles::ARGS_VERTEX_COUNT;
+use ornis_gpu_abi::particles::COL_CAMERA;
+use ornis_gpu_abi::particles::COL_FORWARD;
+use ornis_gpu_abi::particles::COL_GRAVITY;
+use ornis_gpu_abi::particles::COL_INV_VIEW_PROJ;
+use ornis_gpu_abi::particles::COL_LIST;
+use ornis_gpu_abi::particles::COL_RIGHT;
+use ornis_gpu_abi::particles::COL_SPAWN;
+use ornis_gpu_abi::particles::COL_VIEW;
+use ornis_gpu_abi::particles::COL_VIEW_PROJ;
+use ornis_gpu_abi::particles::DEPTH_CLEAR;
+use ornis_gpu_abi::particles::RECORD_WORDS;
+use ornis_gpu_abi::particles::STYLE_ALL;
+use ornis_gpu_shader::AtomicU32;
+use ornis_gpu_shader::DepthTexture2d;
+use ornis_gpu_shader::ReadOnly;
+use ornis_gpu_shader::ReadWrite;
+use ornis_gpu_shader::Sampler;
+use ornis_gpu_shader::Storage;
+use ornis_gpu_shader::Texture2d;
+use ornis_gpu_shader::Vec3;
+use ornis_gpu_shader::clamp;
+use ornis_gpu_shader::cos;
+use ornis_gpu_shader::fragment_input_lane;
+use ornis_gpu_shader::fragment_position_lane;
+use ornis_gpu_shader::fragment_sample_index;
+use ornis_gpu_shader::fragment_store_at;
+use ornis_gpu_shader::gpu_entry;
+use ornis_gpu_shader::instance_index;
+use ornis_gpu_shader::sin;
+use ornis_gpu_shader::vertex_index;
+use ornis_gpu_shader::vertex_input_lane;
+use ornis_gpu_shader::vertex_position;
+use ornis_gpu_shader::vertex_store_2;
+use ornis_gpu_shader::vertex_store_4;
+
+use crate::Params;
+use crate::Particle;
+use crate::ParticleParams;
+use crate::column;
+use crate::record::load_draw;
+use ornis_gpu_shader::Uniform;
+
+/// Interface location of the quad UV (the billboard vertex output and the
+/// fragment input).
+const UV_LOCATION: u32 = 0;
+/// Interface location of the interpolated particle colour.
+const COLOR_LOCATION: u32 = 1;
+/// Interface location of `(view depth, alpha flag)`.
+const DEPTH_LOCATION: u32 = 2;
+/// Mesh vertex input location of the object-space position.
+const POSITION_LOCATION: u32 = 0;
+/// Mesh vertex input location of the texture coordinates.
+const UV_IN_LOCATION: u32 = 2;
+/// Lanes of a `vec3` vertex attribute.
+const VEC3_LANES: u32 = 3;
+/// Lanes of a `vec2` vertex attribute.
+const VEC2_LANES: u32 = 2;
+/// Bit of `vertex_index` selecting the right column of the quad.
+const COLUMN_BIT: u32 = 1;
+/// Bit of `vertex_index` selecting the top row of the quad.
+const ROW_BIT: u32 = 2;
+/// Pixel centre offset.
+const PIXEL_CENTER: f32 = 0.5;
+/// Smallest homogeneous divisor of the depth reconstruction.
+const EPS: f32 = 1.0e-6;
+/// Guard for a zero soft-particle distance.
+const HUGE: f32 = 1.0e30;
+/// Column of a `mat4` that holds the `w` lane (and the translation).
+const W_COLUMN: usize = 3;
+/// Half of the `[-1, 1]` quad range, to map it to UV `[0, 1]`.
+const UV_HALF: f32 = 0.5;
+/// Vertices of the billboard triangle strip.
+const QUAD_VERTICES: u32 = 4;
+/// Lanes of the interpolated colour.
+const COLOR_LANES: u32 = 4;
+/// Alpha lane of the colour.
+const ALPHA_LANE: u32 = 3;
+/// Sampler binding of the sprite base-colour texture.
+///
+/// The `#[gpu(...)]` attribute needs a literal, so the same number appears
+/// there; this constant is what the sample calls name.
+const SPRITE_SAMPLER: u32 = 8;
+
+/// The destination counter word of the ping-pong pair.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn write_word(params: Params) -> u32 {
+    let (_, counter_write, _, _) = column::<{ COL_LIST }>(params);
+    counter_write as u32
+}
+
+/// List capacity in records.
+#[inline(always)]
+fn capacity(params: Params) -> u32 {
+    let (capacity, _, _, _) = column::<{ COL_LIST }>(params);
+    capacity as u32
+}
+
+/// Publishes the clamped live count as the two indirect draw records.
+///
+/// The counter holds the survivor count after the simulate dispatch (the
+/// spawns never touch it), so the live count is
+/// `min(survivors + total_spawns, capacity)`. It is written back with the
+/// clear kernel's read-and-adjust idiom (a wrapped `u32` difference), so the
+/// next frame's simulate reads the true live count.
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
+#[gpu_entry(compute(threads(1)))]
+pub fn cs_main_args(
+    #[gpu(uniform, group = 0, binding = 0)] params: Uniform<ParticleParams>,
+    #[gpu(storage_buffer, group = 0, binding = 3)] counters: Storage<AtomicU32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 4)] args: Storage<u32, ReadWrite>,
+) {
+    let survivors = counters.atomic_add(write_word(params), 0);
+    let capacity = capacity(params);
+    let (_, total_spawns_lane, _, _) = column::<{ COL_SPAWN }>(params);
+    let total_spawns = f32::to_bits(total_spawns_lane);
+    // Both terms are at most `capacity`, so the sum cannot overflow below
+    // a capacity of 2^31.
+    let live = if survivors < capacity {
+        let requested = survivors + total_spawns;
+        if requested < capacity {
+            requested
+        } else {
+            capacity
+        }
+    } else {
+        capacity
+    };
+    counters.atomic_add(write_word(params), live.wrapping_sub(survivors));
+    let (_, index_count, _, _) = column::<{ COL_VIEW }>(params);
+    args.store(ARGS_VERTEX_COUNT, QUAD_VERTICES);
+    args.store(ARGS_INSTANCE_COUNT, live);
+    args.store(ARGS_FIRST_VERTEX, 0);
+    args.store(ARGS_FIRST_INSTANCE, 0);
+    // The index count travels as a bitcast `u32`: an `f32` word would round
+    // counts past 2^24.
+    args.store(ARGS_INDEX_COUNT, f32::to_bits(index_count));
+    args.store(ARGS_INDEX_INSTANCE_COUNT, live);
+    args.store(ARGS_FIRST_INDEX, 0);
+    args.store(ARGS_BASE_VERTEX, 0);
+    args.store(ARGS_FIRST_INDEX_INSTANCE, 0);
+}
+
+/// Lane `ROW` of `view_proj · (x, y, z, w)`.
+#[inline(always)]
+fn clip_lane<const ROW: usize>(params: Params, x: f32, y: f32, z: f32, w: f32) -> f32 {
+    params.vec4_lane::<{ COL_VIEW_PROJ }, ROW>() * x
+        + params.vec4_lane::<{ COL_VIEW_PROJ + 1 }, ROW>() * y
+        + params.vec4_lane::<{ COL_VIEW_PROJ + 2 }, ROW>() * z
+        + params.vec4_lane::<{ COL_VIEW_PROJ + W_COLUMN }, ROW>() * w
+}
+
+/// Lane `LANE` of `inv_view_proj · (x, y, z, 1)`.
+#[inline(always)]
+fn inv_lane<const LANE: usize>(params: Params, x: f32, y: f32, z: f32) -> f32 {
+    params.vec4_lane::<{ COL_INV_VIEW_PROJ }, LANE>() * x
+        + params.vec4_lane::<{ COL_INV_VIEW_PROJ + 1 }, LANE>() * y
+        + params.vec4_lane::<{ COL_INV_VIEW_PROJ + 2 }, LANE>() * z
+        + params.vec4_lane::<{ COL_INV_VIEW_PROJ + W_COLUMN }, LANE>()
+}
+
+/// `1` when `value` equals `gate`, `0` otherwise.
+#[inline(always)]
+fn matched(value: f32, gate: f32) -> f32 {
+    if value == gate { 1.0 } else { 0.0 }
+}
+
+/// Camera basis `(right, up, forward)` of the draw, unpacked from the
+/// uniform.
+#[inline(always)]
+fn view_basis(params: Params) -> (Vec3, Vec3, Vec3) {
+    let (_, _, _, fx) = column::<{ COL_CAMERA }>(params);
+    let (fy, fz, rx, ry) = column::<{ COL_FORWARD }>(params);
+    let (rz, ux, uy, uz) = column::<{ COL_RIGHT }>(params);
+    (
+        Vec3::new(rx, ry, rz),
+        Vec3::new(ux, uy, uz),
+        Vec3::new(fx, fy, fz),
+    )
+}
+
+/// Rotates the plane coordinates `(x, y)` by `angle` radians.
+#[inline(always)]
+fn rotate_plane(x: f32, y: f32, angle: f32) -> (f32, f32) {
+    let c = cos(angle);
+    let s = sin(angle);
+    (x * c - y * s, x * s + y * c)
+}
+
+/// Rotates `offset` around the view axis by `angle`: its `(right, up)`
+/// components turn, the forward component is kept.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn view_rotate(offset: Vec3, right: Vec3, up: Vec3, forward: Vec3, angle: f32) -> Vec3 {
+    let along_right = offset.x * right.x + offset.y * right.y + offset.z * right.z;
+    let along_up = offset.x * up.x + offset.y * up.y + offset.z * up.z;
+    let along_forward = offset.x * forward.x + offset.y * forward.y + offset.z * forward.z;
+    let (rotated_right, rotated_up) = rotate_plane(along_right, along_up, angle);
+    Vec3::new(
+        right.x * rotated_right + up.x * rotated_up + forward.x * along_forward,
+        right.y * rotated_right + up.y * rotated_up + forward.y * along_forward,
+        right.z * rotated_right + up.z * rotated_up + forward.z * along_forward,
+    )
+}
+
+/// Size of a particle the draw gates accept, `0` (a zero-area quad) for the
+/// other style or blend mode.
+///
+/// A pipeline draws one style and, on the forward layer, one blend mode: the
+/// vertex stage collapses the instances it must not draw because the indirect
+/// record counts every live particle. A negative gate draws every value.
+#[inline(always)]
+fn gated_size(particle: Particle, style: f32, mode: f32) -> f32 {
+    let style_scale = if style == STYLE_ALL {
+        1.0
+    } else {
+        matched(particle.style, style)
+    };
+    let mode_scale = if mode == STYLE_ALL {
+        1.0
+    } else {
+        matched(particle.blend, mode)
+    };
+    particle.size() * style_scale * mode_scale
+}
+
+/// Billboard vertex stage: one camera-facing quad per particle record.
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
+#[gpu_entry(vertex)]
+pub fn vs_main(
+    #[gpu(uniform, group = 0, binding = 0)] params: Uniform<ParticleParams>,
+    #[gpu(storage_buffer, group = 0, binding = 5, read_only)] particles: Storage<f32, ReadOnly>,
+) {
+    let particle = load_draw(particles, instance_index() * RECORD_WORDS);
+    let corner = vertex_index();
+    let right_bit = corner & COLUMN_BIT;
+    let top_bit = corner & ROW_BIT;
+    let sx = if right_bit != 0 { 1.0 } else { -1.0 };
+    let sy = if top_bit != 0 { 1.0 } else { -1.0 };
+    let (right, up, _) = view_basis(params);
+    // Draw gates: lane 0 is the style of this pipeline (billboard), lane 2 the
+    // blend mode of the forward layer. Negative draws every particle.
+    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
+    let scale = gated_size(particle, style, mode);
+    // The corner turns with the particle angle around the quad centre, so a
+    // textured sprite rotates; the UV stays the unrotated corner, which ties
+    // the texel to the geometry that carries it.
+    let (qx, qy) = rotate_plane(sx, sy, particle.angle);
+    let world_x = particle.position.x + (right.x * qx + up.x * qy) * scale;
+    let world_y = particle.position.y + (right.y * qx + up.y * qy) * scale;
+    let world_z = particle.position.z + (right.z * qx + up.z * qy) * scale;
+    vertex_position(
+        clip_lane::<0>(params, world_x, world_y, world_z, 1.0),
+        clip_lane::<1>(params, world_x, world_y, world_z, 1.0),
+        clip_lane::<2>(params, world_x, world_y, world_z, 1.0),
+        clip_lane::<{ W_COLUMN }>(params, world_x, world_y, world_z, 1.0),
+    );
+    vertex_store_2::<{ UV_LOCATION }>(sx * UV_HALF + UV_HALF, UV_HALF - sy * UV_HALF);
+    vertex_store_4::<{ COLOR_LOCATION }>(
+        particle.color_lane::<0>(),
+        particle.color_lane::<1>(),
+        particle.color_lane::<2>(),
+        particle.color_lane::<{ ALPHA_LANE as usize }>(),
+    );
+    // Third and fourth lanes: the quad's linear corner coordinates, so the
+    // fragment can build the disc mask after interpolation (interpolating
+    // the mask itself would average zeros). Mesh particles write the centre.
+    vertex_store_4::<{ DEPTH_LOCATION }>(-particle.key, particle.blend, sx, sy);
+}
+
+/// Mesh vertex stage: the frame's shared mesh, one instance per particle,
+/// scaled by the particle size, moved to its position and turned around the
+/// view axis by the particle angle.
+///
+/// The vertex inputs mirror the g-buffer's classic layout (position at
+/// location 0, UV at location 2); the particle record is indexed by the
+/// instance. The varyings are the billboard stage's, so [`fs_main`] runs
+/// unchanged.
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
+#[gpu_entry(vertex)]
+pub fn vs_main_mesh(
+    #[gpu(uniform, group = 0, binding = 0)] params: Uniform<ParticleParams>,
+    #[gpu(storage_buffer, group = 0, binding = 5, read_only)] particles: Storage<f32, ReadOnly>,
+) {
+    let particle = load_draw(particles, instance_index() * RECORD_WORDS);
+    let (right, up, forward) = view_basis(params);
+    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
+    let scale = gated_size(particle, style, mode);
+    let x = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 0>();
+    let y = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 1>();
+    let z = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 2>();
+    // The instance offset turns in the view plane around the particle
+    // position; its forward component is unchanged.
+    let offset = Vec3::new(x * scale, y * scale, z * scale);
+    let rotated = view_rotate(offset, right, up, forward, particle.angle);
+    let world_x = particle.position.x + rotated.x;
+    let world_y = particle.position.y + rotated.y;
+    let world_z = particle.position.z + rotated.z;
+    vertex_position(
+        clip_lane::<0>(params, world_x, world_y, world_z, 1.0),
+        clip_lane::<1>(params, world_x, world_y, world_z, 1.0),
+        clip_lane::<2>(params, world_x, world_y, world_z, 1.0),
+        clip_lane::<{ W_COLUMN }>(params, world_x, world_y, world_z, 1.0),
+    );
+    vertex_store_2::<{ UV_LOCATION }>(
+        vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 0>(),
+        vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 1>(),
+    );
+    vertex_store_4::<{ COLOR_LOCATION }>(
+        particle.color_lane::<0>(),
+        particle.color_lane::<1>(),
+        particle.color_lane::<2>(),
+        particle.color_lane::<{ ALPHA_LANE as usize }>(),
+    );
+    vertex_store_4::<{ DEPTH_LOCATION }>(-particle.key, particle.blend, 0.0, 0.0);
+}
+
+/// Lanes of the interpolated depth varying: depth, blend, corner x, corner y.
+const DEPTH_LANES: u32 = 4;
+/// Lane of the quad's y corner inside that varying.
+const CORNER_Y_LANE: u32 = 3;
+
+/// Scene view depth under the fragment, from the hardware depth.
+#[inline(always)]
+// qual:allow(srp, max_parameters=6) reason: "one argument per fragment input: the uniform, the pixel, the raw depth and the depth size"
+fn scene_depth(params: Params, x: u32, y: u32, raw: f32, width: u32, height: u32) -> f32 {
+    let u = (x as f32 + PIXEL_CENTER) / width as f32;
+    let v = (y as f32 + PIXEL_CENTER) / height as f32;
+    let ndc_x = u * 2.0 - 1.0;
+    let ndc_y = 1.0 - v * 2.0;
+    let w = inv_lane::<{ W_COLUMN }>(params, ndc_x, ndc_y, raw);
+    let divisor = if w > EPS { w } else { EPS };
+    let world_x = inv_lane::<0>(params, ndc_x, ndc_y, raw) / divisor;
+    let world_y = inv_lane::<1>(params, ndc_x, ndc_y, raw) / divisor;
+    let world_z = inv_lane::<2>(params, ndc_x, ndc_y, raw) / divisor;
+    let (cx, cy, cz, fx) = column::<{ COL_CAMERA }>(params);
+    let (fy, fz, _, _) = column::<{ COL_FORWARD }>(params);
+    (world_x - cx) * fx + (world_y - cy) * fy + (world_z - cz) * fz
+}
+
+/// Soft-particle fade of a sprite at `particle_depth` against the scene.
+///
+/// `1` while the sprite is in front of the surface (or over the background),
+/// ramping to `0` over the emitter's soft distance as the surface comes
+/// closer than the sprite: the sprite dissolves into the intersection instead
+/// of ending at a hard edge.
+#[inline(always)]
+// qual:allow(srp, max_parameters=7) reason: "one argument per fragment input: the uniform, the pixel, the raw depth, the depth size and the sprite depth"
+fn soft_fade(
+    params: Params,
+    x: u32,
+    y: u32,
+    raw: f32,
+    width: u32,
+    height: u32,
+    particle_depth: f32,
+) -> f32 {
+    let (_, _, _, soft) = column::<{ COL_GRAVITY }>(params);
+    if raw >= DEPTH_CLEAR {
+        1.0
+    } else {
+        let surface = scene_depth(params, x, y, raw, width, height);
+        let inverse = if soft > 0.0 { 1.0 / soft } else { HUGE };
+        clamp((surface - particle_depth) * inverse, 0.0, 1.0)
+    }
+}
+
+/// Billboarding fragment stage: textured radial sprite, age colour and soft
+/// depth fade.
+///
+/// The base-colour texture modulates the sprite (RGBA): an untextured host
+/// binds a white 1x1 view, so the plain radial disc stays bit-identical.
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
+#[gpu_entry(fragment)]
+pub fn fs_main(
+    #[gpu(uniform, group = 0, binding = 0)] params: Uniform<ParticleParams>,
+    #[gpu(depth_texture_2d, group = 0, binding = 6)] depth: DepthTexture2d,
+    #[gpu(texture_2d, group = 0, binding = 7)] sprite: Texture2d,
+    #[gpu(sampler, group = 0, binding = 8)] sprite_sampler: Sampler,
+) {
+    let u = fragment_input_lane::<{ UV_LOCATION }, 2, 0>();
+    let v = fragment_input_lane::<{ UV_LOCATION }, 2, 1>();
+    let red = fragment_input_lane::<{ COLOR_LOCATION }, { COLOR_LANES }, 0>();
+    let green = fragment_input_lane::<{ COLOR_LOCATION }, { COLOR_LANES }, 1>();
+    let blue = fragment_input_lane::<{ COLOR_LOCATION }, { COLOR_LANES }, 2>();
+    let alpha = fragment_input_lane::<{ COLOR_LOCATION }, { COLOR_LANES }, { ALPHA_LANE }>();
+    let tex_r = sprite.sample_lane::<0, { SPRITE_SAMPLER }, 0>(sprite_sampler, u, v);
+    let tex_g = sprite.sample_lane::<0, { SPRITE_SAMPLER }, 1>(sprite_sampler, u, v);
+    let tex_b = sprite.sample_lane::<0, { SPRITE_SAMPLER }, 2>(sprite_sampler, u, v);
+    let tex_a = sprite.sample_lane::<0, { SPRITE_SAMPLER }, { ALPHA_LANE }>(sprite_sampler, u, v);
+    let particle_depth = fragment_input_lane::<{ DEPTH_LOCATION }, { DEPTH_LANES }, 0>();
+    let blend = fragment_input_lane::<{ DEPTH_LOCATION }, { DEPTH_LANES }, 1>();
+    let rx = fragment_input_lane::<{ DEPTH_LOCATION }, { DEPTH_LANES }, 2>();
+    let ry = fragment_input_lane::<{ DEPTH_LOCATION }, { DEPTH_LANES }, { CORNER_Y_LANE }>();
+    let radial = 1.0 - clamp(rx * rx + ry * ry, 0.0, 1.0);
+    let width = depth.width() as u32;
+    let height = depth.height() as u32;
+    let px = fragment_position_lane::<0>();
+    let py = fragment_position_lane::<1>();
+    let x = if px < width as f32 {
+        px as u32
+    } else {
+        width - 1
+    };
+    let y = if py < height as f32 {
+        py as u32
+    } else {
+        height - 1
+    };
+    let raw = depth.load_at_sample(x, y, fragment_sample_index());
+    let fade = soft_fade(params, x, y, raw, width, height, particle_depth);
+    let coverage = alpha * tex_a * radial * fade;
+    fragment_store_at::<0>(
+        red * tex_r * coverage,
+        green * tex_g * coverage,
+        blue * tex_b * coverage,
+        coverage * blend,
+    );
+}

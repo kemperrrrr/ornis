@@ -698,7 +698,6 @@ pub(crate) fn texture_load_depth_sample(
 }
 
 /// Sample `sample` of a depth texture, or mip 0 when it is single-sample.
-// qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
 #[inline(always)]
 pub(crate) fn texture_load_depth_sample_auto(
     group: u32,
@@ -725,7 +724,6 @@ pub(crate) fn texture_load_u32_sample(
 }
 
 /// First lane of sample `sample`, or mip 0 when the texture is single-sample.
-// qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
 #[inline(always)]
 pub(crate) fn texture_load_u32_sample_auto(
     group: u32,

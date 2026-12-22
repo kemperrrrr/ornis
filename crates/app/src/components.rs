@@ -19,6 +19,7 @@ use ornis_assets::scene::{
 use ornis_core::{ComponentRegistry, Entity, GlobalTransform, Name, SmartStore};
 use ornis_editor::GizmoHandle;
 use ornis_gameplay::{Position, Velocity};
+use ornis_render::particles::ParticleEffectRef;
 use serde_json::Value;
 
 /// Components editable through the generic protocol (F0; audit §10 D2).
@@ -50,6 +51,14 @@ pub(crate) static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     // Projected decals: the box, its material and its receiver mask are
     // authored in a text scene and edited in the inspector.
     registry.register_default_component::<ornis_render::decal::Decal>();
+    // Particle emitters: shape, rate, lifetimes, curves and blend mode are
+    // authored in a text scene and edited in the inspector.
+    registry.register_default_component::<ornis_render::particles::ParticleEmitter>();
+    // Particle effects: the scene reference is persisted, the parsed effect
+    // is runtime state (the loader reads the referenced asset file) the
+    // inspector edits.
+    registry.register_component::<ornis_render::particles::ParticleEffectRef>();
+    registry.register_transient_component::<ornis_render::particles::ParticleEffect>();
     // Editor chrome: visible in snapshots and editable, but never persisted
     // to a scene file (and rejected when a file tries to load it).
     registry.register_transient::<GizmoHandle>("GizmoHandle");
@@ -171,6 +180,20 @@ pub(crate) fn prepare_scene_components(
             "entity '{id}': references an instance or Model; the runtime loader cannot instantiate it"
         )));
     }
+    if policy == ReferencePolicy::Reject
+        && let Some(entity) = scene
+            .entities
+            .iter()
+            .find(|entity| entity.components.contains_key(ParticleEffectRef::NAME))
+    {
+        // The runtime loader has no workspace root to read the effect file
+        // from (the editor session resolves it). Reject instead of spawning
+        // a silent no-op reference.
+        let id = entity.id.as_deref().unwrap_or(&entity.name);
+        return Err(SceneLoadError::new(format!(
+            "entity '{id}': references a ParticleEffectRef; the runtime loader cannot read the effect file"
+        )));
+    }
     let ids = validated_scene_ids(scene)?;
     let mut prepared = Vec::with_capacity(scene.entities.len());
     for (desc, id) in scene.entities.iter().zip(&ids) {
@@ -285,27 +308,101 @@ pub(crate) fn insert_parsed_components(
 mod tests {
     use super::*;
     use ornis_render::decal::Decal;
+    use ornis_render::particles::ParticleEmitter;
 
-    #[test]
-    fn the_decal_is_registered_and_round_trips() {
-        // The registry is what a text scene and the inspector see: the
-        // decal must be addressable by name and survive a JSON round trip.
-        let meta = REGISTRY.by_name("Decal").expect("Decal is registered");
+    /// Writes `component` through the registry by `name`, reads it back and
+    /// compares: what a text scene and the inspector do, in one place.
+    fn assert_registered_round_trip<T>(name: &str, component: T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let meta = REGISTRY
+            .by_name(name)
+            .unwrap_or_else(|| panic!("{name} is registered"));
         let mut world = SmartStore::new();
         let entity = world.create_entity();
-        let decal = Decal {
-            half_extents: glam::Vec3::new(1.0, 2.0, 3.0),
-            priority: 7,
-            receiver_mask: 0b101,
-            ..Default::default()
-        };
-        let json = serde_json::to_value(&decal).expect("serializes");
+        let json = serde_json::to_value(&component).expect("serializes");
         meta.set_json(&mut world, entity, &json).expect("set");
         let stored = meta
             .get_json(&world, entity)
             .expect("get")
             .expect("present");
-        let back: Decal = serde_json::from_value(stored).expect("typed view");
-        assert_eq!(back, decal);
+        let back: T = serde_json::from_value(stored).expect("typed view");
+        assert_eq!(back, component);
+    }
+
+    #[test]
+    fn the_decal_is_registered_and_round_trips() {
+        // The registry is what a text scene and the inspector see: the
+        // decal must be addressable by name and survive a JSON round trip.
+        assert_registered_round_trip(
+            "Decal",
+            Decal {
+                half_extents: glam::Vec3::new(1.0, 2.0, 3.0),
+                priority: 7,
+                receiver_mask: 0b101,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn the_particle_emitter_is_registered_and_round_trips() {
+        // The emitter is scene-authorable like the decal: addressable by
+        // name and stable across a JSON round trip.
+        assert_registered_round_trip(
+            "ParticleEmitter",
+            ParticleEmitter {
+                spawn_rate: 250.0,
+                lifetime: [0.5, 1.5],
+                blend: ornis_render::particles::ParticleBlend::Alpha,
+                seed: 42,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn the_particle_effect_reference_and_runtime_effect_are_registered() {
+        use ornis_render::particles::{
+            ParticleEffect, ParticleEffectEmitter, ParticleField, ParticleForces,
+        };
+
+        // Downward gravity of the fixture: a non-default value proves the
+        // nested force field survives the round trip.
+        const GRAVITY_Y: f32 = -2.0;
+
+        // The reference is what a scene persists; the parsed effect is the
+        // inspector-editable runtime value derived from the asset file.
+        assert!(REGISTRY.persists(ParticleEffectRef::NAME));
+        assert!(!REGISTRY.persists("ParticleEffect"));
+        assert_registered_round_trip(
+            ParticleEffectRef::NAME,
+            ParticleEffectRef {
+                path: "assets/particles/spark.particle.ron".into(),
+            },
+        );
+        assert_registered_round_trip(
+            "ParticleEffect",
+            ParticleEffect {
+                emitters: vec![ParticleEffectEmitter {
+                    emitter: ParticleEmitter {
+                        spawn_rate: 30.0,
+                        ..Default::default()
+                    },
+                    offset: glam::Vec3::new(0.0, 1.0, 0.0),
+                }],
+                forces: ParticleForces {
+                    gravity: glam::Vec3::new(0.0, GRAVITY_Y, 0.0),
+                    collision: ornis_render::particles::ParticleCollision::Kill,
+                    field: ParticleField::Attractor {
+                        center: glam::Vec3::ZERO,
+                        strength: 1.0,
+                        radius: 2.0,
+                    },
+                    ..Default::default()
+                },
+            },
+        );
     }
 }

@@ -117,6 +117,7 @@ use ornis_assets::scene::{
     select_ambient,
 };
 use ornis_audio::{AudioPlugin, bridge::install_gameplay_audio_bridge};
+use ornis_render::particles::{ParticleEffect, ParticleEffectRef};
 
 use editor_backend::ipc::{GameEvent, UiCommand};
 use editor_backend::remote::{ScenePath, ScenePathError, SceneRoots};
@@ -1845,11 +1846,35 @@ struct PreparedScene {
     instances: Vec<(String, ornis_assets::InstanceDesc)>,
 }
 
+/// Reads one [`ParticleEffectRef`] asset through the scene sandbox.
+///
+/// The path is workspace-relative (like a scene) and re-checked on the
+/// canonical path before the read. Returns the parsed effect and the
+/// resolved file so the caller can add it to the hot-reload watch list.
+fn load_particle_effect(
+    roots: &SceneRoots,
+    path: &str,
+) -> Result<(ParticleEffect, PathBuf), SceneLoadError> {
+    let describe = |error: &dyn std::fmt::Display| {
+        SceneLoadError::new(format!("particle effect '{path}': {error}"))
+    };
+    let resolved = ScenePath::resolve(roots, path).map_err(|error| describe(&error))?;
+    ensure_inside_sandbox(roots, resolved.as_path())?;
+    let text = std::fs::read_to_string(resolved.as_path()).map_err(|error| describe(&error))?;
+    let effect = ParticleEffect::from_ron(&text).map_err(|error| describe(&error))?;
+    Ok((effect, resolved.as_path().to_path_buf()))
+}
+
 /// Spawn one entity from a normalized scene description. Components are
 /// inserted through the registry (the same seam as `set_component`), so the
 /// file and `/api/scene` cannot disagree about what an entity owns. The
 /// solver body is *not* created here: it needs the propagated world pose
 /// and is built by `build_scene_body` after parent links are applied.
+///
+/// A [`ParticleEffectRef`] also loads its asset file into the runtime
+/// [`ParticleEffect`] lane beside the reference: the file is the source of
+/// truth, the parsed effect is what extraction draws and the inspector
+/// edits.
 fn spawn_scene_entity(
     session: &mut EditorSession,
     desc: &EntityDesc,
@@ -1881,6 +1906,17 @@ fn spawn_scene_entity(
         crate::components::insert_render_view(store, entity, desc, legacy);
     }
     crate::components::insert_parsed_components(store, entity, components)?;
+    if let Some(reference) =
+        component_from_json::<ParticleEffectRef>(&desc.components, ParticleEffectRef::NAME)
+    {
+        let (effect, source) = load_particle_effect(&session.scene_roots, &reference.path)?;
+        if let Some(store) = session.store_mut() {
+            store.insert(entity, effect);
+        }
+        if !session.reference_paths.contains(&source) {
+            session.reference_paths.push(source);
+        }
+    }
     session.version.bump();
     Ok(entity)
 }
@@ -2282,6 +2318,7 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     let _ = resources.insert(restored);
     let _ = resources.insert(snapshot.environment);
     let _ = resources.insert(Mutex::new(PhysicsRuntime::new(gravity)));
+    let _ = resources.insert(ornis_core::Gravity(gravity));
     let _ = resources.insert(FixedStructuralQueue::new());
     let _ = resources.insert(FrameStructuralQueue::new());
     let _ = resources.insert(snapshot.time);
@@ -2885,7 +2922,7 @@ fn known_component(type_name: &str) -> Result<(), String> {
 
 /// Side effects of a component write, shared by the whole-component and
 /// the field path: an edited collider redefines collision, an edited
-/// transform is a teleport.
+/// transform is a teleport, an edited effect reference reloads its asset.
 fn after_component_write(world: &mut EditorSession, entity: Entity, type_name: &str) {
     if matches!(type_name, "Collider" | "Body")
         && let Some(store) = world.store_mut()
@@ -2897,6 +2934,48 @@ fn after_component_write(world: &mut EditorSession, entity: Entity, type_name: &
     }
     if matches!(type_name, "Light" | "Camera" | "Ambient") {
         refresh_environment_from_components(world);
+    }
+    if type_name == ParticleEffectRef::NAME {
+        reload_particle_effect(world, entity);
+    }
+}
+
+/// Re-reads the effect of `entity` after its reference changed.
+///
+/// A valid reference parses its file into the runtime [`ParticleEffect`]
+/// lane; a removed reference drops the lane, and a broken one drops it and
+/// queues the parse/read error for the host to forward to the editor.
+fn reload_particle_effect(world: &mut EditorSession, entity: Entity) {
+    let reference = world.store().and_then(|store| {
+        store
+            .read_lane::<ParticleEffectRef>()
+            .and_then(|lane| lane.get(entity).cloned())
+    });
+    let Some(reference) = reference else {
+        if let Some(store) = world.store_mut()
+            && let Some(mut lane) = store.write_lane::<ParticleEffect>()
+        {
+            lane.remove(entity);
+        }
+        return;
+    };
+    match load_particle_effect(&world.scene_roots, &reference.path) {
+        Ok((effect, source)) => {
+            if let Some(store) = world.store_mut() {
+                store.insert(entity, effect);
+            }
+            if !world.reference_paths.contains(&source) {
+                world.reference_paths.push(source);
+            }
+        }
+        Err(error) => {
+            if let Some(store) = world.store_mut()
+                && let Some(mut lane) = store.write_lane::<ParticleEffect>()
+            {
+                lane.remove(entity);
+            }
+            world.pending_errors.push(error.to_string());
+        }
     }
 }
 
@@ -5627,6 +5706,121 @@ mod tests {
             Some(Velocity(Vec3::new(1.0, 2.0, 3.0)))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `ParticleEffectRef` loads its asset file into the runtime effect
+    /// lane: the scene keeps the reference, the file stays the source of
+    /// truth, extraction draws the effect's emitters and a broken reference
+    /// drops the lane and reports the error.
+    #[test]
+    fn particle_effect_reference_loads_its_asset() {
+        use ornis_render::particles::{
+            ParticleEffect, ParticleEffectEmitter, ParticleEffectRef, ParticleEmitter,
+            ParticleForces,
+        };
+
+        // Non-default force value: the asset round trip proves it survives.
+        const DRAG: f32 = 0.5;
+
+        let mut sandbox = spawn_in_sandbox("particle-effect", "Fx");
+        let effect = ParticleEffect {
+            emitters: vec![
+                ParticleEffectEmitter {
+                    emitter: ParticleEmitter {
+                        spawn_rate: 20.0,
+                        ..Default::default()
+                    },
+                    offset: Vec3::new(0.0, 1.0, 0.0),
+                },
+                ParticleEffectEmitter {
+                    emitter: ParticleEmitter {
+                        spawn_rate: 5.0,
+                        ..Default::default()
+                    },
+                    offset: Vec3::ZERO,
+                },
+            ],
+            forces: ParticleForces {
+                drag: DRAG,
+                ..Default::default()
+            },
+        };
+        let asset = "assets/particles/spark.particle.ron";
+        let path = sandbox.dir.join(asset);
+        fs::create_dir_all(path.parent().expect("parent")).expect("effect dir");
+        fs::write(&path, effect.to_ron().expect("serializes")).expect("effect file");
+        sandbox.set_component(ParticleEffectRef::NAME, &format!(r#"{{"path":"{asset}"}}"#));
+        let store = sandbox.world.store().expect("store");
+        let loaded =
+            read_component::<ParticleEffect>(store, sandbox.entity).expect("effect loaded");
+        assert_eq!(loaded, effect.sanitized());
+        let upload = ornis_render::extraction::extract_render_data(store);
+        assert_eq!(
+            upload.emitters.len(),
+            2,
+            "the effect's emitters reach the frame"
+        );
+        assert_eq!(upload.emitters[1].slot, 2, "slots follow the emitter index");
+        // The protocol snapshot exposes the runtime effect to the inspector,
+        // next to the reference...
+        let scene = scene_of(&sandbox.world);
+        let components = &scene["entities"][0]["components"];
+        assert!(components.get(ParticleEffectRef::NAME).is_some());
+        assert!(components.get("ParticleEffect").is_some());
+        // ...but the saved scene keeps the reference only: the parsed effect
+        // is runtime state, re-derived from the file on load.
+        sandbox.world.save_scene_file(&sandbox.path).expect("saves");
+        let saved = fs::read_to_string(sandbox.path.as_path()).expect("saved scene");
+        assert!(saved.contains("\"ParticleEffectRef\":"), "{saved}");
+        assert!(!saved.contains("\"ParticleEffect\":"), "{saved}");
+        let mut reloaded = EditorSession::with_roots(SceneRoots::new(&sandbox.dir));
+        reloaded
+            .load_scene_file(&sandbox.path)
+            .expect("reloads the saved scene");
+        let entity = reloaded.alive[0];
+        let store = reloaded.store().expect("store");
+        assert_eq!(
+            read_component::<ParticleEffect>(store, entity),
+            Some(effect.sanitized()),
+            "the reference re-derives the effect after a round trip"
+        );
+        // The inspector addresses the effect's nested force fields by path.
+        let (id, generation) = (entity.id(), entity.generation());
+        super::set_field(
+            &mut reloaded,
+            &FieldWrite {
+                entity_id: id,
+                generation: Some(generation),
+                component: "ParticleEffect",
+                path: "forces.gravity",
+                value: &serde_json::json!([0.0, -1.0, 0.0]),
+            },
+        )
+        .expect("nested field write");
+        let store = reloaded.store().expect("store");
+        let edited = read_component::<ParticleEffect>(store, entity).expect("effect");
+        assert_eq!(edited.forces.gravity, Vec3::new(0.0, -1.0, 0.0));
+        // A reference that no longer resolves drops the lane and queues the
+        // error for the host instead of drawing a stale effect.
+        let (id, generation) = (entity.id(), entity.generation());
+        super::set_component(
+            &mut reloaded,
+            id,
+            Some(generation),
+            ParticleEffectRef::NAME,
+            r#"{"path":"assets/particles/missing.particle.ron"}"#,
+        )
+        .expect("the reference itself is written");
+        let store = reloaded.store().expect("store");
+        assert!(read_component::<ParticleEffect>(store, entity).is_none());
+        assert!(
+            reloaded
+                .take_pending_errors()
+                .iter()
+                .any(|error| error.contains("missing.particle.ron")),
+            "the broken reference is reported"
+        );
+        let _ = fs::remove_dir_all(&sandbox.dir);
     }
 
     /// Sandboxed world with one spawned entity plus its scene path and an
