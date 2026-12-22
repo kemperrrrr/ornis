@@ -187,6 +187,7 @@ impl Renderer3D {
             max_objects: std::sync::atomic::AtomicU32::new(max_objects),
             max_materials: std::sync::atomic::AtomicU32::new(max_materials),
             format,
+            output_format: std::sync::RwLock::new(None),
             width,
             height,
             gbuffer,

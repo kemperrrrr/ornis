@@ -382,7 +382,7 @@ impl Renderer3D {
         textures
             .binding(role)
             .and_then(|handle| cache.get(handle))
-            .filter(|texture| texture.role == role)
+            .filter(|texture| texture.render_target || texture.role == role)
             .map_or(
                 match role {
                     TextureRole::MetallicRoughness

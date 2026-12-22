@@ -78,7 +78,7 @@ fn add_mesh(store: &mut SmartStore, x: f32, textured: bool) -> ornis_core::Entit
     entity
 }
 
-fn setup(
+pub(super) fn setup(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     forward: bool,
@@ -154,7 +154,7 @@ fn setup(
 }
 
 // qual:allow(dry, boilerplate) reason: "the readback copies the surface into a byte buffer the assertions compare"
-fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
+pub(super) fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
     let resources = engine.world().resources();
     let customs = resources
         .get::<GpuCustomMeshes>()
@@ -168,7 +168,7 @@ fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8
         .0
         .lock()
         .unwrap();
-    let (plain, textured) = mixed_draws(&customs, state.instance_count, &state);
+    let (plain, textured) = mixed_draws(&customs, state.instance_count, &state, &|_| true);
     assert!(!textured.is_empty());
     assert_eq!(
         plain.iter().map(|d| d.instance_slot).collect::<Vec<_>>(),

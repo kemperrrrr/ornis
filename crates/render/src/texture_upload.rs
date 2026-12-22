@@ -168,6 +168,7 @@ pub(crate) fn upload_levels(
         view,
         sampler,
         role,
+        render_target: false,
         width,
         height,
         payload_bytes: levels.byte_len(),

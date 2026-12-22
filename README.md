@@ -306,7 +306,15 @@ ambient как `Color`, а множители `ambient_intensity` и `exposure` 
 (старый payload без
 этих полей получает `Lux(1.0)`, не ноль); в GPU-буфер цвет и множители
 попадают сырыми `f32` только в `Renderer3D::set_lights`. Орбитальная
-камера из `CameraDesc` строится через `OrbitCamera::from_desc`. Реестр
+камера из `CameraDesc` строится через `OrbitCamera::from_desc`. У `CameraDesc` есть
+`output`: окно (по умолчанию, поле не пишется) или именованная текстура
+(`Texture(id, width, height, format)`) — камера с текстовой целью рисует свою сцену в
+эту текстуру раньше окна, а `MaterialImages.render_targets` привязывает её к слоту
+материала по тому же имени (`base_color` и остальные роли); `layers` камеры
+ограничивает видимые объекты по компоненту `RenderLayer` (маска исключает
+объект-экран из собственного изображения), `order` задаёт порядок камер. Привязка
+по имени переживает resize: текстура пересоздаётся, имя и слот материала остаются.
+Реестр
 ассетов живёт на мире (`assets` / `assets_mut`),
 `world.load::<Model>(path)` грузит модель, `spawn(ModelSpawn { model, position, .. })`
 возвращает корень иерархии узлов (локальный `Transform` корня — position/rotation/scale,

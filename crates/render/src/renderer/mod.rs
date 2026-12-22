@@ -450,6 +450,9 @@ pub struct Renderer3D {
     max_objects: std::sync::atomic::AtomicU32,
     max_materials: std::sync::atomic::AtomicU32,
     format: wgpu::TextureFormat,
+    /// Format override of the next composite output (camera render targets,
+    /// see [`Renderer3D::set_output_format`]); `None` means [`Self::format`].
+    output_format: std::sync::RwLock<Option<wgpu::TextureFormat>>,
     width: u32,
     height: u32,
     gbuffer: GBufferTextures,
