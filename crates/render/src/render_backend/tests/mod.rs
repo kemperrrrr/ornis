@@ -3,6 +3,7 @@
 use super::*;
 
 mod clusters;
+mod clusters_readback;
 mod csm_submit;
 mod custom_mesh;
 mod golden;

@@ -211,6 +211,10 @@ pub enum ShadingDebug {
     /// Pre-tonemap heat: magenta if non-finite, red if luma exceeds 1,
     /// otherwise the beauty color.
     Heat = 7,
+    /// Cluster occupancy: the number of point/spot lights in the pixel's
+    /// cluster as a blue → green → yellow → red ramp (8 or more is red).
+    /// The uniform-window lights are not part of the cluster span.
+    ClusterHeat = 8,
 }
 
 /// One cascade light-space VP: mat4 wrapper so [`CsmBlock`] can spell an
@@ -1331,6 +1335,7 @@ impl Renderer3D {
         ClusterLightStats {
             clustered: cluster_records.len() as u32,
             dropped,
+            ..Default::default()
         }
     }
 
@@ -1397,7 +1402,6 @@ impl Renderer3D {
 
     /// Whether clustered point/spot lighting is enabled (see
     /// [`set_clustered_lights`](Self::set_clustered_lights)).
-    // qual:api — public render API; in-tree callers are the flag-roundtrip tests.
     pub fn clustered_lights_enabled(&self) -> bool {
         self.clustered_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1481,13 +1485,43 @@ impl Renderer3D {
             .store(stamp, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Cluster-side report of the last [`set_lights`](Self::set_lights)
-    /// call: point/spot lights uploaded into the cluster storage beyond
-    /// the uniform window, and how many were dropped for storage
-    /// capacity. Zeroed while clustering is off.
-    // qual:api — public render API; in-tree callers are the golden-cluster tests.
+    /// Cluster-side report: point/spot lights of the last
+    /// [`set_lights`](Self::set_lights) call uploaded into the cluster
+    /// storage beyond the uniform window, how many were dropped for
+    /// storage capacity, and the occupancy of the last completed grid
+    /// readback (max/mean lights per cluster, clusters at the cap).
+    ///
+    /// The occupancy fields lag the frame by at least one, are zero before
+    /// the first readback lands, and are zeroed while clustering is off.
     pub fn cluster_light_stats(&self) -> ClusterLightStats {
-        *read_lock(&self.last_cluster_stats)
+        let mut stats = *read_lock(&self.last_cluster_stats);
+        if self.clustered_lights_enabled() {
+            let occupancy = self.clusters.occupancy();
+            stats.max_per_cluster = occupancy.max_per_cluster;
+            stats.mean_per_cluster = occupancy.mean_per_cluster;
+            stats.overflowed_clusters = occupancy.overflowed_clusters;
+        }
+        stats
+    }
+
+    /// Reap the cluster occupancy readback for one frame: exactly one
+    /// non-blocking device poll, no wait loop. Called by the frame entry
+    /// points before any pass records; a slot whose map is not done yet
+    /// stays pending until a later frame.
+    pub(crate) fn poll_cluster_stats(&self, device: &wgpu::Device) {
+        if self
+            .clustered_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.clusters.poll_readback(device);
+        }
+    }
+
+    /// Test-only: cluster-stats reaps run so far, one per frame on the
+    /// render path.
+    #[cfg(test)]
+    pub(crate) fn cluster_readback_polls(&self) -> u32 {
+        self.clusters.readback_poll_count()
     }
 
     /// Record the cluster assignment pass on `encoder` while clustering
@@ -1556,6 +1590,12 @@ mod tests {
         );
         assert_eq!(built.uniform.debug_view, ShadingDebug::Shadow as u32);
         assert_eq!(ShadingDebug::Beauty as u32, 0);
+        assert_eq!(ShadingDebug::ClusterHeat as u32, 8);
+        assert_eq!(
+            ShadingDebug::ClusterHeat as u32,
+            ornis_gpu_openpbr::layers::debug_view::CLUSTER_HEAT,
+            "the shader's debug-view copy must match the enum"
+        );
         assert_eq!(built.uniform.csm.cascade_count, 0);
     }
 

@@ -10,11 +10,16 @@ use super::WgslStruct;
 #[cfg(test)]
 pub(crate) mod cpu;
 mod gpu;
+#[cfg(test)]
+pub(crate) mod heat;
+mod readback;
 mod wgsl;
 
 #[cfg(test)]
 pub(crate) use gpu::ClusterBuffer;
 pub(crate) use gpu::ClusteredLights;
+#[cfg(test)]
+pub(crate) use readback::ClusterOccupancy;
 
 /// Horizontal cluster tiles across the screen (#130 cluster grid 16×9×24).
 pub(crate) const CLUSTER_TILE_COUNT_X: u32 = 16;
@@ -116,13 +121,26 @@ pub(crate) struct ClusterParams {
     pub(crate) _pad: u32,
 }
 
-/// Cluster-side upload report published through
+/// Cluster-side report published through
 /// [`Renderer3D::cluster_light_stats`](super::Renderer3D::cluster_light_stats).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// `clustered`/`dropped` describe the last upload; the occupancy fields
+/// (`max_per_cluster`, `mean_per_cluster`, `overflowed_clusters`) come from
+/// the last completed GPU readback of the assignment grid, so they lag the
+/// frame by at least one and stay zero until the first readback lands and
+/// while clustered lighting is off.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ClusterLightStats {
     /// Point/spot lights uploaded into the cluster storage beyond the
     /// uniform window.
     pub clustered: u32,
     /// Point/spot lights beyond the storage capacity (never silently).
     pub dropped: u32,
+    /// Largest light span of any cluster.
+    pub max_per_cluster: u32,
+    /// Mean light span over every cluster of the grid (empty included).
+    pub mean_per_cluster: f32,
+    /// Clusters at the per-cluster light cap: the assignment truncates there,
+    /// so these are the clusters that may have dropped lights.
+    pub overflowed_clusters: u32,
 }

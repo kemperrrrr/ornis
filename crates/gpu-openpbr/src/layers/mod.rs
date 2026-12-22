@@ -50,6 +50,9 @@ pub const SPECULAR_AA_KERNEL_CAP: f32 = 0.2;
 pub const HDR_FINITE_LIMIT: f32 = 1.0e20;
 /// Pre-tonemap luma above which the heat view paints the pixel red.
 pub const SHADING_DEBUG_HOT_LUMA: f32 = 1.0;
+/// Lights in one cluster at which the cluster heat view saturates (the
+/// ramp's red end): `heat = clamp(count / CLUSTER_HEAT_FULL, 0, 1)`.
+pub const CLUSTER_HEAT_FULL: f32 = 8.0;
 /// The `select` factor of a view that is not active.
 const OFF: f32 = 0.0;
 /// The `select` factor of the active view.
@@ -73,6 +76,8 @@ pub mod debug_view {
     pub const SHADOW: u32 = 6;
     /// Firefly heat map.
     pub const HEAT: u32 = 7;
+    /// Cluster occupancy heat map (lights in the pixel's cluster).
+    pub const CLUSTER_HEAT: u32 = 8;
 }
 
 /// `a * b`, lane by lane.
@@ -171,8 +176,9 @@ pub mod base;
 pub mod transmission;
 
 pub use self::base::{
-    evaluate_base_layer, evaluate_base_specular, evaluate_coat_darkening, evaluate_coat_layer,
-    evaluate_fuzz_layer, sanitize_hdr, select_shading_debug, specular_aa_roughness,
+    cluster_heat_color, evaluate_base_layer, evaluate_base_specular, evaluate_coat_darkening,
+    evaluate_coat_layer, evaluate_fuzz_layer, sanitize_hdr, select_shading_debug,
+    specular_aa_roughness,
 };
 pub use self::transmission::{
     evaluate_emission, evaluate_subsurface_layer, evaluate_transmission_layer, extinction_factor,

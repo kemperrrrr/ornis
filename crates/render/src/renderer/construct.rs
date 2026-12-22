@@ -276,10 +276,7 @@ impl Renderer3D {
             }),
             clusters,
             clustered_enabled: std::sync::atomic::AtomicBool::new(false),
-            last_cluster_stats: std::sync::RwLock::new(ClusterLightStats {
-                clustered: 0,
-                dropped: 0,
-            }),
+            last_cluster_stats: std::sync::RwLock::new(ClusterLightStats::default()),
             shadow_cube_maps,
             shadow_cube_views,
             shadow_cube_array_view,

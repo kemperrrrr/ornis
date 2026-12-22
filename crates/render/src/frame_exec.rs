@@ -1903,6 +1903,9 @@ impl RenderFrame3D {
             encoder,
             target,
         } = context;
+        // One non-blocking cluster-stats reap per frame (no wait loop): the
+        // previous frame's occupancy publishes when its map is done.
+        renderer.poll_cluster_stats(device);
         // S1: the layout is cached — a steady-state frame (no resize/toggle)
         // is a cache hit, `compute_layout` stays off the hot path. The
         // snapshot is memoized in the executor (`Arc`, keyed by the plan's
@@ -1996,6 +1999,10 @@ impl RenderFrame3D {
         customs: &[CustomGbufferDraw<'_>],
     ) -> Result<(), ProjectionError> {
         assert!(!self.textured, "textured plans require render_textured");
+        // One non-blocking cluster-stats reap per frame (no wait loop): the
+        // plan path dispatches the assignment pass like every other path,
+        // so it owes the readback its single poll.
+        renderer.poll_cluster_stats(context.device);
         let Self {
             executor,
             ids,
@@ -2051,6 +2058,9 @@ impl RenderFrame3D {
         context: BufferRenderContext<'_>,
     ) -> Result<(), ProjectionError> {
         assert!(!self.textured, "textured plans require render_textured");
+        // One non-blocking cluster-stats reap per frame (no wait loop), the
+        // same step as the borrowed-encoder schedule path.
+        context.renderer.poll_cluster_stats(context.device);
         let Self {
             executor,
             ids,

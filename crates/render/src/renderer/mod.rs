@@ -69,11 +69,12 @@ pub(crate) use ao::{AoPipelines, AoUniform};
 pub use buffers::{InstanceData, MaterialIdx, PerObjectGpu};
 pub use clusters::ClusterLightStats;
 pub(crate) use clusters::{ClusterParams, ClusterSpan, ClusteredLights};
-// Cluster-assignment reference and readback selector for the GPU parity
-// gate (test-only, like the extraction culler's CPU mirror).
+// Cluster-assignment reference, heat ramp mirror and readback selector for
+// the GPU parity gates (test-only, like the extraction culler's CPU mirror).
 #[cfg(test)]
 pub(crate) use clusters::{
-    CLUSTER_COUNT, ClusterBuffer, MAX_CLUSTERED_LIGHTS, cpu::cpu_assign_lights_to_clusters,
+    CLUSTER_COUNT, ClusterBuffer, ClusterOccupancy, MAX_CLUSTERED_LIGHTS,
+    cpu::cpu_assign_lights_to_clusters,
 };
 // Path-stability re-export: `crate::renderer::staging_capacity_for_instances`
 // before the split; no in-crate users outside its module right now.
@@ -691,8 +692,10 @@ pub struct Renderer3D {
     /// [`set_clustered_lights`](Self::set_clustered_lights)); default
     /// off — frames are bit-identical to the legacy window loop.
     clustered_enabled: std::sync::atomic::AtomicBool,
-    /// Cluster-side report of the last [`set_lights`](Self::set_lights)
-    /// call; read via [`cluster_light_stats`](Self::cluster_light_stats).
+    /// Upload side of the cluster report (`clustered`/`dropped`) of the
+    /// last [`set_lights`](Self::set_lights) call; the occupancy fields are
+    /// read from the cluster readback. Read via
+    /// [`cluster_light_stats`](Self::cluster_light_stats).
     last_cluster_stats: std::sync::RwLock<ClusterLightStats>,
     /// Point-light shadow cubes: one depth cube per slot (6 faces),
     /// per-face views, sampling array view, per-face VP uniforms, and
