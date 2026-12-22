@@ -1,0 +1,74 @@
+# Cluster DAG: starter mannequin
+
+## Scope
+
+`assets/starter/ual1_standard.glb` (Quaternius UAL-1, CC0) is the model used
+by `examples/anim.rs`. Its one mesh has two material primitives, one skin,
+and 43 animations. This probe treats each primitive's raw `POSITION`,
+`NORMAL`, `TEXCOORD_0`, and indices as a separate **static** mesh. It does
+not evaluate the node transforms, inverse bind matrices, rest pose, clips,
+morphs, or skinning. In particular, this is not a test of the animated
+mannequin as displayed by `anim`.
+
+Run the in-repository CPU smoke test in release mode:
+
+```sh
+cargo test --release -p ornis-assets --test mannequin_cluster_dag -- --nocapture
+```
+
+The test builds a DAG per imported primitive, checks that its finest
+meshlets reproduce every nondegenerate source triangle with the original
+winding, and compares CPU flat selection against the hierarchy walk at five
+distances. It also checks that each cut has the same unmatched directed
+edges by exact position as its source primitive, preserving the existing
+material boundaries. This topology check does not prove pixel-level quality
+or rule out self-intersections. It reports cluster and triangle counts, build time, and the
+levels of a separately generated static LOD chain. The chain is a geometry
+diagnostic, **not** the actual production LOD path for the skinned model,
+and its levels are not matched to the DAG by screen error. Build times are
+single observations, not a performance benchmark.
+
+## Preliminary isolated CPU probe
+
+In this sandbox the repository's Rust 1.97 toolchain and crates.io package
+archive access were unavailable. An isolated release-mode harness built
+copies of the repository's DAG, meshlet, and LOD modules with Rust 1.88,
+using the vendored meshopt source and the 0.1.2 upstream meshopt tag. A
+small independent reader extracted the attributes and indices directly
+from the GLB; it did **not** run `ornis-gltf`. The same selection, finest
+triangle, and boundary-edge assertions as the repository test passed for both primitives.
+This is useful preliminary evidence, not a substitute for running the
+repository test, GPU rendering, or a benchmark on M1.
+
+| Raw primitive | Source vertices | Source triangles | DAG clusters | DAG levels |
+|---|---:|---:|---:|---:|
+| 0 | 3,389 | 5,732 | 325 | 6 |
+| 1 | 5,157 | 8,012 | 361 | 5 |
+
+At five eye distances (1.5, 3, 8, 20, 100 times each primitive's maximum
+bounding-box extent, `pixels_per_unit = 1303.7`, threshold 1), selected
+triangle counts were respectively:
+
+- primitive 0: 5,648; 4,736; 2,496; 1,786; 794;
+- primitive 1: 3,413; 2,372; 1,440; 1,044; 964.
+
+The two primitives have independently computed extents and may select
+mixed levels. These counts show that the CPU cut can simplify real source
+geometry; they do not establish visual equivalence or frame-time savings.
+
+## Next checks
+
+1. Run the committed test with the project's actual toolchain and importer.
+2. Exercise both primitives as static geometry through the GPU DAG draw,
+   check that the DAG path actually ran, and compare views and camera
+   movement against the source and an ordinary LOD reference. Include the
+   material boundary; verify images, not just cluster counts.
+3. Measure GPU frame time and quality on M1 and lavapipe at representative
+   distances and instance counts. The current shared-batch renderer accepts
+   a DAG explicitly; this is not yet automatic `ModelSpawn` integration.
+4. Separately design animated support: preserve or reconstruct joint
+   influences through simplification, ensure error bounds remain conservative
+   across deformation, update culling bounds/cones safely, and test poses and
+   animation against the existing skinned path. The current DAG builder does
+   not consume skinning weights; using this static probe for animated vertices
+   would be invalid.
