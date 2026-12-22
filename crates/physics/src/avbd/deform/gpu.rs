@@ -7,11 +7,11 @@
 //! `dof_kind = PARTICLE`, identity orientation and zero material anchors.
 //!
 //! Ported rows: sphere contacts (single unit-weight particle per side, or one
-//! side a rigid body) and distance (edge) elements. Damping has no device
-//! scene record yet, and other element kinds (membrane, bending, tet) are
-//! later milestones. Anything outside that subset is a typed
-//! [`GpuDeformUnsupported`] and the step falls back to the authoritative CPU
-//! sweep with one counted fallback.
+//! side a rigid body) and membrane, bending and distance (edge) elements. The
+//! tet is the remaining unported kind (M3). Damping has no device scene record
+//! yet. Anything outside that subset is a typed [`GpuDeformUnsupported`] and
+//! the step falls back to the authoritative CPU sweep with one counted
+//! fallback.
 
 use crate::avbd::AvbdEngine;
 
@@ -26,7 +26,7 @@ mod scene;
 #[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
 pub(crate) enum GpuDeformUnsupported {
     /// The body carries an element kind the device kernel does not stamp yet
-    /// (#350 M2/M3).
+    /// (tet, #350 M3).
     #[error("deformable body {body} has {elements} elements of an unported kind")]
     Elements {
         /// Deformable registry index.
@@ -126,16 +126,17 @@ impl AvbdEngine {
     /// Why the current deformable roster cannot run on the device kernel.
     ///
     /// `None` means the projection is supported: every element is a ported
-    /// kind (M1: distance edges), no damping, every contact a single
-    /// unit-weight particle per side (rigid endpoint allowed on side B), every
-    /// referenced particle in range.
+    /// kind (M2: membrane, bending and distance edges; tets are M3), no
+    /// damping, every contact a single unit-weight particle per side (rigid
+    /// endpoint allowed on side B), every referenced particle in range.
     pub(crate) fn gpu_deform_projection_error(&self) -> Option<GpuDeformUnsupported> {
         for (index, body) in self.deformables.iter().enumerate() {
-            if body
-                .elements
-                .iter()
-                .any(|element| !matches!(element, Element::Edge(_)))
-            {
+            if body.elements.iter().any(|element| {
+                !matches!(
+                    element,
+                    Element::Membrane(_) | Element::Bend(_) | Element::Edge(_)
+                )
+            }) {
                 return Some(GpuDeformUnsupported::Elements {
                     body: index,
                     elements: body.elements.len(),
@@ -346,6 +347,73 @@ mod tests {
     use crate::body::RigidBody;
     use crate::engine::PhysicsEngine;
     use glam::Vec3;
+
+    /// A cloth body's membrane and bending elements stage their per-kind
+    /// payloads word for word (the kernel reads them by the ABI offsets) and
+    /// keep the dual slots reserved.
+    #[test]
+    fn cloth_elements_stage_membrane_and_bending_payloads() {
+        use ornis_gpu_avbd as abi;
+        let mut desc = ClothDesc::new(Vec3::ZERO, 2, 2);
+        desc.spacing = 0.25;
+        desc.bending = 2.0;
+        let mut engine = AvbdEngine::new(Vec3::ZERO);
+        engine.add_deformable(DeformableBody::cloth_grid(desc));
+        let elements = engine.gpu_element_scene();
+        let body = &engine.deformables[0];
+        assert_eq!(elements.len(), body.elements.len());
+        let (mut membranes, mut bends) = (0usize, 0usize);
+        for (packed, element) in elements.iter().zip(&body.elements) {
+            match element {
+                Element::Membrane(m) => {
+                    membranes += 1;
+                    assert_eq!(packed.kind, abi::ELEMENT_KIND_MEMBRANE);
+                    assert_eq!(packed.vertex_count, 3);
+                    for (slot, expected) in [
+                        m.dm_inv[0][0],
+                        m.dm_inv[0][1],
+                        m.dm_inv[1][0],
+                        m.dm_inv[1][1],
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        assert_eq!(
+                            packed.payload[abi::ELEMENT_MEMBRANE_DM_INV as usize + slot],
+                            expected
+                        );
+                    }
+                    assert_eq!(
+                        packed.payload[abi::ELEMENT_MEMBRANE_REST_AREA as usize],
+                        m.rest_area
+                    );
+                    assert_eq!(packed.payload[abi::ELEMENT_MEMBRANE_MU as usize], m.mu);
+                    assert_eq!(
+                        packed.payload[abi::ELEMENT_MEMBRANE_LAMBDA as usize],
+                        m.lambda
+                    );
+                    assert_eq!(packed.lam, [0.0; abi::SCENE_ELEMENT_DUAL_SLOTS as usize]);
+                    assert_eq!(packed.pen, [0.0; abi::SCENE_ELEMENT_DUAL_SLOTS as usize]);
+                }
+                Element::Bend(b) => {
+                    bends += 1;
+                    assert_eq!(packed.kind, abi::ELEMENT_KIND_BEND);
+                    assert_eq!(packed.vertex_count, 4);
+                    assert_eq!(
+                        packed.payload[abi::ELEMENT_BEND_REST_ANGLE as usize],
+                        b.rest_angle
+                    );
+                    assert_eq!(
+                        packed.payload[abi::ELEMENT_BEND_STIFFNESS as usize],
+                        b.stiffness
+                    );
+                }
+                _ => panic!("cloth carries only membrane and bending elements"),
+            }
+        }
+        assert_eq!(membranes, 2, "one cell is two triangles");
+        assert_eq!(bends, 1, "one interior edge is one hinge");
+    }
 
     /// A scene mixing a rigid-rigid pair and soft contacts must give every
     /// point range a disjoint owner: the soft points start after all rigid

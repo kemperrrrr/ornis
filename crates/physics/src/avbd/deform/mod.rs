@@ -61,7 +61,9 @@
 //! same sweep (#349): particle-particle, vertex-triangle, edge-edge and
 //! particle-rigid with friction. Attachment joints between a particle and a
 //! rigid body are still absent (S4). Sleep is an `Engine`-level concern (S6).
-//! Everything runs on the CPU; #350 moves it to the GPU.
+//! Membrane, bending and distance rows run on the GPU device path since #350
+//! M2 (tets follow in M3); the CPU sweep stays authoritative and is what a
+//! declined scene falls back to.
 
 mod api;
 mod bend;
@@ -139,7 +141,7 @@ pub struct DeformableBody {
     inertial: Vec<Vec3>,
     /// `1/m`; `0` pins the particle.
     inv_masses: Vec<f32>,
-    /// Elastic elements (membrane/bending/tet).
+    /// Elastic elements (membrane, bending, tet, edge).
     elements: Vec<Element>,
     /// Particle -> element CSR values, grouped by particle.
     element_indices: Vec<u32>,

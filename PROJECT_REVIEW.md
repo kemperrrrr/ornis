@@ -274,8 +274,20 @@ active-100k) и #112.
   записи зарезервированы (`pen` = stiffness, `lam` = 0), дуалы элементов
   остаются решением #348. Цепочка проходит 180-шаговый паритет с CPU при
   0 fallback'ов.
-  Ткань (M2), объёмы (M3), self-collision/coupling (M4) и
-  non-penetration (M5) остаются следующими вехами.
+  **2026-12-22:** GPU-перенос деформируемых (#350) M2: StVK-мембрана и
+  двугранный изгиб решаются на устройстве. Общая математика переехала в
+  `ornis_gpu_avbd` (`element_vertex`, `element_rows`, per-kind
+  `membrane_vertex`/`bend_vertex`/`edge_vertex`, `psd_project_3`/
+  `clamp_psd_2`) и её же зовёт CPU-sweep, так что реализация одна.
+  Payload 3/4-vertex записей: `Dm^-1`/rest area/`mu`/`lambda` для
+  треугольника, rest angle/stiffness для изгиба; ядро штампует блоки в
+  top-left 3×3 тремя фильтрованными проходами по CSR (порядок по kind;
+  для kind-группированных тел совпадает с CPU-порядком). Ткань больше не
+  отказывает device-пути; 32×32 cloth parity-гейт (device vs CPU
+  colour-ordered референс: позы после 1/3 итераций, residual/stretch,
+  **4 цвета**), полный device-шаг ткани с 0 fallback'ов, точными пинами
+  и без NaN. Ткань (M2) закрыта; объёмы (M3), self-collision/coupling
+  (M4) и non-penetration (M5) остаются следующими вехами.
 
 ## Актуализация 2026-09-20: SI-переименование, GameWorld, иерархия физики, xtask e2e
 

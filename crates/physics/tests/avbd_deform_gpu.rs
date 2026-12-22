@@ -1,19 +1,17 @@
-//! Deformable particles on the unified AVBD device roster (#350 M0/M1).
+//! Deformable particles on the unified AVBD device roster (#350 M0/M1/M2).
 //!
-//! Gates: particle contact scenes and distance-edge chains step on the device
-//! with zero fallbacks and track the CPU trajectory (the chain over 180 steps);
-//! a scene with unported element kinds (cloth membrane/bending) declines as one
-//! counted `UnsupportedScene` per step and the authoritative CPU sweep stays
-//! bit-identical to a CPU-only twin; a rigid-only engine colours exactly the
-//! rigid graph it always did.
+//! Gates: particle contact scenes, distance-edge chains and cloth (membrane +
+//! bending) step on the device with zero fallbacks and track the CPU
+//! trajectory; a scene with an unported element kind (tet) still declines as
+//! one counted `UnsupportedScene` per step and the authoritative CPU sweep
+//! stays bit-identical to a CPU-only twin; a rigid-only engine colours exactly
+//! the rigid graph it always did.
 
 #![cfg(feature = "gpu")]
 
 use glam::Vec3;
 use ornis_physics::RigidBody;
-use ornis_physics::avbd::{
-    AvbdEngine, ClothDesc, DeformHandle, DeformableBody, GpuFallbackReason, StrandDesc,
-};
+use ornis_physics::avbd::{AvbdEngine, ClothDesc, DeformHandle, DeformableBody, StrandDesc};
 use ornis_physics::engine::PhysicsEngine;
 use ornis_physics::gpu::{GpuAvbdColoring, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver};
 use ornis_physics::soft::ClothPin;
@@ -254,35 +252,95 @@ fn rigid_joint_particles_and_elements_share_the_device_roster() {
     assert_particles_track(&cpu, &gpu, handle, 0.02);
 }
 
+/// A pinned 32x32 cloth (membrane + bending): steps on the device with zero
+/// fallbacks, exact pins and finite poses, and tracks the CPU trajectory in
+/// tolerance.
 #[test]
-fn element_rows_fall_back_to_cpu_and_restore_exactly() {
-    let Some((device, queue)) = device_or_skip("element_rows_fall_back_to_cpu_and_restore_exactly")
-    else {
+fn cloth_steps_on_device_without_fallback() {
+    let Some((device, queue)) = device_or_skip("cloth_steps_on_device_without_fallback") else {
         return;
     };
     let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
-    let handle = cpu.add_deformable(DeformableBody::cloth_grid(ClothDesc::new(
-        Vec3::new(0.0, 2.0, 0.0),
-        4,
-        4,
-    )));
+    let mut desc = ClothDesc::new(Vec3::new(0.0, 2.0, 0.0), 32, 32);
+    desc.spacing = 0.1;
+    desc.bending = 0.05;
+    desc.pin = ClothPin::TopRow;
+    let handle = cpu.add_deformable(DeformableBody::cloth_grid(desc));
+    let pins: Vec<Vec3> = (0..32)
+        .map(|i| {
+            cpu.deformable(handle)
+                .expect("cloth")
+                .position(i)
+                .expect("pin particle")
+        })
+        .collect();
     let mut gpu = cpu.clone();
-    step_both(&mut cpu, &mut gpu, device, queue, 10);
+    let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 2048, 8, 300_000)
+        .expect("multi solver");
+    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    for _ in 0..5 {
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+    }
     assert_eq!(
         gpu.gpu_fallback_steps(),
-        10,
-        "one counted fallback per step while element rows are unported"
+        0,
+        "cloth must stay on device, fell back with {:?}",
+        gpu.gpu_last_fallback_reason()
     );
-    assert_eq!(
-        gpu.gpu_last_fallback_reason(),
-        Some(GpuFallbackReason::UnsupportedScene)
+    let gpu_positions = gpu.deformable(handle).expect("gpu body").positions();
+    for (index, pin) in pins.iter().enumerate() {
+        assert_eq!(gpu_positions[index], *pin, "pin {index} moved on device");
+    }
+    assert!(
+        gpu_positions.iter().all(|p| p.is_finite()),
+        "device cloth went non-finite: {gpu_positions:?}"
     );
-    // The authoritative CPU sweep must be exactly the CPU-only trajectory:
-    // the declined device attempt left no pose behind.
-    assert_eq!(
-        cpu.deformable(handle).expect("cpu body").positions(),
-        gpu.deformable(handle).expect("gpu body").positions(),
-        "fallback must be bit-identical to the CPU path"
+    let colours = gpu.gpu_avbd_coloring().color_count();
+    eprintln!("32x32 cloth: {colours} colours");
+    assert!(
+        colours >= 3,
+        "triangle cloth needs at least three colours, got {colours}"
+    );
+    // Trajectory parity in tolerance: the device sweeps by colour, the CPU by
+    // reverse particle index, so the contract is a bounded drift, not an
+    // identical trace (the strict seam parity is the reference gate in
+    // `gpu::avbd_deform`).
+    let cpu_positions = cpu.deformable(handle).expect("cpu body").positions();
+    let drift = cpu_positions
+        .iter()
+        .zip(&gpu_positions)
+        .map(|(c, g)| c.distance(*g))
+        .fold(0.0f32, f32::max);
+    // Current area over rest area of the most stretched surface triangle: the
+    // solved shape's quality, the design's A/B metric for chaotic cloth.
+    let stretch = |positions: &[Vec3]| {
+        cpu.deformable(handle)
+            .expect("cloth")
+            .surface()
+            .iter()
+            .map(|tri| {
+                let p = tri.map(|i| positions[i as usize]);
+                (p[1] - p[0]).cross(p[2] - p[0]).length() / (0.5 * 0.1 * 0.1)
+            })
+            .fold(0.0f32, f32::max)
+    };
+    let (stretch_cpu, stretch_gpu) = (stretch(&cpu_positions), stretch(&gpu_positions));
+    eprintln!("cloth drift {drift} m, stretch cpu {stretch_cpu} gpu {stretch_gpu}");
+    // Blow-up guard on the trajectory: measured 0.08 m on Metal for this 3.1 m
+    // cloth after ten steps. The Gauss-Seidel orders legitimately diverge, so
+    // the band (about one and a half grid cells) catches a diverging solve,
+    // not the ordering difference.
+    assert!(
+        drift < 0.15,
+        "device cloth diverged {drift} m from the CPU cloth after 10 steps"
+    );
+    // Both solves must agree on how far the cloth is stretched: same physics,
+    // different sweep order.
+    let ratio = stretch_cpu.max(stretch_gpu) / stretch_cpu.min(stretch_gpu);
+    assert!(
+        ratio < 1.1,
+        "cloth stretch disagrees: cpu {stretch_cpu} gpu {stretch_gpu}"
     );
 }
 

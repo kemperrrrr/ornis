@@ -105,9 +105,10 @@ impl AvbdEngine {
 
     /// Validate the device element region against the registry.
     ///
-    /// M1 element rows are primal-only: the records carry no device-updated
-    /// dual state, so this checks that the readback is the staged region
-    /// (kind, rest data and penalty per record) instead of committing anything.
+    /// Element rows are primal-only through M2: the records carry no
+    /// device-updated dual state, so this checks that the readback is the
+    /// staged region (kind, vertices, rest data, material and penalty per
+    /// record) instead of committing anything.
     #[cfg(feature = "gpu")]
     // qual:allow(iosp) reason: "one validated readback transaction: the record walk and the per-record checks must not be split across a partial apply"
     pub(crate) fn gpu_validate_element_metadata(
@@ -121,83 +122,88 @@ impl AvbdEngine {
         let mut index = 0usize;
         for (body_index, body) in self.deformables.iter().enumerate() {
             for element in &body.elements {
-                let Element::Edge(edge) = element else {
-                    continue;
-                };
                 let base = elements_off
                     .checked_add(index * element_words)
                     .ok_or_else(|| "device element region overflow".to_owned())?;
                 let record = words
                     .get(base..base + element_words)
                     .ok_or_else(|| format!("device element {index} is truncated"))?;
-                let v0 = rigid + base_offsets[body_index] + edge.v[0];
-                let v1 = rigid + base_offsets[body_index] + edge.v[1];
-                if record[ornis_gpu_avbd::SCENE_ELEMENT_V0 as usize] != v0 as f32
-                    || record[ornis_gpu_avbd::SCENE_ELEMENT_V1 as usize] != v1 as f32
-                {
-                    return Err(format!(
-                        "device element endpoint mismatch at element {index}: expected ({v0}, {v1})"
-                    ));
-                }
-                Self::validate_edge_record(index, record, edge.rest_length, edge.stiffness)?;
+                Self::validate_element(index, record, element, rigid + base_offsets[body_index])?;
                 index += 1;
             }
         }
         Ok(())
     }
 
-    /// Check one packed edge record: kind and vertex count, the payload edge
-    /// words, the unused header slots, and the reserved dual slots (M1 writes
-    /// `pen[0] = stiffness` and zero everywhere else).
-    fn validate_edge_record(
+    /// Check one packed element record against its registry element.
+    fn validate_element(
         index: usize,
         record: &[f32],
-        rest_length: f32,
-        stiffness: f32,
+        element: &Element,
+        vertex_base: u32,
     ) -> Result<(), String> {
         use ornis_gpu_avbd as abi;
-        let word = |offset: u32| record[offset as usize];
-        let kind = word(abi::SCENE_ELEMENT_KIND) as u32;
-        if kind != abi::ELEMENT_KIND_EDGE
-            || word(abi::SCENE_ELEMENT_VERTEX_COUNT) != 2.0
-            || word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_REST) != rest_length
-            || word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_STIFFNESS) != stiffness
-        {
-            return Err(format!(
-                "device element payload mismatch at element {index}: kind {kind}, rest {}, stiffness {}",
-                word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_REST),
-                word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_STIFFNESS),
-            ));
-        }
-        // Unused header slots: v2/v3 and the variadic extra-vertex pair.
-        for slot in 2..abi::SCENE_ELEMENT_VERTEX_SLOTS {
-            if word(abi::SCENE_ELEMENT_V0 + slot) != 0.0 {
-                return Err(format!(
-                    "device element vertex slot {slot} is set at element {index}"
-                ));
+        match element {
+            Element::Membrane(m) => {
+                validate_element_header(
+                    index,
+                    record,
+                    abi::ELEMENT_KIND_MEMBRANE,
+                    abi::element_kind_vertices(abi::ELEMENT_KIND_MEMBRANE),
+                )?;
+                validate_element_vertices(index, record, &m.v, vertex_base)?;
+                validate_element_payload(
+                    index,
+                    record,
+                    &[
+                        (abi::ELEMENT_MEMBRANE_DM_INV, m.dm_inv[0][0]),
+                        (abi::ELEMENT_MEMBRANE_DM_INV + 1, m.dm_inv[0][1]),
+                        (abi::ELEMENT_MEMBRANE_DM_INV + 2, m.dm_inv[1][0]),
+                        (abi::ELEMENT_MEMBRANE_DM_INV + 3, m.dm_inv[1][1]),
+                        (abi::ELEMENT_MEMBRANE_REST_AREA, m.rest_area),
+                        (abi::ELEMENT_MEMBRANE_MU, m.mu),
+                        (abi::ELEMENT_MEMBRANE_LAMBDA, m.lambda),
+                    ],
+                )?;
+                validate_element_duals(index, record, 0.0)
             }
-        }
-        for offset in [
-            abi::SCENE_ELEMENT_VERTEX_COUNT + 1,
-            abi::SCENE_ELEMENT_VERTEX_COUNT + 2,
-        ] {
-            if word(offset) != 0.0 {
-                return Err(format!(
-                    "device element header word {offset} is set at element {index}"
-                ));
+            Element::Bend(b) => {
+                validate_element_header(
+                    index,
+                    record,
+                    abi::ELEMENT_KIND_BEND,
+                    abi::element_kind_vertices(abi::ELEMENT_KIND_BEND),
+                )?;
+                validate_element_vertices(index, record, &b.v, vertex_base)?;
+                validate_element_payload(
+                    index,
+                    record,
+                    &[
+                        (abi::ELEMENT_BEND_REST_ANGLE, b.rest_angle),
+                        (abi::ELEMENT_BEND_STIFFNESS, b.stiffness),
+                    ],
+                )?;
+                validate_element_duals(index, record, 0.0)
             }
-        }
-        for slot in 0..abi::SCENE_ELEMENT_DUAL_SLOTS {
-            let expected_pen = if slot == 0 { stiffness } else { 0.0 };
-            if word(abi::SCENE_ELEMENT_LAM + slot) != 0.0
-                || word(abi::SCENE_ELEMENT_PEN + slot) != expected_pen
-            {
-                return Err(format!(
-                    "device element dual slot {slot} mismatch at element {index}"
-                ));
+            Element::Edge(e) => {
+                validate_element_header(
+                    index,
+                    record,
+                    abi::ELEMENT_KIND_EDGE,
+                    abi::element_kind_vertices(abi::ELEMENT_KIND_EDGE),
+                )?;
+                validate_element_vertices(index, record, &e.v, vertex_base)?;
+                validate_element_payload(
+                    index,
+                    record,
+                    &[(abi::ELEMENT_EDGE_REST, e.rest_length)],
+                )?;
+                // The edge row is the one penalty row: its first penalty slot
+                // carries the stiffness, every multiplier stays reserved.
+                validate_element_duals(index, record, e.stiffness)
             }
+            Element::Tet(_) => Ok(()),
         }
-        Ok(())
     }
 
     /// Total particles of the registry.
@@ -331,6 +337,101 @@ impl AvbdEngine {
         }
         Ok(())
     }
+}
+
+/// Check the invariant header words of one packed element record: kind,
+/// vertex count, the unused vertex slots and the variadic extra-vertex pair.
+fn validate_element_header(
+    index: usize,
+    record: &[f32],
+    kind: u32,
+    vertex_count: u32,
+) -> Result<(), String> {
+    use ornis_gpu_avbd as abi;
+    let word = |offset: u32| record[offset as usize];
+    if word(abi::SCENE_ELEMENT_KIND) as u32 != kind
+        || word(abi::SCENE_ELEMENT_VERTEX_COUNT) as u32 != vertex_count
+    {
+        return Err(format!(
+            "device element kind/count mismatch at element {index}: kind {}, count {}",
+            word(abi::SCENE_ELEMENT_KIND),
+            word(abi::SCENE_ELEMENT_VERTEX_COUNT),
+        ));
+    }
+    for slot in vertex_count..abi::SCENE_ELEMENT_VERTEX_SLOTS {
+        if word(abi::SCENE_ELEMENT_V0 + slot) != 0.0 {
+            return Err(format!(
+                "device element vertex slot {slot} is set at element {index}"
+            ));
+        }
+    }
+    for offset in [
+        abi::SCENE_ELEMENT_VERTEX_COUNT + 1,
+        abi::SCENE_ELEMENT_VERTEX_COUNT + 2,
+    ] {
+        if word(offset) != 0.0 {
+            return Err(format!(
+                "device element header word {offset} is set at element {index}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check the staged vertex slots against the registry element's local indices
+/// shifted by `vertex_base` (rigid prefix + this body's particle base).
+fn validate_element_vertices(
+    index: usize,
+    record: &[f32],
+    vertices: &[u32],
+    vertex_base: u32,
+) -> Result<(), String> {
+    use ornis_gpu_avbd as abi;
+    for (slot, &v) in vertices.iter().enumerate() {
+        let expected = (vertex_base + v) as f32;
+        let actual = record[abi::SCENE_ELEMENT_V0 as usize + slot];
+        if actual != expected {
+            return Err(format!(
+                "device element vertex mismatch at element {index} slot {slot}: {actual} != {expected}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check payload words `(payload offset, expected value)` of one record.
+fn validate_element_payload(
+    index: usize,
+    record: &[f32],
+    entries: &[(u32, f32)],
+) -> Result<(), String> {
+    use ornis_gpu_avbd as abi;
+    for &(offset, expected) in entries {
+        let actual = record[abi::SCENE_ELEMENT_PAYLOAD as usize + offset as usize];
+        if actual != expected {
+            return Err(format!(
+                "device element payload mismatch at element {index} word {offset}: {actual} != {expected}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check the reserved dual slots: every multiplier is zero and only the first
+/// penalty slot may carry `pen0` (the stiffness of a penalty-row kind).
+fn validate_element_duals(index: usize, record: &[f32], pen0: f32) -> Result<(), String> {
+    use ornis_gpu_avbd as abi;
+    for slot in 0..abi::SCENE_ELEMENT_DUAL_SLOTS {
+        let expected_pen = if slot == 0 { pen0 } else { 0.0 };
+        if record[(abi::SCENE_ELEMENT_LAM + slot) as usize] != 0.0
+            || record[(abi::SCENE_ELEMENT_PEN + slot) as usize] != expected_pen
+        {
+            return Err(format!(
+                "device element dual slot {slot} mismatch at element {index}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Reject a particle pose staging whose length does not match the registry.

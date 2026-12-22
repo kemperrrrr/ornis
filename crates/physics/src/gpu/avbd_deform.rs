@@ -3,16 +3,18 @@
 //!
 //! Mirrors `cs_main_multi` + `cs_main_scene_dual` for the ported particle
 //! subset: every vertex is a deformable particle (`dof_kind = PARTICLE`),
-//! contacts are the packed sphere pairs, elements are distance (edge) records
-//! read through the vertex CSR, and no joint records are staged. The sweep
-//! runs the same sequence the device encodes: for every solver iteration, the
-//! colours in order (vertices ascending inside a colour), then one dual pass
-//! over the packed point ranges and element records.
+//! contacts are the packed sphere pairs, elements are membrane, bending and
+//! distance records read through the vertex CSR, and no joint records are
+//! staged. The sweep runs the same sequence the device encodes: for every
+//! solver iteration, the colours in order (vertices ascending inside a
+//! colour), then one dual pass over the packed point ranges and element
+//! records.
 //!
 //! A particle row is linear-only, so the reference assembles just the
 //! top-left `3×3` the kernel solves and shares [`solve_3x3`] with it; the
-//! contact force projection ([`contact_force`]) and the edge gradient/Hessian
-//! ([`edge_vertex_terms`]) are the same functions the kernel calls.
+//! contact force projection ([`contact_force`]) and every element's
+//! gradient/Hessian ([`element_vertex`]) are the same functions the kernel
+//! calls.
 //! Orientation is never integrated.
 //!
 //! Anything outside the ported particle subset (a rigid vertex, joint
@@ -103,17 +105,14 @@ impl Sweep<'_> {
                 }
             }
         }
-        // Elements stamp after contacts, in ascending element order (the
-        // kernel's order).
+        // Elements stamp after contacts, in the kernel's kind-pass order.
         let mut block = ElementBlock {
             h: &mut h,
             b: &mut b,
             words,
             poses: &*poses,
         };
-        for &element in elements {
-            self.stamp_element(&mut block, element, vertex);
-        }
+        self.stamp_elements(&mut block, elements, vertex);
         let mut x = [0.0f32; LINEAR];
         let ok = solve_3x3(&h, &[-b[0], -b[1], -b[2]], &mut x);
         if ok > FLAG_BIAS {
@@ -268,11 +267,19 @@ fn pair_ranges(systems: &[GpuAvbdMultiSystem], scene: &GpuContactScene) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::avbd::{AvbdEngine, ClothDesc, DeformableBody};
     use crate::gpu::{
         GpuAvbdColorInput, GpuAvbdColoring, GpuAvbdEdge, GpuContactPair, GpuContactPoint,
         GpuElement, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver,
     };
-    use ornis_gpu_avbd::{MARGIN, SCENE_POINT_LAM, SCENE_POINT_PEN};
+    use crate::soft::ClothPin;
+    use glam::Vec3;
+    use ornis_gpu_avbd::{
+        ELEMENT_KIND_MEMBRANE, ELEMENT_PAYLOAD_WORDS, MARGIN, MAX_ELEMENT_VERTICES,
+        SCENE_ELEMENT_KIND, SCENE_ELEMENT_LAM, SCENE_ELEMENT_PAYLOAD, SCENE_ELEMENT_PEN,
+        SCENE_ELEMENT_V0, SCENE_ELEMENT_VERTEX_COUNT, SCENE_ELEMENT_WORDS, SCENE_POINT_LAM,
+        SCENE_POINT_PEN, element_rows, element_vertex,
+    };
 
     use super::frame::dot3;
 
@@ -415,9 +422,14 @@ mod tests {
         scene: &GpuContactScene,
         colors: &[usize],
     ) -> (WgpuAvbdMultiSolver, Vec<StagedColor>) {
-        let solver =
-            WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 8, scene.words.len())
-                .expect("multi solver");
+        let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
+            device,
+            queue,
+            systems.len().max(1),
+            8,
+            scene.words.len(),
+        )
+        .expect("multi solver");
         (solver, staged_colors(systems, scene, colors))
     }
 
@@ -512,6 +524,109 @@ mod tests {
                 "orientation untouched"
             );
         }
+    }
+
+    /// A `cols x rows` cloth patch with membrane and bending elements, staged
+    /// as the device sees it: particle systems carrying the element CSR
+    /// ranges, the packed scene with its element region, and the engine's own
+    /// colouring. The patch is buckled out of plane so membrane strain and
+    /// bending angles are both non-trivial.
+    fn cloth_fixture(cols: usize, rows: usize, bending: f32) -> Fixture {
+        let gravity = Vec3::new(0.0, -9.81, 0.0);
+        let mut engine = AvbdEngine::new(gravity);
+        let mut desc = ClothDesc::new(Vec3::new(0.0, 2.0, 0.0), cols, rows);
+        desc.spacing = 0.1;
+        desc.bending = bending;
+        desc.pin = ClothPin::TopRow;
+        let handle = engine.add_deformable(DeformableBody::cloth_grid(desc));
+        let body = engine.deformable_mut(handle).expect("cloth");
+        for particle in 0..body.particle_count() {
+            let p = body.position(particle).expect("cloth particle");
+            let buckle = 0.06 * (p.x * 7.0).sin() * (p.y * 5.0).cos();
+            assert!(body.set_position(particle, p + Vec3::Z * buckle));
+        }
+        // Zero-iteration standalone step: the inertial prediction is the live
+        // pose itself, so the staged sweep is the pure element block solve
+        // (the parity subject), not a mix with an inertial pull.
+        body.step_standalone(1.0 / 60.0, Vec3::ZERO, 0);
+        let (scene, _, _) = engine.gpu_contact_scene().expect("cloth scene stages");
+        let systems = engine.gpu_avbd_inertial_systems(1.0 / 60.0);
+        let poses = engine.gpu_vertex_poses();
+        let active = engine.gpu_vertex_active();
+        let coloring =
+            GpuAvbdColoring::color(engine.gpu_vertex_count(), &engine.gpu_vertex_edges());
+        Fixture {
+            active,
+            systems,
+            poses,
+            scene,
+            colors: coloring.colors().to_vec(),
+        }
+    }
+
+    /// Element residual and membrane stretch of one pose snapshot.
+    #[derive(Clone, Copy, Debug)]
+    struct Quality {
+        /// Largest assembled per-vertex element gradient norm.
+        residual: f32,
+        /// Largest principal stretch of any membrane triangle (1 at rest).
+        stretch: f32,
+    }
+
+    /// Evaluate [`Quality`] over every staged element at `poses`.
+    fn quality(fixture: &Fixture, poses: &[GpuAvbdPose]) -> Quality {
+        let mut residual: Vec<[f32; 3]> = vec![[0.0; 3]; poses.len()];
+        let mut stretch = 0.0f32;
+        for element in 0..fixture.scene.elements {
+            let base = fixture.scene.elements_off + element * SCENE_ELEMENT_WORDS as usize;
+            let word = |offset: u32| fixture.scene.words[base + offset as usize];
+            let kind = word(SCENE_ELEMENT_KIND) as u32;
+            let vertex_count = word(SCENE_ELEMENT_VERTEX_COUNT) as u32;
+            let mut x = [[0.0f32; 3]; MAX_ELEMENT_VERTICES];
+            let mut vertices = [0usize; MAX_ELEMENT_VERTICES];
+            for slot in 0..vertex_count as usize {
+                vertices[slot] = word(SCENE_ELEMENT_V0 + slot as u32) as usize;
+                x[slot] = poses[vertices[slot]].position;
+            }
+            let mut payload = [0.0f32; ELEMENT_PAYLOAD_WORDS];
+            payload.copy_from_slice(
+                &fixture.scene.words[base + SCENE_ELEMENT_PAYLOAD as usize
+                    ..base + SCENE_ELEMENT_PAYLOAD as usize + ELEMENT_PAYLOAD_WORDS],
+            );
+            for local in 0..vertex_count {
+                let mut grad = [0.0f32; 3];
+                let mut hess = [[0.0f32; 3]; 3];
+                element_vertex(
+                    kind as f32,
+                    local,
+                    &x,
+                    &payload,
+                    word(SCENE_ELEMENT_LAM),
+                    word(SCENE_ELEMENT_PEN),
+                    &mut grad,
+                    &mut hess,
+                );
+                let slot = &mut residual[vertices[local as usize]];
+                for (lane, g) in grad.iter().enumerate() {
+                    slot[lane] += g;
+                }
+            }
+            let mut c = [0.0f32; 4];
+            if kind == ELEMENT_KIND_MEMBRANE && element_rows(kind, &x, &payload, &mut c) == 3 {
+                // Principal stretches are sqrt(1 + 2 λ(E)): the Green strain
+                // eigenvalues are the eigenvalues of FᵀF shifted by one.
+                let tr = c[0] + c[2];
+                let diff = c[0] - c[2];
+                let disc = (diff * diff + 4.0 * c[1] * c[1]).sqrt();
+                let l_max = 0.5 * tr + 0.5 * disc;
+                stretch = stretch.max((1.0 + 2.0 * l_max).max(0.0).sqrt());
+            }
+        }
+        let residual = residual
+            .iter()
+            .map(|g| (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt())
+            .fold(0.0f32, f32::max);
+        Quality { residual, stretch }
     }
 
     /// A pinned chain of `count` particles joined by distance elements, with
@@ -620,6 +735,79 @@ mod tests {
             particles[0].position, fixture.poses[0].position,
             "the pinned particle must not move"
         );
+    }
+
+    /// The 32x32 cloth gate (#350 M2): membrane and bending rows on the
+    /// device match the CPU colour-ordered reference pose by pose, and the
+    /// residual and stretch of the final state agree. The colour count is
+    /// reported (a triangle mesh needs at least three).
+    #[test]
+    fn cloth_matches_the_colour_ordered_reference() {
+        let Some((device, queue)) = device() else {
+            eprintln!("cloth_matches_the_colour_ordered_reference: no wgpu adapter — skipped");
+            return;
+        };
+        let fixture = cloth_fixture(32, 32, 0.05);
+        let colour_count = fixture.colors.iter().max().map(|max| max + 1).unwrap_or(0);
+        eprintln!(
+            "32x32 cloth: {} elements over {} vertices, {colour_count} colours",
+            fixture.scene.elements,
+            fixture.systems.len()
+        );
+        assert!(
+            colour_count >= 3,
+            "triangle cloth needs at least three colours, got {colour_count}"
+        );
+        let (solver, staged) = solver_and_colors(
+            device,
+            queue,
+            &fixture.systems,
+            &fixture.scene,
+            &fixture.colors,
+        );
+        let inputs = color_inputs(&staged);
+        // Poses after one and three iterations, vertex by vertex, and the
+        // third iteration's reference kept for the quality comparison.
+        let mut reference = None;
+        for count in [1u32, 3] {
+            let run = avbd_deform_reference_sweep(
+                AvbdDeformScene {
+                    systems: &fixture.systems,
+                    poses: &fixture.poses,
+                    scene: &fixture.scene,
+                },
+                &fixture.colors,
+                count,
+                1.0 / 60.0,
+            )
+            .expect("ported subset");
+            let device = device_sweep(&solver, &inputs, &fixture, 1.0 / 60.0, count);
+            assert_poses_match(&device, &run.poses);
+            reference = Some(run);
+        }
+        let reference = reference.expect("third iteration ran");
+        // Residual and stretch of the third iteration, device vs reference.
+        let device = device_sweep(&solver, &inputs, &fixture, 1.0 / 60.0, 3);
+        let device_quality = quality(&fixture, &device);
+        let reference_quality = quality(&fixture, &reference.poses);
+        eprintln!("cloth quality: device {device_quality:?} reference {reference_quality:?}");
+        assert!(
+            device_quality.residual.is_finite() && device_quality.stretch.is_finite(),
+            "device cloth went non-finite: {device_quality:?}"
+        );
+        for (name, device, reference) in [
+            (
+                "residual",
+                device_quality.residual,
+                reference_quality.residual,
+            ),
+            ("stretch", device_quality.stretch, reference_quality.stretch),
+        ] {
+            assert!(
+                (device - reference).abs() <= 1e-3 * reference.abs().max(1.0),
+                "cloth {name}: device {device} vs reference {reference}"
+            );
+        }
     }
 
     #[test]
