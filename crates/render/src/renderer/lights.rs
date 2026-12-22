@@ -7,10 +7,12 @@ use super::shadows::{
 use super::*;
 /// One GPU light: direction + color packed as `vec4`s.
 ///
-/// Evaluation kind of a [`GpuLight`] entry: directional, point, or spot.
+/// Evaluation kind of a [`GpuLight`] entry: directional, point, spot,
+/// rectangle or disk.
 /// Float (not enum): the lighting walk (gpu-lighting `walk.rs`) branches on
 /// the kind word with step thresholds, so the constants must keep the
-/// `directional < point < spot` ordering the thresholds encode.
+/// `directional < point < spot < rectangle < disk` ordering the thresholds
+/// encode.
 pub(crate) const LIGHT_KIND_DIRECTIONAL: f32 = 0.0;
 
 /// Evaluation kind of a [`GpuLight`] entry: point light.
@@ -18,6 +20,12 @@ pub(crate) const LIGHT_KIND_POINT: f32 = 1.0;
 
 /// Evaluation kind of a [`GpuLight`] entry: spotlight.
 pub(crate) const LIGHT_KIND_SPOT: f32 = 2.0;
+
+/// Evaluation kind of a [`GpuLight`] entry: rectangular area light.
+pub(crate) const LIGHT_KIND_RECTANGLE: f32 = 3.0;
+
+/// Evaluation kind of a [`GpuLight`] entry: disk area light.
+pub(crate) const LIGHT_KIND_DISK: f32 = 4.0;
 
 /// Maximum lights uploaded per frame: the `LightingUniform` WGSL block
 /// spells `array<Light, 8>`, and [`Renderer3D::set_lights`] uploads the
@@ -49,7 +57,9 @@ pub struct LightUploadStats {
     /// layers ([`SHADOW_LAYERS`]) for directional/spot lights and cube
     /// slots ([`POINT_SHADOW_CUBES`]) for point lights, including requests
     /// on dropped excess lights. While the atlas is on, lights that did
-    /// not fit the atlas are included too. These lights render unshadowed.
+    /// not fit the atlas are included too. Area-light requests are always
+    /// included: shape shadows are not implemented yet (#161). These
+    /// lights render unshadowed.
     pub dropped_shadows: u32,
 }
 
@@ -70,17 +80,22 @@ const LIGHT_RANGE_EPS: f32 = 1e-3;
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
 #[wgsl(name = "Light")]
 pub(crate) struct GpuLight {
-    /// Evaluation kind in `x`: 0.0 directional, 1.0 point, 2.0 spot.
+    /// Evaluation kind in `x`: 0.0 directional, 1.0 point, 2.0 spot,
+    /// 3.0 rectangle, 4.0 disk. For area lights `yzw` carries the second
+    /// emitter axis (rectangle) or the disk normal.
     pub(crate) kind: [f32; 4],
     /// Direction toward the light (directional) or spot axis from the
-    /// light into the scene (spot); `[0, 0, 1, 0]` for points.
+    /// light into the scene (spot); rectangle u axis for rectangles
+    /// (`w = 0` for area lights); `[0, 0, 1, 0]` for points and disks.
     pub(crate) direction: [f32; 4],
-    /// World-space position (point/spot); unused by directionals.
+    /// World-space position (point/spot) or emitter centre (area);
+    /// unused by directionals.
     pub(crate) position: [f32; 4],
     /// Emission color RGB + radiometric intensity in alpha.
     pub(crate) color: [f32; 4],
-    /// `(range, cos_inner, cos_outer, shadow_layer)`: range cutoff for
-    /// point/spot, spot cone cosines, shadow-map layer or -1.0.
+    /// `(range, cos_inner, cos_outer, shadow_layer)` for point/spot;
+    /// `(range, half_width, half_height, shadow_layer)` for rectangles;
+    /// `(range, radius, 0, shadow_layer)` for disks.
     pub params: [f32; 4],
     /// Light-space clip matrix for the shadow map (`params.w` layer);
     /// identity when the light casts no shadow.
@@ -88,7 +103,8 @@ pub(crate) struct GpuLight {
 }
 
 /// Typed evaluation kind of a [`GpuLight`] entry (mirrors `LIGHT_KIND_*`
-/// scalars carried in `kind.x`).
+/// scalars carried in `kind.x`; the declaration order is the scalar order,
+/// pinned by the layout test).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum GpuLightKind {
     /// Directional light (`0.0`).
@@ -97,31 +113,38 @@ pub(crate) enum GpuLightKind {
     Point,
     /// Spotlight (`2.0`).
     Spot,
+    /// Rectangular area light (`3.0`).
+    Rectangle,
+    /// Disk area light (`4.0`).
+    Disk,
 }
 
 impl GpuLightKind {
     /// Raw kind scalar (`kind.x`).
     #[allow(dead_code)]
     pub(crate) fn as_scalar(self) -> f32 {
-        match self {
-            Self::Directional => LIGHT_KIND_DIRECTIONAL,
-            Self::Point => LIGHT_KIND_POINT,
-            Self::Spot => LIGHT_KIND_SPOT,
-        }
+        self as u8 as f32
     }
 
     /// Classifies a raw kind scalar; `None` for unknown values.
     #[allow(dead_code)]
     pub(crate) fn from_scalar(v: f32) -> Option<Self> {
         if v == LIGHT_KIND_DIRECTIONAL {
-            Some(Self::Directional)
-        } else if v == LIGHT_KIND_POINT {
-            Some(Self::Point)
-        } else if v == LIGHT_KIND_SPOT {
-            Some(Self::Spot)
-        } else {
-            None
+            return Some(Self::Directional);
         }
+        if v == LIGHT_KIND_POINT {
+            return Some(Self::Point);
+        }
+        if v == LIGHT_KIND_SPOT {
+            return Some(Self::Spot);
+        }
+        if v == LIGHT_KIND_RECTANGLE {
+            return Some(Self::Rectangle);
+        }
+        if v == LIGHT_KIND_DISK {
+            return Some(Self::Disk);
+        }
+        None
     }
 }
 
@@ -297,6 +320,20 @@ fn pack_light_color(color: [f32; 3], intensity: f32, exposure: f32) -> [f32; 4] 
         rgb[2] * exposure,
         intensity,
     ]
+}
+
+/// Second emitter axis: `v` with its `u` component removed and normalized
+/// (the shader trusts `u`/`v` to be orthonormal). Falls back to any axis
+/// perpendicular to `u` when `v` is parallel to it.
+fn orthonormal_axis(u: [f32; 3], v: [f32; 3]) -> [f32; 3] {
+    let u = glam::Vec3::from_array(u)
+        .try_normalize()
+        .unwrap_or(glam::Vec3::Z);
+    let v = glam::Vec3::from_array(v);
+    (v - u * u.dot(v))
+        .try_normalize()
+        .unwrap_or_else(|| u.any_orthonormal_vector())
+        .to_array()
 }
 
 /// Pure result of [`build_lighting_uniform`]: the uploadable uniform, the
@@ -477,6 +514,66 @@ pub(super) fn build_lighting_uniform(
                     shadow_vp: vp,
                 }
             }
+            LightDesc::Rectangle {
+                position,
+                u_axis,
+                v_axis,
+                half_width,
+                half_height,
+                intensity,
+                color,
+                range,
+                shadow,
+            } => {
+                let u = u_axis.get();
+                let v = orthonormal_axis(u.to_array(), v_axis.get().to_array());
+                // Shape shadows are not in this slice (#161); the request is
+                // reported, never silently ignored.
+                if shadow.is_enabled() {
+                    dropped_shadows += 1;
+                }
+                GpuLight {
+                    kind: [LIGHT_KIND_RECTANGLE, v[0], v[1], v[2]],
+                    // `w` stays 0: area lights do not use the IES slot (#305).
+                    direction: [u.x, u.y, u.z, 0.0],
+                    position: [position.x, position.y, position.z, 1.0],
+                    color: pack_light_color(*color, *intensity, exposure),
+                    params: [
+                        range.get().max(LIGHT_RANGE_EPS),
+                        half_width.get().max(0.0),
+                        half_height.get().max(0.0),
+                        -1.0,
+                    ],
+                    shadow_vp: NO_SHADOW_VP,
+                }
+            }
+            LightDesc::Disk {
+                position,
+                normal,
+                radius,
+                intensity,
+                color,
+                range,
+                shadow,
+            } => {
+                if shadow.is_enabled() {
+                    dropped_shadows += 1;
+                }
+                let normal = normal.get();
+                GpuLight {
+                    kind: [LIGHT_KIND_DISK, normal.x, normal.y, normal.z],
+                    direction: [0.0, 0.0, 1.0, 0.0],
+                    position: [position.x, position.y, position.z, 1.0],
+                    color: pack_light_color(*color, *intensity, exposure),
+                    params: [
+                        range.get().max(LIGHT_RANGE_EPS),
+                        radius.get().max(0.0),
+                        0.0,
+                        -1.0,
+                    ],
+                    shadow_vp: NO_SHADOW_VP,
+                }
+            }
         };
     }
     // Excess lights beyond the upload window never reach the GPU; a
@@ -583,6 +680,9 @@ pub(super) fn pack_cluster_light_records(
                     pack_light_color(*color, *intensity, exposure),
                 ))
             }
+            LightDesc::Rectangle { .. } | LightDesc::Disk { .. } => {
+                cluster_area_record(light, exposure)
+            }
         };
         match record {
             Some(record) if records.len() < capacity => records.push(record),
@@ -591,6 +691,64 @@ pub(super) fn pack_cluster_light_records(
         }
     }
     (records, dropped)
+}
+
+/// Cluster record of an area light: the shape words in `kind.yzw`, the
+/// centre, the range and the emitter extents (no shadow slot). `None` for
+/// the punctual kinds, which [`pack_cluster_light_records`] packs itself.
+fn cluster_area_record(light: &LightDesc, exposure: f32) -> Option<GpuLight> {
+    match light {
+        LightDesc::Rectangle {
+            position,
+            u_axis,
+            v_axis,
+            half_width,
+            half_height,
+            intensity,
+            color,
+            range,
+            ..
+        } => {
+            let u = u_axis.get();
+            let v = orthonormal_axis(u.to_array(), v_axis.get().to_array());
+            Some(cluster_record(
+                [LIGHT_KIND_RECTANGLE, v[0], v[1], v[2]],
+                [position.x, position.y, position.z, 1.0],
+                [u.x, u.y, u.z, 0.0],
+                [
+                    range.get().max(LIGHT_RANGE_EPS),
+                    half_width.get().max(0.0),
+                    half_height.get().max(0.0),
+                    -1.0,
+                ],
+                pack_light_color(*color, *intensity, exposure),
+            ))
+        }
+        LightDesc::Disk {
+            position,
+            normal,
+            radius,
+            intensity,
+            color,
+            range,
+            ..
+        } => {
+            let normal = normal.get();
+            Some(cluster_record(
+                [LIGHT_KIND_DISK, normal.x, normal.y, normal.z],
+                [position.x, position.y, position.z, 1.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [
+                    range.get().max(LIGHT_RANGE_EPS),
+                    radius.get().max(0.0),
+                    0.0,
+                    -1.0,
+                ],
+                pack_light_color(*color, *intensity, exposure),
+            ))
+        }
+        LightDesc::Directional { .. } | LightDesc::Point { .. } | LightDesc::Spot { .. } => None,
+    }
 }
 
 /// Write the view-projection hash onto each request. A zero stamp is the
@@ -657,6 +815,11 @@ fn atlas_tile_vp(
             };
             (vp, false)
         }
+        // Area lights carry their shape axes in `kind.yzw`, which the atlas
+        // tile packing also uses, and shape shadows are not in this slice
+        // (#161): no atlas request is made for them (`atlas_pose` returns
+        // `None`), so this arm is only a shape fallback.
+        LightDesc::Rectangle { .. } | LightDesc::Disk { .. } => (NO_SHADOW_VP, false),
     }
 }
 
@@ -1426,5 +1589,110 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// The area kinds extend the record without growing it: every field
+    /// keeps its offset and the struct stays 144 bytes (nine `vec4`s).
+    #[test]
+    fn gpu_light_layout_is_pinned() {
+        assert_eq!(std::mem::size_of::<GpuLight>(), 144);
+        assert_eq!(std::mem::offset_of!(GpuLight, kind), 0);
+        assert_eq!(std::mem::offset_of!(GpuLight, direction), 16);
+        assert_eq!(std::mem::offset_of!(GpuLight, position), 32);
+        assert_eq!(std::mem::offset_of!(GpuLight, color), 48);
+        assert_eq!(std::mem::offset_of!(GpuLight, params), 64);
+        assert_eq!(std::mem::offset_of!(GpuLight, shadow_vp), 80);
+        assert_eq!(
+            GpuLight::FIELD_NAMES,
+            &[
+                "kind",
+                "direction",
+                "position",
+                "color",
+                "params",
+                "shadow_vp"
+            ]
+        );
+        assert_eq!(
+            GpuLightKind::Directional.as_scalar(),
+            LIGHT_KIND_DIRECTIONAL
+        );
+        assert_eq!(GpuLightKind::Point.as_scalar(), LIGHT_KIND_POINT);
+        assert_eq!(GpuLightKind::Spot.as_scalar(), LIGHT_KIND_SPOT);
+        assert_eq!(GpuLightKind::Rectangle.as_scalar(), LIGHT_KIND_RECTANGLE);
+        assert_eq!(GpuLightKind::Disk.as_scalar(), LIGHT_KIND_DISK);
+        for kind in [
+            GpuLightKind::Directional,
+            GpuLightKind::Point,
+            GpuLightKind::Spot,
+            GpuLightKind::Rectangle,
+            GpuLightKind::Disk,
+        ] {
+            assert_eq!(GpuLightKind::from_scalar(kind.as_scalar()), Some(kind));
+        }
+        assert_eq!(GpuLightKind::from_scalar(2.5), None);
+    }
+
+    /// Rectangle and disk share the punctual record fields by re-purposing
+    /// `kind.yzw` and `params.yz`; `direction.w` stays 0 for the IES slot
+    /// (#305).
+    #[test]
+    fn area_lights_pack_without_growing_the_record() {
+        let rectangle = LightDesc::Rectangle {
+            position: glam::Vec3::new(1.0, 2.0, 3.0),
+            u_axis: ornis_core::units::UnitVec3::X,
+            v_axis: ornis_core::units::UnitVec3::Z,
+            half_width: ornis_core::units::Meters::new(2.0),
+            half_height: ornis_core::units::Meters::new(0.5),
+            intensity: 4.0,
+            color: [1.0, 1.0, 1.0],
+            range: ornis_core::units::Meters::new(8.0),
+            // Shape shadows are not in this slice: the request is
+            // reported, never silently dropped.
+            shadow: ornis_assets::scene::ShadowCast::Enabled,
+        };
+        let built = build_lighting_uniform(
+            [0.0; VEC3_COMPONENTS],
+            1.0,
+            1.0,
+            &[rectangle],
+            None,
+            None,
+            0.0,
+            0.0,
+            0,
+        );
+        assert_eq!(built.stats.dropped_shadows, 1);
+        let gpu = built.uniform.lights[0];
+        assert_eq!(gpu.kind, [LIGHT_KIND_RECTANGLE, 0.0, 0.0, 1.0]);
+        assert_eq!(gpu.direction, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(gpu.position, [1.0, 2.0, 3.0, 1.0]);
+        assert_eq!(gpu.params, [8.0, 2.0, 0.5, -1.0]);
+
+        let disk = LightDesc::Disk {
+            position: glam::Vec3::new(0.0, 1.0, 0.0),
+            normal: ornis_core::units::UnitVec3::Y,
+            radius: ornis_core::units::Meters::new(2.0),
+            intensity: 3.0,
+            color: [1.0, 1.0, 1.0],
+            range: ornis_core::units::Meters::new(6.0),
+            shadow: ornis_assets::scene::ShadowCast::Disabled,
+        };
+        let built = build_lighting_uniform(
+            [0.0; VEC3_COMPONENTS],
+            1.0,
+            1.0,
+            &[disk],
+            None,
+            None,
+            0.0,
+            0.0,
+            0,
+        );
+        let gpu = built.uniform.lights[0];
+        assert_eq!(gpu.kind, [LIGHT_KIND_DISK, 0.0, 1.0, 0.0]);
+        assert_eq!(gpu.direction, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(gpu.position, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(gpu.params, [6.0, 2.0, 0.0, -1.0]);
     }
 }

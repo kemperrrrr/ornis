@@ -270,12 +270,18 @@ fn atlas_pose(light: &LightDesc) -> Option<(AtlasCaster, [f32; 3], f32)> {
             position, range, ..
         } => Some((AtlasCaster::Spot, position.to_array(), range.get())),
         LightDesc::Directional { .. } => Some((AtlasCaster::Directional, [0.0, 0.0, 0.0], 1.0)),
+        // Shape shadows are not in this slice (#161); the request is
+        // reported as dropped by the light upload.
+        LightDesc::Rectangle { .. } | LightDesc::Disk { .. } => None,
     }
 }
 
 fn light_intensity(light: &LightDesc) -> f32 {
     match light {
-        LightDesc::Point { intensity, .. } | LightDesc::Spot { intensity, .. } => *intensity,
+        LightDesc::Point { intensity, .. }
+        | LightDesc::Spot { intensity, .. }
+        | LightDesc::Rectangle { intensity, .. }
+        | LightDesc::Disk { intensity, .. } => *intensity,
         LightDesc::Directional { intensity, .. } => *intensity,
     }
 }

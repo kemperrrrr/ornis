@@ -9,7 +9,8 @@ use crate::renderer::cpu_assign_lights_to_clusters;
 use crate::renderer::{CLUSTER_COUNT, ClusterBuffer, MAX_CLUSTERED_LIGHTS};
 use crate::renderer::{
     CameraUniform, ClusterParams, ClusterSpan, ClusteredLights, GpuLight, InstanceData,
-    LIGHT_KIND_DIRECTIONAL, LIGHT_KIND_POINT, LIGHT_KIND_SPOT, MaterialIdx, Renderer3D,
+    LIGHT_KIND_DIRECTIONAL, LIGHT_KIND_DISK, LIGHT_KIND_POINT, LIGHT_KIND_RECTANGLE,
+    LIGHT_KIND_SPOT, MaterialIdx, Renderer3D,
 };
 use ornis_assets::scene::ShadowCast;
 
@@ -199,23 +200,14 @@ fn clustered_flag_roundtrips() {
     assert!(!renderer.clustered_lights_enabled());
 }
 
-/// The assignment compute pass reproduces the CPU reference: same
-/// per-cluster counts and index lists, no overflow, cursor equal to
-/// the total.
-#[test]
-fn gpu_assignment_matches_cpu_reference() {
-    let Some((device, queue)) = try_device() else {
-        eprintln!("no GPU adapter; skipping cluster assignment parity");
-        return;
-    };
-    let view = glam::camera::rh::view::look_at_mat4(PARITY_EYE, glam::Vec3::ZERO, glam::Vec3::Y);
-    let proj =
-        glam::camera::rh::proj::directx::perspective(FOV.to_radians(), 16.0 / 9.0, 0.1, 100.0);
-    let view_proj = proj * view;
+/// Records of the assignment-parity scene: two head directionals (kind only
+/// — the assignment never reads their color), twelve ranged points along x,
+/// one far offscreen point, one downward spot, and two area records (a
+/// rectangle with `kind.yzw` = v axis, `params.yz` = half extents; a disk
+/// with `kind.yzw` = normal, `params.y` = radius) whose bounds are the range
+/// sphere grown by the described emitter sphere.
+fn parity_records() -> Vec<GpuLight> {
     let mut records = Vec::new();
-    // Two head directionals (kind only — the assignment never reads
-    // their color), twelve ranged points along x, one far offscreen
-    // point and one downward spot.
     for _ in 0..2u32 {
         records.push(gpu_record(
             LIGHT_KIND_DIRECTIONAL,
@@ -244,6 +236,39 @@ fn gpu_assignment_matches_cpu_reference() {
         [0.0, -1.0, 0.0, 0.0],
         [6.0, 0.9, 0.8, -1.0],
     ));
+    let mut area = gpu_record(
+        LIGHT_KIND_RECTANGLE,
+        [0.3, 0.6, 1.0, 1.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [3.0, 1.0, 0.5, -1.0],
+    );
+    area.kind = [LIGHT_KIND_RECTANGLE, 0.0, 0.0, 1.0];
+    records.push(area);
+    let mut disk = gpu_record(
+        LIGHT_KIND_DISK,
+        [-0.4, 0.4, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [3.0, 0.7, 0.0, -1.0],
+    );
+    disk.kind = [LIGHT_KIND_DISK, 0.0, 1.0, 0.0];
+    records.push(disk);
+    records
+}
+
+/// The assignment compute pass reproduces the CPU reference: same
+/// per-cluster counts and index lists, no overflow, cursor equal to
+/// the total.
+#[test]
+fn gpu_assignment_matches_cpu_reference() {
+    let Some((device, queue)) = try_device() else {
+        eprintln!("no GPU adapter; skipping cluster assignment parity");
+        return;
+    };
+    let view = glam::camera::rh::view::look_at_mat4(PARITY_EYE, glam::Vec3::ZERO, glam::Vec3::Y);
+    let proj =
+        glam::camera::rh::proj::directx::perspective(FOV.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+    let view_proj = proj * view;
+    let records = parity_records();
 
     let camera = CameraUniform {
         view_proj: view_proj.to_cols_array_2d(),

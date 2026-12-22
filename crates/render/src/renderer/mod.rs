@@ -103,7 +103,9 @@ pub use triangle_cull::{TriangleCullSnapshot, triangle_cull_reference};
 // Path-stability re-exports: `crate::renderer::X` before the split; no
 // in-crate users outside their module right now.
 #[allow(unused_imports)]
-pub(crate) use lights::{GpuLightKind, LIGHT_KIND_POINT, LIGHT_KIND_SPOT};
+pub(crate) use lights::{
+    GpuLightKind, LIGHT_KIND_DISK, LIGHT_KIND_POINT, LIGHT_KIND_RECTANGLE, LIGHT_KIND_SPOT,
+};
 pub use meshes::{
     CustomGbufferDraw, StagedCustomMesh, custom_draw_items, upload_custom_mesh,
     upload_skinned_mesh, upload_vertex_rows,
