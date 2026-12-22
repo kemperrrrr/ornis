@@ -179,6 +179,9 @@ impl super::Renderer3D {
     /// with a warning. Slot 0 stays the flat-1.0 sentinel, so lights without
     /// a profile are unaffected. The next light upload may reference slots
     /// `1..=accepted`.
+    ///
+    /// Applied by the deferred lighting pass. The forward PBR pass
+    /// (transparent surfaces) still ignores profiles; that is a follow-up.
     pub fn set_ies_profiles(
         &self,
         queue: &wgpu::Queue,

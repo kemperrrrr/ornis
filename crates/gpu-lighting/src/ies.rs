@@ -15,6 +15,7 @@ use ornis_gpu_openpbr::layers::normalize3;
 use ornis_gpu_openpbr::math::scale3;
 use ornis_gpu_openpbr::math::sub3;
 use ornis_gpu_openpbr::math::v3;
+use ornis_gpu_pbr::AREA_KIND_EDGE;
 use ornis_gpu_pbr::Frame;
 use ornis_gpu_pbr::IES_HORIZONTAL_DEG;
 use ornis_gpu_pbr::IES_SLOT_SIZE;
@@ -84,8 +85,12 @@ pub(crate) fn ies_texel_y(slot: u32, polar: f32) -> u32 {
 /// profile keeps its radiance bit for bit. The profile is indexed by the
 /// direction from the light to the fragment in the light's own frame: the
 /// polar angle from the light axis (`direction.xyz`) spans `0..=180` degrees
-/// and the azimuth around it a full turn. Only point and spot lights carry a
-/// slot; area lights reserve `direction.w` as 0 (#304), so they return here.
+/// and the azimuth around it a full turn.
+///
+/// A spot light's axis is its aim; a point light has no authored
+/// orientation, so its axis is the stored `direction.xyz` the renderer
+/// stages (`+Z`). Area lights reserve `direction.w` as 0 (#304) and are
+/// excluded by kind as well, so they never read a profile.
 #[inline(always)]
 pub(crate) fn ies_intensity(
     ies_atlas: &Texture2d<GROUP, IES_ATLAS_BINDING>,
@@ -98,7 +103,8 @@ pub(crate) fn ies_intensity(
         return 1.0;
     }
     let kind = light.word::<CLUSTERED_LIGHTS_BINDING>(lights, LIGHT_KIND_WORD);
-    if step(POINT_OR_SPOT_KIND_EDGE, kind) < LIGHT_SELECTOR_SPLIT {
+    let is_punctual = step(POINT_OR_SPOT_KIND_EDGE, kind) * (1.0 - step(AREA_KIND_EDGE, kind));
+    if is_punctual < LIGHT_SELECTOR_SPLIT {
         return 1.0;
     }
     let axis = normalize3(light.xyz::<CLUSTERED_LIGHTS_BINDING>(lights, LIGHT_DIRECTION_WORD));

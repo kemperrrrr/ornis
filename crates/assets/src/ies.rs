@@ -177,8 +177,14 @@ impl IesProfile {
         }
         let multiplier = multiplier.max(0.0);
         for value in &mut sorted {
-            *value = if value.is_finite() {
-                (*value * multiplier).max(0.0)
+            let scaled = *value * multiplier;
+            // A huge candela times a huge multiplier overflows to infinity;
+            // the peak would then be infinite and every relative intensity
+            // zero. Clamp to the largest finite value instead.
+            *value = if scaled.is_finite() {
+                scaled.max(0.0)
+            } else if scaled > 0.0 {
+                f32::MAX
             } else {
                 0.0
             };
@@ -190,6 +196,11 @@ impl IesProfile {
             candela: sorted,
             max_candela,
         })
+    }
+
+    /// Largest candela value in the table (`0` for an all-dark profile).
+    pub fn max_candela(&self) -> f32 {
+        self.max_candela
     }
 
     /// Candela in the direction (`horizontal_deg`, `vertical_deg`), linearly
@@ -340,6 +351,16 @@ mod tests {
         assert_eq!(profile.max_candela, 0.0);
         assert_eq!(profile.candela(12.0, 34.0), 0.0);
         assert_eq!(profile.relative_intensity(12.0, 34.0), 0.0);
+    }
+
+    #[test]
+    fn an_overflowing_product_stays_finite() {
+        let text = sample_file()
+            .replace("1 1000 1.0 2 3 1 2", "1 1000 3e38 2 3 1 2")
+            .replace("10 5\n1 1\n0 2", "3e38 3e38\n3e38 3e38\n3e38 3e38");
+        let profile = IesProfile::parse_lm63(text.as_bytes()).expect("valid file");
+        assert_eq!(profile.max_candela(), f32::MAX);
+        assert_eq!(profile.relative_intensity(0.0, 0.0), 1.0);
     }
 
     #[test]

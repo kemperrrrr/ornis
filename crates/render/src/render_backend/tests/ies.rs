@@ -96,20 +96,33 @@ fn lm63_profile(horizontal: &[f32], candela: &[f32]) -> String {
     text
 }
 
-/// Direction-dependent profile: full around the +x half (horizontal
-/// `300..=360` and `0..=90`), zero opposite it. The two probe points sit at
-/// about 333° (+x) and 207° (−x) of the horizontal circle, so one lands in
-/// the lit band and the other in the dark one.
+/// Direction-dependent profile: a narrow asymmetric band around 330° of
+/// the horizontal circle, zero elsewhere. The +x probe sits at about 333°
+/// (inside the band) and the −x probe at about 207° (outside it).
 fn one_sided_profile() -> IesProfile {
     let mut angles = Vec::new();
     let mut candela = Vec::new();
     for step in 0..=36 {
         let angle = step as f32 * 10.0;
         angles.push(angle);
-        let lit = angle <= 90.0 || angle >= 300.0;
-        candela.push(if lit { 1.0 } else { 0.0 });
+        candela.push(if (320.0..=340.0).contains(&angle) {
+            1.0
+        } else {
+            0.0
+        });
     }
     IesProfile::parse_lm63(lm63_profile(&angles, &candela).as_bytes()).expect("one-sided profile")
+}
+
+/// Isotropic horizontally, but full below the horizon and dark at the
+/// zenith: the vertical axis of the table is the only variable.
+fn vertical_falloff_profile() -> IesProfile {
+    let text = "[TEST] vertical\nTILT=NONE\n\
+                1 1000 1.0 3 1 1 2 0.1 0.1 0.0\n\
+                0 90 180\n\
+                0\n\
+                1 1 0\n";
+    IesProfile::parse_lm63(text.as_bytes()).expect("vertical profile")
 }
 
 /// Isotropic profile: every direction the same candela.
@@ -143,6 +156,7 @@ fn render_pixels(
 ) -> Vec<u8> {
     if let Some(profiles) = profiles {
         let stats = renderer.set_ies_profiles(queue, profiles);
+        assert_eq!(stats.accepted, 1, "the gate uploads one profile");
         assert_eq!(stats.rejected, 0, "the gate profiles fit");
     }
     // qual:allow(dry, fragment) reason: "the probe's setup sequence: target, mesh, material, instance and light"
@@ -239,5 +253,35 @@ fn an_isotropic_profile_is_the_no_profile_frame() {
     assert_eq!(
         without, isotropic,
         "an isotropic profile must be the exact no-profile frame"
+    );
+}
+
+/// The vertical axis of the table is read too: a profile that is full below
+/// the horizon and dark at the zenith dims a steep ground point.
+#[test]
+fn a_profile_fades_with_the_vertical_angle() {
+    let Some((device, queue)) = try_device() else {
+        eprintln!("no GPU adapter; skipping IES vertical gate");
+        return;
+    };
+    let renderer = Renderer3D::new(&device, &probe_config(), 1);
+    let pixels = render_pixels(
+        &device,
+        &queue,
+        &renderer,
+        Some(&[vertical_falloff_profile()]),
+        &[1],
+    );
+    let (view, proj, _) = scene_camera();
+    let view_proj = proj * view;
+    // Polar angle from the +z fixture axis: ~27° at z=+4, ~162° at z=−6.
+    let near = project_pixel(&view_proj, glam::Vec3::new(0.0, 0.0, 4.0));
+    let far = project_pixel(&view_proj, glam::Vec3::new(0.0, 0.0, -6.0));
+    let near = brightness_in_window(&pixels, near.0, near.1);
+    let far = brightness_in_window(&pixels, far.0, far.1);
+    eprintln!("IES vertical gate: near={near} far={far}");
+    assert!(
+        near > far + SIDE_MARGIN,
+        "the profile must fade toward the zenith: near={near} far={far}"
     );
 }

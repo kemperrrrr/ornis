@@ -1102,6 +1102,9 @@ impl Renderer3D {
     /// rejected with a warning and falls back to `0`, never clamped into a
     /// neighbouring profile. Only point and spot lights read the profile; the
     /// slot value is written to `GpuLight::direction.w` for every kind.
+    ///
+    /// A point light's profile is oriented by its stored direction (the
+    /// renderer stages `+Z`); a spot light's by its aim axis.
     // qual:allow(iosp) reason: "the frame's light upload: uniform pack, atlas plan, cluster tail and shadow publishing in one sequenced pass"
     // qual:allow(srp, max_parameters=6) reason: "the light list and its per-light IES slots are two parallel slices of one upload"
     pub fn set_lights_full_with_ies(
@@ -1586,16 +1589,21 @@ mod tests {
         assert_eq!(count_light_drops(&lights), built.stats);
     }
 
+    /// One point light at `position`: shadowless, unit intensity.
+    fn point_probe(position: glam::Vec3) -> LightDesc {
+        LightDesc::Point {
+            position,
+            intensity: 1.0,
+            color: [1.0; VEC3_COMPONENTS],
+            range: ornis_core::units::Meters::new(5.0),
+            shadow: ornis_assets::scene::ShadowCast::Disabled,
+        }
+    }
+
     #[test]
     fn ies_slots_ride_in_direction_w() {
         let lights = [
-            LightDesc::Point {
-                position: glam::Vec3::ZERO,
-                intensity: 1.0,
-                color: [1.0; VEC3_COMPONENTS],
-                range: ornis_core::units::Meters::new(5.0),
-                shadow: ornis_assets::scene::ShadowCast::Disabled,
-            },
+            point_probe(glam::Vec3::ZERO),
             LightDesc::Spot {
                 position: glam::Vec3::new(1.0, 2.0, 0.0),
                 direction: ornis_core::units::UnitVec3::Y,
@@ -1604,6 +1612,26 @@ mod tests {
                 range: ornis_core::units::Meters::new(5.0),
                 inner_angle: ornis_core::units::Degrees::new(10.0),
                 outer_angle: ornis_core::units::Degrees::new(20.0),
+                shadow: ornis_assets::scene::ShadowCast::Disabled,
+            },
+            LightDesc::Rectangle {
+                position: glam::Vec3::new(0.0, 3.0, 0.0),
+                u_axis: ornis_core::units::UnitVec3::X,
+                v_axis: ornis_core::units::UnitVec3::Z,
+                half_width: ornis_core::units::Meters::new(0.5),
+                half_height: ornis_core::units::Meters::new(0.2),
+                intensity: 1.0,
+                color: [1.0; VEC3_COMPONENTS],
+                range: ornis_core::units::Meters::new(5.0),
+                shadow: ornis_assets::scene::ShadowCast::Disabled,
+            },
+            LightDesc::Disk {
+                position: glam::Vec3::new(0.0, 3.0, 1.0),
+                normal: ornis_core::units::UnitVec3::Y,
+                radius: ornis_core::units::Meters::new(0.3),
+                intensity: 1.0,
+                color: [1.0; VEC3_COMPONENTS],
+                range: ornis_core::units::Meters::new(5.0),
                 shadow: ornis_assets::scene::ShadowCast::Disabled,
             },
         ];
@@ -1617,10 +1645,14 @@ mod tests {
             0.0,
             0.0,
             0,
-            &[1, 2],
+            &[1, 2, 3, 4],
         );
         assert_eq!(built.uniform.lights[0].direction[3], 1.0);
         assert_eq!(built.uniform.lights[1].direction[3], 2.0);
+        // Area kinds reserve `direction.w` as 0 (#304): a slot passed for
+        // them is not written.
+        assert_eq!(built.uniform.lights[2].direction[3], 0.0);
+        assert_eq!(built.uniform.lights[3].direction[3], 0.0);
         // A short slot list leaves the remaining lights without a profile.
         let built = build_lighting_uniform(
             [0.0; VEC3_COMPONENTS],
@@ -1636,6 +1668,8 @@ mod tests {
         );
         assert_eq!(built.uniform.lights[0].direction[3], 3.0);
         assert_eq!(built.uniform.lights[1].direction[3], 0.0);
+        assert_eq!(built.uniform.lights[2].direction[3], 0.0);
+        assert_eq!(built.uniform.lights[3].direction[3], 0.0);
         // A directional light never carries a slot, even when one is passed:
         // `direction.w` stays 0 for non-punctual kinds (area lights too, #304).
         let directional = [dir_probe(
@@ -1655,6 +1689,22 @@ mod tests {
             &[5],
         );
         assert_eq!(built.uniform.lights[0].direction[3], 0.0);
+    }
+
+    #[test]
+    fn cluster_tail_records_carry_their_global_ies_slot() {
+        // Three lights: one in the uniform head, two clustered. Slots are
+        // indexed by the global light index, not by the tail position.
+        let lights = [
+            point_probe(glam::Vec3::ZERO),
+            point_probe(glam::Vec3::new(1.0, 0.0, 0.0)),
+            point_probe(glam::Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let (records, dropped) = pack_cluster_light_records(&lights, 1, 1.0, 8, &[0, 3, 4]);
+        assert_eq!(dropped, 0);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].direction[3], 3.0);
+        assert_eq!(records[1].direction[3], 4.0);
     }
 
     #[test]
@@ -1813,6 +1863,7 @@ mod tests {
             0.0,
             0.0,
             0,
+            &[],
         );
         assert_eq!(built.stats.dropped_shadows, 1);
         let gpu = built.uniform.lights[0];
@@ -1840,6 +1891,7 @@ mod tests {
             0.0,
             0.0,
             0,
+            &[],
         );
         let gpu = built.uniform.lights[0];
         assert_eq!(gpu.kind, [LIGHT_KIND_DISK, 0.0, 1.0, 0.0]);
