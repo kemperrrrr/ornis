@@ -38,6 +38,7 @@ struct PairTest {
 }
 
 /// Reads the pair test's uniforms from level record `params`.
+// qual:allow(test_quality, untested) reason: "reads GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
 #[inline(always)]
 fn load_pair_test(params: &Uniform<MeshletParams, 0, 0>) -> PairTest {
     let (screen, subpixel) = load_screen(params);
@@ -58,7 +59,6 @@ fn load_pair_test(params: &Uniform<MeshletParams, 0, 0>) -> PairTest {
 /// `cs_main_meshlet`'s frustum, cone and pixel tests. Early returns only:
 /// a negated or combined `bool` lowers to an `i1` `xor` llvm2gpu cannot
 /// translate yet (#430).
-// qual:allow(test_quality, untested) reason: "reads GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
 #[inline(always)]
 fn kept(
     (params, bounds): (&Uniform<MeshletParams, 0, 0>, &Storage<f32, 0, 5, ReadOnly>),
