@@ -15,7 +15,7 @@ use ornis_assets::{AssetServer, Model, ModelPrimitive};
 use super::indirect_draw_gpu::offscreen_frame;
 use super::meshlet_dag_gpu::frame_under;
 use super::meshlet_draw_gpu::lit_renderer;
-use super::{InstanceData, MaterialIdx, MeshletDrawStatus, Renderer3D, test_util};
+use super::{InstanceData, MaterialIdx, MeshletDrawStatus, test_util};
 use crate::mesh::{Mesh, Vertex, upload_vertices};
 use crate::meshlet_cull::DagWalkMode;
 
