@@ -789,6 +789,61 @@ impl Renderer3D {
         self.draw_gbuffer_customs(device, &mut rpass, (customs, g.depth), motion);
     }
 
+    /// Test-only second shared batch, loading the first batch's colour and
+    /// depth. This is a probe, not a production multi-batch frame path.
+    #[cfg(test)]
+    pub(super) fn append_test_batch(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        g: &GbufferTargets<'_>,
+        mesh: &Mesh,
+        indirect: bool,
+    ) {
+        assert!(g.motion.is_none() && g.previous_depth.is_none());
+        let guard = read_lock(&self.culler);
+        let batch = if indirect {
+            assert!(self.indirect_batch_ready(), "indirect batch armed");
+            BatchDraw::Indirect {
+                culler: guard.as_ref().expect("culler"),
+            }
+        } else {
+            BatchDraw::Direct { instance_count: 1 }
+        };
+        if let BatchDraw::Indirect { culler } = batch {
+            culler.record_compact(encoder);
+        }
+        let meshlets = self.record_meshlets((device, encoder), batch, (mesh, false));
+        let views = [
+            g.albedo,
+            g.normal,
+            g.material_id,
+            g.world_position,
+            g.material_params,
+        ];
+        let mut attachments: Vec<_> = views
+            .into_iter()
+            .map(|view| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            })
+            .collect();
+        attachments.extend([None, None]);
+        let mut pass = begin_gbuffer_pass(encoder, &attachments, g.depth, wgpu::LoadOp::Load);
+        if indirect {
+            self.draw_meshlet_batch(&mut pass, mesh, meshlets.as_ref().expect("DAG draw"), false);
+        } else {
+            self.draw_shared_batch(device, &mut pass, mesh, batch, false);
+        }
+    }
+
     /// The two-phase occlusion variant of the g-buffer pass (#233, see the
     /// `occlusion` module): the first test, the early list and the custom
     /// entries into the cleared targets, the pyramid and the second test,

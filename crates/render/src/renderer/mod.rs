@@ -1346,6 +1346,10 @@ mod meshlet_dag_gpu;
 mod mannequin_dag_gpu;
 
 #[cfg(test)]
+#[path = "../mannequin_joint_gpu.rs"]
+mod mannequin_joint_gpu;
+
+#[cfg(test)]
 #[path = "../meshlet_draw_gpu.rs"]
 mod meshlet_draw_gpu;
 
