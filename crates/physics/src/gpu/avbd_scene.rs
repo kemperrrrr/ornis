@@ -39,7 +39,7 @@
 //! `[pairs][points][joints][joint incidence][elements][element incidence]`.
 //! A particle reads its elements through a per-particle CSR range carried in
 //! the system record's `row_start`/`row_count` words, exactly like a rigid
-//! body reads host rows. M1 stages distance (edge) elements; the region is
+//! body reads host rows. Every element kind is staged since M3; the region is
 //! empty when a body has no elements.
 
 /// Largest integer exactly representable in an `f32` index lane.

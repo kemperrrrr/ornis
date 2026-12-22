@@ -51,6 +51,60 @@ pub fn mat_mul_3(a: [[f32; DIM]; DIM], b: [[f32; DIM]; DIM]) -> [[f32; DIM]; DIM
     out
 }
 
+/// Determinant of a 3x3 matrix.
+pub fn det_3(m: [[f32; DIM]; DIM]) -> f32 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+/// Whether a 3x3 matrix is invertible (`|det| >= DEGENERATE`).
+///
+/// The threshold test alone, for callers that need the singularity guard but
+/// not the inverse (the tet energy computes the deformation gradient anyway
+/// and only asks whether it is degenerate).
+pub fn is_invertible_3(m: [[f32; DIM]; DIM]) -> bool {
+    abs_f32(det_3(m)) >= DEGENERATE
+}
+
+/// Analytic inverse of a 3x3 matrix (adjugate over determinant).
+///
+/// Writes the inverse into `out` and returns `true`; a matrix with
+/// `|det| < DEGENERATE` is not invertible, `out` is zeroed and the call returns
+/// `false`. The shader has no `Option`, so the flag plus the zeroed output is
+/// the one contract both targets share: a caller that ignores the flag gets an
+/// inert (zero) matrix instead of NaN.
+pub fn invert_3(m: [[f32; DIM]; DIM], out: &mut [[f32; DIM]; DIM]) -> bool {
+    let det = det_3(m);
+    let ok = abs_f32(det) >= DEGENERATE;
+    let inv = if ok { 1.0 / det } else { 0.0 };
+    out[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv;
+    out[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv;
+    out[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv;
+    out[1][0] = (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv;
+    out[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv;
+    out[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv;
+    out[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv;
+    out[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv;
+    out[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv;
+    ok
+}
+
+/// Squared Frobenius norm of a 3x3 matrix.
+pub fn frobenius_sq(m: [[f32; DIM]; DIM]) -> f32 {
+    let mut sum = 0.0f32;
+    let mut i = 0usize;
+    while i < DIM {
+        let mut j = 0usize;
+        while j < DIM {
+            sum += m[i][j] * m[i][j];
+            j += 1;
+        }
+        i += 1;
+    }
+    sum
+}
+
 /// Transpose of a 3x3 matrix.
 pub fn transpose_3(m: [[f32; DIM]; DIM]) -> [[f32; DIM]; DIM] {
     let mut out = [[0.0f32; DIM]; DIM];

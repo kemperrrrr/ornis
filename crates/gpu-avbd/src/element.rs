@@ -10,10 +10,10 @@
 //! # Element kinds
 //!
 //! Kind codes are the packed scene ABI (`ornis-physics`' `Element` enum
-//! order): membrane `0`, bending `1`, tet `2`, edge `3`. M2 ports the triangle
-//! StVK membrane and the dihedral bending hinge; the tet stays on the CPU path
-//! until M3, so [`element_vertex`] treats it as inert (the host projection
-//! never stages it).
+//! order): membrane `0`, bending `1`, tet `2`, edge `3`. M2 ported the triangle
+//! StVK membrane and the dihedral bending hinge; M3 adds the Neo-Hookean tet,
+//! so every kind of the packed ABI has a shared implementation. An unknown
+//! kind stays inert in [`element_vertex`].
 
 use ornis_gpu_shader::dot3;
 use ornis_gpu_shader::length3;
@@ -25,9 +25,11 @@ use crate::{
 
 mod bend;
 mod membrane;
+mod tet;
 
 pub use bend::{bend_energy, bend_vertex, dihedral};
 pub use membrane::{membrane_energy, membrane_vertex};
+pub use tet::{J_MIN, tet_energy, tet_vertex};
 
 use membrane::{membrane_frame, membrane_strain, payload_dm_inv};
 
@@ -111,22 +113,22 @@ pub fn edge_vertex(
 
 /// Whether the device element path implements this kind.
 ///
-/// M2 ports the membrane, bending and distance elements; the tet lands in
-/// M3. The host staging, the upload validation and the CPU reference all ask
-/// this one predicate so a kind cannot be accepted on one side and dropped on
-/// the other.
+/// Since M3 every kind of the packed ABI is ported (membrane, bending, tet and
+/// distance). The host staging, the upload validation and the CPU reference
+/// all ask this one predicate so a kind cannot be accepted on one side and
+/// dropped on the other.
 pub fn element_kind_ported(kind: u32) -> bool {
-    if kind == ELEMENT_KIND_TET {
-        return false;
-    }
-    kind == ELEMENT_KIND_MEMBRANE || kind == ELEMENT_KIND_BEND || kind == ELEMENT_KIND_EDGE
+    kind == ELEMENT_KIND_MEMBRANE
+        || kind == ELEMENT_KIND_BEND
+        || kind == ELEMENT_KIND_TET
+        || kind == ELEMENT_KIND_EDGE
 }
 
 /// Vertices a ported kind's records must reference (`0` for an unported kind).
 pub fn element_kind_vertices(kind: u32) -> u32 {
     if kind == ELEMENT_KIND_MEMBRANE {
         MEMBRANE_VERTICES
-    } else if kind == ELEMENT_KIND_BEND {
+    } else if kind == ELEMENT_KIND_BEND || kind == ELEMENT_KIND_TET {
         MAX_ELEMENT_VERTICES as u32
     } else if kind == ELEMENT_KIND_EDGE {
         2
@@ -141,7 +143,8 @@ pub fn element_kind_vertices(kind: u32) -> u32 {
 /// share: the kind selection (and every per-kind formula below it) is the same
 /// compiled source on both targets. The block is the exact per-vertex block
 /// for the membrane (PSD-clamped material tangent), the bending Gauss-Newton
-/// block and the edge penalty block; unported kinds (tet until M3) are inert.
+/// block, the tet Neo-Hookean block (PSD-projected) and the edge penalty
+/// block; unknown kinds are inert.
 ///
 /// `kind` is the packed ABI's `f32` kind word (exact small integers) and the
 /// selection is branchless: every kind's block is evaluated and weighted by
@@ -176,7 +179,7 @@ pub fn element_vertex(
         i += 1;
     }
     // Early-return dispatch: the CPU sweep is the hot path and pays one kind,
-    // not three. This function is not reachable from the shader (the kernel
+    // not four. This function is not reachable from the shader (the kernel
     // calls the per-kind entries directly), so its branch shape is free.
     if kind == ELEMENT_KIND_MEMBRANE as f32 {
         membrane_vertex(x, payload, local, grad, hess);
@@ -186,10 +189,14 @@ pub fn element_vertex(
         bend_vertex(x, payload, local, grad, hess);
         return;
     }
+    if kind == ELEMENT_KIND_TET as f32 {
+        tet_vertex(x, payload, local, grad, hess);
+        return;
+    }
     if kind == ELEMENT_KIND_EDGE as f32 {
         edge_vertex(x, payload, local, lambda, pen, grad, hess);
     }
-    // Any other kind (the tet until M3) stays inert.
+    // Any other kind stays inert.
 }
 
 /// Scalar row residuals `C` of one element in the fixed row order, written
@@ -199,9 +206,10 @@ pub fn element_vertex(
 /// `|x1 - x0| - rest`; a membrane has three Green strain rows
 /// `[E00, E01, E11]` (the independent components of `E`, matching the
 /// `[S00, S01, S11]` layout of its material tangent); a bending hinge has one
-/// row `theta - theta0`; an unported kind has none. Rows are primal
-/// diagnostics in M2: element ALM state stays reserved (zero), so this is what
-/// the parity gate and stretch reporting evaluate, not a dual update.
+/// row `theta - theta0`; a tet has two rows `[J - 1, sqrt(I_C / 3) - 1]`
+/// (volume ratio and mean stretch); an unknown kind has none. Rows are primal
+/// diagnostics: element ALM state stays reserved (zero), so this is what the
+/// parity gate and stretch reporting evaluate, not a dual update.
 pub fn element_rows(
     kind: u32,
     x: &[[f32; AXES]; MAX_ELEMENT_VERTICES],
@@ -227,6 +235,8 @@ pub fn element_rows(
         let theta = dihedral(x, &mut grad);
         c[0] = theta - payload[ELEMENT_BEND_REST_ANGLE as usize];
         1
+    } else if kind == ELEMENT_KIND_TET {
+        tet::tet_rows(x, payload, c)
     } else if kind == ELEMENT_KIND_EDGE {
         let d = sub3(x[1], x[0]);
         c[0] = length3(d[0], d[1], d[2]) - payload[ELEMENT_EDGE_REST as usize];

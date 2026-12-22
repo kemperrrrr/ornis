@@ -30,8 +30,10 @@ const ELEMENT_MAX_VERTS: u32 = ornis_gpu_avbd::SCENE_ELEMENT_MAX_VERTICES;
 
 /// One elastic element ready for the kernel's element region (#350).
 ///
-/// The payload is per-kind (`16` words); M1 stages distance (edge) elements,
-/// whose payload is `[rest length, stiffness, damping]`.
+/// The payload is per-kind (`16` words): membrane `Dm^-1`, rest area, `mu`,
+/// `lambda`; bending rest angle and stiffness; tet `Dm^-1`, rest volume, `mu`,
+/// `lambda`; edge rest length and stiffness (see `ornis_gpu_avbd`'s
+/// `ELEMENT_*` payload offsets).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuElement {
     /// Element kind (`ornis_gpu_avbd::ELEMENT_KIND_*`).
