@@ -84,6 +84,25 @@ fn validate_element_payload(
     Ok(())
 }
 
+/// Check the whole payload region of one record against the staged payload,
+/// including the words a kind leaves zero.
+fn validate_element_payload_words(
+    index: usize,
+    record: &[f32],
+    expected: &[f32; ornis_gpu_avbd::ELEMENT_PAYLOAD_WORDS],
+) -> Result<(), String> {
+    use ornis_gpu_avbd as abi;
+    for (offset, expected) in expected.iter().enumerate() {
+        let actual = record[abi::SCENE_ELEMENT_PAYLOAD as usize + offset];
+        if actual != *expected {
+            return Err(format!(
+                "device element payload mismatch at element {index} word {offset}: {actual} != {expected}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Check the reserved dual slots: every multiplier is zero and only the first
 /// penalty slot may carry `pen0` (the stiffness of a penalty-row kind).
 fn validate_element_duals(index: usize, record: &[f32], pen0: f32) -> Result<(), String> {
@@ -169,7 +188,17 @@ impl AvbdEngine {
                 // carries the stiffness, every multiplier stays reserved.
                 validate_element_duals(index, record, e.stiffness)
             }
-            Element::Tet(_) => Ok(()),
+            Element::Tet(t) => {
+                validate_element_header(
+                    index,
+                    record,
+                    abi::ELEMENT_KIND_TET,
+                    abi::element_kind_vertices(abi::ELEMENT_KIND_TET),
+                )?;
+                validate_element_vertices(index, record, &t.v, vertex_base)?;
+                validate_element_payload_words(index, record, &t.payload())?;
+                validate_element_duals(index, record, 0.0)
+            }
         }
     }
 

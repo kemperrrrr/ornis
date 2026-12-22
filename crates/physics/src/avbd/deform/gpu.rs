@@ -7,16 +7,14 @@
 //! `dof_kind = PARTICLE`, identity orientation and zero material anchors.
 //!
 //! Ported rows: sphere contacts (single unit-weight particle per side, or one
-//! side a rigid body) and membrane, bending and distance (edge) elements. The
-//! tet is the remaining unported kind (M3). Damping has no device scene record
-//! yet. Anything outside that subset is a typed [`GpuDeformUnsupported`] and
-//! the step falls back to the authoritative CPU sweep with one counted
-//! fallback.
+//! side a rigid body) and membrane, bending, tet and distance (edge)
+//! elements. Damping has no device scene record yet. Anything outside that
+//! subset is a typed [`GpuDeformUnsupported`] and the step falls back to the
+//! authoritative CPU sweep with one counted fallback.
 
 use crate::avbd::AvbdEngine;
 
 use super::contact::{ParticleRef, SoftContact};
-use super::element::Element;
 use crate::gpu::{GpuAvbdEdge, GpuAvbdMultiSystem, GpuAvbdPose};
 
 mod element;
@@ -26,8 +24,9 @@ mod scene;
 /// Why the deformable roster cannot be projected onto the device kernel.
 #[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
 pub(crate) enum GpuDeformUnsupported {
-    /// The body carries an element kind the device kernel does not stamp yet
-    /// (tet, #350 M3).
+    /// The body carries an element kind the device kernel does not stamp.
+    /// Since M3 every kind of the packed ABI is ported, so this is the guard
+    /// for a future kind rather than a current refusal.
     #[error("deformable body {body} has {elements} elements of an unported kind")]
     Elements {
         /// Deformable registry index.
@@ -127,17 +126,16 @@ impl AvbdEngine {
     /// Why the current deformable roster cannot run on the device kernel.
     ///
     /// `None` means the projection is supported: every element is a ported
-    /// kind (M2: membrane, bending and distance edges; tets are M3), no
+    /// kind (since M3: membrane, bending, tet and distance edges), no
     /// damping, every contact a single unit-weight particle per side (rigid
     /// endpoint allowed on side B), every referenced particle in range.
     pub(crate) fn gpu_deform_projection_error(&self) -> Option<GpuDeformUnsupported> {
         for (index, body) in self.deformables.iter().enumerate() {
-            if body.elements.iter().any(|element| {
-                !matches!(
-                    element,
-                    Element::Membrane(_) | Element::Bend(_) | Element::Edge(_)
-                )
-            }) {
+            if body
+                .elements
+                .iter()
+                .any(|element| !ornis_gpu_avbd::element_kind_ported(element.kind()))
+            {
                 return Some(GpuDeformUnsupported::Elements {
                     body: index,
                     elements: body.elements.len(),
@@ -343,8 +341,9 @@ impl AvbdEngine {
 
 #[cfg(test)]
 mod tests {
+    use super::super::element::Element;
     use super::*;
-    use crate::avbd::{ClothDesc, DeformableBody};
+    use crate::avbd::{ClothDesc, DeformableBody, TetDesc};
     use crate::body::RigidBody;
     use crate::engine::PhysicsEngine;
     use glam::Vec3;
@@ -414,6 +413,39 @@ mod tests {
         }
         assert_eq!(membranes, 2, "one cell is two triangles");
         assert_eq!(bends, 1, "one interior edge is one hinge");
+    }
+
+    /// A tet cube stages its Neo-Hookean payload word for word (the 3x3
+    /// `Dm^-1`, rest volume, `mu`, `lambda`) with the damping word zero and the
+    /// dual slots reserved.
+    #[test]
+    fn tet_elements_stage_the_neo_hookean_payload() {
+        use ornis_gpu_avbd as abi;
+        let mut engine = AvbdEngine::new(Vec3::ZERO);
+        engine.add_deformable(DeformableBody::tet_cube(TetDesc::new(Vec3::ZERO, 1.0, 1)));
+        let elements = engine.gpu_element_scene();
+        let body = &engine.deformables[0];
+        assert_eq!(elements.len(), body.elements.len());
+        let mut tets = 0usize;
+        for (packed, element) in elements.iter().zip(&body.elements) {
+            let Element::Tet(t) = element else {
+                continue;
+            };
+            tets += 1;
+            assert_eq!(packed.kind, abi::ELEMENT_KIND_TET);
+            assert_eq!(packed.vertex_count, 4);
+            let mut expected = [0.0f32; abi::ELEMENT_PAYLOAD_WORDS];
+            for (slot, value) in t.dm_inv.iter().flatten().copied().enumerate() {
+                expected[abi::ELEMENT_TET_DM_INV as usize + slot] = value;
+            }
+            expected[abi::ELEMENT_TET_REST_VOLUME as usize] = t.rest_volume;
+            expected[abi::ELEMENT_TET_MU as usize] = t.mu;
+            expected[abi::ELEMENT_TET_LAMBDA as usize] = t.lambda;
+            assert_eq!(packed.payload, expected);
+            assert_eq!(packed.lam, [0.0; abi::SCENE_ELEMENT_DUAL_SLOTS as usize]);
+            assert_eq!(packed.pen, [0.0; abi::SCENE_ELEMENT_DUAL_SLOTS as usize]);
+        }
+        assert!(tets > 0, "a tet cube carries tets");
     }
 
     /// A scene mixing a rigid-rigid pair and soft contacts must give every

@@ -14,9 +14,9 @@ use super::tet::Tet;
 /// Elastic element of a [`DeformableBody`](super::DeformableBody).
 ///
 /// The variant order is the packed device ABI: membrane, bending, tet, edge.
-/// M2 pins membrane `0`, bending `1` and edge `3` by a layout test
-/// (`ornis_gpu_avbd::ELEMENT_KIND_*`); the tet `2` is staged in M3. Do not
-/// reorder.
+/// A layout test pins membrane `0`, bending `1`, tet `2` and edge `3`
+/// (`ornis_gpu_avbd::ELEMENT_KIND_*`); all four kinds are staged and solved on
+/// the device since M3. Do not reorder.
 #[derive(Clone, Debug)]
 pub(super) enum Element {
     /// StVK cloth membrane triangle.
@@ -37,6 +37,21 @@ impl Element {
             Element::Bend(e) => &e.v,
             Element::Tet(e) => &e.v,
             Element::Edge(e) => &e.v,
+        }
+    }
+
+    /// Packed-ABI kind code of this element
+    /// (`ornis_gpu_avbd::ELEMENT_KIND_*`).
+    ///
+    /// Only the device projection reads it, so it follows the `gpu` feature.
+    #[cfg(feature = "gpu")]
+    // qual:allow(dry, boilerplate) reason: "the variant-to-ABI-code map is the packed ABI definition itself; a lookup table would restate the enum order this match pins"
+    pub(super) fn kind(&self) -> u32 {
+        match self {
+            Element::Membrane(_) => ornis_gpu_avbd::ELEMENT_KIND_MEMBRANE,
+            Element::Bend(_) => ornis_gpu_avbd::ELEMENT_KIND_BEND,
+            Element::Tet(_) => ornis_gpu_avbd::ELEMENT_KIND_TET,
+            Element::Edge(_) => ornis_gpu_avbd::ELEMENT_KIND_EDGE,
         }
     }
 

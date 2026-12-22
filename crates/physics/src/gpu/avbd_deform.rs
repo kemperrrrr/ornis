@@ -3,8 +3,8 @@
 //!
 //! Mirrors `cs_main_multi` + `cs_main_scene_dual` for the ported particle
 //! subset: every vertex is a deformable particle (`dof_kind = PARTICLE`),
-//! contacts are the packed sphere pairs, elements are membrane, bending and
-//! distance records read through the vertex CSR, and no joint records are
+//! contacts are the packed sphere pairs, elements are membrane, bending, tet
+//! and distance records read through the vertex CSR, and no joint records are
 //! staged. The sweep runs the same sequence the device encodes: for every
 //! solver iteration, the colours in order (vertices ascending inside a
 //! colour), then one dual pass over the packed point ranges and element
@@ -267,7 +267,7 @@ fn pair_ranges(systems: &[GpuAvbdMultiSystem], scene: &GpuContactScene) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::avbd::{AvbdEngine, ClothDesc, DeformableBody};
+    use crate::avbd::{AvbdEngine, ClothDesc, DeformableBody, TetDesc};
     use crate::gpu::{
         GpuAvbdColorInput, GpuAvbdColoring, GpuAvbdEdge, GpuContactPair, GpuContactPoint,
         GpuElement, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver,
@@ -275,10 +275,10 @@ mod tests {
     use crate::soft::ClothPin;
     use glam::Vec3;
     use ornis_gpu_avbd::{
-        ELEMENT_KIND_MEMBRANE, ELEMENT_PAYLOAD_WORDS, MARGIN, MAX_ELEMENT_VERTICES,
-        SCENE_ELEMENT_KIND, SCENE_ELEMENT_LAM, SCENE_ELEMENT_PAYLOAD, SCENE_ELEMENT_PEN,
-        SCENE_ELEMENT_V0, SCENE_ELEMENT_VERTEX_COUNT, SCENE_ELEMENT_WORDS, SCENE_POINT_LAM,
-        SCENE_POINT_PEN, element_rows, element_vertex,
+        ELEMENT_KIND_MEMBRANE, ELEMENT_KIND_TET, ELEMENT_PAYLOAD_WORDS, MARGIN,
+        MAX_ELEMENT_VERTICES, SCENE_ELEMENT_KIND, SCENE_ELEMENT_LAM, SCENE_ELEMENT_PAYLOAD,
+        SCENE_ELEMENT_PEN, SCENE_ELEMENT_V0, SCENE_ELEMENT_VERTEX_COUNT, SCENE_ELEMENT_WORDS,
+        SCENE_POINT_LAM, SCENE_POINT_PEN, element_rows, element_vertex,
     };
 
     use super::frame::dot3;
@@ -433,6 +433,34 @@ mod tests {
         (solver, staged_colors(systems, scene, colors))
     }
 
+    /// Report a fixture's colour count (asserting at least `minimum`), build
+    /// its device solver and stage every populated colour.
+    fn colour_stage(
+        device: std::sync::Arc<wgpu::Device>,
+        queue: std::sync::Arc<wgpu::Queue>,
+        fixture: &Fixture,
+        label: &str,
+        minimum: usize,
+    ) -> (WgpuAvbdMultiSolver, Vec<StagedColor>) {
+        let colour_count = fixture.colors.iter().max().map(|max| max + 1).unwrap_or(0);
+        eprintln!(
+            "{label}: {} elements over {} vertices, {colour_count} colours",
+            fixture.scene.elements,
+            fixture.systems.len()
+        );
+        assert!(
+            colour_count >= minimum,
+            "{label} needs at least {minimum} colours, got {colour_count}"
+        );
+        solver_and_colors(
+            device,
+            queue,
+            &fixture.systems,
+            &fixture.scene,
+            &fixture.colors,
+        )
+    }
+
     /// One staged reference scene: vertex records, live poses, packed contacts
     /// and elements, colour assignment and solve gates.
     struct Fixture {
@@ -479,16 +507,17 @@ mod tests {
         particles
     }
 
-    /// Run the device sweep at each iteration count, compare every pose with
-    /// the CPU colour-ordered reference, and return the last device poses.
-    fn assert_matches_reference(
+    /// Run the device sweep and the CPU colour-ordered reference at each
+    /// iteration count, asserting pose parity, and return the last count's
+    /// `(device, reference)` poses for the quality comparison.
+    fn assert_iteration_parity(
         solver: &WgpuAvbdMultiSolver,
         inputs: &[GpuAvbdColorInput<'_>],
         fixture: &Fixture,
         dt: f32,
         iterations: &[u32],
-    ) -> Vec<GpuAvbdPose> {
-        let mut last = Vec::new();
+    ) -> (Vec<GpuAvbdPose>, Vec<GpuAvbdPose>) {
+        let mut last = (Vec::new(), Vec::new());
         for &count in iterations {
             let reference = avbd_deform_reference_sweep(
                 AvbdDeformScene {
@@ -501,10 +530,66 @@ mod tests {
                 dt,
             )
             .expect("ported subset");
-            last = device_sweep(solver, inputs, fixture, dt, count);
-            assert_poses_match(&last, &reference.poses);
+            let device = device_sweep(solver, inputs, fixture, dt, count);
+            assert_poses_match(&device, &reference.poses);
+            last = (device, reference.poses);
         }
         last
+    }
+
+    /// Run the device sweep at each iteration count, compare every pose with
+    /// the CPU colour-ordered reference, and return the last device poses.
+    fn assert_matches_reference(
+        solver: &WgpuAvbdMultiSolver,
+        inputs: &[GpuAvbdColorInput<'_>],
+        fixture: &Fixture,
+        dt: f32,
+        iterations: &[u32],
+    ) -> Vec<GpuAvbdPose> {
+        assert_iteration_parity(solver, inputs, fixture, dt, iterations).0
+    }
+
+    /// One ported element fixture end to end: colour staging, device↔reference
+    /// pose parity at one and three iterations, and the quality comparison of
+    /// the final state (residual, membrane stretch, tet volume ratio).
+    fn assert_fixture_parity(
+        test: &str,
+        fixture: impl FnOnce() -> Fixture,
+        label: &str,
+        minimum_colours: usize,
+    ) {
+        let Some((device, queue)) = device() else {
+            eprintln!("{test}: no wgpu adapter — skipped");
+            return;
+        };
+        let fixture = fixture();
+        let (solver, staged) = colour_stage(device, queue, &fixture, label, minimum_colours);
+        let inputs = color_inputs(&staged);
+        let (device, reference) =
+            assert_iteration_parity(&solver, &inputs, &fixture, 1.0 / 60.0, &[1, 3]);
+        let device_quality = quality(&fixture, &device);
+        let reference_quality = quality(&fixture, &reference);
+        eprintln!("{label} quality: device {device_quality:?} reference {reference_quality:?}");
+        assert!(
+            device_quality.residual.is_finite()
+                && device_quality.stretch.is_finite()
+                && device_quality.volume.is_finite(),
+            "{label} device state is not finite: {device_quality:?}"
+        );
+        for (name, device, reference) in [
+            (
+                "residual",
+                device_quality.residual,
+                reference_quality.residual,
+            ),
+            ("stretch", device_quality.stretch, reference_quality.stretch),
+            ("volume", device_quality.volume, reference_quality.volume),
+        ] {
+            assert!(
+                (device - reference).abs() <= 1e-3 * reference.abs().max(1.0),
+                "{label} {name}: device {device} vs reference {reference}"
+            );
+        }
     }
 
     /// Assert the device poses track the reference within primal tolerance.
@@ -564,19 +649,71 @@ mod tests {
         }
     }
 
-    /// Element residual and membrane stretch of one pose snapshot.
+    /// A `subdivisions` tet cube with its `x = 0` face pinned (a cantilever),
+    /// buckled sideways so tet gradients and tangents are non-trivial, staged
+    /// as the device sees it: particle systems carrying the element CSR
+    /// ranges, the packed scene with its element region, and the engine's own
+    /// colouring.
+    fn tet_cantilever_fixture(subdivisions: usize) -> Fixture {
+        let gravity = Vec3::new(0.0, -9.81, 0.0);
+        let mut engine = AvbdEngine::new(gravity);
+        let mut desc = TetDesc::new(Vec3::new(0.0, 2.0, 0.0), 0.6, subdivisions);
+        desc.mass = 1.0;
+        let handle = engine.add_deformable(DeformableBody::tet_cube(desc));
+        let body = engine.deformable_mut(handle).expect("tet cube");
+        let side = subdivisions.max(1) + 1;
+        let mut pinned = 0usize;
+        for k in 0..side {
+            for j in 0..side {
+                for i in 0..side {
+                    if i == 0 {
+                        assert!(body.pin((k * side + j) * side + i), "pin in range");
+                        pinned += 1;
+                    }
+                }
+            }
+        }
+        assert!(pinned > 0, "cantilever needs a pinned face");
+        for particle in 0..body.particle_count() {
+            let p = body.position(particle).expect("tet particle");
+            let buckle = 0.04 * (p.y * 6.0).sin() * (p.z * 5.0).cos();
+            assert!(body.set_position(particle, p + Vec3::X * buckle));
+        }
+        // Zero-iteration standalone step: the inertial prediction is the live
+        // pose, so the staged sweep is the pure element block solve.
+        body.step_standalone(1.0 / 60.0, Vec3::ZERO, 0);
+        let (scene, _, _) = engine.gpu_contact_scene().expect("tet scene stages");
+        let systems = engine.gpu_avbd_inertial_systems(1.0 / 60.0);
+        let poses = engine.gpu_vertex_poses();
+        let active = engine.gpu_vertex_active();
+        let coloring =
+            GpuAvbdColoring::color(engine.gpu_vertex_count(), &engine.gpu_vertex_edges());
+        Fixture {
+            active,
+            systems,
+            poses,
+            scene,
+            colors: coloring.colors().to_vec(),
+        }
+    }
+
+    /// Element residual, membrane stretch and tet volume error of one pose
+    /// snapshot.
     #[derive(Clone, Copy, Debug)]
     struct Quality {
         /// Largest assembled per-vertex element gradient norm.
         residual: f32,
         /// Largest principal stretch of any membrane triangle (1 at rest).
         stretch: f32,
+        /// Largest `|J - 1|` volume-ratio error of any tet (0 at rest).
+        volume: f32,
     }
 
     /// Evaluate [`Quality`] over every staged element at `poses`.
     fn quality(fixture: &Fixture, poses: &[GpuAvbdPose]) -> Quality {
         let mut residual: Vec<[f32; 3]> = vec![[0.0; 3]; poses.len()];
         let mut stretch = 0.0f32;
+        let mut volume = 0.0f32;
         for element in 0..fixture.scene.elements {
             let base = fixture.scene.elements_off + element * SCENE_ELEMENT_WORDS as usize;
             let word = |offset: u32| fixture.scene.words[base + offset as usize];
@@ -612,7 +749,8 @@ mod tests {
                 }
             }
             let mut c = [0.0f32; 4];
-            if kind == ELEMENT_KIND_MEMBRANE && element_rows(kind, &x, &payload, &mut c) == 3 {
+            let rows = element_rows(kind, &x, &payload, &mut c);
+            if kind == ELEMENT_KIND_MEMBRANE && rows == 3 {
                 // Principal stretches are sqrt(1 + 2 λ(E)): the Green strain
                 // eigenvalues are the eigenvalues of FᵀF shifted by one.
                 let tr = c[0] + c[2];
@@ -621,12 +759,20 @@ mod tests {
                 let l_max = 0.5 * tr + 0.5 * disc;
                 stretch = stretch.max((1.0 + 2.0 * l_max).max(0.0).sqrt());
             }
+            if kind == ELEMENT_KIND_TET && rows == 2 {
+                // Row 0 is the volume ratio `J - 1`.
+                volume = volume.max(c[0].abs());
+            }
         }
         let residual = residual
             .iter()
             .map(|g| (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt())
             .fold(0.0f32, f32::max);
-        Quality { residual, stretch }
+        Quality {
+            residual,
+            stretch,
+            volume,
+        }
     }
 
     /// A pinned chain of `count` particles joined by distance elements, with
@@ -743,71 +889,26 @@ mod tests {
     /// reported (a triangle mesh needs at least three).
     #[test]
     fn cloth_matches_the_colour_ordered_reference() {
-        let Some((device, queue)) = device() else {
-            eprintln!("cloth_matches_the_colour_ordered_reference: no wgpu adapter — skipped");
-            return;
-        };
-        let fixture = cloth_fixture(32, 32, 0.05);
-        let colour_count = fixture.colors.iter().max().map(|max| max + 1).unwrap_or(0);
-        eprintln!(
-            "32x32 cloth: {} elements over {} vertices, {colour_count} colours",
-            fixture.scene.elements,
-            fixture.systems.len()
+        assert_fixture_parity(
+            "cloth_matches_the_colour_ordered_reference",
+            || cloth_fixture(32, 32, 0.05),
+            "32x32 cloth",
+            3,
         );
-        assert!(
-            colour_count >= 3,
-            "triangle cloth needs at least three colours, got {colour_count}"
+    }
+
+    /// The tet gate (#350 M3): Neo-Hookean tet rows on the device match the
+    /// CPU colour-ordered reference pose by pose on a pinned cantilever, and
+    /// the residual and volume ratio of the final state agree. The colour
+    /// count is reported (a tet mesh needs at least four).
+    #[test]
+    fn tet_cantilever_matches_the_colour_ordered_reference() {
+        assert_fixture_parity(
+            "tet_cantilever_matches_the_colour_ordered_reference",
+            || tet_cantilever_fixture(2),
+            "tet cantilever",
+            4,
         );
-        let (solver, staged) = solver_and_colors(
-            device,
-            queue,
-            &fixture.systems,
-            &fixture.scene,
-            &fixture.colors,
-        );
-        let inputs = color_inputs(&staged);
-        // Poses after one and three iterations, vertex by vertex, and the
-        // third iteration's reference kept for the quality comparison.
-        let mut reference = None;
-        for count in [1u32, 3] {
-            let run = avbd_deform_reference_sweep(
-                AvbdDeformScene {
-                    systems: &fixture.systems,
-                    poses: &fixture.poses,
-                    scene: &fixture.scene,
-                },
-                &fixture.colors,
-                count,
-                1.0 / 60.0,
-            )
-            .expect("ported subset");
-            let device = device_sweep(&solver, &inputs, &fixture, 1.0 / 60.0, count);
-            assert_poses_match(&device, &run.poses);
-            reference = Some(run);
-        }
-        let reference = reference.expect("third iteration ran");
-        // Residual and stretch of the third iteration, device vs reference.
-        let device = device_sweep(&solver, &inputs, &fixture, 1.0 / 60.0, 3);
-        let device_quality = quality(&fixture, &device);
-        let reference_quality = quality(&fixture, &reference.poses);
-        eprintln!("cloth quality: device {device_quality:?} reference {reference_quality:?}");
-        assert!(
-            device_quality.residual.is_finite() && device_quality.stretch.is_finite(),
-            "device cloth went non-finite: {device_quality:?}"
-        );
-        for (name, device, reference) in [
-            (
-                "residual",
-                device_quality.residual,
-                reference_quality.residual,
-            ),
-            ("stretch", device_quality.stretch, reference_quality.stretch),
-        ] {
-            assert!(
-                (device - reference).abs() <= 1e-3 * reference.abs().max(1.0),
-                "cloth {name}: device {device} vs reference {reference}"
-            );
-        }
     }
 
     #[test]

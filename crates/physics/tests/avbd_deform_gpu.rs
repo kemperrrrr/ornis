@@ -1,17 +1,17 @@
-//! Deformable particles on the unified AVBD device roster (#350 M0/M1/M2).
+//! Deformable particles on the unified AVBD device roster (#350 M0-M3).
 //!
-//! Gates: particle contact scenes, distance-edge chains and cloth (membrane +
-//! bending) step on the device with zero fallbacks and track the CPU
-//! trajectory; a scene with an unported element kind (tet) still declines as
-//! one counted `UnsupportedScene` per step and the authoritative CPU sweep
-//! stays bit-identical to a CPU-only twin; a rigid-only engine colours exactly
-//! the rigid graph it always did.
+//! Gates: particle contact scenes, distance-edge chains, cloth (membrane +
+//! bending) and tet cubes step on the device with zero fallbacks and track the
+//! CPU trajectory; a pinned tet cube survives ten thousand device steps
+//! finite; a rigid-only engine colours exactly the rigid graph it always did.
 
 #![cfg(feature = "gpu")]
 
 use glam::Vec3;
 use ornis_physics::RigidBody;
-use ornis_physics::avbd::{AvbdEngine, ClothDesc, DeformHandle, DeformableBody, StrandDesc};
+use ornis_physics::avbd::{
+    AvbdEngine, ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc,
+};
 use ornis_physics::engine::PhysicsEngine;
 use ornis_physics::gpu::{GpuAvbdColoring, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver};
 use ornis_physics::soft::ClothPin;
@@ -347,6 +347,63 @@ fn cloth_steps_on_device_without_fallback() {
         ratio < 1.1,
         "cloth stretch disagrees: cpu {stretch_cpu} gpu {stretch_gpu}"
     );
+}
+
+/// A pinned tet cube runs ten thousand device steps with zero fallbacks and
+/// finite poses: the M3 long-horizon gate (no NaN, no capacity fallback).
+#[test]
+fn tet_cube_runs_ten_thousand_device_steps_without_fallback() {
+    let Some((device, queue)) =
+        device_or_skip("tet_cube_runs_ten_thousand_device_steps_without_fallback")
+    else {
+        return;
+    };
+    let mut gpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let mut desc = TetDesc::new(Vec3::new(0.0, 1.0, 0.0), 0.4, 1);
+    desc.mu = 2.0e3;
+    desc.lambda = 1.0e3;
+    let handle = gpu.add_deformable(DeformableBody::tet_cube(desc));
+    let side = 2usize;
+    let mut pins = Vec::new();
+    {
+        let body = gpu.deformable_mut(handle).expect("tet cube");
+        for k in 0..side {
+            for j in 0..side {
+                for i in 0..side {
+                    let index = (k * side + j) * side + i;
+                    if i == 0 {
+                        assert!(body.pin(index));
+                        pins.push((index, body.position(index).expect("pin particle")));
+                    }
+                }
+            }
+        }
+    }
+    assert!(!pins.is_empty());
+    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver(device, queue))));
+    for _ in 0..10_000 {
+        gpu.step(1.0 / 60.0);
+    }
+    assert_eq!(
+        gpu.gpu_fallback_steps(),
+        0,
+        "tets must stay on device, fell back with {:?}",
+        gpu.gpu_last_fallback_reason()
+    );
+    let body = gpu.deformable(handle).expect("tet body");
+    let positions = body.positions();
+    let velocities = body.velocities();
+    assert!(
+        positions.iter().all(|p| p.is_finite()),
+        "device tet cube went non-finite: {positions:?}"
+    );
+    assert!(
+        velocities.iter().all(|v| v.is_finite()),
+        "device tet cube velocities went non-finite: {velocities:?}"
+    );
+    for (index, pin) in pins {
+        assert_eq!(positions[index], pin, "pin {index} moved on device");
+    }
 }
 
 #[test]
