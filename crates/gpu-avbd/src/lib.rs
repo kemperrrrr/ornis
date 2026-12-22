@@ -561,6 +561,8 @@ pub const ELEMENT_MEMBRANE_LAMBDA: u32 = 6;
 /// Membrane payload word: damping rate (1/s, `0`: body damping is declined
 /// by the device projection).
 pub const ELEMENT_MEMBRANE_DAMPING: u32 = 7;
+/// Last of the four membrane `Dm^-1` payload words (`dm_inv[1][1]`).
+pub const ELEMENT_MEMBRANE_DM_INV_LAST: u32 = ELEMENT_MEMBRANE_DM_INV + 3;
 
 /// Bend payload word: rest dihedral angle (rad).
 pub const ELEMENT_BEND_REST_ANGLE: u32 = 0;
@@ -3940,12 +3942,12 @@ fn stamp_bend_rows<S: StorageAccess>(
             let v0 = scene.load(base + SCENE_ELEMENT_V0) as u32;
             let v1 = scene.load(base + SCENE_ELEMENT_V1) as u32;
             let v2 = scene.load(base + SCENE_ELEMENT_V0 + 2) as u32;
-            let v3 = scene.load(base + SCENE_ELEMENT_V0 + 3) as u32;
+            let v3 = scene.load(base + SCENE_ELEMENT_V0 + MAX_ELEMENT_VERTICES as u32 - 1) as u32;
             let mut x = [[0.0f32; AXES]; MAX_ELEMENT_VERTICES];
             load_vertex(poses, v0, &mut x, 0);
             load_vertex(poses, v1, &mut x, 1);
             load_vertex(poses, v2, &mut x, 2);
-            load_vertex(poses, v3, &mut x, 3);
+            load_vertex(poses, v3, &mut x, MAX_ELEMENT_VERTICES - 1);
             let mut local = 0u32;
             if v0 == sweep.index {
                 local = 0;
@@ -3957,7 +3959,7 @@ fn stamp_bend_rows<S: StorageAccess>(
                 local = 2;
             }
             if v3 == sweep.index {
-                local = 3;
+                local = MAX_ELEMENT_VERTICES as u32 - 1;
             }
             let mut payload = [0.0f32; ELEMENT_PAYLOAD_WORDS];
             load_payload(scene, base, &mut payload);

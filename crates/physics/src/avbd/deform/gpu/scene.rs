@@ -159,7 +159,7 @@ impl AvbdEngine {
                         (abi::ELEMENT_MEMBRANE_DM_INV, m.dm_inv[0][0]),
                         (abi::ELEMENT_MEMBRANE_DM_INV + 1, m.dm_inv[0][1]),
                         (abi::ELEMENT_MEMBRANE_DM_INV + 2, m.dm_inv[1][0]),
-                        (abi::ELEMENT_MEMBRANE_DM_INV + 3, m.dm_inv[1][1]),
+                        (abi::ELEMENT_MEMBRANE_DM_INV_LAST, m.dm_inv[1][1]),
                         (abi::ELEMENT_MEMBRANE_REST_AREA, m.rest_area),
                         (abi::ELEMENT_MEMBRANE_MU, m.mu),
                         (abi::ELEMENT_MEMBRANE_LAMBDA, m.lambda),

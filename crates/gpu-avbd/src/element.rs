@@ -31,6 +31,9 @@ pub const MAX_ELEMENT_VERTICES: usize = 4;
 /// Cartesian axes of one vertex block (shared by the CPU and device math).
 pub const AXES: usize = 3;
 
+/// Vertices of a membrane triangle (also its independent strain components).
+const MEMBRANE_VERTICES: u32 = 3;
+
 /// Half factor of the elastic energy split.
 const HALF: f32 = 0.5;
 
@@ -220,7 +223,7 @@ fn hinge_derivative(
     let w0 = mask(vertex == 0);
     let w1 = mask(vertex == 1);
     let w2 = mask(vertex == 2);
-    let w3 = mask(vertex == 3);
+    let w3 = mask(vertex == MAX_ELEMENT_VERTICES - 1);
     [
         scale3(dp, w1 - w0),
         scale3(dp, w2 - w0),
@@ -383,9 +386,9 @@ pub fn element_kind_ported(kind: u32) -> bool {
 /// Vertices a ported kind's records must reference (`0` for an unported kind).
 pub fn element_kind_vertices(kind: u32) -> u32 {
     if kind == ELEMENT_KIND_MEMBRANE {
-        3
+        MEMBRANE_VERTICES
     } else if kind == ELEMENT_KIND_BEND {
-        4
+        MAX_ELEMENT_VERTICES as u32
     } else if kind == ELEMENT_KIND_EDGE {
         2
     } else {
@@ -476,7 +479,7 @@ pub fn element_rows(
         c[0] = e[0];
         c[1] = e[1];
         c[2] = e[2];
-        3
+        MEMBRANE_VERTICES
     } else if kind == ELEMENT_KIND_BEND {
         let mut grad = [[0.0f32; AXES]; MAX_ELEMENT_VERTICES];
         let theta = dihedral(x, &mut grad);
