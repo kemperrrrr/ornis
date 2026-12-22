@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=440) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
+// qual:allow(srp, file_length=506) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
 // qual:allow(srp, max_independent_clusters=3) reason: "the field math, the bounce and the facing normal are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
@@ -13,6 +13,7 @@
 
 use glam::Vec3;
 use glam::Vec4;
+use ornis_gpu_abi::particles::FLIPBOOK_ONCE;
 use ornis_gpu_abi::particles::HASH_MANTISSA_SHIFT;
 use ornis_gpu_abi::particles::HASH_MUL_A;
 use ornis_gpu_abi::particles::HASH_MUL_B;
@@ -26,6 +27,7 @@ use ornis_gpu_abi::particles::MIN_NORMAL_LEN2;
 use ornis_gpu_abi::particles::SENTINEL_KEY;
 use ornis_gpu_abi::particles::STREAM_ANGLE;
 use ornis_gpu_abi::particles::STREAM_ANGULAR_SPEED;
+use ornis_gpu_abi::particles::STREAM_FLIPBOOK;
 use ornis_gpu_abi::particles::STREAM_GOLDEN;
 use ornis_gpu_abi::particles::STREAM_LIFETIME;
 use ornis_gpu_abi::particles::STREAM_SHAPE_X;
@@ -41,6 +43,70 @@ use crate::particles::ParticleCollision;
 use crate::particles::ParticleEmitter;
 use crate::particles::ParticleField;
 use crate::particles::ParticleSettings;
+
+/// Flipbook playback state of one reference particle (the host mirror of the
+/// shader record's flipbook words).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flipbook {
+    /// Current frame index.
+    pub frame: f32,
+    /// Playback rate, frames per second.
+    pub rate: f32,
+    /// Frames in the atlas.
+    pub count: f32,
+    /// Mode: `FLIPBOOK_LOOP` or `FLIPBOOK_ONCE`.
+    pub mode: f32,
+    /// Atlas grid columns.
+    pub columns: f32,
+    /// Atlas grid rows.
+    pub rows: f32,
+}
+
+impl Flipbook {
+    /// The plain whole-texture frame: one cell, one frame.
+    pub const NONE: Self = Self {
+        frame: 0.0,
+        rate: 0.0,
+        count: 1.0,
+        mode: ornis_gpu_abi::particles::FLIPBOOK_LOOP,
+        columns: 1.0,
+        rows: 1.0,
+    };
+
+    /// The playback state at `age`, mirroring the kernel's `Flipbook::at`.
+    pub fn at(self, age: f32, birth: u32) -> Self {
+        if self.count <= 1.0 {
+            return self;
+        }
+        Self {
+            frame: flipbook_frame(age, self.rate, self.count, self.mode, flipbook_phase(birth)),
+            ..self
+        }
+    }
+}
+
+/// The frame index of a flipbook at `age`, in `[0, count)`: the host mirror of
+/// the kernel's selection.
+///
+/// The cursor is `age · rate + phase` in frames; `once` clamps on the last
+/// frame, the loop wraps through the fractional part. `count <= 1` is always
+/// frame `0`.
+pub fn flipbook_frame(age: f32, rate: f32, count: f32, mode: f32, phase: f32) -> f32 {
+    if count <= 1.0 {
+        return 0.0;
+    }
+    let cursor = age * rate + phase;
+    if mode == FLIPBOOK_ONCE {
+        return cursor.floor().min(count - 1.0);
+    }
+    let local = (cursor / count).fract() * count;
+    local.floor().min(count - 1.0)
+}
+
+/// Random start phase of `birth`, in `[0, 1)`, mirroring the kernel.
+pub fn flipbook_phase(birth: u32) -> f32 {
+    hash_unit(birth, STREAM_FLIPBOOK)
+}
 
 /// One particle of the reference list (the host mirror of the shader record).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +139,8 @@ pub struct SimParticle {
     pub angle: f32,
     /// Rotation speed, in radians per second.
     pub angular_speed: f32,
+    /// Flipbook playback state of the sprite atlas.
+    pub flipbook: Flipbook,
     /// View forward axis the key is measured along; [`collide`] mirrors the
     /// kernel's response relative to it.
     pub forward: Vec3,
@@ -96,6 +164,7 @@ impl SimParticle {
             style: 0.0,
             angle: 0.0,
             angular_speed: 0.0,
+            flipbook: Flipbook::NONE,
             forward: Vec3::ZERO,
         }
     }
@@ -205,6 +274,16 @@ pub struct SpawnInput {
     pub angular_speed_min: f32,
     /// Fastest rotation speed, radians per second.
     pub angular_speed_max: f32,
+    /// Flipbook playback rate, frames per second.
+    pub frame_rate: f32,
+    /// Frames in the sprite atlas.
+    pub frame_count: f32,
+    /// Flipbook mode: loop or once.
+    pub frame_mode: f32,
+    /// Atlas grid columns.
+    pub atlas_columns: f32,
+    /// Atlas grid rows.
+    pub atlas_rows: f32,
     /// Camera eye.
     pub camera: Vec3,
     /// Camera forward axis.
@@ -221,6 +300,7 @@ impl SpawnInput {
         camera: Vec3,
         forward: Vec3,
     ) -> Self {
+        let flipbook = emitter.flipbook.sanitized();
         Self {
             seed: emitter.seed,
             origin,
@@ -240,6 +320,11 @@ impl SpawnInput {
             style: emitter.style.kernel_id() as f32,
             angular_speed_min: emitter.angular_speed[0],
             angular_speed_max: emitter.angular_speed[1],
+            frame_rate: flipbook.frames_per_second,
+            frame_count: flipbook.frame_count as f32,
+            frame_mode: flipbook.mode.kernel_id() as f32,
+            atlas_columns: flipbook.columns as f32,
+            atlas_rows: flipbook.rows as f32,
             camera,
             forward,
         }
@@ -289,6 +374,15 @@ pub fn spawn(input: &SpawnInput, birth: u32) -> SimParticle {
         style: input.style,
         angle,
         angular_speed: mix(input.angular_speed_min, input.angular_speed_max, u9),
+        // Age 0 and a phase in `[0, 1)` select frame 0, like the kernel.
+        flipbook: Flipbook {
+            frame: 0.0,
+            rate: input.frame_rate,
+            count: input.frame_count,
+            mode: input.frame_mode,
+            columns: input.atlas_columns,
+            rows: input.atlas_rows,
+        },
         forward: input.forward,
     }
 }
@@ -402,6 +496,7 @@ pub fn integrate(particle: &mut SimParticle, env: &StepEnv) {
     particle.position += particle.velocity * env.dt;
     particle.age += env.dt;
     particle.angle = wrap_angle(particle.angle + particle.angular_speed * env.dt);
+    particle.flipbook = particle.flipbook.at(particle.age, particle.birth);
     particle.forward = env.forward;
     particle.key = -dot(particle.position - env.camera, env.forward);
 }

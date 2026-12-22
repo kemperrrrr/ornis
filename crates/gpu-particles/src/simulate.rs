@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=480) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
+// qual:allow(srp, file_length=490) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
 // qual:allow(srp, max_independent_clusters=8) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers are separate small formulas"
 //! Spawn and simulate kernels.
 //!
@@ -28,6 +28,8 @@ use ornis_gpu_abi::particles::COL_COLOR_START;
 use ornis_gpu_abi::particles::COL_EMIT;
 use ornis_gpu_abi::particles::COL_FIELD;
 use ornis_gpu_abi::particles::COL_FIELD_PARAMS;
+use ornis_gpu_abi::particles::COL_FLIPBOOK;
+use ornis_gpu_abi::particles::COL_FLIPBOOK_MODE;
 use ornis_gpu_abi::particles::COL_FORWARD;
 use ornis_gpu_abi::particles::COL_FRAME;
 use ornis_gpu_abi::particles::COL_GRAVITY;
@@ -440,6 +442,7 @@ fn with_motion(
         style: particle.style,
         angle: particle.angle,
         angular_speed: particle.angular_speed,
+        flipbook: particle.flipbook,
     }
 }
 
@@ -599,6 +602,8 @@ pub fn cs_main_spawn(
     let (end_red, end_green, end_blue, end_alpha) = column::<{ COL_COLOR_END }>(params);
     let (style, _, _, blend) = column::<{ COL_VIEW }>(params);
     let (angular_min, angular_max, _, _) = column::<{ COL_ANGULAR }>(params);
+    let (frame_rate, frame_count, atlas_columns, atlas_rows) = column::<{ COL_FLIPBOOK }>(params);
+    let (frame_mode, _, _, _) = column::<{ COL_FLIPBOOK_MODE }>(params);
     let (camera, forward) = camera_axes(params);
     let spawns = spawn_count as u32;
     if id < spawns {
@@ -629,6 +634,11 @@ pub fn cs_main_spawn(
                 style,
                 angular_speed_min: angular_min,
                 angular_speed_max: angular_max,
+                frame_rate,
+                frame_count,
+                frame_mode,
+                atlas_columns,
+                atlas_rows,
                 camera,
                 forward,
             };

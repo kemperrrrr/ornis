@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=932) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
+// qual:allow(srp, file_length=1039) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
 //! Unit + GPU tests of the particle module.
 //!
 //! The pure tests run everywhere; the device tests skip (loudly, through
@@ -28,7 +28,7 @@ fn record_layout_is_one_power_of_two_record() {
         AGE, ANGLE, BIRTH, BLEND, COLOR_END, COLOR_START, KEY, LIFETIME, POSITION, RECORD_WORDS,
         SIZE_END, SIZE_START, STYLE, VELOCITY,
     };
-    assert_eq!(RECORD_WORDS, 24);
+    assert_eq!(RECORD_WORDS, 30);
     assert_eq!(POSITION, 0);
     assert_eq!(VELOCITY, 3);
     assert_eq!(AGE, 6);
@@ -46,11 +46,20 @@ fn record_layout_is_one_power_of_two_record() {
 
 #[test]
 // qual:allow(test_quality, no_sut) reason: "a layout pin: the subject is the shared ABI constants, not a function"
-fn rotation_words_close_the_record() {
-    use ornis_gpu_abi::particles::{ANGLE, ANGULAR_SPEED, RECORD_WORDS};
+fn rotation_and_flipbook_words_close_the_record() {
+    use ornis_gpu_abi::particles::{
+        ANGLE, ANGULAR_SPEED, ATLAS_COLUMNS, ATLAS_ROWS, FLIPBOOK_COUNT, FLIPBOOK_FRAME,
+        FLIPBOOK_MODE, FLIPBOOK_RATE, RECORD_WORDS,
+    };
     assert_eq!(ANGLE, 22);
     assert_eq!(ANGULAR_SPEED, ANGLE + 1);
-    assert_eq!(ANGULAR_SPEED + 1, RECORD_WORDS);
+    assert_eq!(FLIPBOOK_FRAME, ANGULAR_SPEED + 1);
+    assert_eq!(FLIPBOOK_RATE, FLIPBOOK_FRAME + 1);
+    assert_eq!(FLIPBOOK_COUNT, FLIPBOOK_RATE + 1);
+    assert_eq!(FLIPBOOK_MODE, FLIPBOOK_COUNT + 1);
+    assert_eq!(ATLAS_COLUMNS, FLIPBOOK_MODE + 1);
+    assert_eq!(ATLAS_ROWS, ATLAS_COLUMNS + 1);
+    assert_eq!(ATLAS_ROWS + 1, RECORD_WORDS);
 }
 
 #[test]
@@ -89,6 +98,109 @@ fn angular_speed_sanitizes_to_an_ordered_non_negative_range() {
     }
     .sanitized();
     assert_eq!(ordered.angular_speed, [1.0, 3.0], "the range is ordered");
+}
+
+#[test]
+fn flipbook_sanitizes_to_the_grid() {
+    let broken = ParticleFlipbook {
+        columns: 0,
+        rows: 2,
+        frame_count: 99,
+        mode: FlipbookMode::Once,
+        frames_per_second: f32::NAN,
+    }
+    .sanitized();
+    assert_eq!(broken.columns, 1, "a grid has at least one column");
+    assert_eq!(broken.rows, 2);
+    assert_eq!(broken.frame_count, 2, "the count stays inside the grid");
+    assert_eq!(broken.mode, FlipbookMode::Once);
+    assert_eq!(broken.frames_per_second, DEFAULT_FRAMES_PER_SECOND);
+    let plain = ParticleFlipbook::default();
+    assert_eq!((plain.columns, plain.rows, plain.frame_count), (1, 1, 1));
+    assert_eq!(
+        plain.lanes(),
+        (DEFAULT_FRAMES_PER_SECOND, 1.0, 1.0, 1.0),
+        "the default plays one frame of a 1x1 atlas"
+    );
+    let negative = ParticleFlipbook {
+        frames_per_second: -5.0,
+        ..ParticleFlipbook::default()
+    }
+    .sanitized();
+    assert_eq!(negative.frames_per_second, 0.0, "the rate never goes back");
+}
+
+#[test]
+fn flipbook_frame_wraps_or_clamps_by_mode() {
+    use ornis_gpu_abi::particles::{FLIPBOOK_LOOP, FLIPBOOK_ONCE};
+    // Four frames at 10 fps.
+    assert_eq!(
+        reference::flipbook_frame(0.0, 10.0, 4.0, FLIPBOOK_LOOP, 0.0),
+        0.0
+    );
+    assert_eq!(
+        reference::flipbook_frame(0.15, 10.0, 4.0, FLIPBOOK_LOOP, 0.0),
+        1.0
+    );
+    assert_eq!(
+        reference::flipbook_frame(0.45, 10.0, 4.0, FLIPBOOK_LOOP, 0.0),
+        0.0,
+        "the loop wraps past the last frame"
+    );
+    assert_eq!(
+        reference::flipbook_frame(1.0, 10.0, 4.0, FLIPBOOK_ONCE, 0.0),
+        3.0,
+        "once clamps on the last frame"
+    );
+    // The phase offsets the boundaries but starts inside frame 0.
+    assert_eq!(
+        reference::flipbook_frame(0.0, 10.0, 4.0, FLIPBOOK_LOOP, 0.5),
+        0.0
+    );
+    assert_eq!(
+        reference::flipbook_frame(0.11, 10.0, 4.0, FLIPBOOK_LOOP, 0.5),
+        1.0
+    );
+    // One frame never moves.
+    assert_eq!(
+        reference::flipbook_frame(123.0, 10.0, 1.0, FLIPBOOK_LOOP, 0.9),
+        0.0
+    );
+}
+
+#[test]
+fn integration_advances_the_flipbook_frame() {
+    let settings = ParticleSettings {
+        gravity: Vec3::ZERO,
+        dt: 0.1,
+        ..Default::default()
+    };
+    let env = reference::StepEnv::new(settings, Vec3::ZERO, Vec3::NEG_Z);
+    let mut particle = reference::SimParticle::sentinel();
+    particle.lifetime = 10.0;
+    particle.flipbook = reference::Flipbook {
+        rate: 10.0,
+        count: 4.0,
+        columns: 2.0,
+        rows: 2.0,
+        ..reference::Flipbook::NONE
+    };
+    for _ in 0..2 {
+        reference::integrate(&mut particle, &env);
+    }
+    let expected = reference::flipbook_frame(
+        0.2,
+        10.0,
+        4.0,
+        0.0,
+        reference::flipbook_phase(particle.birth),
+    );
+    assert_eq!(particle.flipbook.frame, expected);
+    assert!(
+        particle.flipbook.frame >= 2.0,
+        "0.2 s at 10 fps is frame 2 plus the phase: {}",
+        particle.flipbook.frame
+    );
 }
 
 #[test]
@@ -332,6 +444,7 @@ fn integration_matches_one_explicit_step() {
         style: 0.0,
         angle: 0.0,
         angular_speed: 0.0,
+        flipbook: reference::Flipbook::NONE,
         forward: Vec3::NEG_Z,
     };
     reference::integrate(&mut particle, &env);
