@@ -186,7 +186,7 @@ impl CustomBench {
         }
         let gbuffer = submit_and_wait(device, queue, gbuffer);
         let shadows = submit_and_wait(device, queue, shadows);
-        let gpu = stamps.and_then(|stamps| stamps.read(device, queue));
+        let gpu = stamps.map_or([None; 2], |stamps| stamps.read(device, queue));
         self.triangles = frame_triangles(&staged, &customs, renderer.shadow_lod());
         Sample {
             cpu,

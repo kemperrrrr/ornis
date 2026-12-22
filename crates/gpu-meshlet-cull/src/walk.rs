@@ -21,7 +21,7 @@
 //!    outside the frustum holds no meshlet `cs_main_meshlet`'s frustum
 //!    test keeps, and one whose LOD sphere's error surely does not show
 //!    leaves nothing the cut draws below it: either way the entry ends
-//!    there (`node_frustum`, `ornis_gpu_cluster_lod::walk::walk_node`). A
+//!    there (`node_frustum`, `ornis_gpu_cluster_lod::walk::expand_node`). A
 //!    node wholly inside the frustum queues its children with
 //!    [`CONTAINED_BIT`] set in the instance word, and their subtree skips
 //!    the frustum test (it could drop nothing there). Otherwise
@@ -35,12 +35,20 @@
 //!    of the occlusion ([`crate::occlusion`]), `cs_main_meshlet_pairs_stream`
 //!    into the triangle stream ([`crate::stream`]).
 //!
-//! No pass needs a dispatch of its own to size the next: each invocation
+//! A walk pass takes its slots a workgroup at a time (`gather`): each
+//! invocation adds what its entry queues and finds to the workgroup's
+//! words, then one invocation takes the workgroup's slots in the next
+//! pass's region and in the pairs with one global atomic add each, and
+//! every invocation writes its entries from its share. The global count
+//! words then see one add per workgroup instead of one per entry and pair
+//! — on a single word, the adds of one pass serialise.
+//!
+//! No pass needs a dispatch of its own to size the next: each workgroup
 //! that takes slots in the next pass's region or the pairs grows that
 //! pass's dispatch record by the workgroups its slots open
 //! (`ornis_gpu_cluster_lod::walk::grow_dispatch`). The ranges tile the
 //! slots from `0`, so the record ends exactly sized, by relaxed atomic adds
-//! alone, with no invocation waiting for another. A pass may not write the
+//! alone, with no workgroup waiting for another. A pass may not write the
 //! buffer it is dispatched from, so record `depth` of pass `depth` sits in
 //! the even passes' buffer or the odd passes', and a pass grows the next
 //! pass's in the other parity's (binding 20). The pair pass's record is
@@ -83,11 +91,10 @@
 //! | 0 | 20 | the walk entry: the dispatch records of the passes of the other parity; the args entry: the even passes' (atomic) |
 //! | 0 | 22 | the pair entries only: the walk's counts (read-only) |
 
+use ornis_gpu_cluster_lod::LodView;
 use ornis_gpu_cluster_lod::walk::{
-    Children, NODE_BOUNDS_RADIUS_WORD, NODE_BOUNDS_WORD, NODE_WORDS, NodeVisit, Queue,
-    grow_dispatch, walk_node,
+    NODE_BOUNDS_RADIUS_WORD, NODE_BOUNDS_WORD, NODE_WORDS, grow_dispatch,
 };
-use ornis_gpu_cluster_lod::{LOD_WORDS, LodView, cut_miss, load_lod};
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::ReadOnly;
@@ -96,11 +103,15 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
+use ornis_gpu_shader::{local_invocation_index, workgroup_barrier};
 
 use crate::geometry::{Model, nearest_reach, node_sphere};
+use gather::{Share, Sizing};
+
+mod gather;
 use crate::{
-    COUNT_WORD_FIELD, EYE_FIELD, LOD_FIRST_FIELD, LOD_SCALE_FIELD, MeshletParams, RECORD_WORDS,
-    REGION_FIELD, REGION_FIRST_FIELD, WORKGROUP, append, load_model,
+    COUNT_WORD_FIELD, EYE_FIELD, LOD_FIRST_FIELD, LOD_SCALE_FIELD, MeshletParams, REGION_FIELD,
+    REGION_FIRST_FIELD, WORKGROUP, append,
 };
 
 /// The walk's pass record (struct 3, `32` bytes, laid out like the host
@@ -164,19 +175,6 @@ struct Visit {
     lod_first: u32,
 }
 
-/// Where a leaf appends the pairs it finds.
-#[derive(Clone, Copy)]
-struct Pairs {
-    /// The word of the pair count in the walk's counts.
-    count_word: u32,
-    /// The first word of the pairs in the walk buffer.
-    at: u32,
-    /// Pairs the walk buffer holds.
-    room: u32,
-    /// Workgroups per row of the pair pass's dispatch.
-    row: u32,
-}
-
 /// Bit of a queued entry's instance word: the entry's node lies wholly
 /// inside the frustum, and so does its subtree, which skips the frustum
 /// test (`node_frustum`). A `PerObject` index stays below it.
@@ -234,41 +232,6 @@ fn node_frustum(
     0
 }
 
-/// Tests each member of a leaf as `cs_main_meshlet`'s LOD test does and
-/// appends the instance with each member of its cut to the pairs (one
-/// atomic add per pair, and the pair pass's dispatch — record
-/// `pairs.count_word` of the counts — grown by the workgroup a pair opens;
-/// a pair past the room is dropped rather than written past it, which the
-/// host's room rules out).
-// qual:allow(test_quality, untested) reason: "reads and writes GPU bindings; the device gate `tests/meshlet_cull_parity.rs` runs it"
-#[inline(always)]
-fn cut_members(
-    (visit, members, pairs): (Visit, Children, Pairs),
-    (bounds, tree): (
-        &Storage<f32, 0, 5, ReadOnly>,
-        &Storage<u32, 0, 17, ReadOnly>,
-    ),
-    walked: &Storage<u32, 0, 18, ReadWrite>,
-    counts: &Storage<AtomicU32, 0, 19, ReadWrite>,
-) {
-    let mut member = 0;
-    while member < members.count {
-        let meshlet = tree.load(members.first + member);
-        let lod = load_lod(bounds, visit.lod_first + meshlet * LOD_WORDS);
-        if cut_miss(visit.model, lod, visit.view) <= 0.0 {
-            let slot = counts.atomic_add(pairs.count_word, 1);
-            let sizing = (pairs.room, pairs.row);
-            grow_dispatch(counts, pairs.count_word, (slot, 1), sizing);
-            if slot < pairs.room {
-                let at = pairs.at + slot * ENTRY_WORDS;
-                walked.store(at, visit.object);
-                walked.store(at + 1, meshlet);
-            }
-        }
-        member += 1;
-    }
-}
-
 /// Counts the entries of the first pass (see the module docs), each
 /// listed instance with each seed, into count word `0` and sizes its
 /// dispatch, `walk_dispatch` of them, into dispatch record `0` of the even
@@ -313,17 +276,20 @@ pub fn cs_main_meshlet_walk_args(
 }
 
 /// Visits entry `y · row · WORKGROUP + id` of pass `depth` (at most
-/// [`CAP_FIELD`] of its count): drops it when its node lies wholly outside
-/// the frustum (`node_frustum`) or its error surely does not show, else
-/// queues the node's children for the next pass or, for a leaf, appends
-/// the instance with each member in its cut to the pairs; either grows the
-/// dispatch record of the pass it queues for: record `depth + 1` of the
-/// other parity's buffer, or the pair pass's in the counts.
+/// [`CAP_FIELD`] of its count) in three steps around two workgroup
+/// barriers, every invocation reaching both (no early return):
 ///
-/// Every scalar uniform field is read before the first branch, so no read
-/// is sunk into one; only the frustum planes are read later, by an entry
-/// `node_frustum` has to test (not dropped by the count, not contained).
-/// Bindings: see the module docs.
+/// 1. it gathers its entry (`gather::visit_entry`: dropped, or an inner node's
+///    children, or a leaf's members in the cut) and adds what it queues
+///    and finds to the workgroup's totals;
+/// 2. invocation `0` takes the workgroup's slots, one global add per queue
+///    (`gather::claim`), and grows the dispatch records they open;
+/// 3. it writes its children into the next pass's region and its pairs.
+///
+/// The pass's count is read by invocation `0` alone, ahead of the first
+/// barrier. Every scalar uniform field is read before the first branch,
+/// so no read is sunk into one; only the frustum planes are read later,
+/// by an entry `node_frustum` has to test. Bindings: see the module docs.
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_walk")]`.
@@ -358,54 +324,42 @@ pub fn cs_main_meshlet_walk(
     let seeds_at = walk.field_u32::<SEEDS_AT_FIELD>();
     let pair_room = walk.field_u32::<PAIR_ROOM_FIELD>();
     let cap = walk.field_u32::<CAP_FIELD>();
+    let lane = local_invocation_index();
     let entry = ornis_gpu_shader::global_invocation_lane::<1>() * row * WORKGROUP + id;
-    let count = counts.atomic_add(depth, 0);
-    if entry >= count || entry >= cap {
-        return;
-    }
+    let view = LodView { eye, lod_scale };
     let region = room * ENTRY_WORDS;
     let here = (depth & 1) * region;
-    let at = here + entry * ENTRY_WORDS;
-    let (word, node) = if depth > 0 {
-        (walked.load(at), walked.load(at + 1))
+    gather::open(lane, &counts, depth);
+    workgroup_barrier();
+    let share = if entry < gather::pass_count() && entry < cap {
+        let at = here + entry * ENTRY_WORDS;
+        let queued = if depth > 0 {
+            (walked.load(at), walked.load(at + 1))
+        } else {
+            seed_entry((&visible, &tree), (region_first, seeds_at), entry)
+        };
+        let bindings = (&params, &objects, &nodes);
+        gather::visit_entry(queued, (view, lod_first), bindings, (&bounds, &tree))
     } else {
-        seed_entry((&visible, &tree), (region_first, seeds_at), entry)
+        Share::idle(gather::no_visit(view, lod_first))
     };
-    let object = word & (CONTAINED_BIT - 1);
-    let model = load_model(&objects, object * RECORD_WORDS);
-    let contained = node_frustum(&params, &nodes, (model, node), word & CONTAINED_BIT);
-    if contained == OUTSIDE {
-        return;
-    }
-    let node_visit = NodeVisit {
-        instance: object | contained,
-        node,
-        model,
-        view: LodView { eye, lod_scale },
-        next: Queue {
-            count_word: depth + 1,
-            region: region - here,
+    let offsets = gather::take(share);
+    workgroup_barrier();
+    if lane == 0 {
+        let sizing = Sizing {
+            depth,
+            passes,
             room,
-        },
-    };
-    let walked_node = walk_node(node_visit, &nodes, &tree, &walked, &counts);
-    let queued = walked_node.queued;
-    let sizing = (room, row);
-    grow_dispatch(&next, depth + 1, (queued.first, queued.count), sizing);
-    let visit = Visit {
-        view: node_visit.view,
-        model: node_visit.model,
-        object,
-        lod_first,
-    };
-    let pairs = Pairs {
-        count_word: passes,
-        at: pairs_at,
-        room: pair_room,
-        row,
-    };
-    let leaf = (visit, walked_node.members, pairs);
-    cut_members(leaf, (&bounds, &tree), &walked, &counts);
+            pair_room,
+            row,
+        };
+        gather::claim((&counts, &next), sizing);
+    }
+    workgroup_barrier();
+    let (child_slot, pair_slot) = gather::first_slots(offsets);
+    gather::write_children(&walked, share, (region - here, room), child_slot);
+    let pairs = (pairs_at, pair_room);
+    gather::write_pairs(&walked, (&bounds, &tree), share, pairs, pair_slot);
 }
 
 /// Entry `entry` of the first pass: listed instance `entry / seeds` (its
