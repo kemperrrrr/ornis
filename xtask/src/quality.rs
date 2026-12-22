@@ -1508,7 +1508,7 @@ fn level1(stages: &mut StageList<'_>) {
         "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
          --test frame_cull_parity --test detail_cull_parity --test occlusion_parity \
          --test triangle_cull_parity --test meshlet_cull_parity --test cluster_lod_parity \
-         -- --test-threads=1 auto_exposure:: gpu_parity_ motion_history_gpu::",
+         -- --test-threads=1 --nocapture auto_exposure:: gpu_parity_ motion_history_gpu::",
         stages.cargo(&[
             "test",
             "-p",
@@ -1532,6 +1532,9 @@ fn level1(stages: &mut StageList<'_>) {
             "cluster_lod_parity",
             "--",
             "--test-threads=1",
+            // The shared GPU context prints the adapter name and backend once;
+            // `--nocapture` keeps that line in the CI log.
+            "--nocapture",
             "auto_exposure::",
             "gpu_parity_",
             "motion_history_gpu::",

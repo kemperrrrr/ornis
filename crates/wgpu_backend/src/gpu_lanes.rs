@@ -159,35 +159,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 ";
 
     /// Adapter if the machine has one; `None` (skip the test) otherwise.
-    async fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::empty(),
-            memory_budget_thresholds: Default::default(),
-            backend_options: Default::default(),
-            display: None,
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            })
-            .await
-            .ok()?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: None,
-                default_queue: wgpu::QueueDescriptor { label: None },
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-            })
-            .await
-            .ok()
+    fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        crate::test_gpu::for_tests_or_skip(
+            wgpu::Features::empty(),
+            wgpu::Limits::downlevel_defaults(),
+        )
     }
 
     fn scale_pipeline(
@@ -258,7 +234,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn cpu_verdict_writes_back_to_store() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut store = filled_store(8);
@@ -283,7 +259,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn gpu_verdict_writes_back_to_store() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut store = filled_store(64);
@@ -307,7 +283,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn slot_reused_across_runs() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut store = filled_store(64);
@@ -332,7 +308,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn lane_growth_rebuilds_slot() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         // CPU verdict throughout (avoids sizing a kernel per length); the
@@ -363,7 +339,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn store_mutation_between_runs_reaches_gpu() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut store = filled_store(64);
@@ -400,7 +376,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn two_component_types_keep_separate_slots() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut store = filled_store(64);
@@ -448,7 +424,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn lane_shrink_rebuilds_slot() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         // CPU verdict throughout (avoids sizing a kernel per length); the
@@ -496,7 +472,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn missing_lane_returns_none() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut store = ornis_core::SmartStore::new();

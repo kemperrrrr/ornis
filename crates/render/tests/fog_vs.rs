@@ -400,7 +400,7 @@ fn encode_and_submit(
 fn fog_vertex_kernel_matches_the_production_stage() {
     assert_eq!(SIZE, 8, "CAPTURE indexes rows with `* 8u`");
     let Some((device, queue)) = device() else {
-        if std::env::var_os("ORNIS_REQUIRE_GPU").is_none() {
+        if !ornis_render::gpu_required() {
             eprintln!("no adapter; skipping (set ORNIS_REQUIRE_GPU to fail instead)");
             return;
         }

@@ -301,36 +301,19 @@ fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
 }
 
 /// Headless adapter and device, or `None` on a host without one.
+///
+/// The process-wide context of `ornis_render::gpu_test` honours
+/// `WGPU_BACKEND` and serializes device creation; a missing adapter panics
+/// instead of skipping when `ORNIS_REQUIRE_GPU` requires the GPU.
 fn adapter_or_skip() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::empty(),
-        backend_options: wgpu::BackendOptions::default(),
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-        display: None,
-    });
-    let opened = pollster::block_on(async {
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await
-            .ok()?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-            .ok()
-    });
+    let opened = ornis_render::gpu_test::device(wgpu::Features::empty(), false).ok();
     if let Some(pair) = opened {
         return Some(pair);
     }
     assert!(
-        !gpu_required(),
+        !ornis_render::gpu_required(),
         "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
     );
     eprintln!("SKIP: no wgpu adapter (CI runs this on lavapipe)");
     None
-}
-
-/// Whether a missing adapter is a failure rather than a skip.
-fn gpu_required() -> bool {
-    std::env::var("ORNIS_REQUIRE_GPU").is_ok_and(|value| !value.is_empty() && value != "0")
 }

@@ -48,7 +48,7 @@ const SRC: f32 = 0.25;
 const EXTRA: f32 = 0.25;
 
 fn gpu_required() -> bool {
-    env_flag_enabled("ORNIS_REQUIRE_GPU")
+    ornis_gpu_abi::gpu_env::gpu_required()
 }
 
 fn env_flag_enabled(name: &str) -> bool {

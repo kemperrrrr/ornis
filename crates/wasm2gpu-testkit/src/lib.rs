@@ -140,6 +140,8 @@ pub fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         apply_limit_buckets: false,
     }))
     .ok()?;
+    let info = adapter.get_info();
+    eprintln!("wasm2gpu test adapter: {} ({:?})", info.name, info.backend);
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("wasm2gpu e2e"),
         default_queue: wgpu::QueueDescriptor { label: None },

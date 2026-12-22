@@ -25,6 +25,10 @@ ornis-gpu-blit = { path = "../gpu-blit", version = "0.1.0" }
 [dev-dependencies]
 # The orbit-speed test builds a camera from world-space vectors.
 glam = "0.34"
+# The shared GPU test context (`ornis_render::gpu_test`) for `blit_parity`:
+# integration tests are separate crate roots, so the feature has to be
+# requested here.
+ornis-render = { path = "../render", features = ["test-util"] }
 
 [lints]
 workspace = true
