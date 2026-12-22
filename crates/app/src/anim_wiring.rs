@@ -16,12 +16,12 @@ use std::collections::HashMap;
 use glam::{Mat4, Quat, Vec3};
 use ornis_animation::{
     AnimClip, AnimEvent, AnimFade, AnimPlayer, AnimTrack, Animator, AnimatorError, BasePull,
-    ClipEvents, ClipId, ClipSyncMarks, ControlRig, Effector, FREEFORM_MAX_POINTS, IkStack, JointId,
-    JointMask, JointPose, JointTrack, JointTrs, Key, KeyTrack, MachineCursor, MaskId, MorphTarget,
-    MorphTargets, MorphWeights, RetargetMap, SkelClip, SkelFade, SkelInertia, SkelLayerStack,
-    SkelPlayer, SkelTree, SkelTreePlayer, Skeleton, SkinnedMesh, SwitchCursor, SyncMark, TreeChild,
-    TreeChild2d, TreeNodeDef, TreeParam, TreeTransition, fade_in_flight, freeform_cache,
-    switch_selection, try_animator,
+    ClipEvents, ClipId, ClipSyncMarks, ControlRig, Effector, FREEFORM_MAX_POINTS, IkLocalPose,
+    IkMode, IkStack, JointId, JointMask, JointPose, JointTrack, JointTrs, Key, KeyTrack,
+    MachineCursor, MaskId, MorphTarget, MorphTargets, MorphWeights, RetargetMap, SkelClip,
+    SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree, SkelTreePlayer, Skeleton,
+    SkinnedMesh, SwitchCursor, SyncMark, TreeChild, TreeChild2d, TreeNodeDef, TreeParam,
+    TreeTransition, fade_in_flight, freeform_cache, switch_selection, try_animator,
 };
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::{ChildOf, Clamped01, Entity, GlobalTransform, Seconds, SmartStore};
@@ -734,6 +734,39 @@ pub fn set_control_rig(store: &mut SmartStore, root: Entity, rig: ControlRig) ->
     };
     let stack = rig.into_stack(root_world);
     set_skel_ik(store, root, stack.effectors, stack.base)
+}
+
+/// Selects how `root`'s IK runs (issue #381): on the host
+/// ([`IkMode::Cpu`], the reference and the default) or in the render-side
+/// compute pass `IK → FK → palette` ([`IkMode::Gpu`]).
+///
+/// GPU mode is a **request**, not a promise: the render admission keeps the
+/// root on the CPU path when any §5 condition fails (an active ragdoll
+/// blend, an over-limit or unordered skeleton, no staged skin palette), and
+/// the CPU reference keeps running either way. Node-bound joint tracks are
+/// admitted since #532: the pass computes the node poses and the attached
+/// objects' records as well.
+///
+/// In GPU mode the sample stage publishes the pre-IK local pose (and the
+/// node tracks it drives) into [`IkLocalPose`] for the renderer to pack;
+/// switching back to CPU removes that lane entry. Returns whether `root`
+/// carries a [`Skeleton`] (nothing is written without one).
+pub fn set_skel_ik_mode(store: &mut SmartStore, root: Entity, mode: IkMode) -> bool {
+    if store
+        .read_lane::<Skeleton>()
+        .is_none_or(|skeletons| skeletons.get(root).is_none())
+    {
+        return false;
+    }
+    store.register::<IkMode>();
+    store.insert(root, mode);
+    if mode.is_gpu() {
+        store.register::<IkLocalPose>();
+        store.insert(root, IkLocalPose::default());
+    } else if let Some(mut poses) = store.write_lane::<IkLocalPose>() {
+        poses.remove(root);
+    }
+    true
 }
 
 /// The world matrix of `root`'s frame: its own `GlobalTransform`, or the
@@ -2469,6 +2502,39 @@ mod tests {
         assert!(
             lane.get(root).is_none(),
             "an empty set clears the stack («an empty stack clears it»)"
+        );
+    }
+
+    /// `set_skel_ik_mode` requires the skeleton anchor and toggles the mode
+    /// and the pre-IK publication lane together (opt-in lane, removed on
+    /// CPU).
+    #[test]
+    fn set_skel_ik_mode_toggles_the_lane_pair() {
+        let mut store = SmartStore::new();
+        let bare = store.create_entity();
+        assert!(!set_skel_ik_mode(&mut store, bare, IkMode::Gpu));
+        let root = ik_root(&mut store);
+        assert!(set_skel_ik_mode(&mut store, root, IkMode::Gpu));
+        let mode = store
+            .read_lane::<IkMode>()
+            .and_then(|lane| lane.get(root).copied());
+        assert_eq!(mode, Some(IkMode::Gpu));
+        assert!(
+            store
+                .read_lane::<IkLocalPose>()
+                .is_some_and(|lane| lane.contains(root)),
+            "gpu mode inserts the pre-IK lane"
+        );
+        assert!(set_skel_ik_mode(&mut store, root, IkMode::Cpu));
+        let mode = store
+            .read_lane::<IkMode>()
+            .and_then(|lane| lane.get(root).copied());
+        assert_eq!(mode, Some(IkMode::Cpu));
+        assert!(
+            !store
+                .read_lane::<IkLocalPose>()
+                .is_some_and(|lane| lane.contains(root)),
+            "cpu mode drops the pre-IK lane"
         );
     }
 

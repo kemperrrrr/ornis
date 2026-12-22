@@ -258,6 +258,24 @@ active-100k) и #112.
   (particle–particle, vertex–triangle, edge–edge) и particle–rigid
   AVBD-рядами с трением и warm start внутри того же итерационного
   цикла; DAT-усечение (C5a/C5b) и attachment-ряды остаются на #350.
+  **2026-12-21:** GPU-перенос деформируемых (#350) M0: единый vertex
+  roster (rigid-индексы первыми и без изменений), `dof_kind` в
+  system-записи, 8-word count uniform, пустой element-регион, 3×3 LDL
+  и интеграция только позиции для частиц, sphere-контакты на
+  существующем ядре; CPU colour-ordered референс и паритет-тест.
+  Элементы/ткань/объёмы (M1–M3), self-collision/coupling (M4) и
+  non-penetration (M5) идут следующими вехами; по умолчанию GPU
+  остаётся выключен.
+  **2026-12-21:** GPU-перенос деформируемых (#350) M1: element-регион
+  живой (32-word записи + per-particle CSR через `row_start/row_count`),
+  distance/edge-элементы решаются ядром на top-left 3×3 из общей
+  математики `ornis_gpu_avbd::edge_vertex_terms` (её же зовёт CPU-sweep),
+  пины (`inv_mass = 0`) держатся; M1-ряды primal-only: `lam`/`pen` слоты
+  записи зарезервированы (`pen` = stiffness, `lam` = 0), дуалы элементов
+  остаются решением #348. Цепочка проходит 180-шаговый паритет с CPU при
+  0 fallback'ов.
+  Ткань (M2), объёмы (M3), self-collision/coupling (M4) и
+  non-penetration (M5) остаются следующими вехами.
 
 ## Актуализация 2026-09-20: SI-переименование, GameWorld, иерархия физики, xtask e2e
 

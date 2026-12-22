@@ -15,11 +15,12 @@ use ornis_physics::gpu::{
     GPU_BODY_STRIDE, GpuAvbdColorInput, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass,
     GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneInput, GpuAvbdStub, GpuAvbdSystem,
     GpuBatch, GpuBodyState, GpuContactPair, GpuContactScene, GpuContactSceneError,
-    GpuDispatchError, GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY, WgpuAvbdDualSolver,
-    WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu, avbd_dual_update_scalar,
-    avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl,
-    avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu, avbd_stub_wgsl,
-    contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
+    GpuDispatchError, GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY, SolveWave,
+    WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
+    avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
+    avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu,
+    avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
+    solve_params_waves,
 };
 use std::sync::Arc;
 
@@ -104,6 +105,52 @@ fn solve_params_mirror_old_per_iteration_values() {
     assert!(solve_params_bool(0, false).is_empty());
 }
 
+/// Wave schedule params: iteration-major, one entry per wave, carrying the
+/// wave's first batch in the fourth word (the kernel adds it to its batch
+/// index).
+#[test]
+fn solve_params_waves_are_iteration_major() {
+    let waves = [
+        SolveWave {
+            first_batch: 0,
+            count: 3,
+        },
+        SolveWave {
+            first_batch: 3,
+            count: 2,
+        },
+    ];
+    let params = solve_params_waves(2, &waves, RestitutionGate::Suppressed);
+    assert_eq!(
+        params,
+        vec![[0, 2, 0, 0], [0, 2, 0, 3], [1, 2, 0, 0], [1, 2, 0, 3]]
+    );
+}
+
+/// The full pass list covers every `(iteration, wave)` pair even when it does
+/// not fit one params chunk: the solver splits it across submits instead of
+/// dropping the tail.
+#[test]
+fn solve_params_waves_cover_every_pass_beyond_one_chunk() {
+    let waves: Vec<SolveWave> = (0..129)
+        .map(|b| SolveWave {
+            first_batch: b,
+            count: 1,
+        })
+        .collect();
+    let params = solve_params_waves(8, &waves, RestitutionGate::Suppressed);
+    assert_eq!(params.len(), 8 * 129);
+    for k in 0..8u32 {
+        for w in 0..129u32 {
+            assert_eq!(
+                params[(k * 129 + w) as usize],
+                [k, 8, 0, w],
+                "pass (iter {k}, wave {w}) missing or out of order"
+            );
+        }
+    }
+}
+
 #[test]
 fn gpu_pack_produces_disjoint_batches() {
     let bodies = vec![
@@ -165,17 +212,41 @@ fn gpu_pack_produces_disjoint_batches() {
             mk_state(m.body_a.index(), m.body_b.index())
         })
         .collect();
-    let single_indices: Vec<usize> = (0..3).collect();
 
-    let (batches, count) = pack_single_point_batches(&bodies, &states, &manifolds, &single_indices);
-    assert_eq!(count, 2, "should form 2 batches: [1, 2] with conflict");
+    let packed = pack_single_point_batches(&bodies, &states, &manifolds);
+    // Greedy colouring: (0,1) opens wave 0, (0,2) conflicts with it and opens
+    // wave 1, (3,4) fits back into wave 0. Within a wave every contact is
+    // disjoint, so up to four share a batch: wave 0 packs two lanes and wave 1
+    // one.
     assert_eq!(
-        batches[0].count, 1,
-        "first batch only has the non-conflicting contact... wait"
+        packed.waves.len(),
+        2,
+        "two disjoint waves: {:?}",
+        packed.waves
     );
-    // Actually with greedy pack: (0,1) starts batch; (0,2) conflicts → flush batch1(1), start batch2 with (0,2); (3,4) clears bodies → adds to batch2.
-    // So batch[0].count = 1 (just 0,1), batch[1].count = 2 (0,2 + 3,4).
-    assert_eq!(batches[1].count, 2, "second batch has 2 lanes");
+    assert_eq!(
+        packed.waves[0],
+        SolveWave {
+            first_batch: 0,
+            count: 1
+        }
+    );
+    assert_eq!(
+        packed.waves[1],
+        SolveWave {
+            first_batch: 1,
+            count: 1
+        }
+    );
+    assert_eq!(packed.batches.len(), 2);
+    assert_eq!(packed.batches[0].count, 2, "wave 0 packs (0,1) and (3,4)");
+    assert_eq!(
+        packed.batches[1].count, 1,
+        "wave 1 holds the conflicting (0,2)"
+    );
+    // The lane order follows the wave-major batch order, not contact order:
+    // wave 0's contacts (0 and 2) come before wave 1's (1).
+    assert_eq!(packed.order, vec![0, 2, 1]);
 }
 
 #[test]
@@ -575,6 +646,184 @@ fn gpu_solver_tracks_cpu_engine() {
             bg.velocity
         );
     }
+}
+
+/// Sphere radius of the SI stack scenes below.
+const STACK_RADIUS: f32 = 0.5;
+
+/// Ground box half extents of the SI stack scenes below.
+fn ground_half() -> Vec3 {
+    Vec3::new(4.0, 0.5, 4.0)
+}
+
+/// Scene for the SI trajectory gates: a ground box and a square grid of
+/// resting stacks of spheres. Every contact is single-point, so with a GPU
+/// solver attached the whole contact set is solved by the GPU SI path.
+fn si_stack_scene(stacks: usize, per_stack: usize) -> SequentialImpulseEngine {
+    let ground = ground_half();
+    let mut engine = SequentialImpulseEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    engine.add_body(RigidBody::new_box(Vec3::ZERO, ground, 0.0));
+    let columns = (stacks as f32).sqrt().ceil() as usize;
+    for stack in 0..stacks {
+        let x = (stack % columns) as f32 * 2.0 - (columns as f32 - 1.0);
+        let z = (stack / columns) as f32 * 2.0;
+        for level in 0..per_stack {
+            let y = ground.y + STACK_RADIUS + level as f32 * 2.0 * STACK_RADIUS;
+            engine.add_body(RigidBody::new_sphere(Vec3::new(x, y, z), STACK_RADIUS, 1.0));
+        }
+    }
+    engine
+}
+
+/// Mean height of the dynamic bodies (body 0 is the ground).
+fn mean_height(engine: &SequentialImpulseEngine, bodies: usize) -> f32 {
+    let sum: f32 = (1..=bodies)
+        .filter_map(|i| engine.get_body(i.into()))
+        .map(|b| b.position.y)
+        .sum();
+    sum / bodies as f32
+}
+
+/// Largest per-body height difference between two engines.
+fn worst_height_drift(
+    a: &SequentialImpulseEngine,
+    b: &SequentialImpulseEngine,
+    bodies: usize,
+) -> f32 {
+    (1..=bodies)
+        .filter_map(|i| Some((a.get_body(i.into())?, b.get_body(i.into())?)))
+        .map(|(ba, bb)| (ba.position.y - bb.position.y).abs())
+        .fold(0.0, f32::max)
+}
+
+/// Height of the lowest sphere bottom over the ground top.
+fn lowest_bottom(engine: &SequentialImpulseEngine, bodies: usize) -> f32 {
+    (1..=bodies)
+        .filter_map(|i| engine.get_body(i.into()))
+        .map(|b| b.position.y - STACK_RADIUS)
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// The GPU SI path must be reproducible and track the CPU reference on a
+/// stack scene: before the wave schedule (issue #286) two runs of the same
+/// scene diverged because workgroups raced on shared body state, and tall
+/// stacks sank through the floor.
+#[test]
+fn gpu_si_stacks_are_deterministic_and_track_cpu() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("gpu_si_stacks_are_deterministic_and_track_cpu: no wgpu adapter — skipped");
+        return;
+    };
+    const STACKS: usize = 4;
+    const PER_STACK: usize = 6;
+    const STEPS: usize = 180;
+    const DT: f32 = 1.0 / 60.0;
+    /// Allowed mean-height difference from the CPU reference (m): the GPU
+    /// path is a different iteration order, not a different physics.
+    const MEAN_TOL: f32 = 0.1;
+    /// Allowed worst per-body height drift from the CPU reference (m).
+    const DRIFT_TOL: f32 = 0.25;
+    let bodies = STACKS * PER_STACK;
+    let mut cpu = si_stack_scene(STACKS, PER_STACK);
+    let mut gpu_a = si_stack_scene(STACKS, PER_STACK);
+    let mut gpu_b = si_stack_scene(STACKS, PER_STACK);
+    gpu_a.set_gpu_solver(GpuSequentialImpulse::new(
+        device.clone(),
+        queue.clone(),
+        bodies + 1,
+        bodies * 2,
+    ));
+    gpu_b.set_gpu_solver(GpuSequentialImpulse::new(
+        device,
+        queue,
+        bodies + 1,
+        bodies * 2,
+    ));
+    for _ in 0..STEPS {
+        cpu.step(DT);
+        gpu_a.step(DT);
+        gpu_b.step(DT);
+    }
+    // Determinism: two runs of the same scene on the same device agree
+    // exactly. A racing dispatch fails this (lost body updates depend on
+    // workgroup timing).
+    for i in 1..=bodies {
+        let (a, b) = (
+            gpu_a.get_body(i.into()).unwrap(),
+            gpu_b.get_body(i.into()).unwrap(),
+        );
+        assert_eq!(a.position, b.position, "body {i} differs between GPU runs");
+        assert_eq!(a.velocity, b.velocity, "body {i} differs between GPU runs");
+    }
+    // Parity: the stack neither collapses nor penetrates the floor, and the
+    // trajectory stays near the CPU reference.
+    let (cpu_mean, gpu_mean) = (mean_height(&cpu, bodies), mean_height(&gpu_a, bodies));
+    assert!(
+        (cpu_mean - gpu_mean).abs() < MEAN_TOL,
+        "mean height diverged: cpu {cpu_mean} vs gpu {gpu_mean}"
+    );
+    let drift = worst_height_drift(&cpu, &gpu_a, bodies);
+    assert!(drift < DRIFT_TOL, "worst body drift {drift} m");
+    let bottom = lowest_bottom(&gpu_a, bodies);
+    assert!(
+        bottom > ground_half().y - 0.1,
+        "stack fell through the floor: lowest bottom {bottom} m"
+    );
+}
+
+/// More passes than the params table holds must not be dropped: 129 contacts
+/// sharing one body need 129 waves, and 8 iterations make 1032 passes
+/// (> `PARAMS_CAP`). The solver has to split the schedule across submits; a
+/// silent early return would leave the shared body's approach untouched.
+#[test]
+fn gpu_si_many_waves_do_not_drop_solver_passes() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("gpu_si_many_waves_do_not_drop_solver_passes: no wgpu adapter — skipped");
+        return;
+    };
+    const CONTACTS: u32 = 129;
+    let solver = GpuSequentialImpulse::new(device, queue, 2, CONTACTS as usize);
+    let floor = RigidBody::new_sphere(Vec3::new(0.0, -1.0, 0.0), 0.5, 0.0);
+    let mut sphere = RigidBody::new_sphere(Vec3::ZERO, 0.5, 1.0);
+    sphere.velocity = Vec3::new(0.0, -1.0, 0.0);
+    let contact = Vec3::new(0.0, -0.5, 0.0);
+    let mut batches = Vec::new();
+    for _ in 0..CONTACTS {
+        let mut batch = GpuBatch::zero();
+        batch.fill_lane(LaneInput {
+            lane: 0,
+            n: -Vec3::Y,
+            ra: contact - sphere.position,
+            rb: contact - floor.position,
+            target: 0.0,
+            mu: 0.0,
+            bias: 0.0,
+            acc_in: 0.0,
+            a: &sphere,
+            ba_idx: 0,
+            b: &floor,
+            bb_idx: 1,
+        });
+        batch.count = 1;
+        batches.push(batch);
+    }
+    let waves: Vec<SolveWave> = (0..CONTACTS)
+        .map(|b| SolveWave {
+            first_batch: b,
+            count: 1,
+        })
+        .collect();
+    solver.upload_bodies(&[sphere.clone(), floor.clone()]);
+    solver.upload_batches(&batches);
+    solver.solve_waves(&waves, 8, RestitutionGate::Suppressed);
+    let mut out = [sphere, floor];
+    solver.download_bodies(&mut out);
+    assert!(
+        out[0].velocity.y.abs() < 1e-2,
+        "shared body still approaching at {:?}: passes were dropped",
+        out[0].velocity
+    );
+    assert_eq!(out[1].velocity, Vec3::ZERO, "static must not move");
 }
 
 /// Rung-1 mass roster layout (no device): 16-byte stride, `inertia`
@@ -1147,14 +1396,15 @@ fn avbd_diag_solve_device_round_trip() {
     let mass_buf = buffer("avbd diag mass", &mass_words, false);
     let rhs_buf = buffer("avbd diag rhs", &rhs_words, false);
     let delta_buf = buffer("avbd diag delta", &zeros, true);
-    // 16 bytes each: a uniform block is one `UniformStruct` record, so the
-    // bind group has to cover the whole block, not just the value word.
+    // The count uniform is the 8-word #350 layout (32 bytes); dt stays one
+    // `vec4`-sized block. A uniform block is one `UniformStruct` record, so
+    // the bind group has to cover the whole block, not just the value word.
+    let count_buf = buffer("avbd diag count", &[0u8; 32], false);
+    queue.write_buffer(&count_buf, 0, &bodies.len().to_le_bytes());
+    let dt_buf = buffer("avbd diag dt", &[0u8; 16], false);
+    queue.write_buffer(&dt_buf, 0, &dt.to_le_bytes());
     queue.write_buffer(&mass_buf, 0, &mass_words);
     queue.write_buffer(&rhs_buf, 0, &rhs_words);
-    let count_buf = buffer("avbd diag count", &[0u8; 16], false);
-    let dt_buf = buffer("avbd diag dt", &[0u8; 16], false);
-    queue.write_buffer(&count_buf, 0, &bodies.len().to_le_bytes());
-    queue.write_buffer(&dt_buf, 0, &dt.to_le_bytes());
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("physics_avbd_diag"),

@@ -495,6 +495,11 @@ pub struct Renderer3D {
     /// Joint palettes uploaded by the previous frame (used by the skinned
     /// g-buffer vertex stage to write animated motion vectors).
     previous_palette_buffer: std::sync::RwLock<wgpu::Buffer>,
+    /// GPU-side copy of the last frame's palette slots: the motion-vector
+    /// history of GPU-IK entries, whose palette never reaches the host.
+    palette_history: std::sync::RwLock<wgpu::Buffer>,
+    /// Palette slot each entity held last frame (GPU-IK history lookup).
+    previous_ik_slots: std::sync::RwLock<HashMap<Entity, u32>>,
     /// CPU shadow of the previous frame's palettes keyed by stable entity
     /// identity; palette-slot reordering cannot borrow another skin's pose.
     previous_skin_palettes: std::sync::RwLock<HashMap<Entity, Vec<u8>>>,
@@ -509,6 +514,12 @@ pub struct Renderer3D {
     /// once per vertex slot into the staged output buffer, before any pass
     /// reads custom geometry.
     morph_compute: crate::morph::MorphCompute,
+    /// IK compute pre-pass (see [`crate::ik`], issue #381): solves the
+    /// staged pre-IK pose into the palette slots the skinned vertex stage
+    /// reads, before any pass draws them.
+    ik_compute: crate::ik::IkCompute,
+    /// Per-root GPU buffers of the IK pre-pass, reused across frames.
+    ik_buffer_cache: std::sync::Mutex<crate::ik::IkBufferCache>,
     /// Capacity of [`Renderer3D::palette_buffer`] in palette slots; grows
     /// on demand like the per-object buffer.
     max_palettes: std::sync::atomic::AtomicU32,

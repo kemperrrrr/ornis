@@ -8,8 +8,8 @@
 
 use super::rows::{
     diagonalize, eff_inv_mass, friction_frame, geometric_stiffness_ball_socket, mat3_vec, outer,
-    quat_diff_vec, quat_integrate, regularized_limit, row_live, warm_limit_state, world_inertia,
-    wrap_pi,
+    quat_diff_vec, quat_integrate, regularized_limit, row_live, sixdof_ang_error, warm_limit_state,
+    world_inertia, wrap_pi,
 };
 use super::*;
 use crate::constants::{DEGENERATE_LEN2, NEAR_ZERO};
@@ -686,14 +686,15 @@ impl AvbdEngine {
                     // twist window (travel about the LOCAL frame axis minus
                     // the reference twist, like the builtin). Forces for
                     // limited axes live in `sacc[ANGULAR_OFFSET..SPATIAL_DOF]`.
-                    let qrel = a.orientation.conjugate() * b.orientation;
-                    let diff = quat_diff_vec(qrel, j.q_ref);
+                    // Locked C comes from the shared error helper: the exact
+                    // rotation-vector component for a weld, or the
+                    // twist-independent swing hold when one axis is open.
                     for (i, e) in SIXDOF_FRAME.iter().enumerate() {
                         let dir = (a.orientation * *e).normalize_or(*e);
                         match j.six_ang[i] {
                             AxisConfig::Free => {}
                             AxisConfig::Locked => {
-                                let c = diff.dot(*e);
+                                let c = sixdof_ang_error(&j, a, b, i);
                                 let f = j.pen_a[i] * c + j.lam_a[i];
                                 if !row_live(c, f) {
                                     continue;

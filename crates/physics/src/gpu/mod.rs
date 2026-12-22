@@ -27,21 +27,24 @@
 //!
 //! # Hybrid model
 //!
-//! Multi-point (block-LCP) manifolds stay on the CPU island path. The GPU
-//! and CPU pass are NOT interleaved at Gauss-Seidel granularity — they run
-//! sequentially per iteration. This is a Jacobi/GS hybrid that converges
-//! slightly differently from the pure CPU path. Consequently the GPU path
-//! is NOT bit-identical to the CPU solver. It is off by default and intended
+//! Multi-point (block-LCP) manifolds stay on the CPU island path. Single-point
+//! contacts are packed into waves: a wave holds pairwise-disjoint contacts, so
+//! one dispatch runs it without two workgroups writing the same body, and the
+//! waves are dispatched in order — a deterministic block Gauss-Seidel sweep.
+//! The device pass is still NOT bit-identical to the CPU solver (different
+//! iteration order and float evaluation). It is off by default and intended
 //! for visual-scale scenes where the Strong-Confluence CPU path is adequate
 //! for deterministic simulation and the GPU accelerates the visual bulk.
 //!
 //! # Bulk dispatch (v2)
 //!
-//! `solve` records all iterations as back-to-back compute passes in ONE
-//! command encoder (per-pass params via dynamic uniform offsets) instead of
-//! one submit + blocking wait per iteration. Passes on a single queue keep
-//! dispatch-boundary memory visibility, so the Jacobi consistency model is
-//! unchanged — only the N−1 CPU round-trips are gone. The shader row calls
+//! `solve_waves` records every pass of a params chunk as back-to-back compute
+//! passes in ONE command encoder (per-pass params via dynamic uniform offsets)
+//! instead of one submit + blocking wait per iteration; a schedule larger than
+//! the params table continues in the next chunk rather than dropping passes.
+//! Passes on a single queue keep dispatch-boundary memory visibility, and the
+//! waves of one iteration run in order, so the sweep is a block Gauss-Seidel
+//! one. The shader row calls
 //! the shared `ornis_gpu_si::row` kernels (normal + friction clamp) translated
 //! `helpers(...)` — one source of truth with the CPU wide/scalar paths;
 //! anisotropic and rolling coefficients stay CPU-only.
@@ -63,6 +66,7 @@
 
 mod avbd;
 mod avbd_coloring;
+mod avbd_deform;
 mod avbd_dual;
 mod avbd_joint;
 mod avbd_scene;
@@ -80,14 +84,19 @@ pub use avbd::{
     avbd_stamp_angular_row_cpu, avbd_stamp_row_cpu, avbd_stub_wgsl,
 };
 pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
+pub use avbd_deform::{
+    AvbdDeformReference, AvbdDeformScene, avbd_deform_reference_dual, avbd_deform_reference_sweep,
+};
 pub use avbd_dual::{
     AVBD_DUAL_ENTRY, GPU_AVBD_DUAL_STRIDE, GpuAvbdDual, GpuAvbdDualUpdate, WgpuAvbdDualSolver,
     avbd_dual_update_scalar, avbd_dual_wgsl,
 };
 pub use avbd_joint::{GpuJoint, GpuJointKind};
 pub(crate) use avbd_joint::{JOINT_A, JOINT_B, JOINT_WORDS};
-pub use avbd_scene::{GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError};
-pub(crate) use avbd_scene::{PAIR_A, PAIR_B, PAIR_WORDS};
+pub(crate) use avbd_scene::{ELEMENT_WORDS, PAIR_A, PAIR_B, PAIR_WORDS};
+pub use avbd_scene::{
+    GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError, GpuElement,
+};
 pub use si_batches::{
     GpuBatch, LaneInput, SI_CONTACT_ENTRY, contact_solver_wgsl, pack_single_point_batches,
     write_back_acc,
@@ -111,15 +120,44 @@ pub const GPU_BODY_STRIDE: u64 = std::mem::size_of::<GpuBodyState>() as u64;
 /// Number of bytes per GPU batch (see `GpuBatch`; same compile-time check).
 pub const GPU_BATCH_STRIDE: u64 = std::mem::size_of::<GpuBatch>() as u64;
 
-/// Maximum solver passes per [`GpuSequentialImpulse::solve`] call (bulk
-/// dispatch uploads one params entry per pass; 8 velocity iterations ×
-/// substeps never approach this — it is a buffer-size bound, not a
-/// physics bound).
-const PARAMS_CAP: u64 = 64;
+/// Passes per params chunk: the uniform table holds this many `(iter, total,
+/// rest, batch_base)` entries, and a solve that needs more splits its
+/// iteration-major pass list into chunks, one upload + submit + blocking wait
+/// each. A wave schedule costs `iterations × waves` passes (waves grow with
+/// the contacts sharing one body), so this is a buffer-size bound, never a
+/// reason to drop passes.
+const PARAMS_CAP: u64 = 1024;
 /// Minimum power-of-two body/batch capacity for SI GPU buffers.
 const MIN_BUFFER_CAP: usize = 64;
 /// Bytes reserved for a single uniform params entry (`vec4`).
 const UNIFORM_ENTRY_BYTES: u64 = 16;
+
+/// One wave of contact batches: batches `first_batch..first_batch + count`
+/// are pairwise disjoint over bodies, so one dispatch can solve them without
+/// two workgroups writing the same body state. Waves are dispatched in order,
+/// which makes the sweep a deterministic block Gauss-Seidel pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolveWave {
+    /// Index of the wave's first batch in the packed batch buffer.
+    pub first_batch: u32,
+    /// Batches in the wave (one workgroup each).
+    pub count: u32,
+}
+
+/// Packed GPU contact work: wave-major batches plus the contact each lane
+/// solved.
+#[derive(Clone, Default)]
+pub struct PackedBatches {
+    /// Batches in dispatch order (wave-major).
+    pub batches: Vec<GpuBatch>,
+    /// Wave table indexing `batches`.
+    pub waves: Vec<SolveWave>,
+    /// Manifold-state index of every lane in `batches`, in batch/lane order:
+    /// the k-th entry is the contact solved by the k-th lane of the flattened
+    /// batch list. `write_back_acc` walks it to put the solved impulses back
+    /// on the right states (the wave-major batch order is not contact order).
+    pub order: Vec<usize>,
+}
 
 /// Per-pass solver params `(iter, total, allow_rest, 0)` for a bulk
 /// dispatch: pass `k` reads entry `k`, so the shader sees the same
@@ -129,6 +167,30 @@ pub fn solve_params(iterations: u32, gate: crate::flags::RestitutionGate) -> Vec
     (0..iterations)
         .map(|k| [k, iterations, u32::from(gate.is_enabled()), 0])
         .collect()
+}
+
+/// Per-pass solver params for a wave schedule: pass `(k, w)` is iteration `k`
+/// of wave `w` and carries the wave's first batch in the fourth word, which
+/// the kernel adds to its batch index. Iteration-major, so the passes run as
+/// `w0 w1 … w0 w1 …` (one GS sweep per iteration).
+/// Pure (no device) so unit tests pin the layout.
+pub fn solve_params_waves(
+    iterations: u32,
+    waves: &[SolveWave],
+    gate: crate::flags::RestitutionGate,
+) -> Vec<[u32; 4]> {
+    let mut params = Vec::with_capacity(iterations as usize * waves.len());
+    for k in 0..iterations {
+        for wave in waves {
+            params.push([
+                k,
+                iterations,
+                u32::from(gate.is_enabled()),
+                wave.first_batch,
+            ]);
+        }
+    }
+    params
 }
 
 /// Boolean-compat wrapper for [`solve_params`] (kept for tests).
@@ -235,6 +297,24 @@ pub enum GpuDispatchError {
     /// The staged scene lock was poisoned by a previous failure.
     #[error("staged scene state is unavailable after a poisoned lock")]
     SceneStatePoisoned,
+    /// A system record carries a `dof_kind` the kernel does not define.
+    #[error("body {body} has unknown dof_kind {kind}")]
+    UnknownDofKind {
+        /// Vertex whose record is malformed.
+        body: usize,
+        /// The unknown kind value.
+        kind: f32,
+    },
+    /// A particle stages rows the M0 kernel does not solve yet.
+    #[error("particle {body} stages {row} = {value}, which M0 does not support")]
+    UnsupportedParticleRow {
+        /// Vertex whose record carries the row.
+        body: usize,
+        /// Name of the unsupported field.
+        row: &'static str,
+        /// Staged value.
+        value: f32,
+    },
 }
 
 /// Wait for submitted device work without discarding backend polling errors.
@@ -646,26 +726,59 @@ impl GpuSequentialImpulse {
         let _ = self.try_download_acc(batches);
     }
 
-    /// Run the GPU contact solver for `iterations` GS iterations plus one
-    /// restitution pass if `gate` is enabled (folded into the last
+    /// Run the GPU contact solver over one wave: `iterations` GS iterations
+    /// plus one restitution pass if `gate` is enabled (folded into the last
     /// iteration by the shader, as before).
     ///
-    /// Bulk dispatch (v2): all iterations go into ONE command encoder as
-    /// back-to-back compute passes — passes on one queue execute in order
-    /// with the same dispatch-boundary memory visibility as the old
-    /// one-submit-per-iteration loop, so the Jacobi/across-batch
-    /// consistency model is unchanged. Per-pass params come from the
-    /// params table via dynamic uniform offsets (pass `k` reads entry
-    /// `k`: identical `(iter, total, rest)` values to the old loop).
-    /// One upload, one submit, one blocking wait per call instead of one
-    /// CPU round-trip per iteration.
+    /// Equivalent to [`solve_waves`](Self::solve_waves) with a single wave
+    /// spanning the whole batch list.
     pub fn solve(&self, num_batches: u32, iterations: u32, gate: crate::flags::RestitutionGate) {
-        if u64::from(iterations) > PARAMS_CAP || iterations == 0 || num_batches == 0 {
+        self.solve_waves(
+            &[SolveWave {
+                first_batch: 0,
+                count: num_batches,
+            }],
+            iterations,
+            gate,
+        );
+    }
+
+    /// Run the GPU contact solver over a wave schedule: for every GS
+    /// iteration, each wave is dispatched in order. Within a wave, batches
+    /// are pairwise disjoint over bodies, so no two workgroups write the
+    /// same body state and the result is deterministic for a given device.
+    /// Across waves the updates are ordered, which is a block Gauss-Seidel
+    /// sweep.
+    ///
+    /// The pass list is chunked to [`PARAMS_CAP`] entries per submission, so
+    /// a high-degree scene (many waves) or a large iteration budget costs
+    /// extra uploads and waits, never dropped passes. Within a chunk the
+    /// passes go into one command encoder as back-to-back compute passes:
+    /// passes on one queue execute in order with dispatch-boundary memory
+    /// visibility. Pass `(k, w)` reads params entry `(k, w)`:
+    /// `(iter, total, rest, wave.first_batch)`.
+    pub fn solve_waves(
+        &self,
+        waves: &[SolveWave],
+        iterations: u32,
+        gate: crate::flags::RestitutionGate,
+    ) {
+        if iterations == 0 || waves.is_empty() {
             return;
         }
-        // One upload for all passes (entries padded to the device stride).
-        let mut blob = vec![0u8; iterations as usize * self.param_stride as usize];
-        for (k, entry) in solve_params(iterations, gate).iter().enumerate() {
+        let params = solve_params_waves(iterations, waves, gate);
+        params
+            .chunks(PARAMS_CAP as usize)
+            .zip((0..params.len()).step_by(PARAMS_CAP as usize))
+            .for_each(|(chunk, first_pass)| self.submit_pass_chunk(waves, chunk, first_pass));
+    }
+
+    /// Upload one params chunk and submit its passes in order. Pass
+    /// `first_pass + k` of the schedule is entry `k` of `params`.
+    fn submit_pass_chunk(&self, waves: &[SolveWave], params: &[[u32; 4]], first_pass: usize) {
+        // Entries padded to the device stride.
+        let mut blob = vec![0u8; params.len() * self.param_stride as usize];
+        for (k, entry) in params.iter().enumerate() {
             let bytes: &[u8] = bytemuck::cast_slice(entry.as_slice());
             let base = k * self.param_stride as usize;
             blob[base..base + bytes.len()].copy_from_slice(bytes);
@@ -677,8 +790,12 @@ impl GpuSequentialImpulse {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_contact_bulk"),
             });
-        for k in 0..iterations {
-            let Ok(offset) = u32::try_from(u64::from(k) * self.param_stride) else {
+        for (k, _) in params.iter().enumerate() {
+            let wave = &waves[(first_pass + k) % waves.len()];
+            if wave.count == 0 {
+                continue;
+            }
+            let Ok(offset) = u32::try_from(k as u64 * self.param_stride) else {
                 break;
             };
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -687,10 +804,9 @@ impl GpuSequentialImpulse {
             });
             cpass.set_pipeline(&self.pipeline);
             cpass.set_bind_group(0, &self.bind_group, &[offset]);
-            cpass.dispatch_workgroups(num_batches, 1, 1);
+            cpass.dispatch_workgroups(wave.count, 1, 1);
         }
         self.queue.submit([encoder.finish()]);
-        // Single barrier for the whole bulk (was: one per iteration).
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,

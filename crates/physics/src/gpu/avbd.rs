@@ -56,8 +56,12 @@ const MIN_BUFFER_CAP: usize = 64;
 const F32_BYTES: u64 = 4;
 /// Threshold shared by `f32`-encoded shader booleans on the host.
 pub(crate) const GPU_BOOL_THRESHOLD: f32 = 0.5;
-/// Bytes reserved for a single uniform block (`vec4`-sized params).
-const UNIFORM_BLOCK_BYTES: u64 = 16;
+/// Bytes reserved for a single uniform block.
+///
+/// The count block is 8 `u32` words (#350: body count, joints, point/joint/
+/// element offsets, element count and two pads); the dt block keeps the
+/// `vec4`-sized params shape.
+const UNIFORM_BLOCK_BYTES: u64 = 32;
 /// Bind-group slot for the body-count uniform.
 const BINDING_COUNT: u32 = 3;
 /// Bind-group slot for the dt uniform.
@@ -541,6 +545,61 @@ impl GpuAvbdMultiSystem {
         self.pos0 = [pos0[0], pos0[1], pos0[2], 0.0];
         self.rot0 = rot0;
         self
+    }
+
+    /// Whether this record is a deformable particle vertex.
+    pub fn is_particle(&self) -> bool {
+        self.pad[0] as u32 == ornis_gpu_avbd::DOF_KIND_PARTICLE
+    }
+
+    /// Pack a deformable particle vertex (#350 M0).
+    ///
+    /// A particle is a vertex record like a rigid body: `inv_mass` in the mass
+    /// roster (`0` pins it), velocity in the state slot, identity orientation,
+    /// zero material anchors and `dof_kind = PARTICLE`. `shape` keeps
+    /// `is_sphere = 1` and the particle contact radius, so the kernel's sphere
+    /// branch measures the Taylor `c0` from the packed signed gap exactly like
+    /// the CPU soft contact. `row_start`/`row_count` are filled with the
+    /// particle's element CSR range by the engine staging (#350 M1); the bare
+    /// constructor leaves them zero.
+    #[must_use]
+    pub fn from_particle(
+        inv_mass: f32,
+        radius: f32,
+        velocity: [f32; 3],
+        pos0: [f32; 3],
+        inertial: [f32; 3],
+    ) -> Self {
+        Self {
+            mass: GpuAvbdMass {
+                inertia: [0.0; ANGULAR_OFFSET],
+                inv_mass,
+            },
+            state: GpuBodyState::from_residual([
+                velocity[0],
+                velocity[1],
+                velocity[2],
+                0.0,
+                0.0,
+                0.0,
+            ]),
+            row_start: 0.0,
+            row_count: 0.0,
+            shape: [1.0, radius],
+            inertial: [inertial[0], inertial[1], inertial[2], 0.0],
+            inertial_rot: [0.0, 0.0, 0.0, 1.0],
+            pos0: [pos0[0], pos0[1], pos0[2], 0.0],
+            rot0: [0.0, 0.0, 0.0, 1.0],
+            pair_start: 0.0,
+            pair_count: 0.0,
+            // State slot carries velocities (separated damper reads it); the
+            // residual is rebuilt from `inertial` and the live pose. A pinned
+            // particle (zero inverse mass) is gated off like a static body.
+            flags: [if inv_mass > 0.0 { 1.0 } else { 0.0 }, 1.0],
+            joint_start: 0.0,
+            joint_count: 0.0,
+            pad: [ornis_gpu_avbd::DOF_KIND_PARTICLE as f32, 0.0],
+        }
     }
 }
 
@@ -1345,6 +1404,8 @@ pub(super) struct SceneMetadata {
     points_off: u32,
     joints: usize,
     joints_off: u32,
+    elements_off: u32,
+    elements: u32,
     words: usize,
 }
 
@@ -1365,6 +1426,17 @@ struct StagedScene {
     joint_incidence: usize,
     /// The incidence entries themselves (joint indices), for range validation.
     joint_incidence_words: Vec<f32>,
+    /// Element-region offset in the uploaded scene.
+    elements_off: u32,
+    /// Element records in the uploaded scene.
+    elements: u32,
+    /// Per element, the vertex indices its record references (validated).
+    element_vertices: Vec<Vec<u32>>,
+    /// The CSR vertex→element incidence entries themselves, for range
+    /// validation.
+    element_incidence_words: Vec<f32>,
+    /// Length of the CSR vertex→element incidence list.
+    element_incidence: usize,
     words: usize,
 }
 
@@ -1484,34 +1556,28 @@ impl StagedScene {
         solver: u64,
         generation: u64,
     ) -> Result<Self, GpuDispatchError> {
-        let mut endpoints = Vec::with_capacity(scene.pairs);
-        for pair in 0..scene.pairs {
-            let malformed = || {
-                GpuDispatchError::SceneLayout(crate::gpu::GpuContactSceneError::MalformedPair {
-                    pair,
-                })
-            };
-            let base = pair
-                .checked_mul(crate::gpu::PAIR_WORDS)
-                .ok_or_else(&malformed)?;
-            let a = scene
-                .words
-                .get(base + crate::gpu::PAIR_A)
-                .copied()
-                .ok_or_else(&malformed)?;
-            let b = scene
-                .words
-                .get(base + crate::gpu::PAIR_B)
-                .copied()
-                .ok_or_else(&malformed)?;
-            endpoints.push((
-                super::avbd_scene::exact_u32(a).ok_or_else(&malformed)?,
-                super::avbd_scene::exact_u32(b).ok_or_else(&malformed)?,
-            ));
-        }
+        let endpoints = staged_pair_endpoints(scene)?;
         let joints_off = scene.joints_off_u32()?;
         let joint_endpoints = staged_joint_endpoints(scene)?;
         let points_off = scene.points_off_u32()?;
+        let tail = staged_element_tail(scene)?;
+        let joint_records_end = scene
+            .joints
+            .checked_mul(crate::gpu::JOINT_WORDS)
+            .and_then(|words| scene.joints_off.checked_add(words))
+            .ok_or(crate::gpu::GpuContactSceneError::MalformedElementRegion {
+                elements_off: scene.elements_off,
+                words: scene.words.len(),
+            })?;
+        if (tail.elements_off as usize) < joint_records_end {
+            return Err(crate::gpu::GpuContactSceneError::MalformedElementRegion {
+                elements_off: scene.elements_off,
+                words: scene.words.len(),
+            }
+            .into());
+        }
+        let elements_off = tail.elements_off;
+        let elements = tail.elements;
         let pair_words = scene
             .words
             .get(..scene.points_off)
@@ -1539,9 +1605,142 @@ impl StagedScene {
                 .get(scene.joint_incidence_off..)
                 .unwrap_or_default()
                 .to_vec(),
+            elements_off,
+            elements,
+            element_vertices: tail.element_vertices,
+            element_incidence_words: tail.element_incidence_words,
+            element_incidence: tail.element_incidence,
             words: scene.words.len(),
         })
     }
+}
+
+/// Exact endpoint indices of every packed pair record.
+fn staged_pair_endpoints(
+    scene: &crate::gpu::GpuContactScene,
+) -> Result<Vec<(u32, u32)>, GpuDispatchError> {
+    let mut endpoints = Vec::with_capacity(scene.pairs);
+    for pair in 0..scene.pairs {
+        let malformed = || {
+            GpuDispatchError::SceneLayout(crate::gpu::GpuContactSceneError::MalformedPair { pair })
+        };
+        let base = pair
+            .checked_mul(crate::gpu::PAIR_WORDS)
+            .ok_or_else(&malformed)?;
+        let a = scene
+            .words
+            .get(base + crate::gpu::PAIR_A)
+            .copied()
+            .ok_or_else(&malformed)?;
+        let b = scene
+            .words
+            .get(base + crate::gpu::PAIR_B)
+            .copied()
+            .ok_or_else(&malformed)?;
+        endpoints.push((
+            super::avbd_scene::exact_u32(a).ok_or_else(&malformed)?,
+            super::avbd_scene::exact_u32(b).ok_or_else(&malformed)?,
+        ));
+    }
+    Ok(endpoints)
+}
+
+/// Validated element tail of a packed scene.
+struct ElementTail {
+    elements_off: u32,
+    elements: u32,
+    /// Per element, the vertex indices its record references.
+    element_vertices: Vec<Vec<u32>>,
+    /// CSR incidence entries (element indices), validated as exact `u32`.
+    element_incidence_words: Vec<f32>,
+    element_incidence: usize,
+}
+
+/// Validate the element tail of the scene and convert its `u32` slots.
+///
+/// The region is a tail of fixed-size records (#350): records start at
+/// `elements_off`, are followed by the vertex→element incidence list, and end
+/// at the scene end. Only ported kinds are accepted; an unported kind declines
+/// the whole step instead of silently dropping rows.
+fn staged_element_tail(
+    scene: &crate::gpu::GpuContactScene,
+) -> Result<ElementTail, GpuDispatchError> {
+    let elements_off = scene.elements_off_u32()?;
+    let elements = u32::try_from(scene.elements).map_err(|_| {
+        crate::gpu::GpuContactSceneError::IndexOverflow {
+            field: "elements",
+            value: scene.elements,
+        }
+    })?;
+    let records_end = scene
+        .elements
+        .checked_mul(ornis_gpu_avbd::SCENE_ELEMENT_WORDS as usize)
+        .and_then(|extra| scene.elements_off.checked_add(extra))
+        .filter(|end| *end <= scene.words.len())
+        .ok_or(crate::gpu::GpuContactSceneError::MalformedElementRegion {
+            elements_off: scene.elements_off,
+            words: scene.words.len(),
+        })?;
+    let mut element_vertices = Vec::with_capacity(scene.elements);
+    for element in 0..scene.elements {
+        let base = scene.elements_off + element * super::avbd_scene::ELEMENT_WORDS;
+        let word = |offset: usize| {
+            scene.words.get(base + offset).copied().ok_or(
+                crate::gpu::GpuContactSceneError::MalformedElementRegion {
+                    elements_off: scene.elements_off,
+                    words: scene.words.len(),
+                },
+            )
+        };
+        let kind = super::avbd_scene::exact_u32(word(super::avbd_scene::ELEMENT_KIND)?).ok_or(
+            crate::gpu::GpuContactSceneError::MalformedElementRegion {
+                elements_off: scene.elements_off,
+                words: scene.words.len(),
+            },
+        )?;
+        if kind != ornis_gpu_avbd::ELEMENT_KIND_EDGE {
+            return Err(
+                crate::gpu::GpuContactSceneError::UnsupportedElementKind { element, kind }.into(),
+            );
+        }
+        let vertex_count =
+            super::avbd_scene::exact_u32(word(super::avbd_scene::ELEMENT_VERTEX_COUNT)?)
+                .filter(|count| *count >= 2 && *count <= ornis_gpu_avbd::SCENE_ELEMENT_MAX_VERTICES)
+                .ok_or(crate::gpu::GpuContactSceneError::ElementVertexCount {
+                    element,
+                    vertex_count: scene.words[base + super::avbd_scene::ELEMENT_VERTEX_COUNT]
+                        as u32,
+                })?;
+        let mut vertices = Vec::with_capacity(vertex_count as usize);
+        for slot in 0..vertex_count as usize {
+            let vertex = super::avbd_scene::exact_u32(word(super::avbd_scene::ELEMENT_V0 + slot)?)
+                .ok_or(crate::gpu::GpuContactSceneError::MalformedElementRegion {
+                    elements_off: scene.elements_off,
+                    words: scene.words.len(),
+                })?;
+            vertices.push(vertex);
+        }
+        element_vertices.push(vertices);
+    }
+    let element_incidence_words = scene.words.get(records_end..).unwrap_or_default().to_vec();
+    for entry in &element_incidence_words {
+        let valid = super::avbd_scene::exact_u32(*entry)
+            .is_some_and(|element| (element as usize) < scene.elements);
+        if !valid {
+            return Err(crate::gpu::GpuContactSceneError::MalformedElementRegion {
+                elements_off: scene.elements_off,
+                words: scene.words.len(),
+            }
+            .into());
+        }
+    }
+    Ok(ElementTail {
+        elements_off,
+        elements,
+        element_vertices,
+        element_incidence: element_incidence_words.len(),
+        element_incidence_words,
+    })
 }
 
 /// The scene-facing metadata retained from the latest systems upload.
@@ -1551,6 +1750,12 @@ struct StagedSystem {
     pair_count: f32,
     joint_start: f32,
     joint_count: f32,
+    /// `dof_kind` (`0` rigid, `1` particle) from the system record.
+    dof_kind: f32,
+    /// Scalar rows of a rigid body or element CSR start of a particle.
+    row_start: f32,
+    /// Scalar rows of a rigid body or element CSR count of a particle.
+    row_count: f32,
 }
 
 enum MultiSweepMode<'a> {
@@ -1927,38 +2132,174 @@ fn validate_staged_systems(
             }
         }
     }
-    for (body, system) in systems.iter().enumerate() {
-        let (Some(start), Some(count)) = (
-            super::avbd_scene::exact_u32(system.pair_start),
-            super::avbd_scene::exact_u32(system.pair_count),
-        ) else {
-            return Err(crate::gpu::GpuContactSceneError::PairRangeNotExact { body }.into());
-        };
-        let end = (start as usize)
-            .checked_add(count as usize)
-            .filter(|end| *end <= scene.id.pairs);
-        let Some(end) = end else {
-            return Err(crate::gpu::GpuContactSceneError::PairRangeOutOfBounds {
-                body,
-                start,
-                count,
-                pairs: scene.id.pairs,
-            }
-            .into());
-        };
-        for pair in start as usize..end {
-            let (a, b) = scene.endpoints[pair];
-            if a as usize != body && b as usize != body {
-                return Err(crate::gpu::GpuContactSceneError::PairBodyMismatch {
-                    body,
-                    pair,
-                    a,
-                    b,
+    for (element, vertices) in scene.element_vertices.iter().enumerate() {
+        for &vertex in vertices {
+            if vertex as usize >= systems.len() {
+                return Err(crate::gpu::GpuContactSceneError::ElementVertex {
+                    element,
+                    vertex,
+                    bodies: systems.len(),
                 }
                 .into());
             }
         }
-        validate_joint_range(body, system, scene)?;
+    }
+    for (body, system) in systems.iter().enumerate() {
+        validate_staged_system(body, system, scene)?;
+    }
+    Ok(())
+}
+
+/// Validate one staged system against the scene: `dof_kind`, M0 row support,
+/// then its pair and joint CSR ranges.
+fn validate_staged_system(
+    body: usize,
+    system: &StagedSystem,
+    scene: &StagedScene,
+) -> Result<(), GpuDispatchError> {
+    validate_dof_kind(body, system)?;
+    validate_pair_range(body, system, scene)?;
+    validate_joint_range(body, system, scene)?;
+    validate_element_range(body, system, scene)
+}
+
+/// Validate the `dof_kind` tag and the rows ported for a particle.
+fn validate_dof_kind(body: usize, system: &StagedSystem) -> Result<(), GpuDispatchError> {
+    let dof_kind = system.dof_kind;
+    if dof_kind != ornis_gpu_avbd::DOF_KIND_RIGID as f32
+        && dof_kind != ornis_gpu_avbd::DOF_KIND_PARTICLE as f32
+    {
+        return Err(GpuDispatchError::UnknownDofKind {
+            body,
+            kind: dof_kind,
+        });
+    }
+    if dof_kind == ornis_gpu_avbd::DOF_KIND_PARTICLE as f32 {
+        // A particle's `row_start`/`row_count` are its element CSR range
+        // (#350), never host rows; joint rows on a particle (attachments) are
+        // not ported yet, and silently dropping them would diverge from the
+        // CPU sweep.
+        let (row, value) = ("joint_count", system.joint_count);
+        if value != 0.0 {
+            return Err(GpuDispatchError::UnsupportedParticleRow { body, row, value });
+        }
+    }
+    Ok(())
+}
+
+/// Validate one particle's CSR element range against the element incidence
+/// list. Rigid bodies keep host-row semantics in those words.
+fn validate_element_range(
+    body: usize,
+    system: &StagedSystem,
+    scene: &StagedScene,
+) -> Result<(), GpuDispatchError> {
+    if system.dof_kind != ornis_gpu_avbd::DOF_KIND_PARTICLE as f32 {
+        return Ok(());
+    }
+    element_range_check(
+        body,
+        system.row_start,
+        system.row_count,
+        &ElementIncidence {
+            vertices: &scene.element_vertices,
+            words: &scene.element_incidence_words,
+            len: scene.element_incidence,
+            elements_off: scene.elements_off as usize,
+        },
+    )
+    .map_err(Into::into)
+}
+
+/// Packed vertex→element incidence list as the range check reads it.
+struct ElementIncidence<'a> {
+    /// Vertex indices of every element record.
+    vertices: &'a [Vec<u32>],
+    /// CSR entries (element indices).
+    words: &'a [f32],
+    /// Number of valid entries in `words`.
+    len: usize,
+    /// Element-region offset, for the malformed-entry error.
+    elements_off: usize,
+}
+
+/// Core of the element CSR range check, pure so every error variant has a
+/// direct test.
+fn element_range_check(
+    body: usize,
+    row_start: f32,
+    row_count: f32,
+    incidence: &ElementIncidence<'_>,
+) -> Result<(), crate::gpu::GpuContactSceneError> {
+    use crate::gpu::GpuContactSceneError;
+    let (Some(start), Some(count)) = (
+        super::avbd_scene::exact_u32(row_start),
+        super::avbd_scene::exact_u32(row_count),
+    ) else {
+        return Err(GpuContactSceneError::ElementRangeNotExact { body });
+    };
+    let end = (start as usize)
+        .checked_add(count as usize)
+        .filter(|end| *end <= incidence.len);
+    let Some(end) = end else {
+        return Err(GpuContactSceneError::ElementRangeOutOfBounds {
+            body,
+            start,
+            count,
+            incidence: incidence.len,
+        });
+    };
+    for entry in start as usize..end {
+        let element = incidence
+            .words
+            .get(entry)
+            .copied()
+            .and_then(super::avbd_scene::exact_u32)
+            .filter(|element| (*element as usize) < incidence.vertices.len());
+        let Some(element) = element else {
+            return Err(GpuContactSceneError::MalformedElementRegion {
+                elements_off: incidence.elements_off,
+                words: incidence.len,
+            });
+        };
+        if !incidence.vertices[element as usize].contains(&(body as u32)) {
+            return Err(GpuContactSceneError::ElementVertexMismatch { body, element });
+        }
+    }
+    Ok(())
+}
+
+/// Validate one body's CSR pair range against the pair incidence list.
+fn validate_pair_range(
+    body: usize,
+    system: &StagedSystem,
+    scene: &StagedScene,
+) -> Result<(), GpuDispatchError> {
+    let (Some(start), Some(count)) = (
+        super::avbd_scene::exact_u32(system.pair_start),
+        super::avbd_scene::exact_u32(system.pair_count),
+    ) else {
+        return Err(crate::gpu::GpuContactSceneError::PairRangeNotExact { body }.into());
+    };
+    let end = (start as usize)
+        .checked_add(count as usize)
+        .filter(|end| *end <= scene.id.pairs);
+    let Some(end) = end else {
+        return Err(crate::gpu::GpuContactSceneError::PairRangeOutOfBounds {
+            body,
+            start,
+            count,
+            pairs: scene.id.pairs,
+        }
+        .into());
+    };
+    for pair in start as usize..end {
+        let (a, b) = scene.endpoints[pair];
+        if a as usize != body && b as usize != body {
+            return Err(
+                crate::gpu::GpuContactSceneError::PairBodyMismatch { body, pair, a, b }.into(),
+            );
+        }
     }
     Ok(())
 }
@@ -2422,6 +2763,9 @@ impl WgpuAvbdMultiSolver {
                 pair_count: system.pair_count,
                 joint_start: system.joint_start,
                 joint_count: system.joint_count,
+                dof_kind: system.pad[0],
+                row_start: system.row_start,
+                row_count: system.row_count,
             })
             .collect()
     }
@@ -2546,7 +2890,7 @@ impl WgpuAvbdMultiSolver {
             count,
             self.device.limits().max_compute_workgroups_per_dimension,
         )?;
-        self.write_params(count, points_off, dt);
+        self.write_params(count, points_off, dt)?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2652,6 +2996,8 @@ impl WgpuAvbdMultiSolver {
             points_off: scene.id.points_off,
             joints: scene.joints,
             joints_off: scene.joints_off,
+            elements_off: scene.elements_off,
+            elements: scene.elements,
             words: scene.words,
         })
     }
@@ -2729,8 +3075,33 @@ impl WgpuAvbdMultiSolver {
     }
 
     /// Write host-row-only uniforms; zero joints selects the compatibility path.
-    fn write_params(&self, count: u32, points_off: u32, dt: f32) {
-        self.write_params_with_joints(count, 0, points_off, 0, dt);
+    fn write_params(&self, count: u32, points_off: u32, dt: f32) -> Result<(), GpuDispatchError> {
+        // This path writes an empty element region. A particle with element
+        // rows would make the kernel read element 0 for every CSR entry, so
+        // reject it instead of staging a half-truth: element rows belong to
+        // the packed-scene entry.
+        {
+            let staged = self
+                .staged_state
+                .lock()
+                .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
+            for systems in &staged.systems {
+                for (body, system) in systems.iter().enumerate() {
+                    if system.dof_kind == ornis_gpu_avbd::DOF_KIND_PARTICLE as f32
+                        && system.row_count != 0.0
+                    {
+                        return Err(GpuDispatchError::UnsupportedParticleRow {
+                            body,
+                            row: "row_count",
+                            value: system.row_count,
+                        });
+                    }
+                }
+            }
+        }
+        self.write_count_uniform([count, 0, points_off, 0, 0, 0, 0, 0]);
+        self.write_dt_uniform(dt);
+        Ok(())
     }
 
     /// Write uniforms for a packed scene, including device joint row assembly.
@@ -2740,29 +3111,27 @@ impl WgpuAvbdMultiSolver {
         metadata: SceneMetadata,
         dt: f32,
     ) -> Result<(), GpuDispatchError> {
-        self.write_params_with_joints(
+        self.write_count_uniform([
             count,
             metadata.joints_u32()?,
             metadata.points_off,
             metadata.joints_off,
-            dt,
-        );
+            metadata.elements_off,
+            metadata.elements,
+            0,
+            0,
+        ]);
+        self.write_dt_uniform(dt);
         Ok(())
     }
 
-    fn write_params_with_joints(
-        &self,
-        count: u32,
-        joints: u32,
-        points_off: u32,
-        joints_off: u32,
-        dt: f32,
-    ) {
-        self.queue.write_buffer(
-            &self.count_buf,
-            0,
-            bytemuck::cast_slice(&[count, joints, points_off, joints_off]),
-        );
+    // Eight scalars are the fixed 8-word count uniform, not a Rust data API.
+    fn write_count_uniform(&self, words: [u32; 8]) {
+        self.queue
+            .write_buffer(&self.count_buf, 0, bytemuck::cast_slice(&words));
+    }
+
+    fn write_dt_uniform(&self, dt: f32) {
         self.queue
             .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
     }
@@ -3071,7 +3440,7 @@ impl WgpuAvbdMultiSolver {
             count,
             self.device.limits().max_compute_workgroups_per_dimension,
         )?;
-        self.write_params(count, points_off, dt);
+        self.write_params(count, points_off, dt)?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3157,7 +3526,7 @@ impl WgpuAvbdMultiSolver {
             scene_id,
             dt,
         )?;
-        self.apply_device_poses(bodies, input.systems.len(), &oks, active)
+        self.apply_device_poses(bodies, None, input.systems.len(), &oks, active)
     }
 
     fn sweep_body_deltas_impl(
@@ -3175,12 +3544,13 @@ impl WgpuAvbdMultiSolver {
         // second submission here doubles the fixed latency per sweep.
         let (_deltas, oks) =
             self.sweep_round_trip(input.systems, input.rows, input.poses, input.scene, dt)?;
-        self.apply_device_poses(bodies, input.systems.len(), &oks, active)
+        self.apply_device_poses(bodies, None, input.systems.len(), &oks, active)
     }
 
     fn apply_device_poses(
         &self,
         bodies: &mut [RigidBody],
+        particles: Option<&mut [GpuAvbdPose]>,
         count: usize,
         oks: &[f32],
         active: &[bool],
@@ -3189,6 +3559,7 @@ impl WgpuAvbdMultiSolver {
         // re-applying the delta on the host. That is what lets a device loop
         // run several sweeps without returning in between.
         let device_poses = self.read_poses(count)?;
+        let mut particles = particles;
         let mut updated = 0usize;
         for h in 0..count {
             // An empty `oks` means the caller has no per-body gate: a loop
@@ -3207,12 +3578,18 @@ impl WgpuAvbdMultiSolver {
             let Some(pose) = device_poses.get(h) else {
                 continue;
             };
-            let Some(body) = bodies.get_mut(h) else {
-                continue;
-            };
-            body.position = glam::Vec3::from_array(pose.position);
-            body.orientation = glam::Quat::from_array(pose.orientation);
-            updated += 1;
+            if let Some(body) = bodies.get_mut(h) {
+                body.position = glam::Vec3::from_array(pose.position);
+                body.orientation = glam::Quat::from_array(pose.orientation);
+                updated += 1;
+            } else if let Some(slice) = particles.as_deref_mut()
+                && let Some(slot) = slice.get_mut(h - bodies.len())
+            {
+                // Particle vertices integrate position only; the orientation
+                // lanes read back what was uploaded (identity).
+                *slot = *pose;
+                updated += 1;
+            }
         }
         Ok(updated)
     }
@@ -3549,6 +3926,82 @@ mod scene_prefix_tests {
             device_scene_words(&solver, prefix.len()),
             prefix,
             "the dual kernel must not write the pair region"
+        );
+    }
+}
+
+#[cfg(test)]
+mod element_range_tests {
+    use super::{ElementIncidence, element_range_check};
+    use crate::gpu::GpuContactSceneError;
+
+    /// Two edge records over vertices `[[0, 1], [1, 2]]`; vertex `1` owns both.
+    fn edges() -> Vec<Vec<u32>> {
+        vec![vec![0, 1], vec![1, 2]]
+    }
+
+    fn incidence<'a>(vertices: &'a [Vec<u32>], words: &'a [f32]) -> ElementIncidence<'a> {
+        ElementIncidence {
+            vertices,
+            words,
+            len: words.len(),
+            elements_off: 0,
+        }
+    }
+
+    #[test]
+    fn accepts_a_range_that_names_this_vertex() {
+        let (vertices, words) = (edges(), [0.0f32, 1.0]);
+        assert_eq!(
+            element_range_check(1, 0.0, 2.0, &incidence(&vertices, &words)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rejects_non_exact_range_words() {
+        let (vertices, words) = (edges(), [0.0f32]);
+        assert_eq!(
+            element_range_check(1, 0.5, 1.0, &incidence(&vertices, &words)),
+            Err(GpuContactSceneError::ElementRangeNotExact { body: 1 })
+        );
+    }
+
+    #[test]
+    fn rejects_a_range_past_the_incidence_list() {
+        let (vertices, words) = (edges(), [0.0f32, 1.0]);
+        assert_eq!(
+            element_range_check(1, 0.0, 3.0, &incidence(&vertices, &words)),
+            Err(GpuContactSceneError::ElementRangeOutOfBounds {
+                body: 1,
+                start: 0,
+                count: 3,
+                incidence: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_an_element_that_does_not_name_this_vertex() {
+        let (vertices, words) = (edges(), [0.0f32]);
+        assert_eq!(
+            element_range_check(2, 0.0, 1.0, &incidence(&vertices, &words)),
+            Err(GpuContactSceneError::ElementVertexMismatch {
+                body: 2,
+                element: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_a_malformed_incidence_entry() {
+        let (vertices, words) = (edges(), [7.0f32]);
+        assert_eq!(
+            element_range_check(1, 0.0, 1.0, &incidence(&vertices, &words)),
+            Err(GpuContactSceneError::MalformedElementRegion {
+                elements_off: 0,
+                words: 1,
+            })
         );
     }
 }

@@ -115,4 +115,43 @@ fn system_record_field_offsets_match_kernel_words() {
         word(std::mem::offset_of!(GpuAvbdMultiSystem, joint_count)),
         37
     );
+    assert_eq!(
+        word(std::mem::offset_of!(GpuAvbdMultiSystem, pad)),
+        38,
+        "word 38 is dof_kind: the record keeps its 40 words"
+    );
+}
+
+/// The count uniform is the 8-word layout (#350): Rust stages eight `u32`
+/// slots and the generated kernel declares exactly eight fields.
+///
+/// The element region is empty in M0, but its slots are part of the ABI so the
+/// layout does not move again when elements land.
+#[test]
+fn count_uniform_is_eight_u32_words() {
+    use ornis_physics::gpu::{GpuAvbdMass, GpuAvbdMultiSystem, avbd_multi_wgsl};
+
+    let mass = GpuAvbdMass {
+        inertia: [1.0; 3],
+        inv_mass: 1.0,
+    };
+    let rigid = GpuAvbdMultiSystem::from_residual(mass, [0.0; 6], 0, 0);
+    assert!(!rigid.is_particle());
+    assert_eq!(rigid.pad[0], 0.0, "rigid records keep dof_kind = RIGID");
+    let particle = GpuAvbdMultiSystem::from_particle(1.0, 0.5, [0.0; 3], [0.0; 3], [0.0; 3]);
+    assert!(particle.is_particle());
+    assert_eq!(particle.pad[0], 1.0, "particle records set dof_kind");
+    assert_eq!(
+        std::mem::size_of::<GpuAvbdMultiSystem>(),
+        160,
+        "dof_kind reuses pad[0]; the record must not grow"
+    );
+    let wgsl = avbd_multi_wgsl();
+    for field in 0..8 {
+        assert!(
+            wgsl.contains(&format!("f{field}_: u32")),
+            "count uniform word {field}"
+        );
+    }
+    assert!(!wgsl.contains("f8_"), "the count uniform is 8 words");
 }

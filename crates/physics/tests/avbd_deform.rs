@@ -4,7 +4,7 @@
 //! untouched and is the comparison reference where a common scenario exists.
 
 use glam::Vec3;
-use ornis_physics::avbd::{ClothDesc, DeformHandle, DeformableBody, TetDesc};
+use ornis_physics::avbd::{ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc};
 use ornis_physics::soft::ClothPin;
 use ornis_physics::{AvbdEngine, Engine, PhysicsEngine, SoftBody, SolverKind};
 
@@ -43,6 +43,46 @@ fn bottom_row_mean(positions: &[Vec3], cols: usize) -> f32 {
 fn total_energy(engine: &AvbdEngine, handle: DeformHandle) -> f32 {
     let body = engine.deformable(handle).expect("deformable survives");
     body.elastic_energy() + body.kinetic_energy()
+}
+
+/// Pinned distance chain: the pin is exact, and edges carry load without
+/// unbounded stretch.
+#[test]
+fn strand_stretches_under_gravity_with_exact_pins() {
+    let mut engine = AvbdEngine::new(GRAVITY);
+    let mut desc = StrandDesc::new(Vec3::new(0.0, 2.0, 0.0), 5);
+    desc.stiffness = 2000.0;
+    desc.pin = ClothPin::TopRow;
+    let handle = engine.add_deformable(DeformableBody::strand(desc));
+    // Mass damping settles the undamped chain so the stretch band is the
+    // equilibrium residual, not an oscillation phase.
+    engine.deformable_mut(handle).expect("registered").damping = 10.0;
+    for _ in 0..180 {
+        engine.step(DT);
+    }
+    let body = engine.deformable(handle).expect("deformable survives");
+    assert_eq!(
+        body.position(0),
+        Some(Vec3::new(0.0, 2.0, 0.0)),
+        "the pinned particle never moves"
+    );
+    // Static equilibrium under gravity: edge `i` (from the pin) carries the
+    // weight of the particles below it, so its stretch is
+    // `(count - 1 - i)·m·g / stiffness`.
+    let positions = body.positions();
+    for (edge, pair) in positions.windows(2).enumerate() {
+        let expected = (4 - edge) as f32 * 9.81 / 2000.0;
+        let stretch = (pair[1] - pair[0]).length() - 0.1;
+        assert!(
+            (stretch - expected).abs() < 0.05 * expected + 1e-4,
+            "edge {edge} stretch {stretch} vs analytic {expected}"
+        );
+    }
+    assert!(
+        body.elastic_energy().is_finite(),
+        "edge rows stay finite: {}",
+        body.elastic_energy()
+    );
 }
 
 /// Cloth hangs from its pinned top row under gravity and comes to rest.

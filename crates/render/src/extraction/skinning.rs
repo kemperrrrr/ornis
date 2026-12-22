@@ -97,6 +97,19 @@ pub struct CustomMeshEntry {
     /// Where the entry's detail levels come from (#126, see
     /// [`Renderer3D::select_custom_lods`](crate::Renderer3D::select_custom_lods)).
     pub lod: CustomLod,
+    /// Packed GPU-IK inputs of this entry (issue #381): `Some` exactly when the
+    /// root runs `IK → FK → palette` in the compute pass, so `joint_palette` is
+    /// `None` and the palette slots this entry gets are written by the GPU
+    /// pre-pass instead of the host upload.
+    ///
+    /// Shared (`Arc`) across every mesh entry of the same skeleton root: the
+    /// extraction packs one record per root and the renderer dispatches one
+    /// solve for all of them.
+    ///
+    /// The CPU path (pre-skinned rows plus a `JointPose`-built palette) is the
+    /// fallback for every failed admission (see
+    /// [`IkGpuFallback`](ornis_animation::IkGpuFallback)).
+    pub ik: Option<crate::ik::Shared<crate::ik::IkEntry>>,
 }
 
 /// Where a custom entry's detail levels come from (#126, step 3).
@@ -130,10 +143,12 @@ impl CustomMeshEntry {
     pub fn draw(&self, handle: Option<PaletteHandle>) -> Result<SkinnedDraw, SkinBindError> {
         match self.skinning {
             SkinningMode::Cpu => Ok(SkinnedDraw::Cpu),
-            SkinningMode::Gpu => match (self.joint_palette.is_some(), handle) {
-                (true, Some(handle)) => Ok(SkinnedDraw::Gpu(handle)),
-                _ => Err(SkinBindError::MissingPalette),
-            },
+            SkinningMode::Gpu => {
+                match (self.joint_palette.is_some() || self.ik.is_some(), handle) {
+                    (true, Some(handle)) => Ok(SkinnedDraw::Gpu(handle)),
+                    _ => Err(SkinBindError::MissingPalette),
+                }
+            }
         }
     }
 
@@ -150,10 +165,12 @@ impl CustomMeshEntry {
     pub fn shadow_draw(&self, handle: Option<PaletteHandle>) -> Result<SkinnedDraw, SkinBindError> {
         match self.skinning {
             SkinningMode::Cpu => Ok(SkinnedDraw::Cpu),
-            SkinningMode::Gpu => match (self.joint_palette.is_some(), handle) {
-                (true, Some(handle)) => Ok(SkinnedDraw::Gpu(handle)),
-                _ => Err(SkinBindError::ShadowWithoutPalette),
-            },
+            SkinningMode::Gpu => {
+                match (self.joint_palette.is_some() || self.ik.is_some(), handle) {
+                    (true, Some(handle)) => Ok(SkinnedDraw::Gpu(handle)),
+                    _ => Err(SkinBindError::ShadowWithoutPalette),
+                }
+            }
         }
     }
 
@@ -332,6 +349,32 @@ pub(super) fn bind_pose_entry(
     ))
 }
 
+/// Whether the skeleton lanes of one [`SkinnedMesh`] entity are ready for a
+/// GPU palette at all: skeleton present and valid, pose fresh, every joint
+/// index inside it.
+///
+/// Shared by the CPU-built palette ([`gpu_joint_palette`]) and the GPU-IK
+/// admission (which needs the same verdict without building the bytes).
+pub(super) fn palette_ready(store: &SmartStore, mesh: &SkinnedMesh) -> Option<()> {
+    let skeletons = store.read_lane::<Skeleton>()?;
+    let poses = store.read_lane::<JointPose>()?;
+    let skeleton = skeletons.get(mesh.skeleton)?;
+    let count = skeleton.validate().ok()?;
+    let pose = poses.get(mesh.skeleton)?;
+    if pose.matrices.len() != count {
+        return None;
+    }
+    if mesh
+        .joints
+        .iter()
+        .flatten()
+        .any(|index| (*index as usize) >= count)
+    {
+        return None;
+    }
+    Some(())
+}
+
 /// Stages the GPU joint palette of one [`SkinnedMesh`] entity: final joint
 /// matrices (`model * inverse_bind`) as column-major arrays.
 ///
@@ -344,27 +387,14 @@ pub(super) fn gpu_joint_palette(
     store: &SmartStore,
     mesh: &SkinnedMesh,
 ) -> Option<Vec<[[f32; 4]; 4]>> {
-    let skeletons = store.read_lane::<Skeleton>()?;
-    let poses = store.read_lane::<JointPose>()?;
-    let skeleton = skeletons.get(mesh.skeleton)?;
-    let count = skeleton.validate().ok()?;
-    let pose = poses.get(mesh.skeleton)?;
-    if pose.matrices.len() != count {
-        return None;
-    }
+    palette_ready(store, mesh)?;
+    let skeleton = store.read_lane::<Skeleton>()?.get(mesh.skeleton).cloned()?;
+    let pose = store.read_lane::<JointPose>()?.get(mesh.skeleton)?.clone();
     let staged = SkinningResources::build(
         &skinning_matrices(&pose.matrices, &skeleton.inverse_bind),
         SkinningMode::Gpu,
     )
     .ok()?;
-    if mesh
-        .joints
-        .iter()
-        .flatten()
-        .any(|index| (*index as usize) >= count)
-    {
-        return None;
-    }
     Some(
         staged
             .palette_matrices()

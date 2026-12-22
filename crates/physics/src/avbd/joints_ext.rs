@@ -7,7 +7,7 @@
 
 use super::rows::{
     eff_inv_mass, friction_frame, inverse_symmetric, limit_state, mat3_vec, quat_diff_vec,
-    regularized_limit, warm_limit_state, world_inertia, wrap_pi,
+    regularized_limit, sixdof_ang_error, warm_limit_state, world_inertia, wrap_pi,
 };
 use super::*;
 use crate::engine::joints::{hinge_twist, quat_twist};
@@ -684,16 +684,15 @@ impl AvbdEngine {
                             }
                         }
                     }
-                    // Angular rows mirror the primal six_ang rows (same C):
-                    // locked accumulate into `lam_a`, limited commit into
-                    // the dual-owned `sacc[3..6]` (zeroed when clear).
-                    let qrel = a.orientation.conjugate() * b.orientation;
-                    let diff = quat_diff_vec(qrel, j.q_ref);
+                    // Angular rows mirror the primal six_ang rows (same C,
+                    // through the shared error helper): locked accumulate
+                    // into `lam_a`, limited commit into the dual-owned
+                    // `sacc[3..6]` (zeroed when clear).
                     for (i, e) in SIXDOF_FRAME.iter().enumerate() {
                         match j.six_ang[i] {
                             AxisConfig::Free => {}
                             AxisConfig::Locked => {
-                                let c = diff.dot(*e);
+                                let c = sixdof_ang_error(j, a, b, i);
                                 if c.abs() >= C_EPS {
                                     j.lam_a[i] += j.pen_a[i] * c;
                                     j.pen_a[i] = (j.pen_a[i] + BETA_ANG * c.abs()).min(PENALTY_MAX);

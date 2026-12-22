@@ -40,7 +40,8 @@ fn dual_workgroups(items: u32, size: u32, limit: u32) -> Result<u32, GpuDispatch
 
 /// Workgroups covering both dual domains: lane `i` does contact work while
 /// `i < pairs` and joint work while `i < joints`, so the width is the larger
-/// count, not the sum.
+/// count, not the sum. Element records are primal-only in M1 and take no
+/// lanes.
 fn scene_dual_workgroups(pairs: u32, joints: u32, limit: u32) -> Result<u32, GpuDispatchError> {
     dual_workgroups(pairs.max(joints), SCENE_DUAL_WORKGROUP, limit)
 }
@@ -100,7 +101,16 @@ impl WgpuAvbdMultiSolver {
         self.queue.write_buffer(
             &self.count_buf,
             self.device.limits().min_uniform_buffer_offset_alignment as u64,
-            bytemuck::cast_slice(&[pairs, joints, metadata.points_off, metadata.joints_off]),
+            bytemuck::cast_slice(&[
+                pairs,
+                joints,
+                metadata.points_off,
+                metadata.joints_off,
+                metadata.elements_off,
+                metadata.elements,
+                0,
+                0,
+            ]),
         );
         Ok(metadata)
     }
@@ -200,20 +210,30 @@ impl WgpuAvbdMultiSolver {
             self.readback_scene.unmap();
         }
         // The mutable region runs to the end of the packed scene, so it also
-        // carries the CSR incidence list when the upload attached one
-        // (`attach_joint_incidence`); without it the list is empty and the
-        // offset is the end of the joint records.
+        // carries the CSR incidence lists when the upload attached them
+        // (`attach_joint_incidence`, `attach_elements`); without them the
+        // lists are empty and both offsets are the end of their record block.
         let joint_incidence_off = metadata
             .joints
             .checked_mul(JOINT_WORDS)
             .and_then(|words| (metadata.joints_off as usize).checked_add(words))
             .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
-        let joint_incidence = metadata.words.checked_sub(joint_incidence_off).ok_or(
-            GpuContactSceneError::MalformedPointRegion {
-                points_off: joint_incidence_off,
+        let elements_off = metadata.elements_off as usize;
+        let joint_incidence = elements_off.checked_sub(joint_incidence_off).ok_or(
+            GpuContactSceneError::MalformedElementRegion {
+                elements_off,
                 words: metadata.words,
             },
         )?;
+        let element_incidence_off = (metadata.elements as usize)
+            .checked_mul(crate::gpu::ELEMENT_WORDS)
+            .and_then(|words| elements_off.checked_add(words))
+            .filter(|offset| *offset <= metadata.words)
+            .ok_or(GpuContactSceneError::MalformedElementRegion {
+                elements_off,
+                words: metadata.words,
+            })?;
+        let element_incidence = metadata.words - element_incidence_off;
         Ok(GpuContactScene {
             words,
             points_off: metadata.points_off as usize,
@@ -223,6 +243,10 @@ impl WgpuAvbdMultiSolver {
             joints: metadata.joints,
             joint_incidence_off,
             joint_incidence,
+            elements_off,
+            elements: metadata.elements as usize,
+            element_incidence_off,
+            element_incidence,
         })
     }
 
@@ -275,7 +299,7 @@ impl WgpuAvbdMultiSolver {
         if metadata.words == 0 {
             return Ok(GpuContactScene::default());
         }
-        if metadata.points == 0 && metadata.joints == 0 {
+        if metadata.points == 0 && metadata.joints == 0 && metadata.elements == 0 {
             return self.map_contact_dual_scene(metadata);
         }
         let mut encoder = self
@@ -318,7 +342,7 @@ impl WgpuAvbdMultiSolver {
             MultiSweepMode::StagedWithDual(scene_id),
             dt,
         )?;
-        self.apply_device_poses(bodies, input.systems.len(), &output.oks, active)?;
+        self.apply_device_poses(bodies, None, input.systems.len(), &output.oks, active)?;
         output.dual_scene.ok_or(GpuDispatchError::SceneRequired)
     }
 }

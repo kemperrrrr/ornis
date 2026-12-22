@@ -18,7 +18,8 @@
 //! coefficients CPU-side, as before.
 //!
 //! CPU/GPU agreement is by tolerance, never bit-identical: the GPU pass is a
-//! Jacobi/GS hybrid over wide batches (see `ornis-physics`'s `gpu` module).
+//! wave-ordered block Gauss-Seidel sweep over wide batches (see
+//! `ornis-physics`'s `gpu` module).
 
 use ornis_gpu_abi::thresholds::DEGENERATE;
 use ornis_gpu_shader::sqrt;
