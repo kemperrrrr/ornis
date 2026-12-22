@@ -55,6 +55,14 @@ const NON_CUBIC: VolumeSize = VolumeSize {
 /// The volumes the probe runs over.
 const VOLUMES: [VolumeSize; 3] = [CUBE, ODD, NON_CUBIC];
 
+/// Tolerance of a filtered sample on an 8-bit normalized format.
+///
+/// Adapters differ in the precision they keep while blending (Metal is exact
+/// for these weights, lavapipe rounds to 8 bits), so a filtered word may sit
+/// half a texel step from the CPU reference. A texel load and a dimension are
+/// exact and use no tolerance.
+const FILTER_TOLERANCE: f32 = 1.0 / 255.0;
+
 /// Red channel of texel `(x, y, z)`.
 ///
 /// Unique per axis step, so swapping any two axes changes a value; the largest
@@ -283,12 +291,12 @@ fn a_3d_texture_samples_trilinearly_and_reports_its_axes() {
                 "{size:?} id {id}: texel ({x}, {y}, {z})"
             );
             assert!(
-                (words[base + LANE_SAMPLED as usize] - centre).abs() < 1.0e-4,
+                (words[base + LANE_SAMPLED as usize] - centre).abs() < FILTER_TOLERANCE,
                 "{size:?} id {id}: centre sample {:?}, expected {centre}",
                 words[base + LANE_SAMPLED as usize]
             );
             assert!(
-                (words[base + LANE_CLAMPED as usize] - clamped).abs() < 1.0e-4,
+                (words[base + LANE_CLAMPED as usize] - clamped).abs() < FILTER_TOLERANCE,
                 "{size:?} id {id}: clamped sample {:?}, expected {clamped}",
                 words[base + LANE_CLAMPED as usize]
             );
@@ -316,7 +324,7 @@ fn a_3d_texture_samples_trilinearly_and_reports_its_axes() {
                 / 8.0
                 / 255.0;
             assert!(
-                (words[LANE_SAMPLED as usize] - mean).abs() < 1.0e-4,
+                (words[LANE_SAMPLED as usize] - mean).abs() < FILTER_TOLERANCE,
                 "the cube centre is the mean of the eight corners"
             );
         }
