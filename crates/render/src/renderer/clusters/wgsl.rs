@@ -10,7 +10,9 @@ use super::{
     cluster_slice_scale,
 };
 #[cfg(test)]
-use crate::renderer::{CameraUniform, GpuLight, LIGHT_KIND_SPOT};
+use crate::renderer::{
+    CameraUniform, GpuLight, LIGHT_KIND_DISK, LIGHT_KIND_RECTANGLE, LIGHT_KIND_SPOT,
+};
 
 /// Cluster-pass binding numbers (private to this pass).
 pub(super) const BINDING_CAMERA: u32 = 0;
@@ -43,12 +45,16 @@ pub(crate) fn cluster_compute_wgsl() -> String {
              const CLUSTER_LOG_RATIO: f32 = {ratio};\n\
              const CLUSTER_SLICE_SCALE: f32 = {scale};\n\
              const LIGHT_KIND_SPOT: f32 = {spot_kind};\n\
+             const LIGHT_KIND_RECTANGLE: f32 = {rectangle_kind};\n\
+             const LIGHT_KIND_DISK: f32 = {disk_kind};\n\
              const SPOT_BOUND_COS_FLOOR: f32 = {floor};\n",
             near = f(CLUSTER_DEPTH_NEAR),
             far = f(CLUSTER_FAR_LIMIT),
             ratio = f(cluster_log_ratio()),
             scale = f(cluster_slice_scale()),
             spot_kind = f(LIGHT_KIND_SPOT),
+            rectangle_kind = f(LIGHT_KIND_RECTANGLE),
+            disk_kind = f(LIGHT_KIND_DISK),
             floor = f(SPOT_BOUND_COS_FLOOR),
         ),
         "@group(0) @binding(0) var<uniform> camera: Camera;\n\
@@ -106,6 +112,13 @@ fn sphere_in_cluster(center: vec3<f32>, radius: f32, planes: ClusterPlanes) -> b
 fn light_bound_sphere(light: Light) -> vec4<f32> {
     if (light.kind.x < LIGHT_KIND_SPOT) {
         return vec4<f32>(light.position.xyz, light.params.x);
+    }
+    if (light.kind.x >= LIGHT_KIND_RECTANGLE) {
+        var described = light.params.y;
+        if (light.kind.x < LIGHT_KIND_DISK) {
+            described = sqrt(light.params.y * light.params.y + light.params.z * light.params.z);
+        }
+        return vec4<f32>(light.position.xyz, light.params.x + described);
     }
     let cos_outer = light.params.z;
     if (cos_outer < SPOT_BOUND_COS_FLOOR) {
@@ -225,6 +238,11 @@ mod tests {
             SPOT_BOUND_COS_FLOOR.to_bits()
         );
         assert_eq!(ornis_gpu_cluster::SPOT.to_bits(), LIGHT_KIND_SPOT.to_bits());
+        assert_eq!(
+            ornis_gpu_cluster::RECTANGLE.to_bits(),
+            LIGHT_KIND_RECTANGLE.to_bits()
+        );
+        assert_eq!(ornis_gpu_cluster::DISK.to_bits(), LIGHT_KIND_DISK.to_bits());
         assert_eq!(
             ornis_gpu_cluster::LOG_RATIO.to_bits(),
             cluster_log_ratio().to_bits()

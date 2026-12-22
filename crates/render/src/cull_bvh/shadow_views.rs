@@ -129,6 +129,18 @@ fn light_views(light: &LightDesc, rig: &ShadowRig) -> LightShadowViews {
             range: point_range(position, range),
             faces: Box::new(point_all_faces(position, range)),
         },
+        // Shape shadows are not in this slice (#161): the centre/range point
+        // volume is the pre-#161 approximation, kept so the variant is
+        // handled. `casts_shadow` reports area requests as unlit for now.
+        LightDesc::Rectangle {
+            position, range, ..
+        }
+        | LightDesc::Disk {
+            position, range, ..
+        } => LightShadowViews::Point {
+            range: point_range(position, range),
+            faces: Box::new(point_all_faces(position, range)),
+        },
     }
 }
 
@@ -138,6 +150,9 @@ fn casts_shadow(light: &LightDesc) -> bool {
         LightDesc::Directional { shadow, .. }
         | LightDesc::Spot { shadow, .. }
         | LightDesc::Point { shadow, .. } => shadow.is_enabled(),
+        // No shape shadow path yet; the upload reports the request as
+        // dropped instead of rendering a stale map.
+        LightDesc::Rectangle { .. } | LightDesc::Disk { .. } => false,
     }
 }
 

@@ -46,6 +46,10 @@ pub const FAR_LIMIT: f32 = 1.0e9;
 pub const LOG_RATIO: f32 = f32::from_bits(1_087_760_471);
 /// Spot kind scalar (`LIGHT_KIND_SPOT`).
 pub const SPOT: f32 = 2.0;
+/// Rectangle kind scalar (`LIGHT_KIND_RECTANGLE`).
+pub const RECTANGLE: f32 = 3.0;
+/// Disk kind scalar (`LIGHT_KIND_DISK`).
+pub const DISK: f32 = 4.0;
 /// Cone cosine below which a spot uses the point-light sphere.
 pub const COS_FLOOR: f32 = 0.1;
 /// `f32` words in one `GpuLight`.

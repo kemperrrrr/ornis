@@ -32,9 +32,7 @@ use ornis_gpu_openpbr::math::thin_film_weight_mix;
 use ornis_gpu_openpbr::math::v3;
 use ornis_gpu_pbr::CSM_ACTIVE_EDGE;
 use ornis_gpu_pbr::Frame;
-use ornis_gpu_pbr::LIGHT_DIRECTION_WORD;
 use ornis_gpu_pbr::LIGHT_KIND_WORD;
-use ornis_gpu_pbr::LIGHT_POSITION_WORD;
 use ornis_gpu_pbr::LIGHT_RANGE_WORD;
 use ornis_gpu_pbr::LIGHT_SELECTOR_SPLIT;
 use ornis_gpu_pbr::LIGHT_SHADOW_LAYER_WORD;
@@ -43,7 +41,9 @@ use ornis_gpu_pbr::Material;
 use ornis_gpu_pbr::POINT_OR_SPOT_KIND_EDGE;
 use ornis_gpu_pbr::SPOT_KIND_EDGE;
 use ornis_gpu_pbr::csm_visibility;
+use ornis_gpu_pbr::light_area_spread;
 use ornis_gpu_pbr::light_base;
+use ornis_gpu_pbr::light_dir;
 use ornis_gpu_pbr::point_shadow;
 use ornis_gpu_pbr::shaded_radiance;
 use ornis_gpu_pbr::spot_shadow;
@@ -316,22 +316,17 @@ pub(crate) fn shade(
             );
         }
         // Unit vector toward the light: the stored direction for a
-        // directional or spot light, the direction to the centre for a point.
-        let to_light = sub3(
-            light.xyz::<CLUSTERED_LIGHTS_BINDING>(clustered_lights, LIGHT_POSITION_WORD),
+        // directional or spot light, the direction to the centre for a point
+        // and to the nearest emitter point for an area light.
+        let l = light_dir::<CLUSTERED_LIGHTS_BINDING>(clustered_lights, &light, &frame);
+        // Area lights widen the specular lobe by their angular size; a
+        // zero-size emitter adds exactly 0 and stays a point light.
+        let area_spread = light_area_spread::<CLUSTERED_LIGHTS_BINDING>(
+            clustered_lights,
+            &light,
             frame.world_pos,
         );
-        let use_point = step(
-            POINT_OR_SPOT_KIND_EDGE,
-            light.word::<CLUSTERED_LIGHTS_BINDING>(clustered_lights, LIGHT_KIND_WORD),
-        );
-        let l = normalize3(mix3(
-            normalize3(
-                light.xyz::<CLUSTERED_LIGHTS_BINDING>(clustered_lights, LIGHT_DIRECTION_WORD),
-            ),
-            normalize3(to_light),
-            use_point,
-        ));
+        let spec_rough = min_f32(mat.specular_roughness + area_spread, 1.0);
         let h = normalize3(add3(add3(v, l), v3(0.0, 0.0, EPS)));
         let nol = max_f32(dot3(n.x, n.y, n.z, l.x, l.y, l.z), EPS);
         if nol > EPS {
@@ -352,7 +347,7 @@ pub(crate) fn shade(
                     mat.metalness,
                     mat.diffuse_roughness,
                     mat.specular_weight,
-                    mat.specular_roughness,
+                    spec_rough,
                     mat.specular_ior,
                     mat.specular_anisotropy,
                     mat.specular_edge_tint,
@@ -376,7 +371,7 @@ pub(crate) fn shade(
                         mat.base_color,
                         mat.metalness,
                         mat.specular_weight,
-                        mat.specular_roughness,
+                        spec_rough,
                         mat.specular_ior,
                         mat.specular_anisotropy,
                         mat.specular_edge_tint,

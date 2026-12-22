@@ -1066,6 +1066,66 @@ pub enum LightDesc {
         #[serde(default)]
         shadow: ShadowCast,
     },
+    /// Rectangular area light (a panel) emitting from both faces.
+    Rectangle {
+        /// World-space centre of the rectangle.
+        #[serde(with = "crate::wire::vec3")]
+        position: Vec3,
+        /// First (u) axis of the rectangle plane; unit length. The panel
+        /// spans `± half_width` along it.
+        #[serde(with = "crate::wire::unit_vec3")]
+        u_axis: UnitVec3,
+        /// Second (v) axis of the rectangle plane; unit length and not
+        /// parallel to `u_axis`. The panel spans `± half_height` along it.
+        #[serde(with = "crate::wire::unit_vec3")]
+        v_axis: UnitVec3,
+        /// Half width along `u_axis` in meters (`>= 0`).
+        #[serde(with = "crate::wire::meters")]
+        half_width: Meters,
+        /// Half height along `v_axis` in meters (`>= 0`).
+        #[serde(with = "crate::wire::meters")]
+        half_height: Meters,
+        /// Radiometric strength multiplier.
+        // TODO(core): switch to `ornis_core::Lux` once the Core track lands it.
+        intensity: f32,
+        /// Emission color in linear space.
+        // TODO(core): switch to `ornis_core::Color` once the Core track lands it.
+        color: [f32; 3],
+        /// Cutoff distance from the emitter (must be > 0).
+        #[serde(with = "crate::wire::meters")]
+        range: Meters,
+        /// Shadow request. Shape shadows are not in this slice (#161):
+        /// the renderer reports the request as dropped. Absent in older
+        /// files — defaults to off. Wire form is the legacy `bool`.
+        #[serde(default)]
+        shadow: ShadowCast,
+    },
+    /// Disk area light emitting from both faces of the disk.
+    Disk {
+        /// World-space centre of the disk.
+        #[serde(with = "crate::wire::vec3")]
+        position: Vec3,
+        /// Disk normal; unit length.
+        #[serde(with = "crate::wire::unit_vec3")]
+        normal: UnitVec3,
+        /// Disk radius in meters (`>= 0`).
+        #[serde(with = "crate::wire::meters")]
+        radius: Meters,
+        /// Radiometric strength multiplier.
+        // TODO(core): switch to `ornis_core::Lux` once the Core track lands it.
+        intensity: f32,
+        /// Emission color in linear space.
+        // TODO(core): switch to `ornis_core::Color` once the Core track lands it.
+        color: [f32; 3],
+        /// Cutoff distance from the emitter (must be > 0).
+        #[serde(with = "crate::wire::meters")]
+        range: Meters,
+        /// Shadow request. Shape shadows are not in this slice (#161):
+        /// the renderer reports the request as dropped. Absent in older
+        /// files — defaults to off. Wire form is the legacy `bool`.
+        #[serde(default)]
+        shadow: ShadowCast,
+    },
 }
 
 impl Default for LightDesc {
@@ -1180,7 +1240,9 @@ impl LightDesc {
         match self {
             Self::Directional { shadow, .. }
             | Self::Point { shadow, .. }
-            | Self::Spot { shadow, .. } => *shadow,
+            | Self::Spot { shadow, .. }
+            | Self::Rectangle { shadow, .. }
+            | Self::Disk { shadow, .. } => *shadow,
         }
     }
 
@@ -1189,7 +1251,9 @@ impl LightDesc {
         let slot = match self {
             Self::Directional { shadow, .. }
             | Self::Point { shadow, .. }
-            | Self::Spot { shadow, .. } => shadow,
+            | Self::Spot { shadow, .. }
+            | Self::Rectangle { shadow, .. }
+            | Self::Disk { shadow, .. } => shadow,
         };
         *slot = cast;
     }
@@ -1199,7 +1263,9 @@ impl LightDesc {
         LinearRgb::new(match self {
             Self::Directional { color, .. }
             | Self::Point { color, .. }
-            | Self::Spot { color, .. } => *color,
+            | Self::Spot { color, .. }
+            | Self::Rectangle { color, .. }
+            | Self::Disk { color, .. } => *color,
         })
     }
 
@@ -1207,7 +1273,10 @@ impl LightDesc {
     pub fn range_units(&self) -> Option<Meters> {
         match self {
             Self::Directional { .. } => None,
-            Self::Point { range, .. } | Self::Spot { range, .. } => Some(*range),
+            Self::Point { range, .. }
+            | Self::Spot { range, .. }
+            | Self::Rectangle { range, .. }
+            | Self::Disk { range, .. } => Some(*range),
         }
     }
 }
@@ -4699,5 +4768,77 @@ Scene(
         );
         let error = Scene::from_ron(&bad).expect_err("invalid component value");
         assert!(matches!(error, SceneError::InvalidEntity { .. }), "{error}");
+    }
+
+    /// Every light kind round-trips through RON and JSON, and a pre-area
+    /// payload still loads (the new variants are additive, `shadow`
+    /// keeps its serde default).
+    #[test]
+    fn every_light_kind_round_trips() {
+        let lights = [
+            LightDesc::directional_units(
+                [1.0, 1.0, 1.0],
+                2.0,
+                LinearRgb::WHITE,
+                ShadowCast::Disabled,
+            )
+            .expect("directional"),
+            LightDesc::point_units(
+                [Meters::new(0.0), Meters::new(3.0), Meters::new(0.0)],
+                5.0,
+                LinearRgb::WHITE,
+                Meters::new(10.0),
+                ShadowCast::Disabled,
+            )
+            .expect("point"),
+            LightDesc::spot_units(
+                [Meters::new(1.0), Meters::new(4.0), Meters::new(0.0)],
+                [0.0, -1.0, 0.0],
+                8.0,
+                LinearRgb::WHITE,
+                Meters::new(12.0),
+                Degrees::new(15.0),
+                Degrees::new(30.0),
+                ShadowCast::Enabled,
+            )
+            .expect("spot"),
+            LightDesc::Rectangle {
+                position: Vec3::new(-1.0, 2.0, 0.5),
+                u_axis: UnitVec3::X,
+                v_axis: UnitVec3::Z,
+                half_width: Meters::new(1.5),
+                half_height: Meters::new(0.5),
+                intensity: 4.0,
+                color: LinearRgb::WHITE.as_array(),
+                range: Meters::new(8.0),
+                shadow: ShadowCast::Disabled,
+            },
+            LightDesc::Disk {
+                position: Vec3::new(0.5, 1.0, -2.0),
+                normal: UnitVec3::Y,
+                radius: Meters::new(2.0),
+                intensity: 3.0,
+                color: LinearRgb::WHITE.as_array(),
+                range: Meters::new(6.0),
+                shadow: ShadowCast::Enabled,
+            },
+        ];
+        for light in &lights {
+            let ron = ron::ser::to_string(light).expect("serialize ron");
+            let back: LightDesc = ron::de::from_str(&ron).expect("parse ron");
+            assert_eq!(&back, light, "{ron}");
+            let json = serde_json::to_string(light).expect("serialize json");
+            let back: LightDesc = serde_json::from_str(&json).expect("parse json");
+            assert_eq!(&back, light, "{json}");
+        }
+        // A payload written before the area variants existed still loads;
+        // an absent `shadow` keeps defaulting to off.
+        let old: LightDesc = ron::de::from_str(
+            "Point(position: (0.0, 1.0, 0.0), intensity: 1.0, \
+             color: (1.0, 1.0, 1.0), range: 4.0)",
+        )
+        .expect("legacy point");
+        assert_eq!(old.shadow_cast(), ShadowCast::Disabled);
+        assert_eq!(old.range_units(), Some(Meters::new(4.0)));
     }
 }

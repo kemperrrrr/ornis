@@ -10,7 +10,9 @@ use super::{
     CLUSTER_WORKGROUP_SIZE, CLUSTER_WORKGROUPS, ClusterParams, ClusterSpan, MAX_LIGHTS_PER_CLUSTER,
     SPOT_BOUND_COS_FLOOR, cluster_log_ratio, cluster_slice_scale,
 };
-use crate::renderer::{GpuLight, LIGHT_KIND_POINT, LIGHT_KIND_SPOT};
+use crate::renderer::{
+    GpuLight, LIGHT_KIND_DISK, LIGHT_KIND_POINT, LIGHT_KIND_RECTANGLE, LIGHT_KIND_SPOT,
+};
 use crate::shaders::helpers::NDC_TO_UV_HALF;
 use glam::Mat4;
 
@@ -111,12 +113,22 @@ pub(crate) fn sphere_touches_planes(
 /// `(position, range)`; spots use the minimal cone bounding sphere
 /// `center = apex + axis·R`, `R = range·(1 + tan²θ)/2` (falls back to
 /// the point bound for cones wider than
-/// `acos(SPOT_BOUND_COS_FLOOR)`).
+/// `acos(SPOT_BOUND_COS_FLOOR)`); area lights grow the range sphere by
+/// the emitter's described sphere (`sqrt(hx² + hy²)` for rectangles,
+/// the radius for disks).
 pub(crate) fn light_bound_sphere(light: &GpuLight) -> (glam::Vec3, f32) {
     let center = glam::Vec3::from_array([light.position[0], light.position[1], light.position[2]]);
     let range = light.params[0];
     if light.kind[0] < LIGHT_KIND_SPOT {
         return (center, range);
+    }
+    if light.kind[0] >= LIGHT_KIND_RECTANGLE {
+        let described = if light.kind[0] < LIGHT_KIND_DISK {
+            (light.params[1] * light.params[1] + light.params[2] * light.params[2]).sqrt()
+        } else {
+            light.params[1]
+        };
+        return (center, range + described);
     }
     let cos_outer = light.params[2];
     if cos_outer < SPOT_BOUND_COS_FLOOR {
@@ -282,6 +294,38 @@ mod tests {
         // stays inside the sphere.
         let rim = glam::Vec3::new(8.0 * 0.5 * 0.5, 0.0, 9.0 - 8.0 * 0.5);
         assert!((rim - center).length() <= radius);
+    }
+
+    /// Area bounds grow the range sphere by the described emitter sphere
+    /// (`sqrt(hx² + hy²)` for rectangles, the radius for disks) and fall
+    /// back to the point bound at zero size.
+    #[test]
+    fn area_bound_sphere_covers_the_emitter() {
+        let mut rectangle = GpuLight::zeroed();
+        rectangle.kind = [LIGHT_KIND_RECTANGLE, 0.0, 0.0, 1.0];
+        rectangle.position = [0.0, 0.0, 0.0, 1.0];
+        rectangle.params = [4.0, 3.0, 4.0, -1.0];
+        let (center, radius) = light_bound_sphere(&rectangle);
+        assert_eq!(center, glam::Vec3::ZERO);
+        assert!((radius - 9.0).abs() < 1e-6, "range 4 + half diagonal 5");
+
+        let mut disk = GpuLight::zeroed();
+        disk.kind = [LIGHT_KIND_DISK, 0.0, 1.0, 0.0];
+        disk.position = [1.0, 0.0, 0.0, 1.0];
+        disk.params = [4.0, 2.0, 0.0, -1.0];
+        let (center, radius) = light_bound_sphere(&disk);
+        assert_eq!(center, glam::Vec3::X);
+        assert!((radius - 6.0).abs() < 1e-6, "range 4 + radius 2");
+
+        let mut point = GpuLight::zeroed();
+        point.kind = [LIGHT_KIND_POINT, 0.0, 0.0, 0.0];
+        point.position = [0.0, 0.0, 0.0, 1.0];
+        point.params = [4.0, 0.0, 0.0, -1.0];
+        let flat = GpuLight {
+            params: [4.0, 0.0, 0.0, -1.0],
+            ..rectangle
+        };
+        assert_eq!(light_bound_sphere(&flat), light_bound_sphere(&point));
     }
 
     #[test]
