@@ -62,7 +62,10 @@ fn joint_frame(
         } else {
             renderers[0].render_gbuffer(device, encoder, targets, &meshes[0], 1);
         }
-        renderers[1].append_test_batch(device, encoder, targets, &meshes[1], mode.is_some());
+        assert!(
+            renderers[1].append_test_batch(device, encoder, targets, &meshes[1], mode.is_some()),
+            "part 1: appended draw failed"
+        );
     });
     if let Some(mode) = mode {
         for (index, renderer) in renderers.iter().enumerate() {

@@ -799,14 +799,17 @@ impl Renderer3D {
         g: &GbufferTargets<'_>,
         mesh: &Mesh,
         indirect: bool,
-    ) {
+    ) -> bool {
         assert!(g.motion.is_none() && g.previous_depth.is_none());
         let guard = read_lock(&self.culler);
         let batch = if indirect {
-            assert!(self.indirect_batch_ready(), "indirect batch armed");
-            BatchDraw::Indirect {
-                culler: guard.as_ref().expect("culler"),
+            if !self.indirect_batch_ready() {
+                return false;
             }
+            let Some(culler) = guard.as_ref() else {
+                return false;
+            };
+            BatchDraw::Indirect { culler }
         } else {
             BatchDraw::Direct { instance_count: 1 }
         };
@@ -837,11 +840,12 @@ impl Renderer3D {
             .collect();
         attachments.extend([None, None]);
         let mut pass = begin_gbuffer_pass(encoder, &attachments, g.depth, wgpu::LoadOp::Load);
-        if indirect {
-            self.draw_meshlet_batch(&mut pass, mesh, meshlets.as_ref().expect("DAG draw"), false);
-        } else {
-            self.draw_shared_batch(device, &mut pass, mesh, batch, false);
+        match (indirect, meshlets.as_ref()) {
+            (true, Some(meshlets)) => self.draw_meshlet_batch(&mut pass, mesh, meshlets, false),
+            (true, None) => return false,
+            (false, _) => self.draw_shared_batch(device, &mut pass, mesh, batch, false),
         }
+        true
     }
 
     /// The two-phase occlusion variant of the g-buffer pass (#233, see the
