@@ -20,7 +20,7 @@ use crate::mesh::{Mesh, Vertex, upload_vertices};
 use crate::meshlet_cull::DagWalkMode;
 
 /// Common translation and scale preserve the two source primitives' layout.
-fn normalization(model: &Model) -> (Vec3, f32) {
+pub(super) fn normalization(model: &Model) -> (Vec3, f32) {
     let points = model.primitives.iter().flat_map(|p| &p.mesh.positions);
     let (min, max) = points.clone().fold(
         (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
@@ -35,7 +35,7 @@ fn normalization(model: &Model) -> (Vec3, f32) {
 }
 
 /// The same normalized positions back both the batch vertex buffer and DAG.
-fn primitive_gpu(
+pub(super) fn primitive_gpu(
     device: &wgpu::Device,
     primitive: &ModelPrimitive,
     (center, radius): (Vec3, f32),
