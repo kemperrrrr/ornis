@@ -502,6 +502,19 @@ pub struct Renderer3D {
     palette_history: std::sync::RwLock<wgpu::Buffer>,
     /// Palette slot each entity held last frame (GPU-IK history lookup).
     previous_ik_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// GPU-side copy of the last presented frame's model matrix per
+    /// per-object slot: the motion-vector history of attach records the
+    /// GPU-IK pass patches in place. Slots reorder between frames, so
+    /// [`Self::previous_attach_slots`] keys the lookup by entity.
+    attach_model_history: std::sync::RwLock<wgpu::Buffer>,
+    /// Per-object slot each attached object held in the last presented
+    /// frame (the attach history lookup).
+    previous_attach_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// Per-object slot each attached object holds in the staged frame.
+    staged_attach_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// Motion-vector validity of the staged attached objects: valid only
+    /// when their entity has a previous slot in the GPU history.
+    attach_motion: std::sync::RwLock<HashMap<Entity, crate::antialias::MotionValidity>>,
     /// CPU shadow of the previous frame's palettes keyed by stable entity
     /// identity; palette-slot reordering cannot borrow another skin's pose.
     previous_skin_palettes: std::sync::RwLock<HashMap<Entity, Vec<u8>>>,

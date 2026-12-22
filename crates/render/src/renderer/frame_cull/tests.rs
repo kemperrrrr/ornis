@@ -123,6 +123,28 @@ fn off_mode_never_covers_and_drops_the_mirror() {
 }
 
 #[test]
+fn pinned_slots_stay_listed_whatever_the_host_sphere_says() {
+    // An attached object's model is written on the GPU after this mirror:
+    // the CPU reference must not drop it from a view. Slot 5 goes far behind
+    // the camera, so the ordinary test culls it.
+    let mut records = grid(4);
+    records[5] = instance_record(Mat4::from_translation(Vec3::new(0.0, 0.0, -500.0)));
+    let view = view_proj(Vec3::new(0.0, 0.0, 30.0), Vec3::ZERO);
+    let mut cull = culler(FrameCulling::Linear, &records);
+    assert!(!listed(&mut cull, &view, records.len() as u32).contains(&5));
+    cull.sync_records_pinned(&records, Some(&[]), &[5]);
+    assert!(
+        listed(&mut cull, &view, records.len() as u32).contains(&5),
+        "a pinned slot is decided on the GPU, not dropped by the host"
+    );
+    cull.sync_records_pinned(&records, Some(&[]), &[]);
+    assert!(
+        !listed(&mut cull, &view, records.len() as u32).contains(&5),
+        "unpinning restores the ordinary sphere test"
+    );
+}
+
+#[test]
 fn linear_and_bvh_lists_match_the_brute_force_test() {
     let mut records = grid(10);
     let mut linear = culler(FrameCulling::Linear, &records);

@@ -52,7 +52,7 @@ pub use reference::triangle_cull_reference;
 #[cfg(feature = "test-util")]
 pub use snapshot::TriangleCullSnapshot;
 
-use super::{CustomGbufferDraw, Renderer3D, SkinnedDraw, read_lock};
+use super::{CustomGbufferDraw, Renderer3D, SkinnedDraw, read_lock, write_lock};
 use crate::mesh::LodLevel;
 use crate::morph::VERTEX_WORDS;
 use crate::skinning::PALETTE_BYTE_SIZE;
@@ -398,14 +398,16 @@ impl Renderer3D {
     }
 
     /// Records every entry's IK compute pre-pass into `encoder` (issue
-    /// #381): the pass writes each GPU-IK entry's palette slot, so it must
-    /// be ordered before the shadow and g-buffer passes that bind it.
+    /// #381): the pass writes each GPU-IK entry's palette slot and patches
+    /// the per-object records of attached objects, so it must be ordered
+    /// before the shadow and g-buffer passes that bind them.
     ///
     /// Entries without an [`IkDraw`](crate::ik::IkDraw) record nothing. The
-    /// motion history rotates here (previous slot in, solved slot out), so
-    /// it assumes one call per frame — the shipped schedule's single
-    /// `RenderFrame3D::render`; a second call in the same frame would
-    /// rotate the history one frame early.
+    /// motion history rotates here (palette and attach previous models in,
+    /// solved models out), so it assumes one call per frame — the shipped
+    /// schedule's single `RenderFrame3D::render`; a second call in the same
+    /// frame would rotate the history one frame early.
+    // qual:allow(complexity, max_function_lines=90) reason: "one pre-pass: the history reads, the solve loop and the history publishes are one ordered sequence; splitting them would spread the frame's ordering contract"
     fn render_ik_prepass(
         &self,
         device: &wgpu::Device,
@@ -415,6 +417,10 @@ impl Renderer3D {
         let palette = read_lock(&self.palette_buffer);
         let previous = read_lock(&self.previous_palette_buffer);
         let history = read_lock(&self.palette_history);
+        let per_object = read_lock(&self.per_object_buffer);
+        let attach_history = read_lock(&self.attach_model_history);
+        let previous_attach = read_lock(&self.previous_attach_slots);
+        let staged_attach = read_lock(&self.staged_attach_slots);
         let slot_bytes = u64::from(PALETTE_BYTE_SIZE as u32);
         // One dispatch per shared IK record: every mesh of a root references
         // the same draw, so the solve runs once. Sorted by pointer, deduped.
@@ -425,6 +431,26 @@ impl Renderer3D {
             .collect();
         draws.sort_unstable_by_key(|ik| *ik as *const crate::ik::IkDraw);
         draws.dedup_by_key(|ik| *ik as *const crate::ik::IkDraw);
+        // Attached objects of the frame: the slot pairs whose model history
+        // rotates (previous, current) and the slots to publish. Slots are
+        // unique per entity, so one pass each keeps the copies independent of
+        // the draw order.
+        let mut attach_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut attach_slots: Vec<u32> = Vec::new();
+        let mut published_attach: std::collections::HashMap<ornis_core::Entity, u32> =
+            std::collections::HashMap::new();
+        for ik in &draws {
+            for target in &ik.attach_targets {
+                let Some(&to) = staged_attach.get(target) else {
+                    continue;
+                };
+                attach_slots.push(to);
+                published_attach.insert(*target, to);
+                if let Some(&from) = previous_attach.get(target) {
+                    attach_pairs.push((from, to));
+                }
+            }
+        }
         // Pass 1: every history read, before any write (a later root's
         // previous slot may be an earlier root's current slot when the dense
         // order changes; interleaving would hand it a fresh palette).
@@ -439,11 +465,19 @@ impl Renderer3D {
                 );
             }
         }
+        // Attached objects: their previous model comes from the GPU attach
+        // history too (the per-object record is patched in place below, so
+        // the host never holds the drawn matrix).
+        crate::ik::copy_attach_previous_models(
+            encoder,
+            &per_object,
+            &attach_history,
+            &attach_pairs,
+        );
         // Pass 2: solve, then publish this frame's results for the next
         // frame's history copy. The pass also patches the per-object records
         // of objects attached to solved nodes, in place, before any pass
         // draws them.
-        let per_object = read_lock(&self.per_object_buffer);
         for ik in &draws {
             self.ik_compute
                 .record(device, encoder, ik, &palette, &per_object);
@@ -457,6 +491,13 @@ impl Renderer3D {
                 );
             }
         }
+        crate::ik::publish_attach_models(encoder, &per_object, &attach_history, &attach_slots);
+        drop(previous_attach);
+        drop(staged_attach);
+        // Only the slots this frame published are next frame's history: an
+        // attached object that did not draw must not reproject from a matrix
+        // that was never written.
+        *write_lock(&self.previous_attach_slots) = published_attach;
     }
 
     /// Plans and records this frame's culling dispatches and keeps the
