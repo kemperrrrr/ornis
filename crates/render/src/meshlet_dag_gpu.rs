@@ -78,7 +78,7 @@ fn finest_dag() -> ClusterDag {
 
 /// One frame of `instances` over the batch `mesh` through `renderer`,
 /// culled under `view_proj`.
-fn frame_under(
+pub(super) fn frame_under(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderer: &Renderer3D,
     (mesh, instances): (&Mesh, &[InstanceData]),

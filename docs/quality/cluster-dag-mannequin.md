@@ -72,3 +72,22 @@ geometry; they do not establish visual equivalence or frame-time savings.
    animation against the existing skinned path. The current DAG builder does
    not consume skinning weights; using this static probe for animated vertices
    would be invalid.
+
+## Следующий GPU-пробник (в работе)
+
+`gpu_parity_mannequin_raw_dag_flat_and_walk` загружает тот же GLB через
+`AssetServer`, одинаково центрирует и масштабирует оба примитива в единичную
+сферу, строит для каждого отдельный DAG и явно подключает его к shared-batch.
+Для трёх расстояний тест проверяет непустой кадр, совпадение изображений
+`flat` и `walk`, статус `Drawn` и факт включения или отключения обхода.
+`ORNIS_REQUIRE_GPU=1` запрещает пропуск при отсутствии адаптера. Запуск:
+
+```sh
+ORNIS_REQUIRE_GPU=1 cargo test -p ornis-render --lib \
+  gpu_parity_mannequin_raw_dag_flat_and_walk -- --test-threads=1 --nocapture
+```
+
+Это исследовательский тест, а не подтверждение результата до прохождения CI.
+Он отрисовывает примитивы по отдельности с нейтральным материалом: совместная
+картинка и шов, исходные материалы, сравнение с обычным LOD и замеры времени
+остаются отдельной работой. Преобразования узла и skinning не применяются.
