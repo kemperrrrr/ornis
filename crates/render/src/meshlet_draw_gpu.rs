@@ -165,6 +165,20 @@ pub(super) fn renderer(
     lod: LodSelection,
     (mesh, meshlets, on): (&Mesh, &MeshletSet, bool),
 ) -> Renderer3D {
+    let renderer = lit_renderer(device, queue);
+    renderer.set_indirect_draw(true);
+    renderer.set_lod_selection(lod);
+    renderer.set_meshlet_culling(on);
+    renderer.set_meshlet_stats(on);
+    assert!(
+        renderer.set_shared_meshlets(device, mesh, meshlets),
+        "the sphere splits"
+    );
+    renderer
+}
+
+/// A neutral, unshadowed renderer shared by the meshlet pixel probes.
+pub(super) fn lit_renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> Renderer3D {
     let renderer = Renderer3D::new(device, &surface_config(), 1);
     let mut gray = ornis_core::OpenPBRMaterial::dielectric();
     gray.base.color_rgb([0.8, 0.8, 0.8]);
@@ -178,14 +192,6 @@ pub(super) fn renderer(
         shadow: ShadowCast::Disabled,
     };
     renderer.set_lights(queue, [0.05, 0.05, 0.08], &[key]);
-    renderer.set_indirect_draw(true);
-    renderer.set_lod_selection(lod);
-    renderer.set_meshlet_culling(on);
-    renderer.set_meshlet_stats(on);
-    assert!(
-        renderer.set_shared_meshlets(device, mesh, meshlets),
-        "the sphere splits"
-    );
     renderer
 }
 

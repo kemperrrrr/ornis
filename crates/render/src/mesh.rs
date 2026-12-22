@@ -802,7 +802,7 @@ pub const MESH_VERTEX_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::STORAGE);
 
 /// Move CPU-side geometry into GPU buffers, exactly like [`create_sphere`].
-fn upload_vertices(
+pub(crate) fn upload_vertices(
     device: &wgpu::Device,
     vertex_label: &str,
     index_label: &str,

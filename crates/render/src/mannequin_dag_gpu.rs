@@ -11,12 +11,12 @@ use std::path::PathBuf;
 use glam::{Mat4, Vec3};
 use ornis_assets::cluster_dag::{ClusterDag, DagAttributes};
 use ornis_assets::{AssetServer, Model, ModelPrimitive};
-use wgpu::util::DeviceExt;
 
-use super::indirect_draw_gpu::{offscreen_frame, surface_config};
+use super::indirect_draw_gpu::offscreen_frame;
 use super::meshlet_dag_gpu::frame_under;
+use super::meshlet_draw_gpu::lit_renderer;
 use super::{InstanceData, MaterialIdx, MeshletDrawStatus, Renderer3D, test_util};
-use crate::mesh::{MESH_VERTEX_USAGE, Mesh, Vertex};
+use crate::mesh::{Mesh, Vertex, upload_vertices};
 use crate::meshlet_cull::DagWalkMode;
 
 /// Common translation and scale preserve the two source primitives' layout.
@@ -59,50 +59,19 @@ fn primitive_gpu(
             handedness: [1.0, 0.0],
         })
         .collect();
-    let mesh = Mesh {
-        vertex_buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mannequin static vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: MESH_VERTEX_USAGE,
-        }),
-        index_buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mannequin static indices"),
-            contents: bytemuck::cast_slice(&source.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        }),
-        num_indices: source.indices.len() as u32,
-        vertex_count: vertices.len() as u32,
-        bounding_radius: 1.0,
-        lods: vec![],
-    };
+    let mesh = upload_vertices(
+        device,
+        "mannequin static vertices",
+        "mannequin static indices",
+        &vertices,
+        &source.indices,
+    );
     let attributes = DagAttributes {
         normals: Some(normals),
         uvs: Some(uvs),
     };
     let dag = ClusterDag::build_with_attributes(&positions, &source.indices, &attributes);
     (mesh, dag)
-}
-
-/// One directional light and one neutral material isolate geometry from the
-/// source material/texture pipeline.
-fn renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> Renderer3D {
-    let renderer = Renderer3D::new(device, &surface_config(), 1);
-    let mut material = ornis_core::OpenPBRMaterial::dielectric();
-    material.base.color_rgb([0.8, 0.8, 0.8]);
-    material.specular.roughness(0.5);
-    renderer.upload_materials(device, queue, &[material]);
-    let light = ornis_assets::scene::LightDesc::Directional {
-        direction: ornis_core::units::UnitVec3::normalize(Vec3::new(0.42, 0.84, 0.3))
-            .expect("non-zero light"),
-        intensity: 1.2,
-        color: [1.0, 1.0, 1.0],
-        shadow: ornis_assets::scene::ShadowCast::Disabled,
-    };
-    renderer.set_lights(queue, [0.05, 0.05, 0.08], &[light]);
-    renderer.set_indirect_draw(true);
-    renderer.set_meshlet_culling(true);
-    renderer.set_meshlet_pixel_culling(false);
-    renderer
 }
 
 #[test]
@@ -118,7 +87,10 @@ fn gpu_parity_mannequin_raw_dag_flat_and_walk() {
     assert_eq!(model.primitives.len(), 2);
     assert!(!model.skins.is_empty());
     let normalization = normalization(model);
-    let renderer = renderer(&device, &queue);
+    let renderer = lit_renderer(&device, &queue);
+    renderer.set_indirect_draw(true);
+    renderer.set_meshlet_culling(true);
+    renderer.set_meshlet_pixel_culling(false);
     let instance = InstanceData {
         model_matrix: Mat4::IDENTITY,
         normal_matrix: Mat4::IDENTITY,
