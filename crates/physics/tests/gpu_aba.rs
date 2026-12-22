@@ -401,3 +401,136 @@ fn gpu_chain_steps_are_deterministic() {
     };
     assert_eq!(run(), run());
 }
+
+/// One tick on both sides: CPU drive + step, device drive + step + the
+/// test-only readback.
+// qual:allow(srp, max_parameters=8) reason: "the two engines, the joint table, the device chain and its drive inputs: one paired tick"
+#[allow(clippy::too_many_arguments)]
+fn tick_pair(
+    cpu: &mut FeatherstoneEngine,
+    device_engine: &mut FeatherstoneEngine,
+    joints: &[Option<JointHandle>],
+    chain: &mut GpuAbaChain,
+    solver: &WgpuAbaSolver,
+    bones: &[GpuDriveBone],
+    animated: &[Quat],
+    weights: &[f32],
+) {
+    cpu_tick(cpu, joints, bones, animated, weights);
+    chain.set_drive(&drive(animated, weights, bones));
+    solver.upload(chain);
+    solver.step(DT);
+    let words = solver.try_download(chain.link_count).expect("device state");
+    chain.set_state(&words);
+    chain.write_back(device_engine);
+}
+
+/// The floating-root servo tether (CPU `base_tether`) runs in the kernel:
+/// a stiff position tether on the root pulls both bases identically.
+#[test]
+fn gpu_chain_tether_matches_the_cpu_engine() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("gpu_chain_tether_matches_the_cpu_engine: no wgpu adapter — skipped");
+        return;
+    };
+    let (mut cpu, joints) = chain(BaseJoint::Floating);
+    let tether = JointMotor::position(0.0, 400.0, 20.0, 1.0e4).expect("tether motor");
+    cpu.set_joint_motor(JointHandle::from(0usize), Some(tether))
+        .expect("floating root takes the tether");
+    let mut device_engine = cpu.clone();
+    let bones = bones();
+    let weights = vec![1.0; 3];
+    let first = anim(0);
+    let mut chain = GpuAbaChain::capture(&device_engine, &drive(&first, &weights, &bones));
+    let solver = WgpuAbaSolver::new(device, queue, chain.link_count);
+    for tick in 0..4 {
+        let animated = anim(tick);
+        tick_pair(
+            &mut cpu,
+            &mut device_engine,
+            &joints,
+            &mut chain,
+            &solver,
+            &bones,
+            &animated,
+            &weights,
+        );
+        expect_chain_parity(&cpu, &device_engine, tick);
+    }
+}
+
+/// Contact impulses reach the chain on both sides: `apply_impulse` stages the
+/// world impulse into the next step's bias force, exactly the CPU channel.
+#[test]
+fn gpu_chain_contact_impulse_matches_the_cpu_engine() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("gpu_chain_contact_impulse_matches_the_cpu_engine: no wgpu adapter — skipped");
+        return;
+    };
+    let (mut cpu, joints) = chain(BaseJoint::Floating);
+    let mut device_engine = cpu.clone();
+    let bones = bones();
+    let weights = weights();
+    let first = anim(0);
+    let mut chain = GpuAbaChain::capture(&device_engine, &drive(&first, &weights, &bones));
+    let solver = WgpuAbaSolver::new(device, queue, chain.link_count);
+    for tick in 0..3 {
+        let center = cpu
+            .get_body(ornis_physics::BodyHandle::from(1usize))
+            .expect("child body")
+            .position;
+        let point = center + Vec3::new(0.25, 0.0, 0.0);
+        let impulse = Vec3::new(0.5, -0.25, 0.75) * (tick as f32 + 1.0);
+        cpu.apply_impulse(ornis_physics::BodyHandle::from(1usize), point, impulse);
+        chain.apply_impulse(1, point, impulse);
+        let animated = anim(tick);
+        tick_pair(
+            &mut cpu,
+            &mut device_engine,
+            &joints,
+            &mut chain,
+            &solver,
+            &bones,
+            &animated,
+            &weights,
+        );
+        expect_chain_parity(&cpu, &device_engine, tick);
+    }
+}
+
+/// `resync_coordinates` runs on the device too: a host teleport of a body
+/// pose re-derives the hinge coordinate exactly like the CPU step.
+#[test]
+fn gpu_chain_resyncs_host_teleports_like_the_cpu() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("gpu_chain_resyncs_host_teleports_like_the_cpu: no wgpu adapter — skipped");
+        return;
+    };
+    let (mut cpu, joints) = chain(BaseJoint::Floating);
+    {
+        let body = cpu
+            .get_body_mut(ornis_physics::BodyHandle::from(1usize))
+            .expect("child body");
+        body.orientation = Quat::from_rotation_z(0.7) * body.orientation;
+    }
+    let mut device_engine = cpu.clone();
+    let bones = bones();
+    let weights = weights();
+    let first = anim(0);
+    let mut chain = GpuAbaChain::capture(&cpu, &drive(&first, &weights, &bones));
+    let solver = WgpuAbaSolver::new(device, queue, chain.link_count);
+    for tick in 0..3 {
+        let animated = anim(tick);
+        tick_pair(
+            &mut cpu,
+            &mut device_engine,
+            &joints,
+            &mut chain,
+            &solver,
+            &bones,
+            &animated,
+            &weights,
+        );
+        expect_chain_parity(&cpu, &device_engine, tick);
+    }
+}
