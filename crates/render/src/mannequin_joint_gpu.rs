@@ -159,17 +159,14 @@ fn compare(source: &[u8], dag: &[u8], empty: &[u8], distance: f32) {
 }
 
 /// Optional local captures; CI does not write files by default.
-fn capture(directory: &Path, name: &str, pixels: &[u8]) {
-    std::fs::create_dir_all(directory).expect("capture directory");
-    let file = std::fs::File::create(directory.join(format!("{name}.png"))).expect("capture file");
+fn capture(directory: &Path, name: &str, pixels: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(directory)?;
+    let file = std::fs::File::create(directory.join(format!("{name}.png")))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), WIDTH as u32, HEIGHT as u32);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()
-        .expect("PNG header")
-        .write_image_data(pixels)
-        .expect("PNG pixels");
+    encoder.write_header()?.write_image_data(pixels)?;
+    Ok(())
 }
 
 #[test]
@@ -229,8 +226,8 @@ fn gpu_parity_mannequin_joint_dag_seam() {
         compare(&source, &walk, &empty, distance);
         if let Some(dir) = std::env::var_os("ORNIS_MANNEQUIN_CAPTURE_DIR") {
             let dir = PathBuf::from(dir);
-            capture(&dir, &format!("source-{distance}"), &source);
-            capture(&dir, &format!("dag-{distance}"), &walk);
+            capture(&dir, &format!("source-{distance}"), &source).expect("source PNG");
+            capture(&dir, &format!("dag-{distance}"), &walk).expect("DAG PNG");
         }
     }
 }
