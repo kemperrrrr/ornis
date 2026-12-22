@@ -113,5 +113,7 @@ ORNIS_REQUIRE_GPU=1 ORNIS_MANNEQUIN_CAPTURE_DIR=/tmp/mannequin-frames \
   -- --test-threads=1 --nocapture
 ```
 
+GPU job также сохраняет кадры в артефакт `mannequin-static-frames` на семь дней.
+
 Сравнение с обычной LOD-цепочкой, производительность и анимация остаются
 отдельными задачами. До прохождения GPU CI результат пробника не подтверждён.

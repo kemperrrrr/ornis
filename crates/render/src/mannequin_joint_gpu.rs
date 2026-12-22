@@ -219,15 +219,16 @@ fn gpu_parity_mannequin_joint_dag_seam() {
             vp,
             Some(DagWalkMode::Walk),
         );
+        if let Some(dir) = std::env::var_os("ORNIS_MANNEQUIN_CAPTURE_DIR") {
+            let dir = PathBuf::from(dir);
+            capture(&dir, &format!("source-{distance}"), &source).expect("source PNG");
+            capture(&dir, &format!("flat-{distance}"), &flat).expect("flat PNG");
+            capture(&dir, &format!("walk-{distance}"), &walk).expect("walk PNG");
+        }
         assert!(flat == walk, "distance {distance}: flat/walk differ");
         let empty = offscreen_frame(&device, &queue, &renderers[0], |encoder, targets| {
             renderers[0].render_gbuffer(&device, encoder, targets, &meshes[0], 0);
         });
         compare(&source, &walk, &empty, distance);
-        if let Some(dir) = std::env::var_os("ORNIS_MANNEQUIN_CAPTURE_DIR") {
-            let dir = PathBuf::from(dir);
-            capture(&dir, &format!("source-{distance}"), &source).expect("source PNG");
-            capture(&dir, &format!("dag-{distance}"), &walk).expect("DAG PNG");
-        }
     }
 }
