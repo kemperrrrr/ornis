@@ -14,7 +14,7 @@ use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
 
 use super::gather::{Share, member_hit};
-use super::{MeshletWalk, Tree, hierarchy, load_pass, walk_pass};
+use super::{MeshletWalk, Tree};
 use crate::geometry::{Model, Screen, cone_margin, outside_frustum, pixel_gap, world_sphere};
 use crate::{
     BACKFACE_FIELD, BOUNDS_WORDS, EYE_FIELD, LIST_STRIDE_FIELD, MeshletParams, append, load_bounds,
@@ -116,7 +116,7 @@ fn draw_hits(
 }
 
 /// Visits entry `y · row · WORKGROUP + id` of pass `depth` (at most
-/// `CAP_FIELD` of its count; see `walk_pass`), and for a leaf tests each
+/// `CAP_FIELD` of its count; see `walk_pass!`), and for a leaf tests each
 /// member of its instance's cut and appends the instance to the lists of
 /// those it keeps. Every uniform is read before the first branch, so no
 /// read is sunk into one. Bindings: see the `walk` module docs.
@@ -138,10 +138,12 @@ pub fn cs_main_meshlet_walk_draw(
     #[gpu(storage_buffer, group = 0, binding = 19)] counts: Storage<AtomicU32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 20)] next: Storage<AtomicU32, ReadWrite>,
 ) {
-    let pass = load_pass(&params, &walk, id);
     let test = load_pair_test(&params);
-    let reads = (&params, &objects, &visible, &bounds);
-    let (share, _) = walk_pass(pass, reads, (&walked, &counts, &next), false);
-    let tree = hierarchy(&walked, pass.seeds_at);
+    walk_pass!(
+        let (share, _pair_slot, tree, _pairs) = (id, false),
+        (params, walk),
+        (objects, visible, bounds),
+        (walked, counts, next)
+    );
     draw_hits(share, test, (&params, &bounds, tree), (&draw, &out));
 }

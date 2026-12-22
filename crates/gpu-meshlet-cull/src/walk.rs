@@ -107,14 +107,95 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
-use ornis_gpu_shader::{local_invocation_index, workgroup_barrier};
 
 use crate::geometry::{Model, nearest_reach, node_sphere};
-use crate::{
-    COUNT_WORD_FIELD, EYE_FIELD, LOD_FIRST_FIELD, LOD_SCALE_FIELD, MeshletParams, REGION_FIELD,
-    REGION_FIRST_FIELD, WORKGROUP,
-};
-use gather::{Share, Sizing};
+use crate::{COUNT_WORD_FIELD, MeshletParams, REGION_FIELD};
+
+/// Runs a walk pass up to its leaves' members in the calling entry, in
+/// three steps around three workgroup barriers, every invocation reaching
+/// each (no early return):
+///
+/// 1. it gathers its entry `y · row · WORKGROUP + id` (at most
+///    [`CAP_FIELD`] of the pass's count; `gather::visit_entry`: dropped, or
+///    an inner node's children, or a leaf's members in the cut) and adds
+///    what it queues and finds to the workgroup's totals;
+/// 2. invocation `0` takes the workgroup's slots, one global add per queue
+///    (`gather::claim`; the pairs' dispatch record grows only with a pair
+///    pass to follow), and grows the dispatch records they open;
+/// 3. it writes its children into the next pass's region.
+///
+/// Binds the entry's share, its first pair slot, the hierarchy and the
+/// pairs' first word and room to the four names it is given. Every
+/// uniform is read before the first branch; the pass's count is read by
+/// invocation `0` alone, ahead of the first barrier; only the frustum
+/// planes are read after a branch, by an entry `node_frustum` has to
+/// test. A macro, not a function: a share returned from a function
+/// reaches the translator with two of its words in one `i64`, which the
+/// subset has no representation for.
+macro_rules! walk_pass {
+    (
+        let ($share:ident, $pair_slot:ident, $tree:ident, $pairs:ident) = ($id:expr, $pair_pass:expr),
+        ($params:ident, $walk:ident),
+        ($objects:ident, $visible:ident, $bounds:ident),
+        ($walked:ident, $counts:ident, $next:ident)
+    ) => {
+        let eye = (
+            $params.vec4_lane::<{ $crate::EYE_FIELD }, 0>(),
+            $params.vec4_lane::<{ $crate::EYE_FIELD }, 1>(),
+            $params.vec4_lane::<{ $crate::EYE_FIELD }, 2>(),
+        );
+        let lod_scale = $params.field_f32::<{ $crate::LOD_SCALE_FIELD }>();
+        let lod_first = $params.field_u32::<{ $crate::LOD_FIRST_FIELD }>();
+        let region_first = $params.field_u32::<{ $crate::REGION_FIRST_FIELD }>();
+        let row = $walk.field_u32::<{ $crate::walk::ROW_FIELD }>();
+        let room = $walk.field_u32::<{ $crate::walk::ROOM_FIELD }>();
+        let depth = $walk.field_u32::<{ $crate::walk::DEPTH_FIELD }>();
+        let passes = $walk.field_u32::<{ $crate::walk::PASSES_FIELD }>();
+        let pairs_at = $walk.field_u32::<{ $crate::walk::PAIRS_AT_FIELD }>();
+        let seeds_at = $walk.field_u32::<{ $crate::walk::SEEDS_AT_FIELD }>();
+        let pair_room = $walk.field_u32::<{ $crate::walk::PAIR_ROOM_FIELD }>();
+        let cap = $walk.field_u32::<{ $crate::walk::CAP_FIELD }>();
+        let lane = ::ornis_gpu_shader::local_invocation_index();
+        let entry =
+            ::ornis_gpu_shader::global_invocation_lane::<1>() * row * $crate::WORKGROUP + $id;
+        let view = ::ornis_gpu_cluster_lod::LodView { eye, lod_scale };
+        let $tree = $crate::walk::hierarchy(&$walked, seeds_at);
+        let region = room * $crate::walk::ENTRY_WORDS;
+        let regions_at = pairs_at + pair_room * $crate::walk::ENTRY_WORDS;
+        let here = (depth & 1) * region;
+        $crate::walk::gather::open(lane, &$counts, depth);
+        ::ornis_gpu_shader::workgroup_barrier();
+        let $share = if entry < $crate::walk::gather::pass_count() && entry < cap {
+            let at = regions_at + here + entry * $crate::walk::ENTRY_WORDS;
+            let queued = if depth > 0 {
+                ($walked.load(at), $walked.load(at + 1))
+            } else {
+                $crate::walk::seed_entry((&$visible, $tree), (region_first, seeds_at), entry)
+            };
+            let bindings = (&$params, &$objects, $tree);
+            $crate::walk::gather::visit_entry(queued, (view, lod_first), bindings, &$bounds)
+        } else {
+            $crate::walk::gather::Share::idle($crate::walk::gather::no_visit(view, lod_first))
+        };
+        let offsets = $crate::walk::gather::take($share);
+        ::ornis_gpu_shader::workgroup_barrier();
+        if lane == 0 {
+            let sizing = $crate::walk::gather::Sizing {
+                depth,
+                passes,
+                room,
+                pair_room,
+                row,
+            };
+            $crate::walk::gather::claim((&$counts, &$next), sizing, $pair_pass);
+        }
+        ::ornis_gpu_shader::workgroup_barrier();
+        let (child_slot, $pair_slot) = $crate::walk::gather::first_slots(offsets);
+        let there = (regions_at + region - here, room);
+        $crate::walk::gather::write_children(&$walked, $share, there, child_slot);
+        let $pairs = (pairs_at, pair_room);
+    };
+}
 
 pub mod draw;
 mod gather;
@@ -242,11 +323,10 @@ fn node_frustum(
     entry: (Model, u32),
     contained: u32,
 ) -> u32 {
-    let reach = || node_reach(params, tree, entry);
     if contained != 0 {
         return contained;
     }
-    let (nearest, own) = reach();
+    let (nearest, own) = node_reach(params, tree, entry);
     if nearest < 0.0 {
         return OUTSIDE;
     }
@@ -299,143 +379,8 @@ pub fn cs_main_meshlet_walk_args(
     grow_dispatch(&dispatch, 0, (0, entries), (cap, row));
 }
 
-/// The scalar fields of one walk pass, every uniform among them read
-/// before the pass's first branch, and the invocation's entry.
-#[derive(Clone, Copy)]
-struct Pass {
-    /// The view of the walk.
-    view: LodView,
-    /// Word of meshlet `0`'s LOD record in the bounds binding.
-    lod_first: u32,
-    /// The level's first visible slot.
-    region_first: u32,
-    /// The pass's depth, the walk's passes, the rooms, the row.
-    sizing: Sizing,
-    /// First word of the pairs.
-    pairs_at: u32,
-    /// Word of the seed count.
-    seeds_at: u32,
-    /// Most entries the pass visits.
-    cap: u32,
-    /// The invocation's index in its workgroup.
-    lane: u32,
-    /// The invocation's entry: `y · row · WORKGROUP + id`.
-    entry: u32,
-}
-
-/// Reads pass record `walk` and level record `params` for invocation `id`.
-#[inline(always)]
-fn load_pass(
-    params: &Uniform<MeshletParams, 0, 0>,
-    walk: &Uniform<MeshletWalk, 0, 15>,
-    id: u32,
-) -> Pass {
-    let row = walk.field_u32::<ROW_FIELD>();
-    let sizing = Sizing {
-        depth: walk.field_u32::<DEPTH_FIELD>(),
-        passes: walk.field_u32::<PASSES_FIELD>(),
-        room: walk.field_u32::<ROOM_FIELD>(),
-        pair_room: walk.field_u32::<PAIR_ROOM_FIELD>(),
-        row,
-    };
-    Pass {
-        view: LodView {
-            eye: (
-                params.vec4_lane::<EYE_FIELD, 0>(),
-                params.vec4_lane::<EYE_FIELD, 1>(),
-                params.vec4_lane::<EYE_FIELD, 2>(),
-            ),
-            lod_scale: params.field_f32::<LOD_SCALE_FIELD>(),
-        },
-        lod_first: params.field_u32::<LOD_FIRST_FIELD>(),
-        region_first: params.field_u32::<REGION_FIRST_FIELD>(),
-        sizing,
-        pairs_at: walk.field_u32::<PAIRS_AT_FIELD>(),
-        seeds_at: walk.field_u32::<SEEDS_AT_FIELD>(),
-        cap: walk.field_u32::<CAP_FIELD>(),
-        lane: local_invocation_index(),
-        entry: ornis_gpu_shader::global_invocation_lane::<1>() * row * WORKGROUP + id,
-    }
-}
-
-/// The bindings a walk pass reads: the level record, the instance records,
-/// the visible slots, the bounds.
-type Reads<'a> = (
-    &'a Uniform<MeshletParams, 0, 0>,
-    &'a Storage<f32, 0, 1, ReadOnly>,
-    &'a Storage<u32, 0, 2, ReadOnly>,
-    &'a Storage<f32, 0, 5, ReadOnly>,
-);
-
-/// The bindings a walk pass queues into: the walk buffer, the walk's
-/// counts, the other parity's dispatch records.
-type Queues<'a> = (
-    &'a Storage<u32, 0, 18, ReadWrite>,
-    &'a Storage<AtomicU32, 0, 19, ReadWrite>,
-    &'a Storage<AtomicU32, 0, 20, ReadWrite>,
-);
-
-/// Runs pass `pass` up to its leaves' members, in three steps around
-/// three workgroup barriers, every invocation reaching each (no early
-/// return):
-///
-/// 1. it gathers its entry (`gather::visit_entry`: dropped, or an inner
-///    node's children, or a leaf's members in the cut) and adds what it
-///    queues and finds to the workgroup's totals;
-/// 2. invocation `0` takes the workgroup's slots, one global add per queue
-///    (`gather::claim`; the pairs' dispatch record grows only with a
-///    `pair_pass` to follow), and grows the dispatch records they open;
-/// 3. it writes its children into the next pass's region.
-///
-/// The pass's count is read by invocation `0` alone, ahead of the first
-/// barrier; only the frustum planes are read after a branch, by an entry
-/// `node_frustum` has to test. Returns the entry's share and its first
-/// pair slot.
-// qual:allow(test_quality, untested) reason: "reads and writes GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
-#[inline(always)]
-fn walk_pass(
-    pass: Pass,
-    (params, objects, visible, bounds): Reads<'_>,
-    (walked, counts, next): Queues<'_>,
-    pair_pass: bool,
-) -> (Share, u32) {
-    let sizing = pass.sizing;
-    let tree = hierarchy(walked, pass.seeds_at);
-    let region = sizing.room * ENTRY_WORDS;
-    let regions_at = pass.pairs_at + sizing.pair_room * ENTRY_WORDS;
-    let parity = (sizing.depth & 1) * region;
-    gather::open(pass.lane, counts, sizing.depth);
-    workgroup_barrier();
-    let share = if pass.entry < gather::pass_count() && pass.entry < pass.cap {
-        let at = regions_at + parity + pass.entry * ENTRY_WORDS;
-        let queued = if sizing.depth > 0 {
-            (walked.load(at), walked.load(at + 1))
-        } else {
-            seed_entry(
-                (visible, tree),
-                (pass.region_first, pass.seeds_at),
-                pass.entry,
-            )
-        };
-        let view = (pass.view, pass.lod_first);
-        gather::visit_entry(queued, view, (params, objects, tree), bounds)
-    } else {
-        Share::idle(gather::no_visit(pass.view, pass.lod_first))
-    };
-    let offsets = gather::take(share);
-    workgroup_barrier();
-    if pass.lane == 0 {
-        gather::claim((counts, next), sizing, pair_pass);
-    }
-    workgroup_barrier();
-    let (child_slot, pair_slot) = gather::first_slots(offsets);
-    let there = (regions_at + region - parity, sizing.room);
-    gather::write_children(walked, share, there, child_slot);
-    (share, pair_slot)
-}
-
 /// Visits entry `y · row · WORKGROUP + id` of pass `depth` (at most
-/// [`CAP_FIELD`] of its count; see `walk_pass`) and appends the
+/// [`CAP_FIELD`] of its count; see `walk_pass!`) and appends the
 /// instance with each member of a leaf's cut to the pairs, for the pair
 /// pass of the first Hi-Z phase or of the triangle stream to test.
 /// Bindings: see the module docs.
@@ -455,12 +400,13 @@ pub fn cs_main_meshlet_walk(
     #[gpu(storage_buffer, group = 0, binding = 19)] counts: Storage<AtomicU32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 20)] next: Storage<AtomicU32, ReadWrite>,
 ) {
-    let pass = load_pass(&params, &walk, id);
-    let reads = (&params, &objects, &visible, &bounds);
-    let (share, slot) = walk_pass(pass, reads, (&walked, &counts, &next), true);
-    let tree = hierarchy(&walked, pass.seeds_at);
-    let pairs = (pass.pairs_at, pass.sizing.pair_room);
-    gather::write_pairs(&walked, (&bounds, tree), share, pairs, slot);
+    walk_pass!(
+        let (share, pair_slot, tree, pairs) = (id, true),
+        (params, walk),
+        (objects, visible, bounds),
+        (walked, counts, next)
+    );
+    gather::write_pairs(&walked, (&bounds, tree), share, pairs, pair_slot);
 }
 
 /// Entry `entry` of the first pass: listed instance `entry / seeds` (its
