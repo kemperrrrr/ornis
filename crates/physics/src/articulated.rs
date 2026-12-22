@@ -333,7 +333,7 @@ pub enum BaseJoint {
 /// orientation (translation-only frames, see the module docs); `q_off` is
 /// the constant parent-to-child rotation at assembly.
 #[derive(Debug, Clone, Copy)]
-enum LinkJoint {
+pub(crate) enum LinkJoint {
     /// Welded: no generalized coordinate. With a parent, the constant
     /// assembly offset; without one, the link parks at its pose.
     Fixed {
@@ -376,35 +376,35 @@ enum LinkJoint {
 /// the [`PhysicsEngine`] registry) plus the constant joint frames and the
 /// generalized coordinates when jointed.
 #[derive(Debug, Clone)]
-struct Link {
+pub(crate) struct Link {
     /// Pose/velocity/mass state (position is the COM, orientation the link
     /// frame — the ABA link frame by construction).
-    body: RigidBody,
+    pub(crate) body: RigidBody,
     /// Parent link, or `None` for a world-attached root.
-    parent: Option<usize>,
+    pub(crate) parent: Option<usize>,
     /// Attachment model.
-    joint: LinkJoint,
+    pub(crate) joint: LinkJoint,
     /// Original joint spec (migration payload, unused by the solve).
     spec: Option<JointKind>,
     /// Assembly reference (migration payload, unused by the solve).
     reference: JointReference,
     /// Generalized position (revolute: rad from assembly; else unused).
-    q: f32,
+    pub(crate) q: f32,
     /// Generalized velocity (revolute: rad/s; else unused).
-    qd: f32,
+    pub(crate) qd: f32,
     /// Motor override from `set_joint_motor` (`None` = spec motor applies).
     /// On a floating root this must hold a position/servo tether.
-    servo: Option<JointMotor>,
+    pub(crate) servo: Option<JointMotor>,
     /// Tether target position (world) for a floating root, captured when
     /// the tether motor was set.
-    tether_pos: Vec3,
+    pub(crate) tether_pos: Vec3,
     /// Tether target orientation for a floating root, captured when the
     /// tether motor was set.
-    tether_quat: Quat,
+    pub(crate) tether_quat: Quat,
     /// Viscous damping torque per rad/s (`>= 0`).
-    damping: f32,
+    pub(crate) damping: f32,
     /// Smooth Coulomb friction torque budget (`>= 0`).
-    friction: f32,
+    pub(crate) friction: f32,
 }
 
 /// Coulomb smoothing scale (rad/s): `tanh(qd / SMOOTH)` blends static into
@@ -490,6 +490,28 @@ impl FeatherstoneEngine {
     /// Number of live joints (links with a parent).
     pub fn joint_count(&self) -> usize {
         self.links.iter().filter(|l| l.parent.is_some()).count()
+    }
+
+    /// Links for the GPU chain staging (`crate::gpu::aba`): the assembly
+    /// constants and the live state.
+    #[cfg(feature = "gpu")]
+    // qual:allow(dry, boilerplate) reason: "crate-internal view of the chain state for GPU staging; exposing the field would widen the invariant surface"
+    pub(crate) fn links_view(&self) -> &[Link] {
+        &self.links
+    }
+
+    /// Mutable links for the GPU chain state write-back.
+    #[cfg(feature = "gpu")]
+    // qual:allow(dry, boilerplate) reason: "crate-internal view of the chain state for GPU staging; exposing the field would widen the invariant surface"
+    pub(crate) fn links_view_mut(&mut self) -> &mut [Link] {
+        &mut self.links
+    }
+
+    /// Outward traversal order of the chain (parents first).
+    #[cfg(feature = "gpu")]
+    // qual:allow(dry, boilerplate) reason: "crate-internal view of the chain state for GPU staging; exposing the field would widen the invariant surface"
+    pub(crate) fn order_view(&self) -> &[usize] {
+        &self.order
     }
 
     /// Register a root link with an explicit base. Non-dynamic bodies park

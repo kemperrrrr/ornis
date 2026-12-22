@@ -1,34 +1,34 @@
 {
   "version": 2,
-  "quality_score": 0.8198852784259371,
-  "iosp_score": 0.979249182021698,
+  "quality_score": 0.8211810897685472,
+  "iosp_score": 0.9794403685377921,
   "violations": 241,
-  "total": 17632,
+  "total": 17781,
   "complexity_warnings": 73,
   "magic_number_warnings": 200,
   "nesting_depth_warnings": 19,
-  "function_length_warnings": 132,
+  "function_length_warnings": 131,
   "unsafe_warnings": 12,
   "error_handling_warnings": 19,
   "duplicate_groups": 90,
   "dead_code_warnings": 388,
   "dead_type_warnings": 0,
   "fragment_groups": 734,
-  "boilerplate_warnings": 331,
+  "boilerplate_warnings": 332,
   "srp_struct_warnings": 24,
-  "srp_module_warnings": 111,
+  "srp_module_warnings": 112,
   "wildcard_import_warnings": 45,
   "sdp_violations": 0,
   "coupling_warnings": 0,
   "coupling_cycles": 0,
   "tq_no_assertion_warnings": 0,
   "tq_no_sut_warnings": 7,
-  "tq_untested_warnings": 132,
+  "tq_untested_warnings": 136,
   "tq_uncovered_warnings": 0,
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2954,
+  "total_findings": 2970,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -573,32 +573,32 @@
     {
       "name": "FeatherstoneEngine::fk_pose",
       "file": "crates/physics/src/articulated.rs",
-      "line": 745
+      "line": 767
     },
     {
       "name": "FeatherstoneEngine::xup",
       "file": "crates/physics/src/articulated.rs",
-      "line": 775
+      "line": 797
     },
     {
       "name": "FeatherstoneEngine::aba",
       "file": "crates/physics/src/articulated.rs",
-      "line": 835
+      "line": 857
     },
     {
       "name": "FeatherstoneEngine::integrate",
       "file": "crates/physics/src/articulated.rs",
-      "line": 1074
+      "line": 1096
     },
     {
       "name": "integrate_quat",
       "file": "crates/physics/src/articulated.rs",
-      "line": 1271
+      "line": 1293
     },
     {
       "name": "FeatherstoneEngine::step",
       "file": "crates/physics/src/articulated.rs",
-      "line": 1297
+      "line": 1319
     },
     {
       "name": "Capped4<T>::try_from_slice",
@@ -658,27 +658,27 @@
     {
       "name": "AvbdEngine::step_inner",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1598
+      "line": 1617
     },
     {
       "name": "AvbdEngine::gpu_avbd_joint_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2627
+      "line": 2657
     },
     {
       "name": "AvbdEngine::gpu_avbd_multi_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2912
+      "line": 2942
     },
     {
       "name": "AvbdEngine::add_joint",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 3182
+      "line": 3220
     },
     {
       "name": "AvbdEngine::step_cpu",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 3480
+      "line": 3518
     },
     {
       "name": "shape_min_dimension",
@@ -1228,7 +1228,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2910
+      "line": 2921
     },
     {
       "name": "showcase_engine",
