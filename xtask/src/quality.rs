@@ -1683,18 +1683,20 @@ fn level1(stages: &mut StageList<'_>) {
         false,
     );
 
+    // Check the entire resolved graph for updates that Cargo can actually
+    // apply without changing dependency requirements. cargo-outdated's
+    // default output also reports incompatible transitive versions, which
+    // cannot be fixed by upgrading this workspace's manifests.
     stages.run(
         "outdated",
         "outdated",
-        "cargo outdated --workspace --exit-code 1 (hard gate: must be latest)",
-        stages.cargo(&["outdated", "--workspace", "--exit-code", "1"]),
+        "cargo update --locked (all compatible dependency updates)",
+        stages.cargo(&["update", "--locked"]),
         false,
     );
 
-    // Hard gate: majors must be latest — parsed from
-    // `cargo outdated --workspace --format json` (see
-    // dependencies_upgrade_stage); lagging majors are fixed with
-    // `cargo upgrade --incompatible allow`.
+    // Check incompatible updates separately for direct dependencies, whose
+    // requirements are under the workspace's control.
     dependencies_upgrade_stage(stages);
 
     // Unused-dependency gate (cargo-machete, pinned 0.9.2): FAILs on any
@@ -1746,22 +1748,18 @@ fn level1(stages: &mut StageList<'_>) {
 }
 
 fn dependencies_upgrade_stage(stages: &mut StageList<'_>) {
-    // Hard gate: majors must be latest. Implemented on top of
-    // `cargo outdated --workspace --format json` (same tool the `outdated`
-    // stage already requires — no cargo-edit needed): each JSON line is one
-    // workspace member (`{crate_name, dependencies: [{name, project,
-    // compat, latest, ...}]}`), listing only deps that lag behind. A dep
-    // counts as major-lag when `latest` is newer than the semver-compatible
-    // version — i.e. `cargo update` alone cannot reach it and `cargo
-    // upgrade` would have to bump the requirement. Minor-only lag
-    // (`latest == compat`) is the `outdated` stage's job and passes here.
+    // Hard gate for incompatible direct-dependency updates. Each JSON line
+    // is one workspace member. Restrict to root deps: cargo-outdated also
+    // reports incompatible transitive updates by default, but cargo upgrade
+    // cannot change requirements in third-party manifests. Compatible updates
+    // throughout the whole dependency graph are checked by `outdated` above.
     if !stages.enabled("upgrade-check") {
         return;
     }
     stages.n += 1;
     let (idx, total) = (stages.n, stages.total);
     let name = "upgrade-check";
-    let desc = "cargo outdated --workspace --format json (majors must be latest)";
+    let desc = "cargo outdated --workspace --root-deps-only --format json (direct requirements must be latest)";
     eprintln!();
     eprintln!("═══ [{idx}/{total}] {name}: {desc} ═══");
     let started = Instant::now();
@@ -1778,7 +1776,13 @@ fn dependencies_upgrade_stage(stages: &mut StageList<'_>) {
         return;
     }
     let output = Command::new("cargo")
-        .args(["outdated", "--workspace", "--format", "json"])
+        .args([
+            "outdated",
+            "--workspace",
+            "--root-deps-only",
+            "--format",
+            "json",
+        ])
         .current_dir(stages.root)
         .output();
     match output {
@@ -4291,6 +4295,7 @@ mod tests {
             "{\"name\":\"serde\",\"project\":\"1.0.200\",\"compat\":\"1.0.228\",\"latest\":\"1.0.228\",\"kind\":\"Normal\",\"platform\":null},",
             "{\"name\":\"tokio\",\"project\":\"1.40.0\",\"compat\":\"1.40.0\",\"latest\":\"1.48.0\",\"kind\":\"Normal\",\"platform\":null},",
             "{\"name\":\"gone\",\"project\":\"0.5.0\",\"compat\":\"Removed\",\"latest\":\"Removed\",\"kind\":\"Normal\",\"platform\":null},",
+            "{\"name\":\"major\",\"project\":\"1.0.0\",\"compat\":\"---\",\"latest\":\"2.0.0\",\"kind\":\"Normal\",\"platform\":null},",
             "{\"name\":\"stable\",\"project\":\"2.0.0\",\"compat\":\"---\",\"latest\":\"---\",\"kind\":\"Normal\",\"platform\":null}",
             "]}\n",
             "{\"crate_name\":\"xtask\",\"dependencies\":[]}\n",
@@ -4299,7 +4304,11 @@ mod tests {
         // job, not upgrade-check's. tokio is major lag; gone vanished.
         assert_eq!(
             parse_outdated_major_lag(stdout),
-            ["gone 0.5.0->Removed", "tokio 1.40.0->1.48.0"]
+            [
+                "gone 0.5.0->Removed",
+                "major 1.0.0->2.0.0",
+                "tokio 1.40.0->1.48.0"
+            ]
         );
         assert!(parse_outdated_major_lag("").is_empty());
         assert!(parse_outdated_major_lag("not json\n").is_empty());

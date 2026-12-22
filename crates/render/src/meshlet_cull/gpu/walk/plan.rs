@@ -22,9 +22,10 @@ pub(super) struct WalkParams {
     pub(super) depth: u32,
     /// The walk's depths: the index of the pair pass.
     pub(super) passes: u32,
-    /// First word of the pairs in the walk buffer.
+    /// First word of the pairs in the walk buffer, past the hierarchy;
+    /// the queue regions follow the pairs.
     pub(super) pairs_at: u32,
-    /// Word of the seed count in the tree.
+    /// Word of the seed count in the hierarchy (at the walk buffer's head).
     pub(super) seeds_at: u32,
     /// Pairs the walk buffer holds.
     pub(super) pair_room: u32,
@@ -43,14 +44,15 @@ pub(super) struct WalkPlan {
 
 /// The walk of a culler region of `region` slots over a hierarchy whose
 /// walk passes take `widths` entries per instance at most (the seeds',
-/// then each depth's below), with `clusters` clusters and its seeds at
-/// tree word `seeds_at`, at most `rows`
-/// workgroups per row (the device's limit per dimension, or the gate's
-/// lower one) and `group_limit` rows; [`None`] when the walk buffer passes
-/// `max_bytes` or `u32` words, or a pass's dispatch the rows.
+/// then each depth's below), with `clusters` clusters, `hierarchy` words
+/// (`DagTree::words`, at the walk buffer's head) and its seeds at word
+/// `seeds_at`, at most `rows` workgroups per row (the device's limit per
+/// dimension, or the gate's lower one) and `group_limit` rows; [`None`]
+/// when the walk buffer passes `max_bytes` or `u32` words, or a pass's
+/// dispatch the rows.
 pub(super) fn walk_plan(
     region: u32,
-    (widths, clusters, seeds_at): (&[u32], u32, u32),
+    (widths, clusters, (seeds_at, hierarchy)): (&[u32], u32, (u32, u32)),
     (rows, group_limit): (u32, u32),
     max_bytes: u64,
 ) -> Option<WalkPlan> {
@@ -60,8 +62,9 @@ pub(super) fn walk_plan(
     let widest = widths.iter().copied().max()?;
     let room = region.checked_mul(widest)?;
     let pair_room = region.checked_mul(clusters)?;
-    let pairs_at = room.checked_mul(REGIONS * ENTRY_WORDS)?;
-    let words = pairs_at.checked_add(pair_room.checked_mul(ENTRY_WORDS)?)?;
+    let pairs_at = hierarchy;
+    let regions_at = pairs_at.checked_add(pair_room.checked_mul(ENTRY_WORDS)?)?;
+    let words = regions_at.checked_add(room.checked_mul(REGIONS * ENTRY_WORDS)?)?;
     let fits = u64::from(words) * WORD_BYTES <= max_bytes;
     let groups = room.max(pair_room).div_ceil(WORKGROUP);
     let row = groups.clamp(1, rows.max(1));

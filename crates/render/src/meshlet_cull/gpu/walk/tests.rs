@@ -16,6 +16,8 @@ const WIDTHS: [u32; 3] = [1, 8, WIDEST];
 const CLUSTERS: u32 = 141;
 /// The word of its seed count in the tree.
 const SEEDS_AT: u32 = 77;
+/// That word and the hierarchy's words: the tree, the seeds, the nodes.
+const HIERARCHY: (u32, u32) = (SEEDS_AT, 400);
 /// A device's workgroup limit per dimension.
 const LIMIT: u32 = 65_535;
 /// A device's storage binding limit (128 MiB).
@@ -50,10 +52,10 @@ fn the_record_matches_the_kernel_layout() {
 }
 
 #[test]
-fn the_walk_buffer_holds_two_regions_and_the_pairs() {
+fn the_walk_buffer_holds_the_hierarchy_the_pairs_and_two_regions() {
     let plan = walk_plan(
         REGION,
-        (&WIDTHS, CLUSTERS, SEEDS_AT),
+        (&WIDTHS, CLUSTERS, HIERARCHY),
         (LIMIT, LIMIT),
         MAX_BYTES,
     )
@@ -61,8 +63,9 @@ fn the_walk_buffer_holds_two_regions_and_the_pairs() {
     let record = plan.record;
     assert_eq!(record.room, REGION * WIDEST, "a region per widest depth");
     assert_eq!(record.pair_room, REGION * CLUSTERS, "a pair per cluster");
-    assert_eq!(record.pairs_at, 2 * record.room * ENTRY_WORDS);
-    assert_eq!(plan.words, record.pairs_at + record.pair_room * ENTRY_WORDS);
+    assert_eq!(record.pairs_at, HIERARCHY.1, "the pairs past the hierarchy");
+    let regions_at = record.pairs_at + record.pair_room * ENTRY_WORDS;
+    assert_eq!(plan.words, regions_at + 2 * record.room * ENTRY_WORDS);
     assert_eq!(record.passes as usize, WIDTHS.len());
     assert_eq!(
         record.seeds_at, SEEDS_AT,
@@ -76,7 +79,7 @@ fn the_walk_buffer_holds_two_regions_and_the_pairs() {
 fn each_pass_record_caps_its_entries() {
     let plan = walk_plan(
         REGION,
-        (&WIDTHS, CLUSTERS, SEEDS_AT),
+        (&WIDTHS, CLUSTERS, HIERARCHY),
         (LIMIT, LIMIT),
         MAX_BYTES,
     )
@@ -108,7 +111,7 @@ fn a_walk_past_the_device_falls_back_to_the_pair_test() {
     let fits = |region, rows, max_bytes| {
         walk_plan(
             region,
-            (&WIDTHS, CLUSTERS, SEEDS_AT),
+            (&WIDTHS, CLUSTERS, HIERARCHY),
             (rows, LIMIT),
             max_bytes,
         )
@@ -116,7 +119,7 @@ fn a_walk_past_the_device_falls_back_to_the_pair_test() {
     };
     let plan = walk_plan(
         REGION,
-        (&WIDTHS, CLUSTERS, SEEDS_AT),
+        (&WIDTHS, CLUSTERS, HIERARCHY),
         (LIMIT, LIMIT),
         MAX_BYTES,
     )
@@ -130,7 +133,7 @@ fn a_walk_past_the_device_falls_back_to_the_pair_test() {
     assert!(
         walk_plan(
             REGION,
-            (&WIDTHS, CLUSTERS, SEEDS_AT),
+            (&WIDTHS, CLUSTERS, HIERARCHY),
             (1, groups),
             MAX_BYTES
         )
@@ -139,21 +142,27 @@ fn a_walk_past_the_device_falls_back_to_the_pair_test() {
     assert!(
         walk_plan(
             REGION,
-            (&WIDTHS, CLUSTERS, SEEDS_AT),
+            (&WIDTHS, CLUSTERS, HIERARCHY),
             (1, groups - 1),
             MAX_BYTES
         )
         .is_none()
     );
     assert!(
-        walk_plan(REGION, (&[], CLUSTERS, SEEDS_AT), (LIMIT, LIMIT), MAX_BYTES).is_none(),
+        walk_plan(
+            REGION,
+            (&[], CLUSTERS, HIERARCHY),
+            (LIMIT, LIMIT),
+            MAX_BYTES
+        )
+        .is_none(),
         "no hierarchy"
     );
 }
 
 #[test]
 fn an_empty_region_still_dispatches_one_workgroup_per_row() {
-    let plan = walk_plan(0, (&WIDTHS, CLUSTERS, SEEDS_AT), (LIMIT, LIMIT), MAX_BYTES)
+    let plan = walk_plan(0, (&WIDTHS, CLUSTERS, HIERARCHY), (LIMIT, LIMIT), MAX_BYTES)
         .expect("the walk fits");
     assert_eq!(plan.record.row, 1);
     assert_eq!(plan.record.room, 0);
@@ -162,6 +171,12 @@ fn an_empty_region_still_dispatches_one_workgroup_per_row() {
 #[test]
 fn the_pair_pass_follows_the_phase_before_the_stream() {
     assert_eq!(PairSink::of(false, false), PairSink::Lists);
+    assert!(
+        !PairSink::Lists.pair_pass(),
+        "the drawing walk appends itself"
+    );
+    assert!(PairSink::Early.pair_pass());
+    assert!(PairSink::Stream.pair_pass());
     assert_eq!(PairSink::of(true, false), PairSink::Early);
     assert_eq!(PairSink::of(false, true), PairSink::Stream);
     assert_eq!(PairSink::of(true, true), PairSink::Early);

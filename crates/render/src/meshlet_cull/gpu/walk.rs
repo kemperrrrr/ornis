@@ -8,17 +8,19 @@
 //! pay, see `switch`) culls the first level not
 //! by one invocation per pair of a listed instance and a cluster but by a
 //! walk from the hierarchy's seeds down (the nodes of its deepest narrow
-//! depth and the leaves above, see `dag::seeds`): one pass per depth, then
-//! one pass over the pairs of the instances' LOD cuts it found, which the
-//! pair entry tests as the culling entry does (frustum, cone, pixel) and
-//! appends to the lists — or, with the two Hi-Z phases or the triangle
-//! stream, defers or streams as their entries do. The args entry (one
+//! depth and the leaves above, see `dag::seeds`): one pass per depth, whose
+//! leaves test the clusters of the instances' LOD cuts as the culling
+//! entry does (frustum, cone, pixel) and append them to the lists — or,
+//! with the two Hi-Z phases or the triangle stream, one more pass over the
+//! pairs the walk found, which defers or streams them as their entries
+//! do. The args entry (one
 //! workgroup) counts and sizes the first pass; each pass is then one
 //! indirect dispatch, sized by the workgroups of the pass before as they
 //! queue (the dispatch records zeroed with the counts), all in the
 //! culling's compute pass after the args dispatches that reset the
 //! instance counts. See the kernel's `walk` module docs for the passes and
-//! the walk buffer.
+//! the walk buffer, whose head the hierarchy is copied to before each
+//! walk (`DagTree::words`).
 //!
 //! A region of the queue holds an entry per instance of a culler region
 //! and node of the widest depth, the pairs one per instance and cluster,
@@ -36,9 +38,9 @@ use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTE
 use crate::meshlet_cull::MeshletGeometry;
 use layout::{
     ARGS_ENTRY, ARGS_STORAGE, BOUNDS_BINDING, COUNTS_BINDING, DISPATCH_BINDING, DRAW_BINDING,
-    EARLY_ENTRY, LISTED_BINDING, NODES_BINDING, OUTPUT_BINDING, PAIR_COUNTS_BINDING, PAIRS_ENTRY,
-    PAIRS_STORAGE, STREAM_ENTRY, TREE_BINDING, UNIFORMS, WALK_BINDING, WALK_ENTRY, WALK_STORAGE,
-    WALKED_BINDING,
+    DRAW_WALK_ENTRY, DRAW_WALK_STORAGE, EARLY_ENTRY, LISTED_BINDING, OUTPUT_BINDING,
+    PAIR_COUNTS_BINDING, PAIRS_STORAGE, STREAM_ENTRY, UNIFORMS, WALK_BINDING, WALK_ENTRY,
+    WALK_STORAGE, WALKED_BINDING,
 };
 use passes::WalkPasses;
 use plan::{WALK_BYTES, WalkPlan, walk_plan, walk_records};
@@ -53,8 +55,10 @@ mod switch;
 /// Usage of the pass records.
 const PARAMS_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
-/// Usage of the walk buffer: only the kernel writes and reads it.
-const WALKED_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE;
+/// Usage of the walk buffer: the host copies the hierarchy to its head,
+/// the kernel writes and reads the rest.
+const WALKED_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
 /// Usage of the walk's counts: the kernel counts into them (and grows the
 /// pair pass's dispatch args after them), the host zeroes them before
 /// every walk, and with `test-util` the device gates read them back.
@@ -74,10 +78,10 @@ const DISPATCH_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::INDIRECT)
     .union(wgpu::BufferUsages::COPY_DST);
 
-/// Where the pair pass sends the pairs it keeps.
+/// Where the walk sends the pairs it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PairSink {
-    /// The meshlets' lists.
+    /// The meshlets' lists, from the walk's leaves: no pair pass.
     Lists,
     /// The lists or the deferred pairs (the first Hi-Z phase).
     Early,
@@ -95,6 +99,12 @@ impl PairSink {
             (false, true) => Self::Stream,
             (false, false) => Self::Lists,
         }
+    }
+
+    /// Whether a pair pass follows the walk (whose leaves append the pairs
+    /// for it), or the walk's leaves append to the lists themselves.
+    pub(super) fn pair_pass(self) -> bool {
+        self != Self::Lists
     }
 }
 
@@ -118,13 +128,15 @@ pub(super) struct DagWalk {
     /// `cs_main_meshlet_walk`, for the even passes and the odd ones (each
     /// caches its own group).
     walk: [Stage; 2],
-    /// The pair entries, by [`PairSink`]: lists, early, stream.
-    pairs: [Stage; 3],
+    /// `cs_main_meshlet_walk_draw`, likewise.
+    draw: [Stage; 2],
+    /// The pair entries: early, stream.
+    pairs: [Stage; 2],
     /// The pass records, `stride` apart.
     params: wgpu::Buffer,
     /// Bytes between two pass records.
     stride: u64,
-    /// The queue regions and the pairs.
+    /// The hierarchy, the pairs and the queue regions.
     walked: wgpu::Buffer,
     /// The walk's counts, then (from record `passes`) the pair pass's
     /// dispatch record.
@@ -164,8 +176,8 @@ impl DagWalk {
         Self {
             args: stage(ARGS_ENTRY, &ARGS_STORAGE, &UNIFORMS),
             walk: std::array::from_fn(|_| stage(WALK_ENTRY, &WALK_STORAGE, &UNIFORMS)),
+            draw: std::array::from_fn(|_| stage(DRAW_WALK_ENTRY, &DRAW_WALK_STORAGE, &UNIFORMS)),
             pairs: [
-                stage(PAIRS_ENTRY, &PAIRS_STORAGE, &UNIFORMS),
                 stage(EARLY_ENTRY, &early.0, &early.1),
                 stage(STREAM_ENTRY, &streamed.0, &streamed.1),
             ],
@@ -211,6 +223,35 @@ impl DagWalk {
         queue.write_buffer(&self.params, 0, &bytes);
         self.staged = Some(plan.record.passes);
     }
+
+    /// Binds the walk entry of `sink` for the even passes and the odd ones
+    /// over `reads` (the level records, the instance records, the visible
+    /// slots, the bounds), the pass records and the walk's buffers — the
+    /// drawing walk ([`PairSink::Lists`]) with the `lists` too. A pass
+    /// grows the other parity's dispatch records.
+    fn bind_walk(
+        &mut self,
+        device: &wgpu::Device,
+        sink: PairSink,
+        (reads, lists): ([GroupEntry<'_>; 4], [GroupEntry<'_>; 2]),
+    ) -> [(wgpu::ComputePipeline, wgpu::BindGroup); 2] {
+        let record = (WALK_BINDING, &self.params, NonZeroU64::new(WALK_BYTES));
+        let walked = (WALKED_BINDING, &self.walked, None);
+        let counts = (COUNTS_BINDING, &self.counts, None);
+        let appends: &[GroupEntry<'_>] = if sink.pair_pass() { &[] } else { &lists };
+        let entries = |next| {
+            let own = [record, walked, counts, (DISPATCH_BINDING, next, None)];
+            let all = reads.into_iter().chain(own).chain(appends.iter().copied());
+            all.collect::<Vec<_>>()
+        };
+        let [even, odd] = &self.dispatch;
+        let (odd, even) = (entries(odd), entries(even));
+        let stages = match sink.pair_pass() {
+            true => &mut self.walk,
+            false => &mut self.draw,
+        };
+        [stages[0].bind(device, &odd), stages[1].bind(device, &even)]
+    }
 }
 
 impl MeshletCull {
@@ -240,7 +281,7 @@ impl MeshletCull {
             .map_or(0, |level| level.len() as u32);
         let max_bytes = device.limits().max_storage_buffer_binding_size;
         let limits = (self.rows, self.group_limit);
-        let hierarchy = (tree.widths.as_slice(), clusters, tree.seeds_at);
+        let hierarchy = (tree.widths.as_slice(), clusters, (tree.seeds_at, tree.len));
         let Some(plan) = walk_plan(region, hierarchy, limits, max_bytes) else {
             return;
         };
@@ -285,53 +326,50 @@ impl MeshletCull {
         for dispatch in &built.dispatch {
             encoder.clear_buffer(dispatch, 0, None);
         }
+        let hierarchy = u64::from(tree.len) * WORD_BYTES;
+        encoder.copy_buffer_to_buffer(&tree.words, 0, &built.walked, 0, hierarchy);
         let [objects, visible, listed, bounds] = borrowed;
         let level = (PARAMS_BINDING, &*params, NonZeroU64::new(PARAMS_BYTES));
-        let record = (WALK_BINDING, &built.params, NonZeroU64::new(WALK_BYTES));
-        let walked = (WALKED_BINDING, &built.walked, None);
-        let counts = (COUNTS_BINDING, &built.counts, None);
-        let [even, odd] = &built.dispatch;
         let args = [
             level,
-            record,
+            (WALK_BINDING, &built.params, NonZeroU64::new(WALK_BYTES)),
             (LISTED_BINDING, listed, None),
-            (TREE_BINDING, &tree.links, None),
-            counts,
-            (DISPATCH_BINDING, even, None),
+            (WALKED_BINDING, &built.walked, None),
+            (COUNTS_BINDING, &built.counts, None),
+            (DISPATCH_BINDING, &built.dispatch[0], None),
         ];
-        // A pass grows the other parity's records.
-        let walking = |next| {
-            [
-                level,
-                record,
-                (1, objects, None),
-                (2, visible, None),
-                (BOUNDS_BINDING, bounds, None),
-                (NODES_BINDING, &tree.nodes, None),
-                (TREE_BINDING, &tree.links, None),
-                walked,
-                counts,
-                (DISPATCH_BINDING, next, None),
-            ]
-        };
-        let lists = [
+        let args = built.args.bind(device, &args);
+        let reads = [
             level,
-            record,
             (1, objects, None),
+            (2, visible, None),
             (BOUNDS_BINDING, bounds, None),
+        ];
+        let lists = [
             (DRAW_BINDING, &*draw, None),
             (OUTPUT_BINDING, &*output, None),
-            walked,
+        ];
+        let walking = built.bind_walk(device, sink, (reads, lists));
+        let shared = [
+            level,
+            (WALK_BINDING, &built.params, NonZeroU64::new(WALK_BYTES)),
+            (1, objects, None),
+            (BOUNDS_BINDING, bounds, None),
+            lists[0],
+            lists[1],
+            (WALKED_BINDING, &built.walked, None),
             (PAIR_COUNTS_BINDING, &built.counts, None),
         ];
-        let pairs: Vec<GroupEntry<'_>> = lists.into_iter().chain(sink_entries).collect();
+        let pairs: Vec<GroupEntry<'_>> = shared.into_iter().chain(sink_entries).collect();
+        let pair_stage = match sink {
+            PairSink::Lists => None,
+            PairSink::Early => Some(&mut built.pairs[0]),
+            PairSink::Stream => Some(&mut built.pairs[1]),
+        };
         let passes = WalkPasses {
-            args: built.args.bind(device, &args),
-            walk: [
-                built.walk[0].bind(device, &walking(odd)),
-                built.walk[1].bind(device, &walking(even)),
-            ],
-            pairs: built.pairs[sink as usize].bind(device, &pairs),
+            args,
+            walk: walking,
+            pairs: pair_stage.map(|stage| stage.bind(device, &pairs)),
             dispatch: built.dispatch.clone(),
             counts: built.counts.clone(),
             passes,
