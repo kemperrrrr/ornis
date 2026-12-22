@@ -98,8 +98,8 @@ pub struct Flipbook {
     pub rate: f32,
     /// Frames in the sprite atlas.
     pub count: f32,
-    /// Mode: [`FLIPBOOK_LOOP`](ornis_gpu_abi::particles::FLIPBOOK_LOOP) or
-    /// [`FLIPBOOK_ONCE`](ornis_gpu_abi::particles::FLIPBOOK_ONCE).
+    /// Mode: [`FLIPBOOK_LOOP`] or
+    /// [`FLIPBOOK_ONCE`].
     pub mode: f32,
     /// Atlas grid columns.
     pub columns: f32,
@@ -143,7 +143,7 @@ impl Flipbook {
 ///
 /// The cursor is `age · rate + phase` in frames (the phase, in `[0, 1)`,
 /// offsets the start so equal-age particles do not animate in lockstep).
-/// [`FLIPBOOK_ONCE`](ornis_gpu_abi::particles::FLIPBOOK_ONCE) clamps on the
+/// [`FLIPBOOK_ONCE`] clamps on the
 /// last frame; the loop mode wraps through `fract`, which stays exact for any
 /// age instead of a cursor that grows without bound. `count <= 1` is always
 /// frame `0`.
