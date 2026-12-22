@@ -138,6 +138,48 @@ impl Culler {
         let runs = resident_runs(&self.spheres_current, extent, dirty, live);
         self.write_sphere_runs(queue, records, &runs);
     }
+
+    /// Marks `slots` as decided on the GPU: the kernel fails a negative
+    /// radius open, so a slot whose model the GPU-IK pass patches in place is
+    /// never culled from the host's reference pose. The per-object history
+    /// keeps the drawn matrix; the host only knows the slot number.
+    ///
+    /// Runs after every [`Self::sync_spheres`] of the frame (the sentinel
+    /// must win over the CPU-derived sphere), one write per merged run.
+    pub(crate) fn pin_spheres(&self, queue: &wgpu::Queue, slots: &[u32]) {
+        if slots.is_empty() {
+            return;
+        }
+        let mut slots = slots.to_vec();
+        slots.sort_unstable();
+        slots.dedup();
+        let sentinel = [0.0f32, 0.0, 0.0, -1.0];
+        let capacity = self.capacity;
+        let mut start = slots[0];
+        let mut end = start + 1;
+        let flush = |queue: &wgpu::Queue, range: std::ops::Range<u32>| {
+            let end = range.end.min(capacity);
+            if range.start >= end {
+                return;
+            }
+            let words = vec![sentinel; (end - range.start) as usize];
+            queue.write_buffer(
+                &self.spheres,
+                u64::from(range.start) * SPHERE_BYTES,
+                bytemuck::cast_slice(&words),
+            );
+        };
+        for &slot in &slots[1..] {
+            if slot == end {
+                end += 1;
+            } else {
+                flush(queue, start..end);
+                start = slot;
+                end = slot + 1;
+            }
+        }
+        flush(queue, start..end);
+    }
 }
 
 #[cfg(test)]

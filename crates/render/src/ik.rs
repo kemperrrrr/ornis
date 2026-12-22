@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=367) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache and the compute pass are the whole contract"
+// qual:allow(srp, file_length=500) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass and the attach motion history are the whole contract"
 //! GPU IK → FK → joint palette on the render path (issue #381).
 //!
 //! The CPU reference is [`ornis_animation`]'s `apply_ik_stack` →
@@ -94,6 +94,17 @@ pub const PER_OBJECT_WORDS: u32 = 52;
 pub const PER_OBJECT_MODEL: u32 = 0;
 /// Word of the normal matrix inside a per-object record.
 pub const PER_OBJECT_NORMAL: u32 = 16;
+/// Word of the previous-model matrix inside a per-object record.
+pub const PER_OBJECT_PREVIOUS_MODEL: u32 = 32;
+
+/// Bytes of one matrix (four `vec4` columns).
+pub(crate) const MATRIX_BYTES: u64 = 64;
+/// Byte offset of the model matrix inside a per-object record.
+pub const PER_OBJECT_MODEL_BYTES: u64 =
+    std::mem::offset_of!(crate::renderer::PerObjectGpu, model) as u64;
+/// Byte offset of the previous-model matrix inside a per-object record.
+pub const PER_OBJECT_PREVIOUS_MODEL_BYTES: u64 =
+    std::mem::offset_of!(crate::renderer::PerObjectGpu, previous_model) as u64;
 
 const _: () = {
     // The record widths come from the animation contract; the kernel crate
@@ -107,6 +118,8 @@ const _: () = {
     assert!(IK_BASE_PULL_WORDS == 4);
     assert!(ornis_animation::IK_NODE_WORDS == 36);
     assert!(ornis_animation::IK_ATTACH_WORDS == 20);
+    assert!(PER_OBJECT_PREVIOUS_MODEL as u64 * WORD_BYTES == PER_OBJECT_PREVIOUS_MODEL_BYTES);
+    assert!(PER_OBJECT_MODEL as u64 * WORD_BYTES == PER_OBJECT_MODEL_BYTES);
 };
 
 /// The translated IK compute module (checked in, `--check`ed in CI).
@@ -355,6 +368,35 @@ impl IkBufferCache {
         slots: &[u32],
         history: Vec<(u32, u32)>,
     ) -> IkDraw {
+        self.stage_group(
+            device,
+            queue,
+            IkStage {
+                entry,
+                nodes,
+                slots,
+                history,
+                attach_targets: Vec::new(),
+            },
+        )
+    }
+
+    /// [`Self::stage_with_nodes`] carrying the attached objects the node
+    /// stage patches: their entities reach the draw record so the motion
+    /// history of their per-object slots rotates on the GPU.
+    pub fn stage_group(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        stage: IkStage<'_>,
+    ) -> IkDraw {
+        let IkStage {
+            entry,
+            nodes,
+            slots,
+            history,
+            attach_targets,
+        } = stage;
         let mut roots = entry.roots.clone();
         if let Some(first) = slots.first() {
             // The slot list lives in its own binding, so its offset is zero.
@@ -415,8 +457,30 @@ impl IkBufferCache {
             root_count: entry.root_count,
             palette_slots: slots.to_vec(),
             history,
+            attach_targets: attach_targets
+                .into_iter()
+                .map(|(entity, _)| entity)
+                .collect(),
         }
     }
+}
+
+/// One root group's staging inputs of the IK pre-pass: the packed record,
+/// its node/attachment words already patched with the final per-object
+/// slots, the palette slots the solve writes, and the motion history the
+/// pass rotates.
+pub struct IkStage<'a> {
+    /// The root's packed GPU-IK record.
+    pub entry: &'a IkEntry,
+    /// Node and attachment words with resolved per-object slots.
+    pub nodes: &'a [u32],
+    /// Palette slots the solve writes, in slot order.
+    pub slots: &'a [u32],
+    /// Palette history copies `(previous, current)` per slot.
+    pub history: Vec<(u32, u32)>,
+    /// Attached objects the node stage patches and their per-object slot:
+    /// the keys of the attach motion history.
+    pub attach_targets: Vec<(ornis_core::Entity, u32)>,
 }
 
 /// Uploaded GPU buffers of one entry's IK pass.
@@ -432,6 +496,69 @@ pub struct IkDraw {
     /// history buffer instead of a host rebuild. A first-seen slot has no
     /// entry and its motion stays invalid.
     pub history: Vec<(u32, u32)>,
+    /// Attached objects the node stage patches, in record order: the
+    /// per-object slots resolve through the renderer's staged attach map
+    /// when the motion history is recorded.
+    pub attach_targets: Vec<ornis_core::Entity>,
+}
+
+/// Records the previous-model copies of `pairs` `(previous, current)` from
+/// the GPU attach history into their per-object records.
+///
+/// Runs before the solve overwrites the model: the record's `previous_model`
+/// becomes the model the attached object was drawn with last frame, without a
+/// readback of the pose to the host (the history never leaves the GPU).
+pub fn copy_attach_previous_models(
+    encoder: &mut wgpu::CommandEncoder,
+    per_object: &wgpu::Buffer,
+    history: &wgpu::Buffer,
+    pairs: &[(u32, u32)],
+) {
+    let record_bytes = std::mem::size_of::<crate::renderer::PerObjectGpu>() as u64;
+    for (from, to) in pairs {
+        copy_attach_matrix(
+            encoder,
+            (history, u64::from(*from) * MATRIX_BYTES),
+            (
+                per_object,
+                u64::from(*to) * record_bytes + PER_OBJECT_PREVIOUS_MODEL_BYTES,
+            ),
+        );
+    }
+}
+
+/// Publishes the solved models at `slots` into the attach history for the
+/// next frame's [`copy_attach_previous_models`].
+///
+/// Runs after the solve wrote the model: the history slot of each attached
+/// object keeps the matrix it was drawn with this frame.
+pub fn publish_attach_models(
+    encoder: &mut wgpu::CommandEncoder,
+    per_object: &wgpu::Buffer,
+    history: &wgpu::Buffer,
+    slots: &[u32],
+) {
+    let record_bytes = std::mem::size_of::<crate::renderer::PerObjectGpu>() as u64;
+    for slot in slots {
+        copy_attach_matrix(
+            encoder,
+            (
+                per_object,
+                u64::from(*slot) * record_bytes + PER_OBJECT_MODEL_BYTES,
+            ),
+            (history, u64::from(*slot) * MATRIX_BYTES),
+        );
+    }
+}
+
+/// Copies one model matrix between a per-object record and the attach
+/// history: `source` and `target` are buffer plus byte offset.
+fn copy_attach_matrix(
+    encoder: &mut wgpu::CommandEncoder,
+    source: (&wgpu::Buffer, u64),
+    target: (&wgpu::Buffer, u64),
+) {
+    encoder.copy_buffer_to_buffer(source.0, source.1, target.0, target.1, MATRIX_BYTES);
 }
 
 /// Storage-buffer binding type of the pass.
@@ -648,6 +775,94 @@ mod tests {
             patched[(IK_NODE_WORDS + IK_ATTACH_SLOT) as usize],
             7,
             "the slot is the staged one, not the extracted guess"
+        );
+    }
+
+    #[test]
+    fn attach_history_rotates_on_the_gpu() {
+        use crate::renderer::PerObjectGpu;
+        use ornis_core::Entity;
+        let Ok((device, queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
+            eprintln!("SKIPPED (attach_history_rotates_on_the_gpu): no wgpu adapter");
+            return;
+        };
+        let record_bytes = std::mem::size_of::<PerObjectGpu>() as u64;
+        let records: usize = 4;
+        let per_object = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("attach history per-object"),
+            size: record_bytes * records as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let history = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("attach history"),
+            size: MATRIX_BYTES * records as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let initial: Vec<PerObjectGpu> = (0..records)
+            .map(|slot| {
+                let mut record: PerObjectGpu = bytemuck::Zeroable::zeroed();
+                record.model = glam::Mat4::from_translation(glam::Vec3::new(slot as f32, 0.0, 0.0))
+                    .to_cols_array_2d();
+                record
+            })
+            .collect();
+        queue.write_buffer(&per_object, 0, bytemuck::cast_slice(&initial));
+        // The entity was drawn at slot 1 last frame.
+        let previous_matrix = glam::Mat4::from_translation(glam::Vec3::new(41.0, 0.0, 0.0));
+        queue.write_buffer(
+            &history,
+            MATRIX_BYTES,
+            bytemuck::cast_slice(&previous_matrix.to_cols_array()),
+        );
+        let entity = Entity::new(7);
+        let previous = std::collections::HashMap::from([(entity, 1u32)]);
+        let current = std::collections::HashMap::from([(entity, 3u32)]);
+        // The solve's output at the new slot (written by the IK compute in a
+        // real frame; a queue write here).
+        let solved = glam::Mat4::from_translation(glam::Vec3::new(99.0, 0.0, 0.0));
+        queue.write_buffer(
+            &per_object,
+            record_bytes * 3 + PER_OBJECT_MODEL_BYTES,
+            bytemuck::cast_slice(&solved.to_cols_array()),
+        );
+        let pairs: Vec<(u32, u32)> = previous
+            .iter()
+            .filter_map(|(entity, from)| current.get(entity).map(|to| (*from, *to)))
+            .collect();
+        let slots: Vec<u32> = current.values().copied().collect();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        copy_attach_previous_models(&mut encoder, &per_object, &history, &pairs);
+        publish_attach_models(&mut encoder, &per_object, &history, &slots);
+        queue.submit(Some(encoder.finish()));
+
+        let record =
+            crate::read_bytes_back(&device, &queue, &per_object, record_bytes * records as u64)
+                .expect("per-object readback");
+        let record: &[PerObjectGpu] = bytemuck::cast_slice(&record);
+        assert_eq!(
+            glam::Mat4::from_cols_array_2d(&record[3].previous_model),
+            previous_matrix,
+            "the record reprojects from last frame's GPU model"
+        );
+        assert_eq!(
+            glam::Mat4::from_cols_array_2d(&record[1].previous_model),
+            glam::Mat4::ZERO,
+            "another slot's record is untouched"
+        );
+        let history_bytes =
+            crate::read_bytes_back(&device, &queue, &history, MATRIX_BYTES * records as u64)
+                .expect("history readback");
+        let history_models: &[[[f32; 4]; 4]] = bytemuck::cast_slice(&history_bytes);
+        assert_eq!(
+            glam::Mat4::from_cols_array_2d(&history_models[3]),
+            solved,
+            "the solved model becomes the next frame's history"
         );
     }
 

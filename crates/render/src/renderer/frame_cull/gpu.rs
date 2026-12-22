@@ -176,7 +176,15 @@ impl Renderer3D {
         let mut cull = self.frame_cull_state();
         match cull.mode() {
             FrameCulling::Off => {}
-            _ => cull.adopt_upload(queue, records, dirty),
+            _ => {
+                // Attached objects are posed on the GPU after this mirror:
+                // pin their slots so the CPU lists keep them (no readback).
+                let pinned: Vec<u32> = read_lock(&self.staged_attach_slots)
+                    .values()
+                    .copied()
+                    .collect();
+                cull.adopt_upload_pinned(queue, records, dirty, &pinned);
+            }
         }
     }
 

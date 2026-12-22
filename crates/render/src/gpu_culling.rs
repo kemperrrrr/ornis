@@ -971,6 +971,41 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_sphere_is_never_culled() {
+        // An attached object's model is written on the GPU after the host
+        // derived its sphere: the host pins the slot with a negative radius,
+        // which the kernel fails open instead of dropping a possibly visible
+        // object.
+        let Some((device, queue)) = try_device() else {
+            return;
+        };
+        let (mut instances, view_proj, expected) = cull_test_scene();
+        let behind = instances.len() as u32;
+        // Far behind the camera: the plain sphere test drops it.
+        instances.push(test_instance(-10_000.0));
+        let culler = Culler::try_new(&device, instances.len() as u32).expect("capacity");
+        culler
+            .compact(&queue, &view_proj, TEST_INDEX_COUNT, &instances)
+            .expect("fits");
+        cull_test_dispatch(&device, &queue, &culler);
+        assert_eq!(
+            read_args(&culler, &device, &queue).instance_count,
+            expected.len() as u32,
+            "premise: the last instance is outside the view"
+        );
+        culler
+            .compact(&queue, &view_proj, TEST_INDEX_COUNT, &instances)
+            .expect("fits");
+        culler.pin_spheres(&queue, &[behind]);
+        cull_test_dispatch(&device, &queue, &culler);
+        assert_eq!(
+            read_args(&culler, &device, &queue).instance_count,
+            expected.len() as u32 + 1,
+            "the pinned slot survives the frustum test"
+        );
+    }
+
+    #[test]
     fn culler_rejects_empty_capacity_and_overflow() {
         let Some((device, queue)) = try_device() else {
             return;

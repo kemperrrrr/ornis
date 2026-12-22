@@ -346,6 +346,17 @@ impl Renderer3D {
             *write_lock(&self.per_object_buffer) = buffer;
             *write_lock(&self.culler) = None;
             self.rebind_storage_buffers(device);
+            // The attach history was sized for the old buffer: recreate it
+            // empty and forget the slots it indexed, so no record reprojects
+            // from a matrix of another frame. The staged slots stay known
+            // (the solve publishes this frame's models into the new buffer);
+            // a motion flag staged before the growth may still point at the
+            // CPU previous model for one frame, which is the reference pose,
+            // never garbage.
+            let slots = self.max_objects.load(std::sync::atomic::Ordering::Relaxed);
+            *write_lock(&self.attach_model_history) =
+                Self::create_attach_history_buffer(device, slots);
+            write_lock(&self.previous_attach_slots).clear();
         }
         replaced
     }

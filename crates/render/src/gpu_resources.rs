@@ -1028,6 +1028,18 @@ impl System for RenderSubmit {
         motion_valid.extend(staged.iter().map(|entry| entry.motion_valid));
         let mut instance_entities = extracted.instance_entities;
         instance_entities.extend(staged.iter().map(|entry| entry.entity));
+        // Attached objects are patched on the GPU after this upload: without
+        // an attach-history entry for their entity the previous model is not
+        // recoverable, so the motion drops to invalid (the flag never rises
+        // here: the palette/instance history of the record still gates it).
+        // The staging decided the attach half from slot bookkeeping, no pose
+        // readback.
+        let attach_motion = fs.renderer.attach_motion();
+        for (entity, validity) in instance_entities.iter().zip(motion_valid.iter_mut()) {
+            if attach_motion.get(entity) == Some(&MotionValidity::Invalid) {
+                *validity = MotionValidity::Invalid;
+            }
+        }
         // Convert once: the merged records feed the per-object buffer, and
         // the indirect culler reads their sphere prefix in place from there
         // (#127; custom meshes follow it and never indirect).

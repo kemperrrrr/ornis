@@ -133,6 +133,10 @@ impl Renderer3D {
         };
         self.ensure_culler_capacity(device, count as usize, regions);
         self.refresh_cull_spheres(queue);
+        // Attached objects are posed on the GPU after the host mirror was
+        // built: pin their slots so the compaction decides them on the
+        // written record, never on the CPU reference (no pose readback).
+        self.pin_attach_spheres(queue);
         let detail = self.detail_culling();
         let index_count = ranges.level(0).index_count;
         let ready = read_lock(&self.culler).as_ref().is_some_and(|culler| {
@@ -187,6 +191,25 @@ impl Renderer3D {
         read_lock(&self.culler)
             .iter()
             .for_each(|culler| culler.sync_spheres(queue, cache.records(), &[], true));
+    }
+
+    /// The per-object slots of the attached objects staged this frame:
+    /// their model is written by the GPU-IK pass, so the host cannot derive
+    /// their sphere and the culler must not guess one.
+    fn attach_slots(&self) -> Vec<u32> {
+        read_lock(&self.staged_attach_slots)
+            .values()
+            .copied()
+            .collect()
+    }
+
+    /// Pins the attach slots of the culler (see [`Culler::pin_spheres`]):
+    /// the kernel keeps them whatever the host sphere said.
+    fn pin_attach_spheres(&self, queue: &wgpu::Queue) {
+        let slots = self.attach_slots();
+        read_lock(&self.culler)
+            .iter()
+            .for_each(|culler| culler.pin_spheres(queue, &slots));
     }
 
     /// Whether the last [`prepare_indirect_batch`](Self::prepare_indirect_batch)

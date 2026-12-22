@@ -947,6 +947,20 @@ fn extract_with_stats(
                 skin_motion_validity(skinning)
             };
             let member = extracted.custom_meshes.len();
+            // A skinned mesh attached under a node follows the node's GPU
+            // solve through its per-object model: the palette already carries
+            // the CPU world pose, so the correction (identity instance) is the
+            // node's GPU-vs-CPU delta the vertex stage multiplies after
+            // skinning.
+            record_pending_attach(
+                entity,
+                AttachKind::Custom(member as u32),
+                Mat4::IDENTITY,
+                &node_owner,
+                hierarchy_parents.as_deref(),
+                globals.as_deref(),
+                &mut pending_attaches,
+            );
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
                 vertices: vertices.into(),
