@@ -91,7 +91,7 @@ pub const C_S0: u32 = 12;
 /// Joint motion subspace, angular part in the child frame.
 pub const C_SANG: u32 = 15;
 /// Joint motion subspace, linear part.
-pub const C_SLIN: u32 = 18;
+pub const C_LINEAR: u32 = 18;
 /// Twist at assembly (rad).
 pub const C_REF: u32 = 21;
 /// Viscous damping torque per rad/s.
@@ -113,7 +113,7 @@ pub const C_SPEC: u32 = 36;
 /// Assembly motor kind (`0` velocity, `1` position, `2` servo).
 pub const C_SPEC_KIND: u32 = 37;
 /// Assembly motor position target.
-pub const C_SPEC_TPOS: u32 = 38;
+pub const C_SPEC_POS: u32 = 38;
 /// Assembly motor velocity target.
 pub const C_SPEC_TVEL: u32 = 39;
 /// Assembly motor stiffness.
@@ -166,7 +166,7 @@ pub const S_SERVO: u32 = 18;
 /// Servo override kind (`0` velocity, `1` position, `2` servo).
 pub const S_SERVO_KIND: u32 = 19;
 /// Servo override position target.
-pub const S_SERVO_TPOS: u32 = 20;
+pub const S_SERVO_POS: u32 = 20;
 /// Servo override velocity target.
 pub const S_SERVO_TVEL: u32 = 21;
 /// Servo override stiffness.
@@ -551,7 +551,7 @@ fn store_subspace(
             if k < 3 {
                 value = load_f32(constants, cbase + C_SANG + k);
             } else {
-                value = load_f32(constants, cbase + C_SLIN + (k - 3));
+                value = load_f32(constants, cbase + C_LINEAR + (k - 3));
             }
         }
         store_f32(scratch, link + L_S + k, value);
@@ -662,7 +662,7 @@ fn joint_torque(
     let servo = state.load(sbase + S_SERVO);
     let mut present = 0u32;
     let mut kind = 0u32;
-    let mut tpos = 0.0;
+    let mut target_pos = 0.0;
     let mut tvel = 0.0;
     let mut stiffness = 0.0;
     let mut drive_damping = 0.0;
@@ -671,7 +671,7 @@ fn joint_torque(
     if servo != 0 {
         present = 1;
         kind = state.load(sbase + S_SERVO_KIND);
-        tpos = load_f32(state, sbase + S_SERVO_TPOS);
+        target_pos = load_f32(state, sbase + S_SERVO_POS);
         tvel = load_f32(state, sbase + S_SERVO_TVEL);
         stiffness = load_f32(state, sbase + S_SERVO_STIFF);
         drive_damping = load_f32(state, sbase + S_SERVO_DAMP);
@@ -680,7 +680,7 @@ fn joint_torque(
     } else if constants.load(cbase + C_SPEC) != 0 {
         present = 1;
         kind = constants.load(cbase + C_SPEC_KIND);
-        tpos = load_f32(constants, cbase + C_SPEC_TPOS);
+        target_pos = load_f32(constants, cbase + C_SPEC_POS);
         tvel = load_f32(constants, cbase + C_SPEC_TVEL);
         stiffness = load_f32(constants, cbase + C_SPEC_STIFF);
         drive_damping = load_f32(constants, cbase + C_SPEC_DAMP);
@@ -696,7 +696,7 @@ fn joint_torque(
                 tau += impulse / h;
             }
         } else {
-            let pos_err = tpos - q;
+            let pos_err = target_pos - q;
             let vel_err = tvel - qd;
             let mut k = stiffness;
             let mut c = drive_damping;
@@ -767,7 +767,7 @@ fn stage_drive(
         if finite(target) == 1 && axn * axn + ayn * ayn + azn * azn > 0.0 {
             state.store(sbase + S_SERVO, 1);
             state.store(sbase + S_SERVO_KIND, 1);
-            store_f32(state, sbase + S_SERVO_TPOS, target);
+            store_f32(state, sbase + S_SERVO_POS, target);
             store_f32(state, sbase + S_SERVO_TVEL, 0.0);
             store_f32(
                 state,

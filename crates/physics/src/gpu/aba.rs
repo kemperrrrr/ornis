@@ -24,13 +24,13 @@ use crate::joint::{JointMotor, MotorKind, MotorModel};
 
 use ornis_gpu_avbd::aba::{
     ABA_CONSTANTS, ABA_PARAMS, ABA_SCRATCH, ABA_STATE, C_AXIS, C_DAMPING, C_DRIVE_AXIS,
-    C_DRIVE_STIFF, C_FRICTION, C_INERTIA, C_KIND, C_LIM_HI, C_LIM_LO, C_LIMIT, C_MASS,
+    C_DRIVE_STIFF, C_FRICTION, C_INERTIA, C_KIND, C_LIM_HI, C_LIM_LO, C_LIMIT, C_LINEAR, C_MASS,
     C_MOTOR_DAMP, C_MOTOR_MAX, C_PARENT, C_QOFF, C_REF, C_REL_P, C_REL_Q, C_REST_R, C_RPJ, C_S0,
-    C_SANG, C_SLIN, C_SPEC, C_SPEC_KIND, C_TETHER_P, C_TETHER_Q, C_WORDS, KIND_FIXED,
-    KIND_FLOATING, KIND_REVOLUTE, L_WORDS, NONE, P_DT, P_GRAVITY, P_LINKS, P_ORDER, P_ORDER_BASE,
-    P_SCRATCH, S_ANGVEL, S_ANIM, S_LINVEL, S_POS, S_Q, S_QD, S_QUAT, S_SERVO, S_SERVO_DAMP,
-    S_SERVO_KIND, S_SERVO_MAX, S_SERVO_MODEL, S_SERVO_STIFF, S_SERVO_TPOS, S_SERVO_TVEL, S_TORQUE,
-    S_WEIGHT, S_WORDS, T_WORDS,
+    C_SANG, C_SPEC, C_SPEC_KIND, C_TETHER_P, C_TETHER_Q, C_WORDS, KIND_FIXED, KIND_FLOATING,
+    KIND_REVOLUTE, L_WORDS, NONE, P_DT, P_GRAVITY, P_LINKS, P_ORDER, P_ORDER_BASE, P_SCRATCH,
+    S_ANGVEL, S_ANIM, S_LINVEL, S_POS, S_Q, S_QD, S_QUAT, S_SERVO, S_SERVO_DAMP, S_SERVO_KIND,
+    S_SERVO_MAX, S_SERVO_MODEL, S_SERVO_POS, S_SERVO_STIFF, S_SERVO_TVEL, S_TORQUE, S_WEIGHT,
+    S_WORDS, T_WORDS,
 };
 
 /// Entry point of the translated chain kernel.
@@ -238,7 +238,7 @@ fn read_servo(present: bool, lane: &dyn Fn(u32) -> f32) -> Option<JointMotor> {
     };
     JointMotor::try_new(
         kind,
-        lane(S_SERVO_TPOS),
+        lane(S_SERVO_POS),
         lane(S_SERVO_TVEL),
         lane(S_SERVO_STIFF),
         lane(S_SERVO_DAMP),
@@ -354,9 +354,9 @@ fn stage_constant(constants: &mut [u32], index: usize, link: &Link, drive: &GpuD
             record_f32(constants, base, C_SANG, s_ang.x);
             record_f32(constants, base, C_SANG + 1, s_ang.y);
             record_f32(constants, base, C_SANG + 2, s_ang.z);
-            record_f32(constants, base, C_SLIN, s_lin.x);
-            record_f32(constants, base, C_SLIN + 1, s_lin.y);
-            record_f32(constants, base, C_SLIN + 2, s_lin.z);
+            record_f32(constants, base, C_LINEAR, s_lin.x);
+            record_f32(constants, base, C_LINEAR + 1, s_lin.y);
+            record_f32(constants, base, C_LINEAR + 2, s_lin.z);
             record_f32(constants, base, C_REF, ref_angle);
             if let Some(window) = limit {
                 record_u32(constants, base, C_LIMIT, 1);
