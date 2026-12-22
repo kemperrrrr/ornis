@@ -247,21 +247,18 @@ const FINITE_BOUND: f32 = 1.0e30;
 
 /// Reads an `f32` word.
 #[inline(always)]
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn load_f32<const B: u32, A: StorageAccess>(source: &Storage<u32, 0, B, A>, at: u32) -> f32 {
     f32::from_bits(source.load(at))
 }
 
 /// Writes an `f32` word.
 #[inline(always)]
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn store_f32<const B: u32>(dest: &Storage<u32, 0, B, ReadWrite>, at: u32, value: f32) {
     dest.store(at, value.to_bits());
 }
 
 /// Reads three lanes at `at` as one vector (one statement, so the repeated
 /// lane run never becomes a DRY fragment).
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn load_vec3<const B: u32, A: StorageAccess>(
     source: &Storage<u32, 0, B, A>,
     at: u32,
@@ -291,13 +288,11 @@ fn store_vec3<const B: u32>(
 // ── Scalar helpers ─────────────────────────────────────────────────
 
 /// `a` when `a > b`, else `b`.
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn max_f32(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
 /// `value` clamped to `low..=high`.
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn clamp_f32(value: f32, low: f32, high: f32) -> f32 {
     let mut out = value;
     if out < low {
@@ -310,13 +305,11 @@ fn clamp_f32(value: f32, low: f32, high: f32) -> f32 {
 }
 
 /// Absolute value.
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn abs_f32(value: f32) -> f32 {
     if value < 0.0 { -value } else { value }
 }
 
 /// Whether `value` is finite (`1`) or not (`0`).
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn finite(value: f32) -> u32 {
     let mut out = 0;
     if abs_f32(value) <= FINITE_BOUND {
@@ -327,7 +320,6 @@ fn finite(value: f32) -> u32 {
 
 /// Hyperbolic tangent through [`exp`] (`tanh(x) = 1 − 2/(e^{2x} + 1)`;
 /// the CPU `f32::tanh` is libm, so the host and device agree to rounding).
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn tanh_f32(value: f32) -> f32 {
     1.0 - 2.0 / (exp(value * 2.0) + 1.0)
 }
@@ -335,7 +327,6 @@ fn tanh_f32(value: f32) -> f32 {
 /// `q.rotate(v).x` (glam's `mul_vec3`).
 // qual:allow(dry, duplicate) reason: "the three lanes of one quaternion rotation are the same formula on x/y/z; a loop would hide the lane math"
 // qual:allow(srp, max_parameters=7) reason: "the quaternion lanes plus the vector lanes: one rotation"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn rotate_x(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f32 {
     let b2 = qx * qx + qy * qy + qz * qz;
     let vd = vx * qx + vy * qy + vz * qz;
@@ -346,7 +337,6 @@ fn rotate_x(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f3
 /// `q.rotate(v).y` (glam's `mul_vec3`).
 // qual:allow(dry, duplicate) reason: "the three lanes of one quaternion rotation are the same formula on x/y/z; a loop would hide the lane math"
 // qual:allow(srp, max_parameters=7) reason: "the quaternion lanes plus the vector lanes: one rotation"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn rotate_y(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f32 {
     let b2 = qx * qx + qy * qy + qz * qz;
     let vd = vx * qx + vy * qy + vz * qz;
@@ -357,7 +347,6 @@ fn rotate_y(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f3
 /// `q.rotate(v).z` (glam's `mul_vec3`).
 // qual:allow(dry, duplicate) reason: "the three lanes of one quaternion rotation are the same formula on x/y/z; a loop would hide the lane math"
 // qual:allow(srp, max_parameters=7) reason: "the quaternion lanes plus the vector lanes: one rotation"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn rotate_z(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f32 {
     let b2 = qx * qx + qy * qy + qz * qz;
     let vd = vx * qx + vy * qy + vz * qz;
@@ -466,7 +455,6 @@ fn xup_element(
 // qual:allow(complexity, magic_numbers) reason: "spatial lane indices and quaternion lanes: the word layout is the subject"
 // qual:allow(dry, fragment) reason: "the seam quaternion and its matrix form are written out: a helper would return an aggregate across a branch"
 // qual:allow(srp, max_parameters=6) reason: "the buffers, the link and its two record bases"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn store_xup(
     scratch: &Storage<u32, 0, ABA_SCRATCH, ReadWrite>,
     constants: &Storage<u32, 0, ABA_CONSTANTS>,
@@ -576,7 +564,6 @@ fn store_subspace(
 /// zero vector).
 // qual:allow(complexity, magic_numbers) reason: "angular/linear halves of a spatial vector: lanes 3 and 6 are the layout"
 // qual:allow(dry, fragment) reason: "the three spatial lanes are written one by one: a loop over storage addresses would obscure the layout"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn apply_motion_store(
     scratch: &Storage<u32, 0, ABA_SCRATCH, ReadWrite>,
     link: u32,
@@ -618,7 +605,6 @@ fn apply_motion_store(
 /// Stores `X'·f` (the transposed transform applied to a force) at `out`.
 // qual:allow(complexity, magic_numbers) reason: "moment/force halves of a spatial vector: lane 3 is the layout"
 // qual:allow(dry, fragment) reason: "the three spatial lanes are written one by one: a loop over storage addresses would obscure the layout"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn apply_force_t_store(
     scratch: &Storage<u32, 0, ABA_SCRATCH, ReadWrite>,
     link: u32,
@@ -660,7 +646,6 @@ fn apply_force_t_store(
 /// servo override (else the assembly motor).
 // qual:allow(complexity, magic_numbers) reason: "motor lane offsets of the shared servo/spec record"
 // qual:allow(srp, max_parameters=6) reason: "the constant and state buffers, the two record bases, the joint inertia and the step"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn joint_torque(
     constants: &Storage<u32, 0, ABA_CONSTANTS>,
     state: &Storage<u32, 0, ABA_STATE, ReadWrite>,
@@ -1021,7 +1006,6 @@ fn pass1_outward(
 // qual:allow(complexity, max_nesting_depth=6) reason: "link → row → column → term: the 6×6 elimination's own shape"
 // qual:allow(complexity, max_function_lines=110) reason: "one pass of the ABA: the inertia propagation is the pass"
 // qual:allow(complexity, magic_numbers) reason: "spatial lane indices and the 6×6 block stride"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 #[allow(clippy::too_many_arguments)]
 fn pass2_inward(
     params: &Storage<u32, 0, ABA_PARAMS>,
@@ -1149,7 +1133,6 @@ fn pass2_inward(
 // qual:allow(complexity, max_cognitive=33) reason: "pivot search, swap, elimination and back substitution: the reference Gaussian elimination, step for step"
 // qual:allow(complexity, max_nesting_depth=5) reason: "column → target row → lane: the elimination's own shape"
 // qual:allow(complexity, magic_numbers) reason: "the six rows and the seven-word augmented stride"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn solve6(
     scratch: &Storage<u32, 0, ABA_SCRATCH, ReadWrite>,
     ia_at: u32,
@@ -1235,7 +1218,6 @@ fn solve6(
 // qual:allow(complexity, max_nesting_depth=5) reason: "link → joint kind → 6×6 solve: the pass's own shape"
 // qual:allow(complexity, magic_numbers) reason: "spatial lane indices and the 6×6 block stride"
 // qual:allow(srp, max_parameters=6) reason: "the three buffers plus the chain geometry"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn pass3_acceleration(
     params: &Storage<u32, 0, ABA_PARAMS>,
     constants: &Storage<u32, 0, ABA_CONSTANTS>,
@@ -1332,7 +1314,6 @@ fn pass3_acceleration(
 // qual:allow(complexity, max_nesting_depth=6) reason: "link → joint kind → base map → FK: the stage's own shape"
 // qual:allow(complexity, max_function_lines=201) reason: "one integration stage: coordinates, base pose, forward kinematics"
 // qual:allow(complexity, magic_numbers) reason: "spatial lane indices, quaternion lanes and the 6×6 block stride"
-// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 #[allow(clippy::too_many_arguments)]
 fn integrate(
     params: &Storage<u32, 0, ABA_PARAMS>,
@@ -1694,7 +1675,9 @@ fn propagate_velocities(
 /// GPU ragdoll chain tick: drives, one ABA step and integration for one
 /// chain. `id` past zero is a no-op (one chain per dispatch).
 // qual:api — wasm export declared by `#[gpu_entry]`.
-#[gpu_entry(compute(threads(64)))]
+// One invocation per dispatch: the chain is sequential, extra lanes would
+// only exit.
+#[gpu_entry(compute(threads(1)))]
 pub fn cs_main_chain(
     id: u32,
     #[gpu(storage_buffer, group = 0, binding = 0, read_only)] params: Storage<u32>,

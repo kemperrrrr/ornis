@@ -359,7 +359,7 @@ fn _RNvNtCs_14ornis_gpu_avbd3aba9store_xup(link_3: u32, cbase_1: u32, sbase: u32
     return;
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(1, 1, 1)
 fn cs_main_chain(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     var _135_u002e_5_u002e_sink: f32;
     var _135_u002e_5_u002e_sink_1: f32;

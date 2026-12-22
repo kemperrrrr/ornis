@@ -495,18 +495,21 @@ impl FeatherstoneEngine {
     /// Links for the GPU chain staging (`crate::gpu::aba`): the assembly
     /// constants and the live state.
     #[cfg(feature = "gpu")]
+    // qual:allow(dry, boilerplate) reason: "crate-internal view of the chain state for GPU staging; exposing the field would widen the invariant surface"
     pub(crate) fn links_view(&self) -> &[Link] {
         &self.links
     }
 
     /// Mutable links for the GPU chain state write-back.
     #[cfg(feature = "gpu")]
+    // qual:allow(dry, boilerplate) reason: "crate-internal view of the chain state for GPU staging; exposing the field would widen the invariant surface"
     pub(crate) fn links_view_mut(&mut self) -> &mut [Link] {
         &mut self.links
     }
 
     /// Outward traversal order of the chain (parents first).
     #[cfg(feature = "gpu")]
+    // qual:allow(dry, boilerplate) reason: "crate-internal view of the chain state for GPU staging; exposing the field would widen the invariant surface"
     pub(crate) fn order_view(&self) -> &[usize] {
         &self.order
     }

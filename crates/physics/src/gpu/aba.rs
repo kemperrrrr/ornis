@@ -218,16 +218,20 @@ impl GpuAbaChain {
 
 /// Reads a staged servo override back into a [`JointMotor`] (`None` when the
 /// flag is clear or the numbers are not a valid motor).
+///
+/// The enum words are staged as raw `u32` (the kernel reads them as words),
+/// so they are recovered with `to_bits`: reading them as float values would
+/// truncate `Position`/`Servo` to `Velocity`.
 fn read_servo(present: bool, lane: &dyn Fn(u32) -> f32) -> Option<JointMotor> {
     if !present {
         return None;
     }
-    let kind = match lane(S_SERVO_KIND) as u32 {
+    let kind = match f32::to_bits(lane(S_SERVO_KIND)) {
         0 => MotorKind::Velocity,
         2 => MotorKind::Servo,
         _ => MotorKind::Position,
     };
-    let model = if lane(S_SERVO_MODEL) as u32 == 0 {
+    let model = if f32::to_bits(lane(S_SERVO_MODEL)) == 0 {
         MotorModel::AccelerationBased
     } else {
         MotorModel::ForceBased
@@ -553,12 +557,12 @@ impl WgpuAbaSolver {
     }
 
     /// Uploads one chain (parameters, constants, state, order). The chain
-    /// must fit `max_links`; the buffer tail is zeroed so stale links never
-    /// leak into a shorter dispatch.
+    /// must fit `max_links`; the kernel reads only the `link_count` staged
+    /// records, so the buffer tail is never read and is not zeroed.
     ///
     /// # Panics
-    /// When the chain exceeds [`Self::max_links`] or a record misses its
-    /// word stride.
+    /// When the chain exceeds [`Self::max_links`], a record misses its word
+    /// stride, or the order names a link outside the chain.
     // qual:test_helper
     pub fn upload(&self, chain: &GpuAbaChain) {
         assert!(
@@ -569,6 +573,13 @@ impl WgpuAbaSolver {
         );
         assert_eq!(chain.constants.len(), chain.link_count * C_WORDS as usize);
         assert_eq!(chain.state.len(), chain.link_count * S_WORDS as usize);
+        assert!(
+            chain
+                .order
+                .iter()
+                .all(|entry| (*entry as usize) < chain.link_count),
+            "order names a link outside the staged chain"
+        );
         let mut params = chain.params.clone();
         let order_base = params[P_ORDER as usize] as usize;
         if params.len() < order_base + chain.order.len() {
@@ -766,5 +777,9 @@ mod tests {
         let servo = copy.joint_motor(hinge).expect("servo restored");
         assert_eq!(servo.target_position, 0.25);
         assert_eq!(servo.stiffness, 100.0);
+        // The enum words are raw `u32`: a float round-trip used to turn
+        // Position into Velocity here.
+        assert_eq!(servo.kind, MotorKind::Position);
+        assert_eq!(servo.model, MotorModel::AccelerationBased);
     }
 }
