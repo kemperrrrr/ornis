@@ -115,13 +115,38 @@ fn each_debug_view_returns_its_own_term() {
     let beauty = v3(0.1, 0.2, 0.3);
     let other = v3(9.0, 9.0, 9.0);
     let select = |view: u32| {
-        select_shading_debug(view, beauty, other, other, other, 0.25, 0.75, 0.5, beauty)
+        select_shading_debug(
+            view, beauty, other, other, other, 0.25, 0.75, 0.5, 4, beauty,
+        )
     };
     assert_eq!(lanes(select(debug_view::BEAUTY)), lanes(beauty));
     assert_eq!(lanes(select(debug_view::ROUGHNESS)), [0.25; 3]);
     assert_eq!(lanes(select(debug_view::METALLIC)), [0.75; 3]);
     assert_eq!(lanes(select(debug_view::SHADOW)), [0.5; 3]);
     assert_eq!(lanes(select(debug_view::DIFFUSE)), lanes(other));
+    assert_eq!(
+        lanes(select(debug_view::CLUSTER_HEAT)),
+        lanes(cluster_heat_color(4))
+    );
+}
+
+#[test]
+fn cluster_heat_ramp_spans_blue_to_red() {
+    // The ramp is fixed: blue at zero, green at a third of the scale,
+    // yellow at two thirds, red at the saturation count and beyond.
+    assert_eq!(lanes(cluster_heat_color(0)), [0.0, 0.0, 1.0]);
+    assert_eq!(lanes(cluster_heat_color(8)), [1.0, 0.0, 0.0]);
+    assert_eq!(lanes(cluster_heat_color(64)), [1.0, 0.0, 0.0]);
+    // Midpoints interpolate linearly between neighbouring stops.
+    assert_eq!(lanes(cluster_heat_color(4)), [0.5, 1.0, 0.0]);
+    // Counts grow monotonically along the ramp until it saturates.
+    let mut previous = lanes(cluster_heat_color(0));
+    for count in 1..=8 {
+        let color = lanes(cluster_heat_color(count));
+        assert!(color[0] >= previous[0], "red must not fall at {count}");
+        assert!(color[2] <= previous[2], "blue must not rise at {count}");
+        previous = color;
+    }
 }
 
 #[test]

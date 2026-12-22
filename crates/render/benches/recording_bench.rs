@@ -39,6 +39,155 @@ const FAR: f32 = 10.0;
 /// Default dielectric specular roughness for the bench material.
 const DEFAULT_ROUGHNESS: f32 = 0.5;
 
+/// Point lights of the cluster bench scene (#306 phase 6): the scale target
+/// of the clustered path.
+const CLUSTER_LIGHTS: u32 = 1000;
+/// Light-grid columns; rows follow from [`CLUSTER_LIGHTS`] (40 × 25).
+const CLUSTER_COLS: u32 = 40;
+/// Light-grid spacing in metres.
+const CLUSTER_SPACING: f32 = 2.0;
+/// Light height above the ground plane.
+const CLUSTER_LIGHT_Y: f32 = 1.2;
+/// Cutoff radius: overlaps its neighbours so every cluster sees sources.
+const CLUSTER_LIGHT_RANGE: f32 = 3.5;
+/// Radiometric intensity of the bench sources.
+const CLUSTER_LIGHT_INTENSITY: f32 = 4.0;
+/// Warm colour of the bench sources.
+const CLUSTER_LIGHT_COLOR: [f32; 3] = [1.0, 0.5, 0.2];
+/// Ground extent of the cluster bench.
+const CLUSTER_GROUND: f32 = 120.0;
+/// Camera eye of the cluster bench: above and behind the light grid.
+const CLUSTER_EYE: Vec3 = Vec3::new(0.0, 35.0, 45.0);
+/// Far plane covering the whole grid.
+const CLUSTER_FAR: f32 = 200.0;
+
+/// The 1000 point sources of the cluster bench, on a centred ground grid.
+// qual:allow(test_quality, untested) reason: "bench scaffolding; criterion measures it, there is no unit-test harness for a GPU bench scene"
+fn cluster_lights() -> Vec<ornis_assets::scene::LightDesc> {
+    let rows = CLUSTER_LIGHTS / CLUSTER_COLS;
+    (0..CLUSTER_LIGHTS)
+        .map(|i| {
+            let col = i % CLUSTER_COLS;
+            let row = i / CLUSTER_COLS;
+            ornis_assets::scene::LightDesc::Point {
+                position: Vec3::new(
+                    (col as f32 - (CLUSTER_COLS - 1) as f32 / 2.0) * CLUSTER_SPACING,
+                    CLUSTER_LIGHT_Y,
+                    (row as f32 - (rows - 1) as f32 / 2.0) * CLUSTER_SPACING,
+                ),
+                intensity: CLUSTER_LIGHT_INTENSITY,
+                color: CLUSTER_LIGHT_COLOR,
+                range: ornis_core::units::Meters::new(CLUSTER_LIGHT_RANGE),
+                shadow: ShadowCast::Disabled,
+            }
+        })
+        .collect()
+}
+
+/// Offscreen surface config every bench renderer is built against.
+// qual:allow(test_quality, untested) reason: "bench scaffolding; criterion measures it, there is no unit-test harness for a GPU bench scene"
+fn bench_surface_config() -> wgpu::SurfaceConfiguration {
+    wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        width: SIZE,
+        height: SIZE,
+        present_mode: wgpu::PresentMode::AutoNoVsync,
+        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        view_formats: vec![],
+        desired_maximum_frame_latency: 2,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+    }
+}
+
+/// Renderer, ground mesh and colour target of the cluster bench, with the
+/// 1000 sources uploaded and the camera set.
+// qual:allow(test_quality, untested) reason: "bench scaffolding; criterion measures it, there is no unit-test harness for a GPU bench scene"
+fn cluster_bench_setup(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> (Renderer3D, ornis_render::Mesh, wgpu::TextureView) {
+    let renderer = Renderer3D::new(device, &bench_surface_config(), 1);
+    renderer.set_clustered_lights(true);
+    let mesh = ornis_render::create_plane(device, [CLUSTER_GROUND, CLUSTER_GROUND]);
+    let material = {
+        let mut mat = OpenPBRMaterial::dielectric();
+        mat.base.color_rgb(BASE_COLOR);
+        mat.specular.roughness(DEFAULT_ROUGHNESS);
+        mat
+    };
+    renderer.upload_materials(device, queue, &[material]);
+    let instance = InstanceData {
+        model_matrix: Mat4::IDENTITY,
+        normal_matrix: Mat4::IDENTITY,
+        material_index: MaterialIdx::from_raw(0),
+    };
+    renderer.upload_instances(device, queue, &[instance]);
+    renderer.set_lights(queue, AMBIENT, &cluster_lights());
+    let upload = renderer.light_upload_stats();
+    assert_eq!(
+        upload.uploaded + upload.dropped_lights,
+        CLUSTER_LIGHTS,
+        "every source is either in the uniform window or reported dropped"
+    );
+    assert_eq!(
+        upload.uploaded + renderer.cluster_light_stats().clustered,
+        CLUSTER_LIGHTS,
+        "the cluster storage takes every source beyond the uniform window"
+    );
+    let view = glam::camera::rh::view::look_at_mat4(CLUSTER_EYE, Vec3::ZERO, Vec3::Y);
+    let proj =
+        glam::camera::rh::proj::directx::perspective(FOV_DEG.to_radians(), 1.0, NEAR, CLUSTER_FAR);
+    renderer.set_camera(
+        queue,
+        &(proj * view).to_cols_array_2d(),
+        CLUSTER_EYE.to_array(),
+    );
+    (renderer, mesh, target_view(device))
+}
+
+/// Clustered frame with 1000 point sources, fully drained each iteration:
+/// the number is the frame cost (assignment + shading + submit + wait), not
+/// just the CPU recording side. 32 shadowed sources in the same scene wait
+/// for the atlas debug view (#161); this scene casts no shadows.
+fn bench_clustered_1000(c: &mut Criterion) {
+    let Some((device, queue)) = ornis_render::try_headless_device() else {
+        eprintln!("SKIP: no wgpu adapter (run on any machine with lavapipe/GPU)");
+        return;
+    };
+    let (renderer, mesh, target) = cluster_bench_setup(&device, &queue);
+    let mut frame = RenderFrame3D::new_with(
+        wgpu::TextureFormat::Rgba8Unorm,
+        (SIZE, SIZE),
+        Technique::Hybrid,
+        Bloom::On,
+    );
+    let draw = |frame: &mut RenderFrame3D| {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("cluster frame"),
+        });
+        frame.render(
+            RenderContext {
+                device: &device,
+                queue: &queue,
+                encoder: &mut encoder,
+                target: &target,
+            },
+            &renderer,
+            &mesh,
+            1,
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        // Drain the frame so the number covers the GPU side too.
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    };
+    // Warm the plan's layout and texture pool before measuring.
+    draw(&mut frame);
+    let mut group = c.benchmark_group("clustered_1000");
+    group.bench_function("frame", |b| b.iter(|| draw(&mut frame)));
+    group.finish();
+}
+
 fn target_view(device: &wgpu::Device) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
@@ -65,18 +214,7 @@ fn bench_recording(c: &mut Criterion) {
         return;
     };
 
-    let surface_config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        width: SIZE,
-        height: SIZE,
-        present_mode: wgpu::PresentMode::AutoNoVsync,
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        view_formats: vec![],
-        desired_maximum_frame_latency: 2,
-        color_space: wgpu::SurfaceColorSpace::Auto,
-    };
-    let renderer = Renderer3D::new(&device, &surface_config, 1);
+    let renderer = Renderer3D::new(&device, &bench_surface_config(), 1);
     let mesh = ornis_render::create_sphere(&device, 1.0, SPHERE_LONGITUDES, SPHERE_LATITUDES);
 
     let material = {
@@ -189,5 +327,5 @@ fn bench_recording(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_recording);
+criterion_group!(benches, bench_recording, bench_clustered_1000);
 criterion_main!(benches);

@@ -556,6 +556,7 @@ pub(crate) fn shade(
         mat.specular_roughness,
         mat.metalness,
         shadow_vis,
+        sample.span_count,
         raw,
     )
 }

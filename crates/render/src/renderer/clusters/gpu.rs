@@ -6,6 +6,7 @@ use super::wgsl::{
     BINDING_CAMERA, BINDING_COUNTERS, BINDING_GRID, BINDING_INDICES, BINDING_LIGHTS, BINDING_PARAMS,
 };
 
+use super::readback::{ClusterOccupancy, ClusterStatsReadback};
 use super::{
     CLUSTER_COUNT, CLUSTER_INDEX_LIST_LEN, CLUSTER_WORKGROUPS, ClusterParams, ClusterSpan,
     MAX_CLUSTERED_LIGHTS,
@@ -38,6 +39,9 @@ pub(crate) struct ClusteredLights {
     counters_buffer: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
+    /// Delayed occupancy readback of the grid (#306): one frame copies, a
+    /// later frame publishes; never waits on the GPU.
+    readback: ClusterStatsReadback,
 }
 
 /// One storage/uniform buffer of the assignment pass (test-visible
@@ -145,6 +149,7 @@ impl ClusteredLights {
             counters_buffer,
             pipeline,
             bind_group,
+            readback: ClusterStatsReadback::new(device),
         }
     }
 
@@ -262,16 +267,38 @@ impl ClusteredLights {
     /// Record the assignment pass on `encoder`: reset the span cursor
     /// and overflow counter, then one thread per cluster rebuilds its
     /// list in place (grid entries are written only by their owning
-    /// thread, index-list spans only after their atomic claim).
+    /// thread, index-list spans only after their atomic claim). A frame's
+    /// first dispatch also arms the occupancy readback of the grid.
     pub(crate) fn dispatch(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.clear_buffer(&self.counters_buffer, 0, None);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("cluster light assignment"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.dispatch_workgroups(CLUSTER_WORKGROUPS, 1, 1);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("cluster light assignment"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.dispatch_workgroups(CLUSTER_WORKGROUPS, 1, 1);
+        }
+        self.readback.record(encoder, &self.grid_buffer);
+    }
+
+    /// Reap the occupancy readback: exactly one non-blocking device poll
+    /// (no wait loop). A completed slot publishes, a pending one stays
+    /// pending until a later frame, a failed map keeps the last values.
+    pub(crate) fn poll_readback(&self, device: &wgpu::Device) {
+        self.readback.poll(device);
+    }
+
+    /// Occupancy of the last completed readback (zero before the first).
+    pub(crate) fn occupancy(&self) -> ClusterOccupancy {
+        self.readback.occupancy()
+    }
+
+    /// Test-only: reaps run so far (one per frame on the render path).
+    #[cfg(test)]
+    pub(crate) fn readback_poll_count(&self) -> u32 {
+        self.readback.poll_count()
     }
 
     /// Read `bytes` of one cluster buffer back (`None` when the map
