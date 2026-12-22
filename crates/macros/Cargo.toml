@@ -24,7 +24,6 @@ bytemuck = { version = "1", features = ["derive"] }
 trybuild = "1.0.127"
 wgpu = "31"
 pollster = "1"
-ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }
 
 [lints]
 workspace = true

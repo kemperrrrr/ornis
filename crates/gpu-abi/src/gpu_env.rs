@@ -13,8 +13,10 @@
 //!
 //! The comparison is exact: no trimming and no case folding, so `"false"`,
 //! `"no"` and `" 0 "` also require the GPU. `0` (or unsetting the variable) is
-//! the only way to keep the skip. The CI GPU shard exports `=1`, so a missing
-//! adapter surfaces as a failure instead of a silently passing gate.
+//! the only way to keep the skip. A value that is not valid Unicode is treated
+//! as unset: `std::env::var` cannot read it, so the GPU is not required. The CI
+//! GPU shard exports `=1`, so a missing adapter surfaces as a failure instead
+//! of a silently passing gate.
 
 /// Whether `value` (the raw `ORNIS_REQUIRE_GPU` contents) requires the GPU.
 ///

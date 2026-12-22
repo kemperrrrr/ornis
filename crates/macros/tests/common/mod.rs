@@ -3,19 +3,53 @@
 //! files cannot drift into duplicate fragments.
 
 /// Test device, or `None` without an adapter (machines without GPU
-/// drivers skip instead of failing) — unless `ORNIS_REQUIRE_GPU` requires
-/// the GPU (CI `test` shard), where a missing adapter panics so
-/// silently-skipped GPU coverage cannot pass unnoticed.
-///
-/// The device comes from the process-wide context of
-/// `ornis_wgpu_backend::test_gpu`, the same helper the render and physics
-/// gates use; the contract is `ornis_gpu_abi::gpu_env` (any non-empty value
-/// except the explicit `0` requires the GPU).
-pub(crate) fn create_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    ornis_wgpu_backend::test_gpu::for_tests_or_skip(
-        wgpu::Features::empty(),
-        wgpu::Limits::downlevel_defaults(),
-    )
+/// drivers skip instead of failing) — unless `ORNIS_REQUIRE_GPU` is set
+/// (CI `test` shard), where a missing adapter panics so silently-skipped
+/// GPU coverage cannot pass unnoticed. The predicate mirrors
+/// `ornis_render::gpu_required` (the macros tests cannot dev-depend on
+/// the render crate — the dependency direction is the other way):
+/// any non-empty value except the explicit `0` requires the GPU.
+pub(crate) fn create_test_device(label: &'static str) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let require_gpu = std::env::var("ORNIS_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        flags: wgpu::InstanceFlags::empty(),
+        memory_budget_thresholds: Default::default(),
+        backend_options: Default::default(),
+        display: None,
+    });
+    let Some(adapter) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .ok()
+    else {
+        if require_gpu {
+            panic!("ORNIS_REQUIRE_GPU is set but no wgpu adapter is available");
+        }
+        return None;
+    };
+    let Some((device, queue)) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some(label),
+            default_queue: wgpu::QueueDescriptor { label: None },
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .ok()
+    else {
+        if require_gpu {
+            panic!("ORNIS_REQUIRE_GPU is set but no wgpu device could be created");
+        }
+        return None;
+    };
+    Some((device, queue))
 }
 
 /// Map-read a staging buffer back to its f32 payload: install the

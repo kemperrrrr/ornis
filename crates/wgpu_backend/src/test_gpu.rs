@@ -25,7 +25,16 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use ornis_gpu_abi::gpu_env::gpu_required;
+
+/// On wasm32 the process environment is not readable (`ornis-gpu-abi` is
+/// `no_std` there), so GPU tests keep the skip policy; the GPU lanes run
+/// natively.
+#[cfg(target_arch = "wasm32")]
+pub fn gpu_required() -> bool {
+    false
+}
 
 /// The process-wide instance and adapter every GPU-gated test shares.
 pub struct GpuContext {
@@ -114,10 +123,10 @@ pub fn device(
     if let Some(pair) = cache.get(&key) {
         return Ok(pair.clone().into_pair());
     }
-    #[cfg(test)]
-    record_creation(&key);
     let context = context()?;
     let pair = create_device(context, wanted, limits)?;
+    #[cfg(test)]
+    record_creation(&key);
     cache.insert(key, pair.clone());
     Ok(pair.into_pair())
 }
@@ -163,6 +172,9 @@ fn create_context() -> Result<GpuContext, String> {
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
         display: None,
     });
+    // HighPerformance matches `WgpuContext`'s production policy. The old
+    // render harness used the default (low-power) preference; the choice is
+    // deliberate and recorded in the PR (#154 review).
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
