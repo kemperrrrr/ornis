@@ -19,23 +19,23 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::gpu_entry;
 
 use crate::layout::{
-    ATTACH_LOCAL, ATTACH_SLOT, ATTACH_WORDS, COLUMN_WORDS, EFFECTOR_AIM, EFFECTOR_JOINTS,
-    EFFECTOR_KIND, EFFECTOR_TARGET, EFFECTOR_WEIGHT, EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS,
-    JOINT_NONE, KIND_CCD, KIND_CONE, KIND_CURVE, KIND_HINGE, KIND_LOOK_AT, KIND_POLE_TWO_BONE,
-    KIND_SWING_TWIST, KIND_THREE_BONE, KIND_TWO_BONE, LAST_LANE, LOCALS, META_BASE_ENABLED,
-    META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT, META_EFFECTOR_OFFSET, META_JOINT_COUNT,
-    META_LOCALS_OFFSET, META_MODELS_OFFSET, META_NODE_COUNT, META_NODE_OFFSET,
-    META_RAGDOLL_ENABLED, META_ROOT, META_SKELETON_OFFSET, META_SLOT_COUNT, META_SLOT_LIST_OFFSET,
-    NODE_ATTACH_COUNT, NODE_ATTACH_OFFSET, NODE_FALLBACK_ROTATION, NODE_FALLBACK_SCALE,
-    NODE_FALLBACK_TRANSLATION, NODE_GLOBAL_ROTATION, NODE_GLOBAL_SCALE, NODE_GLOBAL_TRANSLATION,
-    NODE_JOINT, NODE_PARENT, NODE_ROTATION, NODE_SCALE, NODE_TRANSLATION, NODE_WORDS,
-    PALETTE_JOINT_WORDS, PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES,
-    PER_OBJECT_MODEL, PER_OBJECT_NORMAL, PER_OBJECT_WORDS, PER_OBJECTS, RAGDOLL_JOINT_WORDS,
-    RAGDOLL_ROTATION, RAGDOLL_TRANSLATION, RAGDOLL_WEIGHT, ROOT_META_WORDS, ROOTS, SCRATCH,
-    SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT, SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT,
-    SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION, SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION,
-    SCRATCH_SCALE, SCRATCH_TRANSLATION, SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS,
-    SKELETON_PARENT, SLOTS,
+    ATTACH_JOINTS, ATTACH_LOCAL, ATTACH_PALETTE, ATTACH_SLOT, ATTACH_WORDS, COLUMN_WORDS,
+    EFFECTOR_AIM, EFFECTOR_JOINTS, EFFECTOR_KIND, EFFECTOR_TARGET, EFFECTOR_WEIGHT, EFFECTOR_WORDS,
+    EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_CONE, KIND_CURVE, KIND_HINGE,
+    KIND_LOOK_AT, KIND_POLE_TWO_BONE, KIND_SWING_TWIST, KIND_THREE_BONE, KIND_TWO_BONE, LAST_LANE,
+    LOCALS, META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT,
+    META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET, META_MODELS_OFFSET,
+    META_NODE_COUNT, META_NODE_OFFSET, META_RAGDOLL_ENABLED, META_ROOT, META_SKELETON_OFFSET,
+    META_SLOT_COUNT, META_SLOT_LIST_OFFSET, NODE_ATTACH_COUNT, NODE_ATTACH_OFFSET,
+    NODE_FALLBACK_ROTATION, NODE_FALLBACK_SCALE, NODE_FALLBACK_TRANSLATION, NODE_GLOBAL_ROTATION,
+    NODE_GLOBAL_SCALE, NODE_GLOBAL_TRANSLATION, NODE_JOINT, NODE_PARENT, NODE_ROTATION, NODE_SCALE,
+    NODE_TRANSLATION, NODE_WORDS, PALETTE_JOINT_WORDS, PALETTE_MATRIX, PALETTE_NORMAL,
+    PALETTE_SLOT_WORDS, PALETTES, PER_OBJECT_MODEL, PER_OBJECT_NORMAL, PER_OBJECT_WORDS,
+    PER_OBJECTS, RAGDOLL_JOINT_WORDS, RAGDOLL_ROTATION, RAGDOLL_TRANSLATION, RAGDOLL_WEIGHT,
+    ROOT_META_WORDS, ROOTS, SCRATCH, SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT,
+    SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT, SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION,
+    SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION, SCRATCH_SCALE, SCRATCH_TRANSLATION,
+    SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS, SKELETON_PARENT, SLOTS,
 };
 use crate::math::{M4, Quat, V3, V4, abs_f32, finite};
 
@@ -1818,15 +1818,16 @@ fn select_f32(flag: u32, solved: f32, fallback: f32) -> f32 {
     if flag != 0 { solved } else { fallback }
 }
 
-/// Writes the node poses and the attached objects' per-object records.
+/// Writes the node poses and the attached objects' records.
 ///
 /// For every node record the solved local TRS is masked by the channels the
 /// clip authored (absent channels keep the staged fallback, exactly the CPU
 /// node write), composed under the node's parent global TRS the same way
 /// `GlobalTransform::mul_local` does, and stored in the record. Every
-/// attachment then gets `node_global · correction` (plus its inverse
-/// transpose) written into its per-object slot in place, before the culling
-/// and draw passes read that buffer.
+/// attachment then gets `node_global · correction`: a non-skinned target's
+/// per-object model (plus its inverse transpose) is written in place, a
+/// skinned target's delta is stored back into the attach record for
+/// [`cs_main_attach`] to compose into the palette after every solve (#563).
 // qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
 // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
 fn write_nodes(
@@ -1956,17 +1957,25 @@ fn write_nodes(
             V3::new(gtx, gty, gtz),
         );
         // Attached objects read the node's model and their object-local
-        // correction.
+        // correction. A skinned target draws through a skeleton palette, which
+        // another root invocation (or the host) may write in the same dispatch
+        // in any order: its delta is stored back into the record and applied by
+        // `cs_main_attach` after every solve (#563), never as a per-object model.
         let attach_offset = scratch.load(record + NODE_ATTACH_OFFSET);
         let attach_count = scratch.load(record + NODE_ATTACH_COUNT);
         let mut attach = 0u32;
         while attach < attach_count {
             let source = base + attach_offset + attach * ATTACH_WORDS;
             let slot = scratch.load(source + ATTACH_SLOT);
+            let joints = scratch.load(source + ATTACH_JOINTS);
             let object = model.mul(load_m4(scratch, source + ATTACH_LOCAL));
-            let at = slot * PER_OBJECT_WORDS;
-            store_m4(per_objects, at + PER_OBJECT_MODEL, object);
-            store_m4(per_objects, at + PER_OBJECT_NORMAL, object.normal_matrix());
+            if joints > 0 {
+                store_m4(scratch, source + ATTACH_LOCAL, object);
+            } else {
+                let at = slot * PER_OBJECT_WORDS;
+                store_m4(per_objects, at + PER_OBJECT_MODEL, object);
+                store_m4(per_objects, at + PER_OBJECT_NORMAL, object.normal_matrix());
+            }
             attach += 1;
         }
         index += 1;
@@ -2104,6 +2113,63 @@ pub fn cs_main(
     // and patch the attached objects' per-object records in place. A root
     // without node records does nothing.
     write_nodes(&roots, meta, &scratch, base, &per_objects);
+}
+
+/// Composes the skinned attached objects' node deltas into their skeletons'
+/// palettes, after every solve.
+///
+/// [`cs_main`] writes each node's global pose and stores `node_global ·
+/// correction` back into the attach record of a skinned target. The target
+/// palette may be written by another root invocation of the same dispatch (or
+/// by the host) in any order, so the delta cannot be applied there: this entry
+/// runs as a second dispatch over the same root records and pre-multiplies
+/// each delta into the target palette's joints, exactly the world-space
+/// transform the per-object model applied after skinning before #563. The
+/// normal matrix is recomputed from the patched skin matrix.
+///
+/// Bindings: `0` root records (read), `4` solver scratch (read-write: the node
+/// globals and the attach records), `5` joint palettes (read-write).
+#[gpu_entry(compute(threads(64)))]
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+pub fn cs_main_attach(
+    id: u32,
+    #[gpu(storage_buffer, group = 0, binding = 0, read_only)] roots: Storage<u32>,
+    #[gpu(storage_buffer, group = 0, binding = 4)] scratch: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 5)] palettes: Storage<u32, ReadWrite>,
+) {
+    let root_count = roots.len() / ROOT_META_WORDS;
+    if id >= root_count {
+        return;
+    }
+    let meta = id * ROOT_META_WORDS;
+    let node_offset = roots.load(meta + META_NODE_OFFSET);
+    let node_count = roots.load(meta + META_NODE_COUNT);
+    let base = roots.load(meta + META_MODELS_OFFSET);
+    let mut index = 0u32;
+    while index < node_count {
+        let record = base + node_offset + index * NODE_WORDS;
+        let attach_offset = scratch.load(record + NODE_ATTACH_OFFSET);
+        let attach_count = scratch.load(record + NODE_ATTACH_COUNT);
+        let mut attach = 0u32;
+        while attach < attach_count {
+            let source = base + attach_offset + attach * ATTACH_WORDS;
+            let joints = scratch.load(source + ATTACH_JOINTS);
+            if joints > 0 {
+                let slot = scratch.load(source + ATTACH_PALETTE);
+                let delta = load_m4(&scratch, source + ATTACH_LOCAL);
+                let mut joint = 0u32;
+                while joint < joints {
+                    let at = slot * PALETTE_SLOT_WORDS + joint * PALETTE_JOINT_WORDS;
+                    let patched = delta.mul(load_m4(&palettes, at + PALETTE_MATRIX));
+                    store_m4(&palettes, at + PALETTE_MATRIX, patched);
+                    store_m4(&palettes, at + PALETTE_NORMAL, patched.normal_matrix());
+                    joint += 1;
+                }
+            }
+            attach += 1;
+        }
+        index += 1;
+    }
 }
 
 const _: () = {

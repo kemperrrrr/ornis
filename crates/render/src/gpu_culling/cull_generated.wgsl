@@ -35,343 +35,359 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let _e10 = uniform_struct_0_0_.f7_;
     let _e13 = uniform_struct_0_0_.f8_;
     let _e16 = uniform_struct_0_0_.f6_;
-    if ((global_invocation_id.x >= (arrayLength((&storage_0_1_)) >> 2u)) | (global_invocation_id.x >= _e16)) {
+    if ((global_invocation_id.x >= (arrayLength((&storage_0_1_)) / 52u)) | (global_invocation_id.x >= _e16)) {
         return;
     }
-    let _e21 = (global_invocation_id.x << 2u);
-    let _e24 = storage_0_1_[_e21];
-    let _e29 = storage_0_1_[(_e21 | 1u)];
-    let _e34 = storage_0_1_[(_e21 | 2u)];
-    let _e39 = storage_0_1_[(_e21 | 3u)];
-    let _e41 = (_e39 >= 0f);
-    if _e41 {
-        let _e44 = uniform_struct_0_0_.f0_;
-        let _e48 = -(_e39);
-        if (dot(vec4<f32>(_e24, _e29, _e34, 1f), _e44) < _e48) {
+    let _e21 = (global_invocation_id.x * 52u);
+    let _e26 = storage_0_1_[(_e21 + 12u)];
+    let _e31 = storage_0_1_[(_e21 + 13u)];
+    let _e34 = storage_0_1_[_e21];
+    let _e40 = storage_0_1_[(_e21 | 1u)];
+    let _e47 = storage_0_1_[(_e21 | 2u)];
+    let _e54 = storage_0_1_[(_e21 | 3u)];
+    let _e57 = sqrt(((((_e34 * _e34) + (_e40 * _e40)) + (_e47 * _e47)) + (_e54 * _e54)));
+    let _e62 = storage_0_1_[(_e21 + 4u)];
+    let _e68 = storage_0_1_[(_e21 + 5u)];
+    let _e75 = storage_0_1_[(_e21 + 6u)];
+    let _e82 = storage_0_1_[(_e21 + 7u)];
+    let _e85 = sqrt(((((_e62 * _e62) + (_e68 * _e68)) + (_e75 * _e75)) + (_e82 * _e82)));
+    let _e89 = select(_e85, _e57, (_e57 > _e85));
+    let _e92 = storage_0_1_[(_e21 + 8u)];
+    let _e98 = storage_0_1_[(_e21 + 9u)];
+    let _e105 = storage_0_1_[(_e21 + 10u)];
+    let _e112 = storage_0_1_[(_e21 + 11u)];
+    let _e115 = sqrt(((((_e92 * _e92) + (_e98 * _e98)) + (_e105 * _e105)) + (_e112 * _e112)));
+    let _e117 = select(_e115, _e89, (_e89 > _e115));
+    let _e122 = storage_0_1_[(_e21 + 14u)];
+    let _e124 = (_e117 >= 0f);
+    if _e124 {
+        let _e127 = uniform_struct_0_0_.f0_;
+        let _e131 = -(_e117);
+        if (dot(vec4<f32>(_e26, _e31, _e122, 1f), _e127) < _e131) {
             return;
         }
-        let _e52 = uniform_struct_0_0_.f1_;
-        if (dot(vec4<f32>(_e24, _e29, _e34, 1f), _e52) < _e48) {
+        let _e135 = uniform_struct_0_0_.f1_;
+        if (dot(vec4<f32>(_e26, _e31, _e122, 1f), _e135) < _e131) {
             return;
         }
-        let _e59 = uniform_struct_0_0_.f2_;
-        if (dot(vec4<f32>(_e24, _e29, _e34, 1f), _e59) < _e48) {
+        let _e142 = uniform_struct_0_0_.f2_;
+        if (dot(vec4<f32>(_e26, _e31, _e122, 1f), _e142) < _e131) {
             return;
         }
-        let _e66 = uniform_struct_0_0_.f3_;
-        if (dot(vec4<f32>(_e24, _e29, _e34, 1f), _e66) < _e48) {
+        let _e149 = uniform_struct_0_0_.f3_;
+        if (dot(vec4<f32>(_e26, _e31, _e122, 1f), _e149) < _e131) {
             return;
         }
-        let _e73 = uniform_struct_0_0_.f4_;
-        if (dot(vec4<f32>(_e24, _e29, _e34, 1f), _e73) < _e48) {
+        let _e156 = uniform_struct_0_0_.f4_;
+        if (dot(vec4<f32>(_e26, _e31, _e122, 1f), _e156) < _e131) {
             return;
         }
-        let _e80 = uniform_struct_0_0_.f5_;
-        if (dot(vec4<f32>(_e24, _e29, _e34, 1f), _e80) < _e48) {
+        let _e163 = uniform_struct_0_0_.f5_;
+        if (dot(vec4<f32>(_e26, _e31, _e122, 1f), _e163) < _e131) {
             return;
         }
-        let _e88 = uniform_struct_0_0_.f9_.x;
-        let _e89 = (_e24 - _e88);
-        let _e93 = uniform_struct_0_0_.f9_.y;
-        let _e94 = (_e29 - _e93);
-        let _e98 = uniform_struct_0_0_.f9_.z;
-        let _e99 = (_e34 - _e98);
-        let _e104 = (((_e89 * _e89) + (_e94 * _e94)) + (_e99 * _e99));
-        let _e108 = uniform_struct_0_0_.f10_.x;
-        if (_e108 > 0f) {
-            let _e111 = (_e39 + _e108);
-            if (_e104 > (_e111 * _e111)) {
+        let _e171 = uniform_struct_0_0_.f9_.x;
+        let _e172 = (_e26 - _e171);
+        let _e176 = uniform_struct_0_0_.f9_.y;
+        let _e177 = (_e31 - _e176);
+        let _e181 = uniform_struct_0_0_.f9_.z;
+        let _e182 = (_e122 - _e181);
+        let _e187 = (((_e172 * _e172) + (_e177 * _e177)) + (_e182 * _e182));
+        let _e191 = uniform_struct_0_0_.f10_.x;
+        if (_e191 > 0f) {
+            let _e194 = (_e117 + _e191);
+            if (_e187 > (_e194 * _e194)) {
                 return;
             }
-            let _e117 = uniform_struct_0_0_.f10_.y;
-            if (_e117 > 0f) {
-                let _e120 = (_e39 * _e117);
-                if (_e104 > (_e120 * _e120)) {
+            let _e200 = uniform_struct_0_0_.f10_.y;
+            if (_e200 > 0f) {
+                let _e203 = (_e117 * _e200);
+                if (_e187 > (_e203 * _e203)) {
                     return;
                 }
                 if (_e10 > 1u) {
                     if (global_invocation_id.x < arrayLength((&storage_0_4_))) {
-                        let _e130 = storage_0_4_[global_invocation_id.x];
-                        let _e134 = uniform_struct_0_0_.f9_.x;
-                        let _e135 = (_e24 - _e134);
-                        let _e139 = uniform_struct_0_0_.f9_.y;
-                        let _e140 = (_e29 - _e139);
-                        let _e144 = uniform_struct_0_0_.f9_.z;
-                        let _e145 = (_e34 - _e144);
-                        let _e150 = (((_e135 * _e135) + (_e140 * _e140)) + (_e145 * _e145));
-                        let _e152 = opaque_zero;
-                        let _e155 = bitcast<f32>((_e152 ^ 2139095040u));
-                        if (_e41 & ((_e150 < _e155) | (_e150 > _e155))) {
-                            let _e163 = uniform_struct_0_0_.f11_.x;
-                            let _e167 = uniform_struct_0_0_.f12_.x;
-                            let _e171 = (_e39 * select(_e163, _e167, (_e130 == 0u)));
-                            let _e173 = (_e150 > (_e171 * _e171));
-                            let _e180 = uniform_struct_0_0_.f11_.y;
-                            let _e184 = uniform_struct_0_0_.f12_.y;
-                            let _e188 = (_e39 * select(_e184, _e180, (_e130 > 1u)));
-                            let _e194 = select(select(0u, 1u, _e173), select(1u, 2u, _e173), (_e150 > (_e188 * _e188)));
-                            let _e198 = uniform_struct_0_0_.f11_.z;
-                            let _e202 = uniform_struct_0_0_.f12_.z;
-                            let _e206 = (_e39 * select(_e202, _e198, (_e130 > 2u)));
-                            if (_e150 > (_e206 * _e206)) {
-                                level_u002e_sroa_u002e_0_u002e_1_ = (_e194 + 1u);
+                        let _e213 = storage_0_4_[global_invocation_id.x];
+                        let _e217 = uniform_struct_0_0_.f9_.x;
+                        let _e218 = (_e26 - _e217);
+                        let _e222 = uniform_struct_0_0_.f9_.y;
+                        let _e223 = (_e31 - _e222);
+                        let _e227 = uniform_struct_0_0_.f9_.z;
+                        let _e228 = (_e122 - _e227);
+                        let _e233 = (((_e218 * _e218) + (_e223 * _e223)) + (_e228 * _e228));
+                        let _e235 = opaque_zero;
+                        let _e238 = bitcast<f32>((_e235 ^ 2139095040u));
+                        if (_e124 & ((_e233 < _e238) | (_e233 > _e238))) {
+                            let _e246 = uniform_struct_0_0_.f11_.x;
+                            let _e250 = uniform_struct_0_0_.f12_.x;
+                            let _e254 = (_e117 * select(_e246, _e250, (_e213 == 0u)));
+                            let _e256 = (_e233 > (_e254 * _e254));
+                            let _e263 = uniform_struct_0_0_.f11_.y;
+                            let _e267 = uniform_struct_0_0_.f12_.y;
+                            let _e271 = (_e117 * select(_e267, _e263, (_e213 > 1u)));
+                            let _e277 = select(select(0u, 1u, _e256), select(1u, 2u, _e256), (_e233 > (_e271 * _e271)));
+                            let _e281 = uniform_struct_0_0_.f11_.z;
+                            let _e285 = uniform_struct_0_0_.f12_.z;
+                            let _e289 = (_e117 * select(_e285, _e281, (_e213 > 2u)));
+                            if (_e233 > (_e289 * _e289)) {
+                                level_u002e_sroa_u002e_0_u002e_1_ = (_e277 + 1u);
                             } else {
-                                level_u002e_sroa_u002e_0_u002e_1_ = _e194;
+                                level_u002e_sroa_u002e_0_u002e_1_ = _e277;
                             }
                         } else {
                             level_u002e_sroa_u002e_0_u002e_1_ = 0u;
                         }
-                        let _e216 = level_u002e_sroa_u002e_0_u002e_1_;
-                        let _e220 = select((_e10 + 4294967295u), _e216, (_e216 < _e10));
-                        storage_0_4_[global_invocation_id.x] = _e220;
-                        level_u002e_sroa_u002e_0_u002e_0_ = _e220;
+                        let _e299 = level_u002e_sroa_u002e_0_u002e_1_;
+                        let _e303 = select((_e10 + 4294967295u), _e299, (_e299 < _e10));
+                        storage_0_4_[global_invocation_id.x] = _e303;
+                        level_u002e_sroa_u002e_0_u002e_0_ = _e303;
                     } else {
                         level_u002e_sroa_u002e_0_u002e_0_ = 0u;
                     }
                 } else {
                     level_u002e_sroa_u002e_0_u002e_0_ = 0u;
                 }
-                let _e229 = level_u002e_sroa_u002e_0_u002e_0_;
-                let _e237 = atomicAdd((&atomic_storage_0_3_[((_e229 << 6u) | 1u)]), 1u);
-                if (_e237 < _e13) {
+                let _e312 = level_u002e_sroa_u002e_0_u002e_0_;
+                let _e320 = atomicAdd((&atomic_storage_0_3_[((_e312 << 6u) | 1u)]), 1u);
+                if (_e320 < _e13) {
                 } else {
                     return;
                 }
-                let _e240 = ((_e229 * _e13) + _e237);
-                if (_e240 < _e7) {
+                let _e323 = ((_e312 * _e13) + _e320);
+                if (_e323 < _e7) {
                 } else {
                     return;
                 }
-                storage_0_2_[_e240] = global_invocation_id.x;
+                storage_0_2_[_e323] = global_invocation_id.x;
             } else {
                 if (_e10 > 1u) {
                     if (global_invocation_id.x < arrayLength((&storage_0_4_))) {
-                        let _e251 = storage_0_4_[global_invocation_id.x];
-                        let _e255 = uniform_struct_0_0_.f9_.x;
-                        let _e256 = (_e24 - _e255);
-                        let _e260 = uniform_struct_0_0_.f9_.y;
-                        let _e261 = (_e29 - _e260);
-                        let _e265 = uniform_struct_0_0_.f9_.z;
-                        let _e266 = (_e34 - _e265);
-                        let _e271 = (((_e256 * _e256) + (_e261 * _e261)) + (_e266 * _e266));
-                        let _e273 = opaque_zero;
-                        let _e276 = bitcast<f32>((_e273 ^ 2139095040u));
-                        if (_e41 & ((_e271 < _e276) | (_e271 > _e276))) {
-                            let _e284 = uniform_struct_0_0_.f11_.x;
-                            let _e288 = uniform_struct_0_0_.f12_.x;
-                            let _e292 = (_e39 * select(_e284, _e288, (_e251 == 0u)));
-                            let _e294 = (_e271 > (_e292 * _e292));
-                            let _e301 = uniform_struct_0_0_.f11_.y;
-                            let _e305 = uniform_struct_0_0_.f12_.y;
-                            let _e309 = (_e39 * select(_e305, _e301, (_e251 > 1u)));
-                            let _e315 = select(select(0u, 1u, _e294), select(1u, 2u, _e294), (_e271 > (_e309 * _e309)));
-                            let _e319 = uniform_struct_0_0_.f11_.z;
-                            let _e323 = uniform_struct_0_0_.f12_.z;
-                            let _e327 = (_e39 * select(_e323, _e319, (_e251 > 2u)));
-                            if (_e271 > (_e327 * _e327)) {
-                                level_u002e_sroa_u002e_0_u002e_1_ = (_e315 + 1u);
+                        let _e334 = storage_0_4_[global_invocation_id.x];
+                        let _e338 = uniform_struct_0_0_.f9_.x;
+                        let _e339 = (_e26 - _e338);
+                        let _e343 = uniform_struct_0_0_.f9_.y;
+                        let _e344 = (_e31 - _e343);
+                        let _e348 = uniform_struct_0_0_.f9_.z;
+                        let _e349 = (_e122 - _e348);
+                        let _e354 = (((_e339 * _e339) + (_e344 * _e344)) + (_e349 * _e349));
+                        let _e356 = opaque_zero;
+                        let _e359 = bitcast<f32>((_e356 ^ 2139095040u));
+                        if (_e124 & ((_e354 < _e359) | (_e354 > _e359))) {
+                            let _e367 = uniform_struct_0_0_.f11_.x;
+                            let _e371 = uniform_struct_0_0_.f12_.x;
+                            let _e375 = (_e117 * select(_e367, _e371, (_e334 == 0u)));
+                            let _e377 = (_e354 > (_e375 * _e375));
+                            let _e384 = uniform_struct_0_0_.f11_.y;
+                            let _e388 = uniform_struct_0_0_.f12_.y;
+                            let _e392 = (_e117 * select(_e388, _e384, (_e334 > 1u)));
+                            let _e398 = select(select(0u, 1u, _e377), select(1u, 2u, _e377), (_e354 > (_e392 * _e392)));
+                            let _e402 = uniform_struct_0_0_.f11_.z;
+                            let _e406 = uniform_struct_0_0_.f12_.z;
+                            let _e410 = (_e117 * select(_e406, _e402, (_e334 > 2u)));
+                            if (_e354 > (_e410 * _e410)) {
+                                level_u002e_sroa_u002e_0_u002e_1_ = (_e398 + 1u);
                             } else {
-                                level_u002e_sroa_u002e_0_u002e_1_ = _e315;
+                                level_u002e_sroa_u002e_0_u002e_1_ = _e398;
                             }
                         } else {
                             level_u002e_sroa_u002e_0_u002e_1_ = 0u;
                         }
-                        let _e337 = level_u002e_sroa_u002e_0_u002e_1_;
-                        let _e341 = select((_e10 + 4294967295u), _e337, (_e337 < _e10));
-                        storage_0_4_[global_invocation_id.x] = _e341;
-                        level_u002e_sroa_u002e_0_u002e_0_ = _e341;
+                        let _e420 = level_u002e_sroa_u002e_0_u002e_1_;
+                        let _e424 = select((_e10 + 4294967295u), _e420, (_e420 < _e10));
+                        storage_0_4_[global_invocation_id.x] = _e424;
+                        level_u002e_sroa_u002e_0_u002e_0_ = _e424;
                     } else {
                         level_u002e_sroa_u002e_0_u002e_0_ = 0u;
                     }
                 } else {
                     level_u002e_sroa_u002e_0_u002e_0_ = 0u;
                 }
-                let _e350 = level_u002e_sroa_u002e_0_u002e_0_;
-                let _e358 = atomicAdd((&atomic_storage_0_3_[((_e350 << 6u) | 1u)]), 1u);
-                if (_e358 < _e13) {
+                let _e433 = level_u002e_sroa_u002e_0_u002e_0_;
+                let _e441 = atomicAdd((&atomic_storage_0_3_[((_e433 << 6u) | 1u)]), 1u);
+                if (_e441 < _e13) {
                 } else {
                     return;
                 }
-                let _e361 = ((_e350 * _e13) + _e358);
-                if (_e361 < _e7) {
+                let _e444 = ((_e433 * _e13) + _e441);
+                if (_e444 < _e7) {
                 } else {
                     return;
                 }
-                storage_0_2_[_e361] = global_invocation_id.x;
+                storage_0_2_[_e444] = global_invocation_id.x;
             }
         } else {
-            let _e368 = uniform_struct_0_0_.f10_.y;
-            if (_e368 > 0f) {
-                let _e371 = (_e39 * _e368);
-                if (_e104 > (_e371 * _e371)) {
+            let _e451 = uniform_struct_0_0_.f10_.y;
+            if (_e451 > 0f) {
+                let _e454 = (_e117 * _e451);
+                if (_e187 > (_e454 * _e454)) {
                     return;
                 }
                 if (_e10 > 1u) {
                     if (global_invocation_id.x < arrayLength((&storage_0_4_))) {
-                        let _e381 = storage_0_4_[global_invocation_id.x];
-                        let _e385 = uniform_struct_0_0_.f9_.x;
-                        let _e386 = (_e24 - _e385);
-                        let _e390 = uniform_struct_0_0_.f9_.y;
-                        let _e391 = (_e29 - _e390);
-                        let _e395 = uniform_struct_0_0_.f9_.z;
-                        let _e396 = (_e34 - _e395);
-                        let _e401 = (((_e386 * _e386) + (_e391 * _e391)) + (_e396 * _e396));
-                        let _e403 = opaque_zero;
-                        let _e406 = bitcast<f32>((_e403 ^ 2139095040u));
-                        if (_e41 & ((_e401 < _e406) | (_e401 > _e406))) {
-                            let _e414 = uniform_struct_0_0_.f11_.x;
-                            let _e418 = uniform_struct_0_0_.f12_.x;
-                            let _e422 = (_e39 * select(_e414, _e418, (_e381 == 0u)));
-                            let _e424 = (_e401 > (_e422 * _e422));
-                            let _e431 = uniform_struct_0_0_.f11_.y;
-                            let _e435 = uniform_struct_0_0_.f12_.y;
-                            let _e439 = (_e39 * select(_e435, _e431, (_e381 > 1u)));
-                            let _e445 = select(select(0u, 1u, _e424), select(1u, 2u, _e424), (_e401 > (_e439 * _e439)));
-                            let _e449 = uniform_struct_0_0_.f11_.z;
-                            let _e453 = uniform_struct_0_0_.f12_.z;
-                            let _e457 = (_e39 * select(_e453, _e449, (_e381 > 2u)));
-                            if (_e401 > (_e457 * _e457)) {
-                                level_u002e_sroa_u002e_0_u002e_1_ = (_e445 + 1u);
+                        let _e464 = storage_0_4_[global_invocation_id.x];
+                        let _e468 = uniform_struct_0_0_.f9_.x;
+                        let _e469 = (_e26 - _e468);
+                        let _e473 = uniform_struct_0_0_.f9_.y;
+                        let _e474 = (_e31 - _e473);
+                        let _e478 = uniform_struct_0_0_.f9_.z;
+                        let _e479 = (_e122 - _e478);
+                        let _e484 = (((_e469 * _e469) + (_e474 * _e474)) + (_e479 * _e479));
+                        let _e486 = opaque_zero;
+                        let _e489 = bitcast<f32>((_e486 ^ 2139095040u));
+                        if (_e124 & ((_e484 < _e489) | (_e484 > _e489))) {
+                            let _e497 = uniform_struct_0_0_.f11_.x;
+                            let _e501 = uniform_struct_0_0_.f12_.x;
+                            let _e505 = (_e117 * select(_e497, _e501, (_e464 == 0u)));
+                            let _e507 = (_e484 > (_e505 * _e505));
+                            let _e514 = uniform_struct_0_0_.f11_.y;
+                            let _e518 = uniform_struct_0_0_.f12_.y;
+                            let _e522 = (_e117 * select(_e518, _e514, (_e464 > 1u)));
+                            let _e528 = select(select(0u, 1u, _e507), select(1u, 2u, _e507), (_e484 > (_e522 * _e522)));
+                            let _e532 = uniform_struct_0_0_.f11_.z;
+                            let _e536 = uniform_struct_0_0_.f12_.z;
+                            let _e540 = (_e117 * select(_e536, _e532, (_e464 > 2u)));
+                            if (_e484 > (_e540 * _e540)) {
+                                level_u002e_sroa_u002e_0_u002e_1_ = (_e528 + 1u);
                             } else {
-                                level_u002e_sroa_u002e_0_u002e_1_ = _e445;
+                                level_u002e_sroa_u002e_0_u002e_1_ = _e528;
                             }
                         } else {
                             level_u002e_sroa_u002e_0_u002e_1_ = 0u;
                         }
-                        let _e467 = level_u002e_sroa_u002e_0_u002e_1_;
-                        let _e471 = select((_e10 + 4294967295u), _e467, (_e467 < _e10));
-                        storage_0_4_[global_invocation_id.x] = _e471;
-                        level_u002e_sroa_u002e_0_u002e_0_ = _e471;
+                        let _e550 = level_u002e_sroa_u002e_0_u002e_1_;
+                        let _e554 = select((_e10 + 4294967295u), _e550, (_e550 < _e10));
+                        storage_0_4_[global_invocation_id.x] = _e554;
+                        level_u002e_sroa_u002e_0_u002e_0_ = _e554;
                     } else {
                         level_u002e_sroa_u002e_0_u002e_0_ = 0u;
                     }
                 } else {
                     level_u002e_sroa_u002e_0_u002e_0_ = 0u;
                 }
-                let _e480 = level_u002e_sroa_u002e_0_u002e_0_;
-                let _e488 = atomicAdd((&atomic_storage_0_3_[((_e480 << 6u) | 1u)]), 1u);
-                if (_e488 < _e13) {
+                let _e563 = level_u002e_sroa_u002e_0_u002e_0_;
+                let _e571 = atomicAdd((&atomic_storage_0_3_[((_e563 << 6u) | 1u)]), 1u);
+                if (_e571 < _e13) {
                 } else {
                     return;
                 }
-                let _e491 = ((_e480 * _e13) + _e488);
-                if (_e491 < _e7) {
+                let _e574 = ((_e563 * _e13) + _e571);
+                if (_e574 < _e7) {
                 } else {
                     return;
                 }
-                storage_0_2_[_e491] = global_invocation_id.x;
+                storage_0_2_[_e574] = global_invocation_id.x;
             } else {
                 if (_e10 > 1u) {
                     if (global_invocation_id.x < arrayLength((&storage_0_4_))) {
-                        let _e502 = storage_0_4_[global_invocation_id.x];
-                        let _e506 = uniform_struct_0_0_.f9_.x;
-                        let _e507 = (_e24 - _e506);
-                        let _e511 = uniform_struct_0_0_.f9_.y;
-                        let _e512 = (_e29 - _e511);
-                        let _e516 = uniform_struct_0_0_.f9_.z;
-                        let _e517 = (_e34 - _e516);
-                        let _e522 = (((_e507 * _e507) + (_e512 * _e512)) + (_e517 * _e517));
-                        let _e524 = opaque_zero;
-                        let _e527 = bitcast<f32>((_e524 ^ 2139095040u));
-                        if (_e41 & ((_e522 < _e527) | (_e522 > _e527))) {
-                            let _e535 = uniform_struct_0_0_.f11_.x;
-                            let _e539 = uniform_struct_0_0_.f12_.x;
-                            let _e543 = (_e39 * select(_e535, _e539, (_e502 == 0u)));
-                            let _e545 = (_e522 > (_e543 * _e543));
-                            let _e552 = uniform_struct_0_0_.f11_.y;
-                            let _e556 = uniform_struct_0_0_.f12_.y;
-                            let _e560 = (_e39 * select(_e556, _e552, (_e502 > 1u)));
-                            let _e566 = select(select(0u, 1u, _e545), select(1u, 2u, _e545), (_e522 > (_e560 * _e560)));
-                            let _e570 = uniform_struct_0_0_.f11_.z;
-                            let _e574 = uniform_struct_0_0_.f12_.z;
-                            let _e578 = (_e39 * select(_e574, _e570, (_e502 > 2u)));
-                            if (_e522 > (_e578 * _e578)) {
-                                level_u002e_sroa_u002e_0_u002e_1_ = (_e566 + 1u);
+                        let _e585 = storage_0_4_[global_invocation_id.x];
+                        let _e589 = uniform_struct_0_0_.f9_.x;
+                        let _e590 = (_e26 - _e589);
+                        let _e594 = uniform_struct_0_0_.f9_.y;
+                        let _e595 = (_e31 - _e594);
+                        let _e599 = uniform_struct_0_0_.f9_.z;
+                        let _e600 = (_e122 - _e599);
+                        let _e605 = (((_e590 * _e590) + (_e595 * _e595)) + (_e600 * _e600));
+                        let _e607 = opaque_zero;
+                        let _e610 = bitcast<f32>((_e607 ^ 2139095040u));
+                        if (_e124 & ((_e605 < _e610) | (_e605 > _e610))) {
+                            let _e618 = uniform_struct_0_0_.f11_.x;
+                            let _e622 = uniform_struct_0_0_.f12_.x;
+                            let _e626 = (_e117 * select(_e618, _e622, (_e585 == 0u)));
+                            let _e628 = (_e605 > (_e626 * _e626));
+                            let _e635 = uniform_struct_0_0_.f11_.y;
+                            let _e639 = uniform_struct_0_0_.f12_.y;
+                            let _e643 = (_e117 * select(_e639, _e635, (_e585 > 1u)));
+                            let _e649 = select(select(0u, 1u, _e628), select(1u, 2u, _e628), (_e605 > (_e643 * _e643)));
+                            let _e653 = uniform_struct_0_0_.f11_.z;
+                            let _e657 = uniform_struct_0_0_.f12_.z;
+                            let _e661 = (_e117 * select(_e657, _e653, (_e585 > 2u)));
+                            if (_e605 > (_e661 * _e661)) {
+                                level_u002e_sroa_u002e_0_u002e_1_ = (_e649 + 1u);
                             } else {
-                                level_u002e_sroa_u002e_0_u002e_1_ = _e566;
+                                level_u002e_sroa_u002e_0_u002e_1_ = _e649;
                             }
                         } else {
                             level_u002e_sroa_u002e_0_u002e_1_ = 0u;
                         }
-                        let _e588 = level_u002e_sroa_u002e_0_u002e_1_;
-                        let _e592 = select((_e10 + 4294967295u), _e588, (_e588 < _e10));
-                        storage_0_4_[global_invocation_id.x] = _e592;
-                        level_u002e_sroa_u002e_0_u002e_0_ = _e592;
+                        let _e671 = level_u002e_sroa_u002e_0_u002e_1_;
+                        let _e675 = select((_e10 + 4294967295u), _e671, (_e671 < _e10));
+                        storage_0_4_[global_invocation_id.x] = _e675;
+                        level_u002e_sroa_u002e_0_u002e_0_ = _e675;
                     } else {
                         level_u002e_sroa_u002e_0_u002e_0_ = 0u;
                     }
                 } else {
                     level_u002e_sroa_u002e_0_u002e_0_ = 0u;
                 }
-                let _e601 = level_u002e_sroa_u002e_0_u002e_0_;
-                let _e609 = atomicAdd((&atomic_storage_0_3_[((_e601 << 6u) | 1u)]), 1u);
-                if (_e609 < _e13) {
+                let _e684 = level_u002e_sroa_u002e_0_u002e_0_;
+                let _e692 = atomicAdd((&atomic_storage_0_3_[((_e684 << 6u) | 1u)]), 1u);
+                if (_e692 < _e13) {
                 } else {
                     return;
                 }
-                let _e612 = ((_e601 * _e13) + _e609);
-                if (_e612 < _e7) {
+                let _e695 = ((_e684 * _e13) + _e692);
+                if (_e695 < _e7) {
                 } else {
                     return;
                 }
-                storage_0_2_[_e612] = global_invocation_id.x;
+                storage_0_2_[_e695] = global_invocation_id.x;
             }
         }
     } else {
         if (_e10 > 1u) {
             if (global_invocation_id.x < arrayLength((&storage_0_4_))) {
-                let _e623 = storage_0_4_[global_invocation_id.x];
-                let _e627 = uniform_struct_0_0_.f9_.x;
-                let _e628 = (_e24 - _e627);
-                let _e632 = uniform_struct_0_0_.f9_.y;
-                let _e633 = (_e29 - _e632);
-                let _e637 = uniform_struct_0_0_.f9_.z;
-                let _e638 = (_e34 - _e637);
-                let _e643 = (((_e628 * _e628) + (_e633 * _e633)) + (_e638 * _e638));
-                let _e645 = opaque_zero;
-                let _e648 = bitcast<f32>((_e645 ^ 2139095040u));
-                if (_e41 & ((_e643 < _e648) | (_e643 > _e648))) {
-                    let _e656 = uniform_struct_0_0_.f11_.x;
-                    let _e660 = uniform_struct_0_0_.f12_.x;
-                    let _e664 = (_e39 * select(_e656, _e660, (_e623 == 0u)));
-                    let _e666 = (_e643 > (_e664 * _e664));
-                    let _e673 = uniform_struct_0_0_.f11_.y;
-                    let _e677 = uniform_struct_0_0_.f12_.y;
-                    let _e681 = (_e39 * select(_e677, _e673, (_e623 > 1u)));
-                    let _e687 = select(select(0u, 1u, _e666), select(1u, 2u, _e666), (_e643 > (_e681 * _e681)));
-                    let _e691 = uniform_struct_0_0_.f11_.z;
-                    let _e695 = uniform_struct_0_0_.f12_.z;
-                    let _e699 = (_e39 * select(_e695, _e691, (_e623 > 2u)));
-                    if (_e643 > (_e699 * _e699)) {
-                        level_u002e_sroa_u002e_0_u002e_1_ = (_e687 + 1u);
+                let _e706 = storage_0_4_[global_invocation_id.x];
+                let _e710 = uniform_struct_0_0_.f9_.x;
+                let _e711 = (_e26 - _e710);
+                let _e715 = uniform_struct_0_0_.f9_.y;
+                let _e716 = (_e31 - _e715);
+                let _e720 = uniform_struct_0_0_.f9_.z;
+                let _e721 = (_e122 - _e720);
+                let _e726 = (((_e711 * _e711) + (_e716 * _e716)) + (_e721 * _e721));
+                let _e728 = opaque_zero;
+                let _e731 = bitcast<f32>((_e728 ^ 2139095040u));
+                if (_e124 & ((_e726 < _e731) | (_e726 > _e731))) {
+                    let _e739 = uniform_struct_0_0_.f11_.x;
+                    let _e743 = uniform_struct_0_0_.f12_.x;
+                    let _e747 = (_e117 * select(_e739, _e743, (_e706 == 0u)));
+                    let _e749 = (_e726 > (_e747 * _e747));
+                    let _e756 = uniform_struct_0_0_.f11_.y;
+                    let _e760 = uniform_struct_0_0_.f12_.y;
+                    let _e764 = (_e117 * select(_e760, _e756, (_e706 > 1u)));
+                    let _e770 = select(select(0u, 1u, _e749), select(1u, 2u, _e749), (_e726 > (_e764 * _e764)));
+                    let _e774 = uniform_struct_0_0_.f11_.z;
+                    let _e778 = uniform_struct_0_0_.f12_.z;
+                    let _e782 = (_e117 * select(_e778, _e774, (_e706 > 2u)));
+                    if (_e726 > (_e782 * _e782)) {
+                        level_u002e_sroa_u002e_0_u002e_1_ = (_e770 + 1u);
                     } else {
-                        level_u002e_sroa_u002e_0_u002e_1_ = _e687;
+                        level_u002e_sroa_u002e_0_u002e_1_ = _e770;
                     }
                 } else {
                     level_u002e_sroa_u002e_0_u002e_1_ = 0u;
                 }
-                let _e709 = level_u002e_sroa_u002e_0_u002e_1_;
-                let _e713 = select((_e10 + 4294967295u), _e709, (_e709 < _e10));
-                storage_0_4_[global_invocation_id.x] = _e713;
-                level_u002e_sroa_u002e_0_u002e_0_ = _e713;
+                let _e792 = level_u002e_sroa_u002e_0_u002e_1_;
+                let _e796 = select((_e10 + 4294967295u), _e792, (_e792 < _e10));
+                storage_0_4_[global_invocation_id.x] = _e796;
+                level_u002e_sroa_u002e_0_u002e_0_ = _e796;
             } else {
                 level_u002e_sroa_u002e_0_u002e_0_ = 0u;
             }
         } else {
             level_u002e_sroa_u002e_0_u002e_0_ = 0u;
         }
-        let _e722 = level_u002e_sroa_u002e_0_u002e_0_;
-        let _e730 = atomicAdd((&atomic_storage_0_3_[((_e722 << 6u) | 1u)]), 1u);
-        if (_e730 < _e13) {
+        let _e805 = level_u002e_sroa_u002e_0_u002e_0_;
+        let _e813 = atomicAdd((&atomic_storage_0_3_[((_e805 << 6u) | 1u)]), 1u);
+        if (_e813 < _e13) {
         } else {
             return;
         }
-        let _e733 = ((_e722 * _e13) + _e730);
-        if (_e733 < _e7) {
+        let _e816 = ((_e805 * _e13) + _e813);
+        if (_e816 < _e7) {
         } else {
             return;
         }
-        storage_0_2_[_e733] = global_invocation_id.x;
+        storage_0_2_[_e816] = global_invocation_id.x;
     }
     return;
 }

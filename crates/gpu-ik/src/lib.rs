@@ -35,3 +35,4 @@ pub mod math;
 pub mod solver;
 
 pub use solver::cs_main;
+pub use solver::cs_main_attach;
