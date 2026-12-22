@@ -20,10 +20,12 @@ use ornis_gpu_shader::Vec3;
 use ornis_gpu_shader::dot3;
 use ornis_gpu_shader::length3;
 
+pub mod area;
 pub mod brdf;
 pub mod color;
 pub mod layers;
 
+pub use area::*;
 pub use brdf::*;
 pub use color::*;
 pub use layers::*;
