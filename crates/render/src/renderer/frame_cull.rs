@@ -99,8 +99,6 @@ fn same_sphere(a: (Vec3, f32), b: (Vec3, f32)) -> bool {
         && a.1.to_bits() == b.1.to_bits()
 }
 
-/// Radius of a slot whose pose is decided on the GPU: larger than any scene
-
 /// Bounding sphere of `record` at `slot`, widened to always-visible when the
 /// slot is `pinned`: its model is decided on the GPU (the CPU mirror is the
 /// reference, not the drawn pose), so the frame culler must not drop it.
