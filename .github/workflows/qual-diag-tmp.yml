@@ -1,0 +1,51 @@
+# TEMPORARY (#385 step 5h): prints rustqual's findings that the baseline
+# lacks as annotations. Removed right after.
+name: Rustqual diagnostics (temporary)
+on:
+  push:
+    branches: [arena/ef74dd4a-ornis]
+    paths:
+      - ".github/workflows/qual-diag-tmp.yml"
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: quality
+          save-if: false
+          workspaces: |
+            third_party/rustqual -> target
+      - run: cargo build --release --manifest-path third_party/rustqual/Cargo.toml
+      - name: Findings
+        run: |
+          ./third_party/rustqual/target/release/rustqual --save-baseline /tmp/cur.json > /tmp/out.txt 2>&1 || true
+          python3 - > /tmp/diff.txt <<'PY'
+          import json
+          old = json.load(open('baseline.json'))
+          new = json.load(open('/tmp/cur.json'))
+          for k in new:
+              if isinstance(new[k], (int, float)) and new[k] != old.get(k):
+                  print('COUNT', k, old.get(k), '->', new[k])
+          def items(d):
+              v = d.get('violation_details')
+              out = set()
+              def walk(o):
+                  if isinstance(o, list):
+                      for x in o:
+                          out.add(json.dumps(x, sort_keys=True))
+                  elif isinstance(o, dict):
+                      for x in o.values():
+                          walk(x)
+              walk(v)
+              return out
+          for s in sorted(items(new) - items(old)):
+              print('NEW', s[:700])
+          PY
+          grep -n "draw.rs\|hierarchy.rs\|walk.rs\|gather.rs\|plan.rs\|layout.rs\|passes.rs\|dag.rs" /tmp/out.txt | grep -v "^\s*$" | head -40 >> /tmp/diff.txt || true
+          msg=$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' /tmp/diff.txt | cut -c1-60000)
+          echo "::error::QUALDIAG%0A$msg"
