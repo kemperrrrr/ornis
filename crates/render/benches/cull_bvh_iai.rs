@@ -17,7 +17,7 @@
 //!
 //! [`SphereLanes`]: ornis_render::SphereLanes
 //!
-//! Manual run (needs valgrind and `gungraun-runner` 0.20.1 on `PATH`):
+//! Manual run (needs valgrind and `gungraun-runner` matching `Cargo.lock` on `PATH`):
 //!
 //! ```text
 //! cargo bench -p ornis-render --bench cull_bvh_iai

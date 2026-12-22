@@ -5,7 +5,7 @@ name: Cull BVH
 # master pushes, and on demand.
 #
 # `iai`: the Callgrind bench `crates/render/benches/cull_bvh_iai.rs`
-# (gungraun 0.20.1; the runner binary must match the library version).
+# (the gungraun-runner binary must match the library version in Cargo.lock).
 # Instruction counts are deterministic but blind to branch mispredictions,
 # so `.github/scripts/cull-bvh-iai-check.py` reports every path against
 # the renderer's linear scan and fails only on a missing cell; the bench
@@ -83,8 +83,11 @@ jobs:
         with:
           shared-key: cull-bvh-iai
 
-      - name: Install gungraun-runner 0.20.1
-        run: cargo install gungraun-runner --version 0.20.1 --locked
+      - name: Install matching gungraun-runner
+        shell: bash
+        run: |
+          version=$(python3 -c 'import tomllib; p = tomllib.load(open("Cargo.lock", "rb"))["package"]; v = [x["version"] for x in p if x["name"] == "gungraun"]; assert len(v) == 1, v; print(v[0])')
+          cargo install gungraun-runner --version "=$version" --locked
 
       - name: F8 instruction counts
         shell: bash
@@ -92,6 +95,18 @@ jobs:
           set -o pipefail
           mkdir -p target
           cargo bench --locked -p ornis-render --bench cull_bvh_iai 2>&1 | tee target/cull-bvh-iai.log
+
+      - name: Show F8 failure details
+        if: failure()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('target/cull-bvh-iai.log')
+          text = '\n'.join(path.read_text(errors='replace').splitlines()[-50:]) if path.exists() else 'Benchmark log not found'
+          text = text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print(f'::error title=F8 benchmark failed::{text}')
+          PY
 
       - name: F8 report (every path against the linear scan)
         if: always()
