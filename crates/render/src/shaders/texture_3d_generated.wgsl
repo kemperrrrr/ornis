@@ -7,8 +7,8 @@ var sampler_0_1_: sampler;
 
 @compute @workgroup_size(8, 1, 1)
 fn cs_main_texture_3d(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    let _e3 = (global_invocation_id.x * 5u);
-    if ((_e3 + 5u) > arrayLength((&storage_0_2_))) {
+    let _e3 = (global_invocation_id.x * 6u);
+    if ((_e3 + 6u) > arrayLength((&storage_0_2_))) {
         return;
     }
     let _e10 = textureDimensions(tex_0_0_);
@@ -27,12 +27,14 @@ fn cs_main_texture_3d(@builtin(global_invocation_id) global_invocation_id: vec3<
                     return;
                 } else {
                     let _e36 = textureSampleLevel(tex_0_0_, sampler_0_1_, vec3<f32>(0.5f, 0.5f, 0.5f), 0f);
-                    let _e43 = textureLoad(tex_0_0_, vec3<i32>(bitcast<i32>((global_invocation_id.x - (_e16 * _e10.x))), bitcast<i32>((_e16 % _e10.y)), bitcast<i32>(((global_invocation_id.x / _e22) % _e10.z))), 0i);
+                    let _e43 = textureSampleLevel(tex_0_0_, sampler_0_1_, vec3<f32>(1.5f, 1.5f, 1.5f), 0f);
+                    let _e50 = textureLoad(tex_0_0_, vec3<i32>(bitcast<i32>((global_invocation_id.x - (_e16 * _e10.x))), bitcast<i32>((_e16 % _e10.y)), bitcast<i32>(((global_invocation_id.x / _e22) % _e10.z))), 0i);
                     storage_0_2_[_e3] = _e36.x;
-                    storage_0_2_[(_e3 + 1u)] = _e43.x;
+                    storage_0_2_[(_e3 | 1u)] = _e50.x;
                     storage_0_2_[(_e3 + 2u)] = f32(_e10.x);
                     storage_0_2_[(_e3 + 3u)] = f32(_e10.y);
                     storage_0_2_[(_e3 + 4u)] = f32(_e10.z);
+                    storage_0_2_[(_e3 + 5u)] = _e43.x;
                     return;
                 }
             }

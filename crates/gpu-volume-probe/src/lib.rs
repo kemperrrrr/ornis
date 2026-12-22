@@ -1,9 +1,10 @@
 //! 3D-texture probe for the stable Rust → LLVM IR → WGSL path.
 //!
-//! Not a render pass: one invocation samples a filtering `texture_3d<f32>`,
-//! loads one texel at valid coordinates and stores the three size axes into
-//! separate words, so the translated artifact can be checked for axis
-//! layout mistakes (a swapped y/z or width/depth changes the values).
+//! Not a render pass: one invocation samples a filtering `texture_3d<f32>`
+//! at the volume centre and beyond its edge (clamp addressing), loads one
+//! texel at valid coordinates and stores the three size axes into separate
+//! words, so the translated artifact can be checked for axis layout mistakes
+//! (a swapped y/z or width/depth changes the values) and for clamp behaviour.
 //!
 //! The checked-in artifact is
 //! `crates/render/src/shaders/texture_3d_generated.wgsl`; `xtask
@@ -21,21 +22,28 @@ use ornis_gpu_shader::gpu_entry;
 /// Centre of a `[0, 1]` texture coordinate.
 const CENTRE: f32 = 0.5;
 
+/// A coordinate past the volume: clamp addressing returns the edge texel.
+const OUTSIDE: f32 = 1.5;
+
 /// Lane of the sampled value in one record.
-const LANE_SAMPLED: u32 = 0;
+pub const LANE_SAMPLED: u32 = 0;
 /// Lane of the loaded texel.
-const LANE_TEXEL: u32 = 1;
+pub const LANE_TEXEL: u32 = 1;
 /// Lane of the width.
-const LANE_WIDTH: u32 = 2;
+pub const LANE_WIDTH: u32 = 2;
 /// Lane of the height.
-const LANE_HEIGHT: u32 = 3;
+pub const LANE_HEIGHT: u32 = 3;
 /// Lane of the depth.
-const LANE_DEPTH: u32 = 4;
+pub const LANE_DEPTH: u32 = 4;
+/// Lane of the sample past the edge (clamped).
+pub const LANE_CLAMPED: u32 = 5;
 
-/// `f32` words one invocation writes: sample, texel, width, height, depth.
-pub const OUT_WORDS: u32 = 5;
+/// `f32` words one invocation writes: sample, texel, width, height, depth,
+/// clamped sample.
+pub const OUT_WORDS: u32 = 6;
 
-/// One invocation per output record: sample, texel, width, height, depth.
+/// One invocation per output record: sample, texel, width, height, depth,
+/// clamped sample.
 ///
 /// The texel is read at `id`-derived coordinates inside the volume, so the
 /// load never goes out of bounds: `x = id % width`, `y = (id / width) %
@@ -60,10 +68,12 @@ pub fn cs_main_texture_3d(
     let y = (id / width) % height;
     let z = (id / (width * height)) % depth;
     let sampled = volume.sample_lane::<0, 1, 0>(volume_sampler, CENTRE, CENTRE, CENTRE);
+    let clamped = volume.sample_lane::<0, 1, 0>(volume_sampler, OUTSIDE, OUTSIDE, OUTSIDE);
     let texel = volume.load::<0>(x, y, z);
     output.store(base + LANE_SAMPLED, sampled);
     output.store(base + LANE_TEXEL, texel);
     output.store(base + LANE_WIDTH, width as f32);
     output.store(base + LANE_HEIGHT, height as f32);
     output.store(base + LANE_DEPTH, depth as f32);
+    output.store(base + LANE_CLAMPED, clamped);
 }
