@@ -4,7 +4,7 @@
 //! setup and read the camera output textures back, so a change in the
 //! offscreen pass, the layer filter or the material binding fails on pixels.
 
-use super::textured_tests::{pixels, setup, surface_config};
+use super::textured_tests::{pixels, setup};
 use super::*;
 use ornis_assets::material_images::MaterialImages;
 use ornis_assets::scene::{
@@ -158,7 +158,7 @@ fn example_engine(device: &wgpu::Device, queue: &wgpu::Queue) -> (Engine, ornis_
             }
         }
     }
-    let config = surface_config(64);
+    let config = super::tests::surface_config(64);
     let mut renderer = Renderer3D::new(device, &config, 1);
     renderer.set_anti_alias(crate::AntiAliasMode::Off);
     renderer.ensure_textured_gbuffer(device, queue);

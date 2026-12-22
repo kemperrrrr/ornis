@@ -1795,6 +1795,21 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
+    /// Surface configuration the headless textured gates render against.
+    pub(crate) fn surface_config(size: u32) -> wgpu::SurfaceConfiguration {
+        wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: size,
+            height: size,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        }
+    }
+
     /// Two cameras naming one output keep the first in draw order: its
     /// descriptor defines the texture (a duplicate is warned about).
     #[test]
