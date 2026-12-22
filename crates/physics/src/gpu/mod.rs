@@ -64,6 +64,7 @@
 //! what the translator's subset has to cover — pinned by
 //! `llvm2gpu/tests/llvm_e2e.rs` and by the device parity gates here.
 
+mod aba;
 mod avbd;
 mod avbd_coloring;
 mod avbd_deform;
@@ -72,6 +73,9 @@ mod avbd_joint;
 mod avbd_scene;
 mod si_batches;
 
+pub use aba::{
+    ABA_CHAIN_ENTRY, GpuAbaChain, GpuDriveBone, GpuDriveTick, WgpuAbaSolver, aba_chain_wgsl,
+};
 pub(crate) use avbd::GPU_BOOL_THRESHOLD;
 pub use avbd::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_SCENE_DUAL_ENTRY, AVBD_STUB_ENTRY,

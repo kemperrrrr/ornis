@@ -55,6 +55,7 @@ pub use element::{
     membrane_energy, membrane_vertex, stamp_lower_3,
 };
 pub use math::{clamp_psd_2, identity_3, mat_mul_3, psd_project_3, transpose_3};
+pub mod aba;
 
 /// Body count uniform: the count and three pad words.
 pub struct BodyCount;
