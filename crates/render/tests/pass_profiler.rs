@@ -13,6 +13,7 @@
 mod common;
 
 use common::HeadlessScene;
+use ornis_render::gpu_required;
 use ornis_render::render_backend::RenderContext;
 use ornis_render::{Bloom, FrameGpuTimes, RenderFrame3D, Technique};
 
@@ -34,10 +35,6 @@ const READBACK_ATTEMPTS: u32 = 6;
 
 fn timestamp_features() -> wgpu::Features {
     wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-}
-
-fn gpu_required() -> bool {
-    matches!(std::env::var("ORNIS_REQUIRE_GPU").as_deref(), Ok("1"))
 }
 
 fn hybrid_plan() -> RenderFrame3D {

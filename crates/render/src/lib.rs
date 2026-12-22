@@ -146,10 +146,14 @@ pub use color_grading::{ColorGrading, Lut3d, LutError, Tonemapper, Vignette, Whi
 /// crate root that never compiles under `cfg(test)` — shares this one
 /// definition with the in-crate tests. `#[doc(hidden)]`: a cross-target
 /// implementation detail, not a stable API.
+///
+/// The contract is [`ornis_gpu_abi::gpu_env`]'s; this wrapper keeps the
+/// variable read local so the function stays available on wasm32, where the
+/// GPU ABI crate is `no_std`.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn gpu_required() -> bool {
-    std::env::var("ORNIS_REQUIRE_GPU").is_ok_and(|value| !value.is_empty() && value != "0")
+    ornis_gpu_abi::gpu_required_from(std::env::var("ORNIS_REQUIRE_GPU").ok().as_deref())
 }
 /// Headless adapter/device pair, or `None` on a host with no wgpu adapter.
 /// It requests [`meshlet_cull::MESHLET_DRAW_FEATURES`] where the adapter
@@ -228,7 +232,7 @@ fn headless_device(
     wanted: wgpu::Features,
     raise_storage_limit: bool,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
-    if let Err(error) = gpu_test::context() {
+    if let Err(error) = gpu_test::adapter() {
         assert!(
             !gpu_required(),
             "ORNIS_REQUIRE_GPU is set but no wgpu adapter: {error}"

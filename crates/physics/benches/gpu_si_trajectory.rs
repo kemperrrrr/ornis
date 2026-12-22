@@ -172,7 +172,7 @@ mod work {
     }
 
     fn miss(reason: &str) -> Option<Gpu> {
-        if std::env::var_os("ORNIS_REQUIRE_GPU").is_some() {
+        if ornis_gpu_abi::gpu_env::gpu_required() {
             eprintln!("ORNIS_REQUIRE_GPU is set but the trajectory bench has no adapter: {reason}");
             std::process::exit(1);
         }
@@ -474,7 +474,7 @@ mod work {
 
         #[test]
         fn a_missing_adapter_skips_unless_gpu_is_required() {
-            if std::env::var_os("ORNIS_REQUIRE_GPU").is_none() {
+            if !ornis_gpu_abi::gpu_env::gpu_required() {
                 assert!(super::miss("bench test").is_none());
             }
         }

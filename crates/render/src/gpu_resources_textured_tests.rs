@@ -259,10 +259,9 @@ fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8
 #[test]
 fn native_deferred_emissive_images_reach_the_frame() {
     let Some((device, queue)) = crate::try_headless_device() else {
-        assert_ne!(
-            std::env::var("ORNIS_REQUIRE_GPU").as_deref(),
-            Ok("1"),
-            "GPU required"
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
         );
         return;
     };
@@ -314,10 +313,9 @@ fn native_deferred_emissive_images_reach_the_frame() {
 #[test]
 fn forward_mixed_preserves_depth_and_samples_emission() {
     let Some((device, queue)) = crate::try_headless_device() else {
-        assert_ne!(
-            std::env::var("ORNIS_REQUIRE_GPU").as_deref(),
-            Ok("1"),
-            "GPU required"
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
         );
         return;
     };
@@ -438,10 +436,9 @@ fn native_submit_accepts_textured_screen_ao_plans() {
 // qual:allow(complexity, max_function_lines=162) reason: "one submit covers the mixed instances and the rejected image in the same engine"
 fn submit_routes_mixed_instances_and_reports_bad_images() {
     let Some((device, queue)) = crate::try_headless_device() else {
-        assert_ne!(
-            std::env::var("ORNIS_REQUIRE_GPU").as_deref(),
-            Ok("1"),
-            "GPU required"
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
         );
         return;
     };
@@ -897,10 +894,9 @@ fn a_repeated_present_error_keeps_one_message() {
 fn native_textured_submit_uses_split_view_and_falls_back_when_stale() {
     use ornis_assets::mesh_views::{ImportedMeshView, ImportedMeshViews, TexturedView};
     let Some((device, queue)) = crate::try_headless_device() else {
-        assert_ne!(
-            std::env::var("ORNIS_REQUIRE_GPU").as_deref(),
-            Ok("1"),
-            "GPU required"
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
         );
         return;
     };

@@ -299,7 +299,7 @@ fn llvm2gpu_cull_matches_legacy_oracle() {
                 "llvm2gpu cull parity: legacy {legacy_visible:?} == llvm2gpu {llvm_visible:?}"
             );
         }
-        None if std::env::var_os("ORNIS_REQUIRE_GPU").is_some() => {
+        None if ornis_render::gpu_required() => {
             panic!("ORNIS_REQUIRE_GPU is set and no wgpu adapter was found");
         }
         None => eprintln!("llvm2gpu_cull_matches_legacy_oracle: no wgpu adapter — skipped"),

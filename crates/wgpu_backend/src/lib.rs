@@ -42,6 +42,17 @@ pub mod router;
 /// Dual-resident buffer with dirty-flag synchronization.
 pub mod smart_buffer;
 
+/// Shared GPU-test context, skip policy and `ORNIS_REQUIRE_GPU` /
+/// `WGPU_BACKEND` contract behind the GPU-gated unit tests and the
+/// `test-util` consumers (integration tests and benches of dependent
+/// crates). One `wgpu::Instance`/`wgpu::Adapter` per process, a global lock
+/// around every `request_device` and one device cache.
+///
+/// `#[doc(hidden)]`: shared test infrastructure, not stable API.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_gpu;
+
 pub use auto_lane::AutoLane;
 pub use buffer::{create_buffer_from_slice, create_buffer_from_store};
 pub use context::{WgpuContext, WgpuContextError};
