@@ -1326,8 +1326,10 @@ pub struct EnvironmentDesc {
     pub ambient: AmbientDesc,
     /// `Light` components in entity order.
     pub lights: Vec<LightDesc>,
-    /// Active `Camera` component: the marked one, else the first in entity
-    /// order, else `None` when the scene carries no camera component.
+    /// Primary `Camera` component: the first marked active, else the first
+    /// in entity order, else `None` when the scene carries no camera
+    /// component. Further active cameras render too (#490), but the
+    /// environment carries only the primary one.
     pub camera: Option<CameraDesc>,
 }
 
@@ -1583,6 +1585,194 @@ impl CameraTarget {
     }
 }
 
+/// Region of a window (or camera output) a camera draws into.
+///
+/// Authored either as fractions of the output ([`Self::Relative`], resolution
+/// independent) or in physical pixels ([`Self::Pixels`]). The origin is the
+/// top-left corner, like the wgpu viewport: a horizontal split screen is two
+/// cameras at `(0, 0, 0.5, 1)` and `(0.5, 0, 0.5, 1)`. A camera without a
+/// viewport draws over the whole output, so existing scenes are unchanged.
+///
+/// Deserialization rejects a non-finite or negative origin and a non-positive
+/// extent; a region reaching past the output is clamped by
+/// [`Self::resolve`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraViewport {
+    /// Fractions of the output: every value in `0..=1` is meaningful,
+    /// larger ones clamp at resolve time.
+    Relative {
+        /// Left edge, as a fraction of the output width.
+        x: f32,
+        /// Top edge, as a fraction of the output height.
+        y: f32,
+        /// Width, as a fraction of the output width.
+        width: f32,
+        /// Height, as a fraction of the output height.
+        height: f32,
+    },
+    /// Physical pixels from the top-left corner.
+    Pixels {
+        /// Left edge in pixels.
+        x: u32,
+        /// Top edge in pixels.
+        y: u32,
+        /// Width in pixels (non-zero).
+        width: u32,
+        /// Height in pixels (non-zero).
+        height: u32,
+    },
+}
+
+/// Wire form of [`CameraViewport`]: deserialization validates it.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CameraViewportWire {
+    Relative {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
+    Pixels {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl CameraViewport {
+    /// A relative viewport, `None` unless every value is finite,
+    /// non-negative and the extent is positive.
+    pub fn relative(x: f32, y: f32, width: f32, height: f32) -> Option<Self> {
+        let values = [x, y, width, height];
+        let valid =
+            values.iter().all(|v| v.is_finite() && *v >= 0.0) && width > 0.0 && height > 0.0;
+        valid.then_some(Self::Relative {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// A pixel viewport, `None` for a zero extent.
+    pub fn pixels(x: u32, y: u32, width: u32, height: u32) -> Option<Self> {
+        (width > 0 && height > 0).then_some(Self::Pixels {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    /// Validated viewport of its wire form: one delegation per variant.
+    fn checked(wire: CameraViewportWire) -> Option<Self> {
+        match wire {
+            CameraViewportWire::Relative {
+                x,
+                y,
+                width,
+                height,
+            } => Self::relative(x, y, width, height),
+            CameraViewportWire::Pixels {
+                x,
+                y,
+                width,
+                height,
+            } => Self::pixels(x, y, width, height),
+        }
+    }
+
+    /// Resolved pixel rectangle on an output of `size`, clamped into it,
+    /// `None` when nothing of the region remains.
+    pub fn resolve(self, size: (u32, u32)) -> Option<ViewportRect> {
+        let (limit_x, limit_y) = size;
+        if limit_x == 0 || limit_y == 0 {
+            return None;
+        }
+        // Both spaces reduce to edges first; the rect is built once.
+        let (x, y, width, height) = match self {
+            Self::Relative {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let (x0, x1) = relative_span(x, width, limit_x);
+                let (y0, y1) = relative_span(y, height, limit_y);
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+            Self::Pixels {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let x = x.min(limit_x);
+                let y = y.min(limit_y);
+                (x, y, width.min(limit_x - x), height.min(limit_y - y))
+            }
+        };
+        (width > 0 && height > 0).then_some(ViewportRect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+}
+
+/// Start and end pixel of one relative axis span, rounded and clamped.
+fn relative_span(origin: f32, extent: f32, limit: u32) -> (u32, u32) {
+    let limit_f = limit as f32;
+    let start = (origin * limit_f).round().clamp(0.0, limit_f);
+    let end = ((origin + extent) * limit_f).round().clamp(0.0, limit_f);
+    (start as u32, end as u32)
+}
+
+impl<'de> Deserialize<'de> for CameraViewport {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::checked(CameraViewportWire::deserialize(deserializer)?).ok_or_else(|| {
+            serde::de::Error::custom(
+                "camera viewport needs a finite, non-negative origin and a positive extent",
+            )
+        })
+    }
+}
+
+/// A camera viewport resolved to pixels: where on the output it draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportRect {
+    /// Left edge in pixels.
+    pub x: u32,
+    /// Top edge in pixels.
+    pub y: u32,
+    /// Width in pixels (non-zero).
+    pub width: u32,
+    /// Height in pixels (non-zero).
+    pub height: u32,
+}
+
+impl ViewportRect {
+    /// Width and height in pixels.
+    pub fn size(self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Width / height, `1.0` for a zero height (never produced by
+    /// [`CameraViewport::resolve`], but the projection helper takes any
+    /// rect).
+    pub fn aspect(self) -> f32 {
+        if self.height == 0 {
+            1.0
+        } else {
+            self.width as f32 / self.height as f32
+        }
+    }
+}
+
 /// Number of object layers a [`CameraLayers`] mask covers (`RenderLayer`
 /// stores four bits).
 const CAMERA_LAYER_COUNT: u8 = 16;
@@ -1634,9 +1824,9 @@ impl Default for CameraLayers {
 /// Viewing camera described look-at style.
 ///
 /// Vectors travel as `[f32; 3]`, `fov`/`near`/`far` as `f32`; the additive
-/// `projection`, `output`, `layers` and `order` fields ride alongside (absent
-/// in older payloads, which load as a perspective camera into the window,
-/// seeing every layer, at order `0`).
+/// `projection`, `output`, `layers`, `order` and `viewport` fields ride
+/// alongside (absent in older payloads, which load as a perspective camera
+/// into the window, seeing every layer, at order `0`, over the whole output).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
 #[component(name = "Camera")]
 pub struct CameraDesc {
@@ -1679,9 +1869,17 @@ pub struct CameraDesc {
     /// both.
     #[serde(default, skip_serializing_if = "is_zero_order")]
     pub order: i32,
+    /// Region of the output this camera draws into. Absent means the whole
+    /// output, so every pre-viewport payload renders exactly as before.
+    /// With several active window cameras each viewport is drawn in
+    /// `order`, and a later camera never erases an earlier one outside its
+    /// region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<CameraViewport>,
     /// Whether this is the active camera. A scene may carry several
-    /// `Camera` components; the active one drives the viewport. Absent
-    /// means inactive (and older files never carry it).
+    /// `Camera` components; every active one renders (the first active
+    /// window camera is the interactive primary view). Absent means
+    /// inactive (and older files never carry it).
     #[serde(default, skip_serializing_if = "is_inactive")]
     pub active: bool,
 }
@@ -1725,6 +1923,7 @@ impl Default for CameraDesc {
             output: CameraTarget::Window,
             layers: CameraLayers::ALL,
             order: 0,
+            viewport: None,
             active: false,
         }
     }
@@ -1831,6 +2030,7 @@ impl CameraDesc {
             output: CameraTarget::Window,
             layers: CameraLayers::ALL,
             order: 0,
+            viewport: None,
             active: false,
         })
     }
@@ -1862,6 +2062,7 @@ impl CameraDesc {
             output: CameraTarget::Window,
             layers: CameraLayers::ALL,
             order: 0,
+            viewport: None,
             active: false,
         })
     }
@@ -2785,9 +2986,11 @@ impl Scene {
     /// Strict environment read: every `Light`/`Camera`/`Ambient` payload is
     /// parsed.
     ///
-    /// Ambiguous singletons (several active cameras, several `Ambient`
-    /// components) follow the live-session rule: the first is used and the
-    /// conflict is reported by [`select_active_camera`]/[`select_ambient`].
+    /// Several active cameras are legitimate (#490: every one renders); the
+    /// environment carries the primary one, chosen by
+    /// [`select_active_camera`]. Duplicate `Ambient` components follow the
+    /// live-session rule: the first is used and [`select_ambient`] reports
+    /// the conflict.
     ///
     /// # Errors
     ///
@@ -2938,18 +3141,14 @@ fn environment_entity(
     })
 }
 
-/// The active camera among the `Camera` components.
+/// The primary camera among the `Camera` components.
 ///
-/// Several cameras are allowed. The first marked `active` wins; if none is
-/// marked the first in order wins. Several marks are ambiguous: the first is
-/// used and the conflict is reported (the save path rejects it). This is the
-/// one rule shared with the live editor session
-/// (`environment_from_store`), so the file and the world never disagree.
+/// Several cameras are allowed and every active one renders (#490); this
+/// returns the one that drives the interactive window view: the first marked
+/// `active`, or the first in entity order when none is marked. This is the
+/// one rule shared with the live editor session (`environment_from_store`),
+/// so the file and the world never disagree.
 pub fn select_active_camera(cameras: &[CameraDesc]) -> Option<CameraDesc> {
-    let active = cameras.iter().filter(|camera| camera.active).count();
-    if active > 1 {
-        eprintln!("scene: {active} active cameras; the first marked one is used");
-    }
     cameras
         .iter()
         .find(|camera| camera.active)
@@ -4244,6 +4443,207 @@ Scene(
             serde_json::from_str::<CameraTarget>(r#"{"Texture":{"id":"x","width":4,"height":0}}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn camera_viewport_round_trips_and_resolves_to_pixels() {
+        let split = CameraDesc {
+            viewport: Some(CameraViewport::relative(0.0, 0.0, 0.5, 1.0).expect("valid")),
+            active: true,
+            order: -1,
+            ..CameraDesc::default()
+        };
+        for text in [
+            ron::ser::to_string(&split).expect("ron"),
+            serde_json::to_string(&split).expect("json"),
+        ] {
+            let back: CameraDesc = if text.starts_with('{') {
+                serde_json::from_str(&text).expect("json round-trip")
+            } else {
+                ron::de::from_str(&text).expect("ron round-trip")
+            };
+            assert_eq!(back, split, "{text}");
+        }
+
+        // Halves of a 1280x720 window tile it exactly.
+        let left = CameraViewport::relative(0.0, 0.0, 0.5, 1.0)
+            .expect("valid")
+            .resolve((1280, 720))
+            .expect("resolves");
+        let right = CameraViewport::relative(0.5, 0.0, 0.5, 1.0)
+            .expect("valid")
+            .resolve((1280, 720))
+            .expect("resolves");
+        assert_eq!(
+            left,
+            ViewportRect {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 720
+            }
+        );
+        assert_eq!(
+            right,
+            ViewportRect {
+                x: 640,
+                y: 0,
+                width: 640,
+                height: 720
+            }
+        );
+        assert_eq!(left.x + left.width, right.x, "the halves meet with no gap");
+        // Aspect comes from the region, not from the surface: the same
+        // left-half region is wide on a landscape window and tall on a
+        // portrait one.
+        assert_eq!(left.aspect(), 640.0 / 720.0);
+        let portrait = CameraViewport::relative(0.0, 0.0, 0.5, 1.0)
+            .expect("valid")
+            .resolve((720, 1280))
+            .expect("resolves");
+        assert_eq!(portrait.aspect(), 360.0 / 1280.0);
+
+        // A corner overlay.
+        let corner = CameraViewport::relative(0.75, 0.75, 0.25, 0.25)
+            .expect("valid")
+            .resolve((800, 600))
+            .expect("resolves");
+        assert_eq!(
+            corner,
+            ViewportRect {
+                x: 600,
+                y: 450,
+                width: 200,
+                height: 150
+            }
+        );
+
+        // Pixel regions clamp into the surface; a region fully outside is gone.
+        let px = CameraViewport::pixels(10, 20, 100, 50)
+            .expect("valid")
+            .resolve((800, 600));
+        assert_eq!(
+            px,
+            Some(ViewportRect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50
+            })
+        );
+        assert_eq!(
+            CameraViewport::pixels(790, 590, 100, 100)
+                .expect("valid")
+                .resolve((800, 600)),
+            Some(ViewportRect {
+                x: 790,
+                y: 590,
+                width: 10,
+                height: 10
+            })
+        );
+        assert_eq!(
+            CameraViewport::pixels(800, 0, 10, 10)
+                .expect("valid")
+                .resolve((800, 600)),
+            None
+        );
+        assert_eq!(
+            CameraViewport::pixels(0, 0, 10, 10)
+                .expect("valid")
+                .resolve((0, 0)),
+            None,
+            "a zero surface has no region"
+        );
+        assert_eq!(CameraViewport::pixels(0, 0, 0, 10), None, "zero extent");
+
+        // Invalid wire forms are rejected at deserialize time; a relative
+        // viewport is the snake_case enum form in both RON and JSON.
+        assert!(
+            ron::de::from_str::<CameraViewport>(
+                r#"relative(x: 0.0, y: 0.0, width: 0.5, height: 1.0)"#
+            )
+            .is_ok()
+        );
+        for bad in [
+            r#"{"relative":{"x":0.0,"y":0.0,"width":0.0,"height":1.0}}"#,
+            r#"{"relative":{"x":-0.5,"y":0.0,"width":0.5,"height":1.0}}"#,
+            r#"{"pixels":{"x":0,"y":0,"width":10,"height":0}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CameraViewport>(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(CameraViewport::relative(f32::NAN, 0.0, 0.5, 1.0).is_none());
+
+        // The default camera keeps its pre-viewport wire shape.
+        let plain = ron::ser::to_string(&CameraDesc::default()).expect("ron");
+        assert!(!plain.contains("viewport"), "viewport leaked into {plain}");
+    }
+
+    /// Several active cameras (each with its own region and order) survive a
+    /// scene save/load: #490 makes them a legitimate scene, not a conflict.
+    #[test]
+    fn several_active_cameras_round_trip_through_a_scene() {
+        let camera = |x: f32, width: f32, order: i32| {
+            serde_json::to_value(CameraDesc {
+                position: Vec3::new(x, 2.5, 9.0),
+                viewport: Some(
+                    CameraViewport::relative(x, 0.0, width, 1.0).expect("valid viewport"),
+                ),
+                order,
+                active: true,
+                ..CameraDesc::default()
+            })
+            .expect("camera json")
+        };
+        let mut scene = Scene::default();
+        for (id, camera) in [
+            ("left", camera(0.0, 0.5, 0)),
+            ("right", camera(0.5, 0.5, 1)),
+        ] {
+            let mut components = BTreeMap::new();
+            components.insert("Name".to_owned(), serde_json::json!(id));
+            components.insert("Camera".to_owned(), camera);
+            scene.entities.push(EntityDesc {
+                id: Some(id.to_owned()),
+                name: id.to_owned(),
+                components,
+                ..EntityDesc::default()
+            });
+        }
+        scene.promote_to_current();
+        let text = scene.to_ron().expect("save");
+        let reloaded = Scene::from_ron(&text).expect("reload");
+        let cameras: Vec<CameraDesc> = reloaded
+            .entities
+            .iter()
+            .filter_map(|entity| {
+                entity
+                    .components
+                    .get("Camera")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+            })
+            .collect();
+        assert_eq!(cameras.len(), 2, "{text}");
+        assert!(cameras.iter().all(|camera| camera.active));
+        assert_eq!(cameras[0].order, 0);
+        assert_eq!(cameras[1].order, 1);
+        assert_eq!(
+            cameras[1]
+                .viewport
+                .expect("right viewport")
+                .resolve((640, 480)),
+            Some(ViewportRect {
+                x: 320,
+                y: 0,
+                width: 320,
+                height: 480
+            })
+        );
+        // The primary follows the first active camera.
+        assert_eq!(reloaded.active_camera().map(|c| c.position.x), Some(0.0));
     }
 
     #[test]

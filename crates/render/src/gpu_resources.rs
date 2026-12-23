@@ -52,11 +52,11 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Resources, SmartStore, System, SystemAccess};
 
 use crate::antialias::MotionValidity;
-use crate::camera::camera_view_projection;
+use crate::camera::{CameraView, camera_view_projection};
 use crate::color_grading::ColorGrading;
 use crate::extraction::{
     ExtractionStats, FrameUpload, RenderLights, cull_and_cap_decals, extract_render_data,
@@ -64,7 +64,9 @@ use crate::extraction::{
 };
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
-use crate::render_targets::{CameraPass, CameraTextureBindings, CameraTextures, ordered};
+use crate::render_targets::{
+    CameraPass, CameraTextureBindings, CameraTextures, WindowCamera, ordered, window_cameras,
+};
 use crate::renderer::{
     CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceData, InstanceFrame, MaterialIdx,
     Renderer3D, StagedCustomMesh, TexturedGbufferDraw, custom_draw_items,
@@ -130,6 +132,57 @@ impl FrameCommandBuffers {
 /// resources: systems run against `&Resources`.
 #[derive(Debug, Default)]
 pub struct FramePresentTarget(pub Mutex<Option<wgpu::SurfaceTexture>>);
+
+/// Window camera passes of the frame and the per-object batch they filter.
+///
+/// [`RenderSubmit`] fills it and [`RenderPresent`] draws the passes in order.
+/// Installed by [`install_gpu_resources`] for every host, textured or not:
+/// several window cameras per frame (#490) are not a textured-material
+/// feature.
+#[derive(Default)]
+pub struct WindowFrame(Mutex<WindowFrameData>);
+
+/// What one frame leaves for the window pass loop.
+///
+/// `passes` empty (or one primary pass without a viewport) is the classic
+/// single interactive view: [`RenderPresent`] takes the unchanged fast path
+/// and never reads the batch. The records are kept only when a pass filters
+/// by layer, so the common frame copies nothing.
+#[derive(Default)]
+struct WindowFrameData {
+    /// Window camera passes in draw order.
+    passes: Vec<WindowCamera>,
+    /// Per-object records of the frame (spheres then customs).
+    instances: Vec<InstanceData>,
+    /// Entity of each record, parallel to `instances`.
+    entities: Vec<ornis_core::Entity>,
+    /// Motion validity of each record, parallel to `instances`.
+    motion: Vec<MotionValidity>,
+    /// Layer of every drawn entity.
+    entity_layers: HashMap<ornis_core::Entity, u8>,
+    /// Number of sphere records at the front of `instances`: the customs
+    /// follow them and keep their slots whatever a camera filters out.
+    sphere_count: u32,
+}
+
+/// Whether the frame needs the per-pass loop instead of the single
+/// interactive view: more than one camera, a region, or a layer mask.
+fn needs_multi_view(passes: &[WindowCamera]) -> bool {
+    passes.len() > 1
+        || passes
+            .iter()
+            .any(|pass| pass.viewport.is_some() || !pass.sees_all())
+}
+
+/// Whether `pass` sees `entity`, drawn on `layers` (a missing entry is
+/// layer 0).
+fn pass_sees(
+    pass: &WindowCamera,
+    layers: &HashMap<ornis_core::Entity, u8>,
+    entity: ornis_core::Entity,
+) -> bool {
+    pass.sees(layers.get(&entity).copied().unwrap_or(0))
+}
 
 /// Registers [`FrameCommandBuffers`] in the engine world (stage 1 handover).
 ///
@@ -569,22 +622,31 @@ fn mixed_draws<'a>(
     (customs, textured)
 }
 
+/// `Camera` lane entries as `(entity index, description)` in lane order.
+fn camera_entries(store: &SmartStore) -> Vec<(u32, CameraDesc)> {
+    store
+        .read_lane::<CameraDesc>()
+        .map(|lane| {
+            lane.entities
+                .iter()
+                .zip(lane.iter())
+                .enumerate()
+                .map(|(index, (_, desc))| (index as u32, desc.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Texture-target cameras of the scene, in draw order, plus their distinct
 /// output textures in first-use order.
 ///
-/// Window cameras produce no pass here: the window view stays the orbit
-/// camera (multi-window/multi-viewport cameras are #490/#491).
-fn texture_cameras(store: &SmartStore) -> (Vec<CameraPass>, Vec<CameraTextureDesc>) {
-    let Some(cameras) = store.read_lane::<CameraDesc>() else {
-        return (Vec::new(), Vec::new());
-    };
+/// Window cameras produce no pass here: they draw the presented target
+/// directly ([`window_cameras`], #490).
+fn texture_cameras(cameras: &[(u32, CameraDesc)]) -> (Vec<CameraPass>, Vec<CameraTextureDesc>) {
     let passes = ordered(
         cameras
-            .entities
             .iter()
-            .zip(cameras.iter())
-            .enumerate()
-            .filter_map(|(index, (_, desc))| CameraPass::from_desc(desc, index as u32))
+            .filter_map(|(index, desc)| CameraPass::from_desc(desc, *index))
             .collect(),
     );
     let mut textures: Vec<CameraTextureDesc> = Vec::new();
@@ -605,6 +667,46 @@ fn texture_cameras(store: &SmartStore) -> (Vec<CameraPass>, Vec<CameraTextureDes
         }
     }
     (passes, textures)
+}
+
+/// Camera passes and window views of one frame.
+struct FrameCameras {
+    /// Texture cameras in draw order.
+    texture: Vec<CameraPass>,
+    /// Distinct output textures they render into.
+    textures: Vec<CameraTextureDesc>,
+    /// Window cameras in draw order.
+    window: Vec<WindowCamera>,
+    /// Interactive orbit view of the frame.
+    orbit: CameraView,
+    /// Its view-projection at the primary window camera's region aspect.
+    main: (Mat4, Vec3),
+}
+
+/// Reads the `Camera` lane once into both kinds of passes.
+///
+/// The primary window camera is the interactive view: its `viewport` decides
+/// the aspect of `main`, the projection decal culling and CSM are built from.
+fn frame_cameras(
+    store: &SmartStore,
+    orbit: &crate::camera::OrbitCamera,
+    surface: (u32, u32),
+) -> FrameCameras {
+    let entries = camera_entries(store);
+    let (texture, textures) = texture_cameras(&entries);
+    let orbit = orbit.view_parameters();
+    let window = window_cameras(&entries, surface, &orbit);
+    let size = window
+        .iter()
+        .find(|pass| pass.primary)
+        .map_or(surface, |pass| pass.size(surface));
+    FrameCameras {
+        texture,
+        textures,
+        window,
+        orbit,
+        main: camera_view_projection(&orbit, size),
+    }
 }
 
 /// Warns once that two cameras render into one output name with different
@@ -781,6 +883,206 @@ fn render_camera_passes(
     }
 }
 
+/// Sphere instance records of the frame visible to `pass`.
+fn filtered_instances(pass: &WindowCamera, data: &WindowFrameData) -> Vec<InstanceData> {
+    data.instances
+        .iter()
+        .take(data.sphere_count as usize)
+        .zip(&data.entities)
+        .filter(|(_, entity)| pass_sees(pass, &data.entity_layers, **entity))
+        .map(|(instance, _)| *instance)
+        .collect()
+}
+
+/// Plain custom draws of `staged` visible to a camera.
+///
+/// The untextured half of [`mixed_draws`]: a host without textured material
+/// state draws every custom through the plain pipeline, so only the layer
+/// filter applies.
+fn visible_customs<'a>(
+    staged: &'a [StagedCustomMesh],
+    base_slot: u32,
+    visible: &dyn Fn(ornis_core::Entity) -> bool,
+) -> Vec<crate::renderer::CustomGbufferDraw<'a>> {
+    staged
+        .iter()
+        .zip(custom_draw_items(staged, base_slot))
+        .filter(|(entry, _)| visible(entry.entity))
+        .map(|(_, draw)| draw)
+        .collect()
+}
+
+/// Draws every window camera pass in order, each confined to its region.
+///
+/// `record` records one pass against the already-set camera and window
+/// view; it receives the pass and the number of sphere instances to draw.
+/// Passes after the first load the target instead of clearing it, so an
+/// overlapping camera draws over the earlier view instead of erasing it. A
+/// pass with a layer mask re-uploads the filtered batch; the full batch and
+/// the motion history are restored afterwards, exactly like the texture
+/// camera passes.
+fn render_window_views(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    fs: &mut GpuFrameState,
+    data: &WindowFrameData,
+    mut record: impl FnMut(&mut GpuFrameState, &WindowCamera, u32),
+) {
+    let history = fs.renderer.take_instance_history();
+    let mut filtered = false;
+    for (index, pass) in data.passes.iter().enumerate() {
+        let count = if pass.sees_all() {
+            if filtered {
+                fs.renderer.upload_instances_with_motion_flags(
+                    device,
+                    queue,
+                    &data.instances,
+                    &data.motion,
+                    &data.entities,
+                );
+                filtered = false;
+            }
+            data.sphere_count
+        } else {
+            let instances = filtered_instances(pass, data);
+            let count = instances.len() as u32;
+            fs.renderer.upload_instances(device, queue, &instances);
+            filtered = true;
+            count
+        };
+        fs.renderer.set_camera(
+            queue,
+            &pass.view_proj.to_cols_array_2d(),
+            pass.eye.to_array(),
+        );
+        fs.renderer.set_window_view(pass.viewport, index > 0);
+        record(fs, pass, count);
+    }
+    fs.renderer.set_window_view(None, false);
+    fs.renderer.restore_instance_history(history);
+    if filtered {
+        fs.renderer.upload_instances_with_motion_flags(
+            device,
+            queue,
+            &data.instances,
+            &data.motion,
+            &data.entities,
+        );
+    }
+}
+
+/// Frame batch and destination of the window camera passes.
+#[derive(Clone, Copy)]
+struct WindowViewInputs<'a> {
+    /// Presented target the passes draw into.
+    target: &'a wgpu::TextureView,
+    /// Handover sink for the recorded command buffers.
+    buffers: &'a FrameCommandBuffers,
+    /// Staged custom meshes of the frame.
+    customs: &'a [StagedCustomMesh],
+    /// Shared sphere mesh.
+    mesh: &'a Mesh,
+    /// Sphere instances at the front of the per-object buffer.
+    instance_count: u32,
+}
+
+/// Records the window camera passes of a textured frame plan.
+///
+/// Texture cameras already ran, so the material table holds their outputs.
+// qual:allow(srp, max_parameters=6) reason: "the GPU handles, the locked state and the frame batch the passes draw"
+fn draw_window_views_textured(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    fs: &mut GpuFrameState,
+    state: &TexturedMaterials,
+    data: &WindowFrameData,
+    inputs: WindowViewInputs<'_>,
+) {
+    let WindowViewInputs {
+        target,
+        buffers,
+        customs,
+        mesh,
+        instance_count,
+    } = inputs;
+    render_window_views(device, queue, fs, data, |fs, pass, count| {
+        let (customs, textured_draws) = mixed_draws(customs, instance_count, state, &|entity| {
+            pass_sees(pass, &data.entity_layers, entity)
+        });
+        let GpuFrameState { renderer, frame3d } = fs;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("window camera view"),
+        });
+        renderer.clear_textured_draw_error();
+        let result = frame3d.render_textured(
+            crate::render_backend::RenderContext {
+                device,
+                queue,
+                encoder: &mut encoder,
+                target,
+            },
+            renderer,
+            mesh,
+            count,
+            &customs,
+            &textured_draws,
+        );
+        renderer.finish_textured_draw_present();
+        match result {
+            Ok(()) => {
+                buffers
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(encoder.finish());
+                // Submit per view like the texture camera passes: the camera
+                // uniform and the instance buffer are shared, so the next
+                // view's writes must not land before this one runs.
+                buffers.flush(queue);
+            }
+            Err(error) => eprintln!("ornis: window camera view skipped: {error}"),
+        }
+    });
+}
+
+/// Records the window camera passes of a plain frame plan.
+// qual:allow(srp, max_parameters=6) reason: "the GPU handles, the locked frame state and the frame batch the passes draw"
+fn draw_window_views_plain(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    fs: &mut GpuFrameState,
+    data: &WindowFrameData,
+    inputs: WindowViewInputs<'_>,
+) {
+    let WindowViewInputs {
+        target,
+        buffers,
+        customs,
+        mesh,
+        instance_count,
+    } = inputs;
+    render_window_views(device, queue, fs, data, |fs, pass, count| {
+        let customs = visible_customs(customs, instance_count, &|entity| {
+            pass_sees(pass, &data.entity_layers, entity)
+        });
+        let GpuFrameState { renderer, frame3d } = fs;
+        let context = BufferRenderContext {
+            device,
+            queue,
+            target,
+            renderer,
+            mesh,
+            instance_count: count,
+            buffers,
+            customs: &customs,
+        };
+        let _ = frame3d.render_to_buffers(context);
+        // Submit per view: the camera uniform and the instance buffer are
+        // shared, so the next view's writes must not land before this runs.
+        buffers.flush(queue);
+    });
+}
+
 /// Registers [`GpuMesh`] in the world plus its rebuild system (X2).
 ///
 /// `RenderMesh` reads the lanes (`reads_lane`, S5d canon) and writes only
@@ -832,6 +1134,7 @@ pub fn install_gpu_resources(
     let _ = engine.world_mut().insert(Mutex::new(frame_state));
     let _ = engine.world_mut().insert(GpuCustomMeshes::default());
     let _ = engine.world_mut().insert(FramePresentTarget::default());
+    let _ = engine.world_mut().insert(WindowFrame::default());
     install_render_mesh(engine, mesh);
     engine.schedule_mut().add_system(RenderSubmit);
     engine.schedule_mut().add_system(RenderPresent);
@@ -1100,6 +1403,34 @@ fn extract_frame(
     extract_textured_cached(store, cache)
 }
 
+/// Slot index of every per-object record, in upload order.
+fn slot_indices(entities: &[ornis_core::Entity]) -> Vec<(ornis_core::Entity, u32)> {
+    entities
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| (*entity, index as u32))
+        .collect()
+}
+
+/// Marks the motion of attached objects invalid in `motion`.
+///
+/// Attached objects are patched on the GPU after the upload: without an
+/// attach-history entry for their entity the previous model is not
+/// recoverable, so the motion drops to invalid (the flag never rises here:
+/// the palette/instance history of the record still gates it). The staging
+/// decided the attach half from slot bookkeeping, no pose readback.
+fn invalidate_attach_motion(
+    attach_motion: &HashMap<ornis_core::Entity, MotionValidity>,
+    entities: &[ornis_core::Entity],
+    motion: &mut [MotionValidity],
+) {
+    for (entity, validity) in entities.iter().zip(motion.iter_mut()) {
+        if attach_motion.get(entity) == Some(&MotionValidity::Invalid) {
+            *validity = MotionValidity::Invalid;
+        }
+    }
+}
+
 /// Why the textured frame cannot run on this host, if it cannot.
 fn textured_compatibility_error(fs: &GpuFrameState) -> Option<String> {
     if !textured_host_compatible(fs) {
@@ -1183,6 +1514,7 @@ impl System for RenderSubmit {
             .writes::<Mutex<GpuFrameState>>()
             .writes::<GpuCustomMeshes>()
             .writes::<GpuTexturedMaterials>()
+            .writes::<WindowFrame>()
             .reads::<GpuDevice>()
             .reads::<GpuQueue>()
             .reads::<GpuSurfaceState>()
@@ -1220,11 +1552,14 @@ impl System for RenderSubmit {
         };
         let fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
 
-        // The frame view-projection is needed before the upload: decals are
-        // culled and capped against it, so an off-screen decal cannot evict
-        // a visible one.
-        let view = orbit.view_parameters();
-        let (view_proj, cam_pos) = camera_view_projection(&view, surface_state.size);
+        // Cameras of the frame: texture cameras render first into their
+        // textures, window cameras draw the presented target afterwards
+        // (#490). The frame view-projection is needed before the upload:
+        // decals are culled and capped against it, so an off-screen decal
+        // cannot evict a visible one.
+        let cameras = frame_cameras(store, &orbit, surface_state.size);
+        let view = cameras.orbit;
+        let (view_proj, cam_pos) = cameras.main;
 
         // X1/X4: direct lane read through the shared canon — no snapshot.
         // The change feed rides along: the record build rebuilds only the
@@ -1249,10 +1584,6 @@ impl System for RenderSubmit {
         }
         let mut degrade_line = None;
         let mut skip_textured_frame = false;
-        // Texture-target cameras of the scene, in draw order. They render
-        // into their own textures before the window camera, and materials
-        // sample those textures by name.
-        let (camera_passes, camera_textures) = texture_cameras(store);
         if let Some(textured) = textured {
             let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cache) = geometry_cache.take() {
@@ -1280,7 +1611,7 @@ impl System for RenderSubmit {
                 &device.0,
                 &queue.0,
                 &extracted.material_images,
-                &camera_textures,
+                &cameras.textures,
             ) {
                 set_textured_error(&mut state, Some(error));
                 skip_textured_frame = true;
@@ -1367,12 +1698,7 @@ impl System for RenderSubmit {
         // Sphere instances occupy `0..instances.len()`; the GPU-IK node
         // stage resolves attached objects' slots against that prefix plus
         // the staged customs.
-        let known_slots: Vec<(ornis_core::Entity, u32)> = extracted
-            .instance_entities
-            .iter()
-            .enumerate()
-            .map(|(index, entity)| (*entity, index as u32))
-            .collect();
+        let known_slots = slot_indices(&extracted.instance_entities);
         let custom_base = extracted.instances.len() as u32;
         let mut staged = fs.renderer.stage_custom_meshes_at(
             &device.0,
@@ -1390,18 +1716,8 @@ impl System for RenderSubmit {
         motion_valid.extend(staged.iter().map(|entry| entry.motion_valid));
         let mut instance_entities = extracted.instance_entities;
         instance_entities.extend(staged.iter().map(|entry| entry.entity));
-        // Attached objects are patched on the GPU after this upload: without
-        // an attach-history entry for their entity the previous model is not
-        // recoverable, so the motion drops to invalid (the flag never rises
-        // here: the palette/instance history of the record still gates it).
-        // The staging decided the attach half from slot bookkeeping, no pose
-        // readback.
         let attach_motion = fs.renderer.attach_motion();
-        for (entity, validity) in instance_entities.iter().zip(motion_valid.iter_mut()) {
-            if attach_motion.get(entity) == Some(&MotionValidity::Invalid) {
-                *validity = MotionValidity::Invalid;
-            }
-        }
+        invalidate_attach_motion(&attach_motion, &instance_entities, &mut motion_valid);
         // Convert once: the merged records feed the per-object buffer, and
         // the indirect culler reads their sphere prefix in place from there
         // (#127; custom meshes follow it and never indirect).
@@ -1421,9 +1737,18 @@ impl System for RenderSubmit {
         // The present system re-renders the texture cameras from this batch
         // and restores it afterwards; a frame without texture cameras keeps
         // the batch untouched and takes no extra path.
+        publish_window_frame(
+            resources.get::<WindowFrame>(),
+            &cameras.window,
+            &instances,
+            &instance_entities,
+            &motion_valid,
+            custom_base,
+            store,
+        );
         publish_camera_frame(
             textured,
-            camera_passes,
+            cameras.texture,
             (view_proj, cam_pos),
             store,
             instances,
@@ -1477,6 +1802,52 @@ fn publish_camera_frame(
     state.frame_motion = motion;
 }
 
+/// Publishes the frame's window camera passes (and, when a pass filters by
+/// layer, the batch they filter) to the present system.
+///
+/// Called after staging so the stored records are the final per-object
+/// batch. A frame whose passes all see every layer copies nothing: the fast
+/// path never reads the records.
+// qual:allow(srp, max_parameters=7) reason: "the sink, the ordered cameras and the frame batch they filter"
+fn publish_window_frame(
+    window_frame: Option<&WindowFrame>,
+    passes: &[WindowCamera],
+    instances: &[InstanceData],
+    entities: &[ornis_core::Entity],
+    motion: &[MotionValidity],
+    sphere_count: u32,
+    store: &SmartStore,
+) {
+    let Some(window_frame) = window_frame else {
+        return;
+    };
+    let mut data = window_frame.0.lock().unwrap_or_else(|e| e.into_inner());
+    *data = WindowFrameData {
+        passes: passes.to_vec(),
+        ..WindowFrameData::default()
+    };
+    if passes.iter().all(WindowCamera::sees_all) {
+        return;
+    }
+    let layers = store.read_lane::<crate::extraction::RenderLayer>();
+    data.entity_layers = entities
+        .iter()
+        .map(|entity| {
+            (
+                *entity,
+                layers
+                    .as_ref()
+                    .and_then(|lane| lane.get(*entity))
+                    .map_or(0, |layer| layer.index()),
+            )
+        })
+        .collect();
+    data.instances = instances.to_vec();
+    data.entities = entities.to_vec();
+    data.motion = motion.to_vec();
+    data.sphere_count = sphere_count;
+}
+
 /// Frame present system: acquire → record (E2: encoder as a frame resource).
 ///
 /// S7 step 2: moves the `Surface` acquire from `GameApp::render_frame`
@@ -1524,6 +1895,7 @@ impl System for RenderPresent {
             .reads::<Mutex<GpuMesh>>()
             .reads::<GpuCustomMeshes>()
             .reads::<GpuTexturedMaterials>()
+            .reads::<WindowFrame>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<FrameCommandBuffers>()
             .writes::<FramePresentTarget>()
@@ -1564,6 +1936,7 @@ impl System for RenderPresent {
         if textured.is_some_and(|state| state.last_error().is_some()) {
             return;
         }
+        let window_frame = resources.get::<WindowFrame>();
 
         // Acquire swapchain texture. Hold the Surface lock only for the acquire
         // and for an optional reconfigure on Outdated/Lost.
@@ -1634,6 +2007,21 @@ impl System for RenderPresent {
             // Custom instances were uploaded contiguously above the sphere
             // slots, so each item draws its single-instance range.
             let mut fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
+            // Several window cameras, a region or a layer mask take the
+            // per-pass loop; anything else keeps the single interactive view
+            // unchanged.
+            let window_data =
+                window_frame.map(|frame| frame.0.lock().unwrap_or_else(|e| e.into_inner()));
+            let multi_view = window_data
+                .as_ref()
+                .is_some_and(|data| needs_multi_view(&data.passes));
+            let window_inputs = WindowViewInputs {
+                target: &frame_view,
+                buffers,
+                customs: &customs_state,
+                mesh: &mesh_state.mesh,
+                instance_count,
+            };
             if let Some(textured_state) = textured {
                 let mut state = textured_state.0.lock().unwrap_or_else(|e| e.into_inner());
                 if !textured_host_compatible(&fs)
@@ -1658,40 +2046,63 @@ impl System for RenderPresent {
                     &mut state,
                     buffers,
                 );
-                let (customs, textured_draws) =
-                    mixed_draws(&customs_state, instance_count, &state, &|_| true);
-                let GpuFrameState { renderer, frame3d } = &mut *fs;
-                let mut encoder =
-                    device
+                if multi_view {
+                    let Some(data) = window_data.as_ref() else {
+                        return;
+                    };
+                    draw_window_views_textured(
+                        &device.0,
+                        &queue.0,
+                        &mut fs,
+                        &state,
+                        data,
+                        window_inputs,
+                    );
+                    state.present_error = None;
+                } else {
+                    let (customs, textured_draws) =
+                        mixed_draws(&customs_state, instance_count, &state, &|_| true);
+                    let GpuFrameState { renderer, frame3d } = &mut *fs;
+                    let mut encoder =
+                        device
+                            .0
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("native textured frame"),
+                            });
+                    renderer.clear_textured_draw_error();
+                    let result = frame3d.render_textured(
+                        crate::render_backend::RenderContext {
+                            device: &device.0,
+                            queue: &queue.0,
+                            encoder: &mut encoder,
+                            target: &frame_view,
+                        },
+                        renderer,
+                        &mesh_state.mesh,
+                        instance_count,
+                        &customs,
+                        &textured_draws,
+                    );
+                    renderer.finish_textured_draw_present();
+                    if let Err(error) = result {
+                        note_present_error(&mut state, &error.to_string());
+                        return;
+                    }
+                    state.present_error = None;
+                    buffers
                         .0
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("native textured frame"),
-                        });
-                renderer.clear_textured_draw_error();
-                let result = frame3d.render_textured(
-                    crate::render_backend::RenderContext {
-                        device: &device.0,
-                        queue: &queue.0,
-                        encoder: &mut encoder,
-                        target: &frame_view,
-                    },
-                    renderer,
-                    &mesh_state.mesh,
-                    instance_count,
-                    &customs,
-                    &textured_draws,
-                );
-                renderer.finish_textured_draw_present();
-                if let Err(error) = result {
-                    note_present_error(&mut state, &error.to_string());
-                    return;
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(encoder.finish());
                 }
-                state.present_error = None;
-                buffers
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(encoder.finish());
+            } else if multi_view {
+                // The indirect batch belongs to the full batch of one view;
+                // per-camera filtering invalidates its compacted list.
+                fs.renderer.disarm_indirect_batch();
+                let Some(data) = window_data.as_ref() else {
+                    return;
+                };
+                draw_window_views_plain(&device.0, &queue.0, &mut fs, data, window_inputs);
             } else {
                 let all_customs = custom_draw_items(&customs_state, instance_count);
                 // renderer + frame3d from the same Mutex<GpuFrameState>.
@@ -1795,6 +2206,40 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
+    /// The single full-window camera keeps the unchanged fast path; any
+    /// region, layer mask or extra camera takes the per-pass loop.
+    #[test]
+    fn one_full_window_camera_keeps_the_fast_path() {
+        let pass = |viewport, layers| WindowCamera {
+            viewport,
+            layers,
+            order: 0,
+            view_proj: glam::Mat4::IDENTITY,
+            eye: Vec3::ZERO,
+            entity_index: 0,
+            primary: true,
+        };
+        let data = |passes| WindowFrameData {
+            passes,
+            ..WindowFrameData::default()
+        };
+        let region = ornis_assets::scene::ViewportRect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        let multi = |passes| needs_multi_view(&data(passes).passes);
+        assert!(!multi(Vec::new()), "no camera is one view");
+        assert!(!multi(vec![pass(None, u16::MAX)]));
+        assert!(multi(vec![pass(Some(region), u16::MAX)]));
+        assert!(multi(vec![pass(None, 0b1)]));
+        assert!(
+            multi(vec![pass(None, u16::MAX), pass(None, u16::MAX)]),
+            "two cameras are two views even when both fill the window"
+        );
+    }
+
     /// Surface configuration the headless textured gates render against.
     pub(crate) fn surface_config(size: u32) -> wgpu::SurfaceConfiguration {
         wgpu::SurfaceConfiguration {
@@ -1832,7 +2277,7 @@ mod tests {
         store.insert(first, desc(64, 64, 0));
         let second = store.create_entity();
         store.insert(second, desc(32, 32, 1));
-        let (passes, textures) = texture_cameras(&store);
+        let (passes, textures) = texture_cameras(&camera_entries(&store));
         assert_eq!(passes.len(), 2);
         assert_eq!(
             textures,
@@ -1968,24 +2413,27 @@ mod tests {
         assert_eq!(mesh.writes, vec![TypeId::of::<Mutex<GpuMesh>>()]);
         assert!(mesh.reads.contains(&TypeId::of::<GpuDevice>()));
 
-        // RenderSubmit writes the frame slot plus the staged custom meshes
-        // (X1/X3: lanes and lights in, no snapshot).
+        // RenderSubmit writes the frame slot, the staged custom meshes and
+        // the window camera passes (X1/X3: lanes and lights in, no snapshot).
         let submit = RenderSubmit.access();
         assert_eq!(
             submit.writes,
             vec![
                 TypeId::of::<Mutex<GpuFrameState>>(),
                 TypeId::of::<GpuCustomMeshes>(),
-                TypeId::of::<GpuTexturedMaterials>()
+                TypeId::of::<GpuTexturedMaterials>(),
+                TypeId::of::<WindowFrame>()
             ]
         );
         assert!(submit.reads.contains(&TypeId::of::<RenderLights>()));
 
         // RenderPresent bridges into both handover resources (E2) and reads
-        // the staged custom meshes (RaW after RenderSubmit).
+        // the staged custom meshes and window camera passes (RaW after
+        // RenderSubmit).
         let present = RenderPresent.access();
         assert!(present.reads.contains(&TypeId::of::<Mutex<GpuMesh>>()));
         assert!(present.reads.contains(&TypeId::of::<GpuCustomMeshes>()));
+        assert!(present.reads.contains(&TypeId::of::<WindowFrame>()));
         assert!(
             present
                 .writes
