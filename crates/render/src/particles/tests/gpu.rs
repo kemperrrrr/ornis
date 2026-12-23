@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1414) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
+// qual:allow(srp, file_length=1530) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -13,9 +13,11 @@ use ornis_core::Entity;
 use ornis_gpu_abi::particles as abi;
 
 use super::EmitterInstance;
+use super::FlipbookMode;
 use super::ParticleCollision;
 use super::ParticleEmitter;
 use super::ParticleField;
+use super::ParticleFlipbook;
 use super::ParticleSettings;
 use super::ParticleState;
 use super::ParticleStyle;
@@ -194,6 +196,61 @@ fn clear_target(device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Textu
         multiview_mask: None,
     });
     queue.submit([encoder.finish()]);
+}
+
+/// Grid side of the flipbook test atlas (2×2 cells).
+const ATLAS_GRID: u32 = 2;
+/// Side of one atlas cell in texels.
+const ATLAS_CELL: u32 = 2;
+/// Edge of the flipbook test atlas in texels.
+const ATLAS_SIZE: u32 = ATLAS_GRID * ATLAS_CELL;
+/// Target pixel probed by the flipbook test: inside cell 0 and the radial disc.
+const ATLAS_PROBE: usize = 12;
+
+/// A 2×2 flipbook atlas of 2×2-texel cells, row-major: cell 0 transparent,
+/// cell 1 white, cell 2 red, cell 3 green.
+fn flipbook_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let extent = wgpu::Extent3d {
+        width: ATLAS_SIZE,
+        height: ATLAS_SIZE,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("particle flipbook atlas"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let mut texels = vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * TEXEL_BYTES) as usize];
+    for y in 0..ATLAS_SIZE {
+        for x in 0..ATLAS_SIZE {
+            let cell = (y / ATLAS_CELL) * ATLAS_GRID + x / ATLAS_CELL;
+            let color = match cell {
+                1 => SPRITE_WHITE,
+                2 => [u8::MAX, 0, 0, u8::MAX],
+                3 => [0, u8::MAX, 0, u8::MAX],
+                _ => SPRITE_CLEAR,
+            };
+            let base = ((y * ATLAS_SIZE + x) * TEXEL_BYTES) as usize;
+            texels[base..base + TEXEL_BYTES as usize].copy_from_slice(&color);
+        }
+    }
+    queue.write_texture(
+        texture.as_image_copy(),
+        &texels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(ATLAS_SIZE * TEXEL_BYTES),
+            rows_per_image: Some(ATLAS_SIZE),
+        },
+        extent,
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// A 2×2 RGBA8 sprite: the left texels are transparent black, the right ones
@@ -1445,6 +1502,76 @@ fn gpu_parity_particle_texture_modulates_the_sprite() {
     let right = target_alpha(&words, 56, 32);
     assert_eq!(left, 0.0, "the transparent texel zeroes the sprite: {left}");
     assert!(right > 0.1, "the white texel keeps the sprite: {right}");
+}
+
+#[test]
+fn gpu_parity_flipbook_advances_the_atlas_cell() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let (target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    // One particle, spawned once, covering the target: its age selects the
+    // frame, so consecutive frames must sample consecutive atlas cells.
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [10.0, 10.0],
+        speed: [0.0, 0.0],
+        size: [screen_cover(), screen_cover()],
+        color_start: Vec4::ONE,
+        color_end: Vec4::ONE,
+        blend: super::ParticleBlend::Alpha,
+        style: ParticleStyle::Billboard,
+        max_particles: 16,
+        seed: 5,
+        flipbook: ParticleFlipbook {
+            columns: ATLAS_GRID,
+            rows: ATLAS_GRID,
+            frame_count: ATLAS_GRID * ATLAS_GRID,
+            mode: FlipbookMode::Loop,
+            frames_per_second: 60.0,
+        },
+        ..Default::default()
+    };
+    let placed = instance(emitter);
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let mut state = ParticleState::default();
+    state.set_texture(Some(flipbook_atlas(&device, &queue)), Some(sampler));
+    let mut probe = Vec::new();
+    for _ in 0..2 {
+        clear_target(&device, &queue, &target_view);
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        let words = read_target(&device, &queue, &target);
+        probe.push(target_alpha(&words, ATLAS_PROBE, ATLAS_PROBE));
+    }
+    assert_eq!(
+        probe[0], 0.0,
+        "frame 0 samples the transparent atlas cell: {probe:?}"
+    );
+    assert!(
+        probe[1] > 0.1,
+        "frame 1 samples the opaque atlas cell: {probe:?}"
+    );
 }
 
 #[test]

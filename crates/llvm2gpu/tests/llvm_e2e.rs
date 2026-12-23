@@ -3824,7 +3824,7 @@ fn translated_vertex_and_fragment_stages_draw_the_screen_uv() {
     let wgsl = format!("{}\n{}", vs.wgsl, fs.wgsl);
     let Some((device, queue)) = device() else {
         assert!(
-            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            !gpu_required(),
             "ORNIS_REQUIRE_GPU is set but no wgpu device"
         );
         eprintln!("SKIPPED (no wgpu device)");
@@ -4051,7 +4051,7 @@ fn assert_gpu_floats(outputs: &[f32], want: &[f32], case: &str) {
 fn gpu_outputs(translated: &ornis_llvm2gpu::Translated) -> Option<Vec<f32>> {
     let Some((device, queue)) = device() else {
         assert!(
-            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            !gpu_required(),
             "ORNIS_REQUIRE_GPU is set but no wgpu device"
         );
         eprintln!("SKIPPED (no wgpu device)");
@@ -4067,6 +4067,13 @@ fn gpu_outputs(translated: &ornis_llvm2gpu::Translated) -> Option<Vec<f32>> {
 /// backend behind `Backends::all()` — on llvmpipe they failed for a reason that
 /// has nothing to do with the translation.
 const GATE_BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN.union(wgpu::Backends::METAL);
+
+/// Whether `ORNIS_REQUIRE_GPU` turns a missing GPU or wasm target into a
+/// failure instead of a skip (the contract lives in
+/// `ornis_gpu_abi::gpu_env`).
+fn gpu_required() -> bool {
+    ornis_gpu_abi::gpu_env::gpu_required()
+}
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -4839,7 +4846,7 @@ fn memset_zeroed_array_matches_the_cpu_on_gpu() {
     let translated = translate(&ir).expect("dynamic array");
     let Some((device, queue)) = device() else {
         assert!(
-            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            !gpu_required(),
             "ORNIS_REQUIRE_GPU is set but no wgpu device"
         );
         eprintln!("SKIPPED (no wgpu device)");
@@ -6182,7 +6189,7 @@ start:
 
     let Some((device, queue)) = device() else {
         assert!(
-            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            !gpu_required(),
             "ORNIS_REQUIRE_GPU is set but no wgpu device"
         );
         eprintln!("SKIPPED (no wgpu device)");
@@ -6452,7 +6459,7 @@ fn the_cross_crate_shader_matches_the_cpu_on_gpu() {
             .expect("the linked closure translates");
     let Some((device, queue)) = device() else {
         assert!(
-            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            !gpu_required(),
             "ORNIS_REQUIRE_GPU is set but no wgpu device"
         );
         eprintln!("SKIPPED (no wgpu device)");
@@ -6690,7 +6697,7 @@ start:
     );
     let Some((device, queue)) = device() else {
         assert!(
-            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            !gpu_required(),
             "ORNIS_REQUIRE_GPU is set but no wgpu device"
         );
         eprintln!("SKIPPED (no wgpu device)");

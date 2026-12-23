@@ -1,6 +1,7 @@
 //! CPU material images and their lossless scene transport representation.
 
-use ornis_texture::{CpuImage, Ktx2Image, TextureImage};
+use crate::scene::RenderTextureId;
+use ornis_texture::{CpuImage, Ktx2Image, TextureImage, TextureRole};
 use serde::{Deserialize, Serialize};
 
 /// How a normal map stores its tangent-space vector.
@@ -11,6 +12,42 @@ pub enum NormalMapFormat {
     Rgb,
     /// Encoded X and Y. The shader reconstructs a positive Z.
     TwoChannel,
+}
+
+/// Camera output textures bound to material image slots, by texture name.
+///
+/// One optional [`RenderTextureId`] per color [`TextureRole`] (base color and
+/// emissive): when a slot names a texture, the material samples the image a
+/// camera renders into that texture instead of a CPU image
+/// ([`MaterialImages`] keeps both kinds, so a scene can mix them). Data roles
+/// (metallic-roughness, normal, occlusion) never sample a camera output: the
+/// camera image is color with an sRGB transfer function and would be decoded
+/// as data. The link is by name, not by GPU handle: a resize or a cache
+/// renumber re-resolves it and never breaks the binding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialRenderTargets {
+    /// Base-color slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_color: Option<RenderTextureId>,
+    /// Emissive slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive: Option<RenderTextureId>,
+}
+
+impl MaterialRenderTargets {
+    /// True when no slot names a texture (the default, absent on the wire).
+    pub fn is_empty(&self) -> bool {
+        self.base_color.is_none() && self.emissive.is_none()
+    }
+
+    /// Texture named for `role`, if any. Data roles never resolve.
+    pub fn get(&self, role: TextureRole) -> Option<&RenderTextureId> {
+        match role {
+            TextureRole::BaseColor => self.base_color.as_ref(),
+            TextureRole::Emissive => self.emissive.as_ref(),
+            TextureRole::MetallicRoughness | TextureRole::Normal | TextureRole::Occlusion => None,
+        }
+    }
 }
 
 /// Imported images and glTF map factors, independent of GPU texture handles.
@@ -31,6 +68,10 @@ pub struct MaterialImages {
     /// Ambient occlusion image.
     #[serde(default, with = "image")]
     pub occlusion: Option<TextureImage>,
+    /// Camera output textures per slot, by name. Empty on the wire when no
+    /// slot names one.
+    #[serde(default, skip_serializing_if = "MaterialRenderTargets::is_empty")]
+    pub render_targets: MaterialRenderTargets,
     /// Normal-map XY multiplier.
     #[serde(default = "one")]
     pub normal_scale: f32,
@@ -108,6 +149,7 @@ impl Default for MaterialImages {
             emissive: None,
             normal: None,
             occlusion: None,
+            render_targets: MaterialRenderTargets::default(),
             normal_scale: 1.0,
             occlusion_strength: 1.0,
             normal_format: NormalMapFormat::Rgb,
@@ -129,6 +171,7 @@ impl From<&ornis_gltf::LoadedMaterial> for MaterialImages {
             occlusion: material.textures.occlusion_texture.clone(),
             normal_scale: material.normal_scale,
             occlusion_strength: material.occlusion_strength,
+            ..Default::default()
         }
     }
 }
@@ -308,6 +351,29 @@ mod tests {
             .is_err()
         );
         assert!(serde_json::from_str::<MaterialImages>(r#"{"normal":{"Ktx2":[1,2,3]}}"#).is_err());
+    }
+
+    #[test]
+    fn render_targets_round_trip_and_stay_absent_when_empty() {
+        let empty = MaterialImages::default();
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(!json.contains("render_targets"), "{json}");
+        let id = RenderTextureId::new("screen").unwrap();
+        let images = MaterialImages {
+            render_targets: MaterialRenderTargets {
+                base_color: Some(id.clone()),
+                emissive: Some(id),
+            },
+            ..Default::default()
+        };
+        let decoded: MaterialImages =
+            serde_json::from_str(&serde_json::to_string(&images).unwrap()).unwrap();
+        assert_eq!(decoded, images);
+        assert_eq!(
+            decoded.render_targets.get(TextureRole::BaseColor),
+            Some(&RenderTextureId::new("screen").unwrap())
+        );
+        assert!(decoded.render_targets.get(TextureRole::Normal).is_none());
     }
 
     #[test]

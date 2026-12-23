@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=311) reason: "one kernel library: the shared record type, the spawn hash and the integration step the host reference mirrors"
+// qual:allow(srp, file_length=381) reason: "one kernel library: the shared record type, the spawn hash and the integration step the host reference mirrors"
 //! GPU particle system kernels for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One ping-pong list of self-contained particle records is advanced every
@@ -21,10 +21,13 @@
 #![no_std]
 #![warn(missing_docs)]
 
+use ornis_gpu_abi::particles::FLIPBOOK_LOOP;
+use ornis_gpu_abi::particles::FLIPBOOK_ONCE;
 use ornis_gpu_abi::particles::MIN_JITTER_LEN2;
 use ornis_gpu_abi::particles::PARAM_COLUMNS;
 use ornis_gpu_abi::particles::STREAM_ANGLE;
 use ornis_gpu_abi::particles::STREAM_ANGULAR_SPEED;
+use ornis_gpu_abi::particles::STREAM_FLIPBOOK;
 use ornis_gpu_abi::particles::STREAM_LIFETIME;
 use ornis_gpu_abi::particles::STREAM_SHAPE_X;
 use ornis_gpu_abi::particles::STREAM_SHAPE_Y;
@@ -39,6 +42,7 @@ use ornis_gpu_shader::Vec3;
 use ornis_gpu_shader::clamp;
 use ornis_gpu_shader::cross_lane;
 use ornis_gpu_shader::dot3;
+use ornis_gpu_shader::floor;
 use ornis_gpu_shader::fract;
 use ornis_gpu_shader::mix;
 use ornis_gpu_shader::normalize_lane;
@@ -79,6 +83,87 @@ pub fn column<const C: usize>(params: Params) -> (f32, f32, f32, f32) {
         params.vec4_lane::<C, 2>(),
         params.vec4_lane::<C, 3>(),
     )
+}
+
+/// Flipbook playback state of one particle.
+///
+/// The record carries the whole state, so the shared simulate pass can advance
+/// the frame without the emitter's uniform: the settings are copied in at
+/// spawn and the selected frame is re-derived from the age every step.
+#[derive(Clone, Copy)]
+pub struct Flipbook {
+    /// Current frame index the draw samples.
+    pub frame: f32,
+    /// Playback rate, frames per second.
+    pub rate: f32,
+    /// Frames in the sprite atlas.
+    pub count: f32,
+    /// Mode: [`FLIPBOOK_LOOP`] or
+    /// [`FLIPBOOK_ONCE`].
+    pub mode: f32,
+    /// Atlas grid columns.
+    pub columns: f32,
+    /// Atlas grid rows.
+    pub rows: f32,
+}
+
+impl Flipbook {
+    /// The empty playback state, used as the padding value of the sort.
+    pub const EMPTY: Self = Self {
+        frame: 0.0,
+        rate: 0.0,
+        count: 1.0,
+        mode: FLIPBOOK_LOOP,
+        columns: 1.0,
+        rows: 1.0,
+    };
+
+    /// The playback state at `age`: the frame selected from the age and the
+    /// particle's random phase, the settings kept.
+    ///
+    /// A single-frame flipbook returns unchanged (no hash, frame stays `0`),
+    /// so the default 1x1 path is the identity.
+    #[inline(always)]
+    pub fn at(self, age: f32, birth: u32) -> Self {
+        if self.count <= 1.0 {
+            return self;
+        }
+        Self {
+            frame: flipbook_frame(age, self.rate, self.count, self.mode, flipbook_phase(birth)),
+            rate: self.rate,
+            count: self.count,
+            mode: self.mode,
+            columns: self.columns,
+            rows: self.rows,
+        }
+    }
+}
+
+/// The frame index of a flipbook at `age`, in `[0, count)`.
+///
+/// The cursor is `age · rate + phase` in frames (the phase, in `[0, 1)`,
+/// offsets the start so equal-age particles do not animate in lockstep).
+/// [`FLIPBOOK_ONCE`] clamps on the
+/// last frame; the loop mode wraps through `fract`, which stays exact for any
+/// age instead of a cursor that grows without bound. `count <= 1` is always
+/// frame `0`.
+#[inline(always)]
+pub fn flipbook_frame(age: f32, rate: f32, count: f32, mode: f32, phase: f32) -> f32 {
+    if count <= 1.0 {
+        return 0.0;
+    }
+    let cursor = age * rate + phase;
+    if mode == FLIPBOOK_ONCE {
+        return f32::min(floor(cursor), count - 1.0);
+    }
+    let local = fract(cursor / count) * count;
+    f32::min(floor(local), count - 1.0)
+}
+
+/// Random start phase of `birth`, in `[0, 1)`.
+#[inline(always)]
+pub fn flipbook_phase(birth: u32) -> f32 {
+    crate::rng::hash_unit(birth, STREAM_FLIPBOOK)
 }
 
 /// One particle, as the record stores it (see [`ornis_gpu_abi::particles`]).
@@ -128,6 +213,8 @@ pub struct Particle {
     pub angle: f32,
     /// Rotation speed, in radians per second.
     pub angular_speed: f32,
+    /// Flipbook playback state of the sprite atlas.
+    pub flipbook: Flipbook,
 }
 
 impl Particle {
@@ -153,6 +240,7 @@ impl Particle {
         style: 0.0,
         angle: 0.0,
         angular_speed: 0.0,
+        flipbook: Flipbook::EMPTY,
     };
 
     /// The record with the sentinel key the sort pads with.
@@ -297,6 +385,16 @@ pub struct SpawnDesc {
     pub angular_speed_min: f32,
     /// Fastest rotation speed, radians per second.
     pub angular_speed_max: f32,
+    /// Flipbook playback rate, frames per second.
+    pub frame_rate: f32,
+    /// Frames in the sprite atlas.
+    pub frame_count: f32,
+    /// Flipbook mode: loop or once.
+    pub frame_mode: f32,
+    /// Atlas grid columns.
+    pub atlas_columns: f32,
+    /// Atlas grid rows.
+    pub atlas_rows: f32,
     /// Camera eye, for the initial sort key.
     pub camera: Vec3,
     /// Camera forward axis, for the initial sort key.
@@ -356,6 +454,15 @@ pub fn spawn_particle(desc: SpawnDesc, birth: u32) -> Particle {
         style: desc.style,
         angle,
         angular_speed: mix(desc.angular_speed_min, desc.angular_speed_max, u9),
+        // Age 0 and a phase in `[0, 1)` select frame 0.
+        flipbook: Flipbook {
+            frame: 0.0,
+            rate: desc.frame_rate,
+            count: desc.frame_count,
+            mode: desc.frame_mode,
+            columns: desc.atlas_columns,
+            rows: desc.atlas_rows,
+        },
     }
 }
 
@@ -408,7 +515,8 @@ pub struct StepDesc {
 
 /// One semi-implicit Euler step of `particle`: velocity first (gravity, wind,
 /// the force field at the particle position and linear drag), then position
-/// with the new velocity, then age and the refreshed sort key.
+/// with the new velocity, then age, the refreshed sort key and the flipbook
+/// frame selected from the new age.
 ///
 /// The same function runs in the simulate kernel and in the host reference.
 #[must_use]
@@ -422,10 +530,11 @@ pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
         integrate_velocity(particle.velocity.z, accel.z, step.drag, step.dt),
     );
     let position = vec_add(particle.position, vec_scale(velocity, step.dt));
+    let age = particle.age + step.dt;
     Particle {
         position,
         velocity,
-        age: particle.age + step.dt,
+        age,
         lifetime: particle.lifetime,
         size_start: particle.size_start,
         size_end: particle.size_end,
@@ -443,6 +552,7 @@ pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
         style: particle.style,
         angle: wrap_angle(particle.angle + particle.angular_speed * step.dt),
         angular_speed: particle.angular_speed,
+        flipbook: particle.flipbook.at(age, particle.birth),
     }
 }
 

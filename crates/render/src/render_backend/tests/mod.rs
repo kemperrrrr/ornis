@@ -3,9 +3,11 @@
 use super::*;
 
 mod clusters;
+mod clusters_readback;
 mod csm_submit;
 mod custom_mesh;
 mod golden;
+mod ies;
 mod lights;
 mod probe;
 mod shadows_atlas;

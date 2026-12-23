@@ -48,6 +48,8 @@ pub mod shader {
 /// Host-only: the shaders themselves never need it, and it spawns processes.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod coverage;
+/// The `ORNIS_REQUIRE_GPU` contract shared by every GPU-gated test and bench.
+pub mod gpu_env;
 /// Import names the offline translator recognizes.
 pub mod symbols;
 
@@ -67,6 +69,9 @@ pub mod thresholds {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use gpu_abi::{HostMemory, with_host};
+#[cfg(not(target_arch = "wasm32"))]
+pub use gpu_env::gpu_required;
+pub use gpu_env::gpu_required_from;
 pub use gpu_ref::{GpuRef, Storage, StorageSpace, Uniform, UniformSpace};
 #[cfg(not(target_arch = "wasm32"))]
 pub use layout::encode_types_section;

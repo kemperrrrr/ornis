@@ -4192,22 +4192,21 @@ mod contact_scene_tests {
         }
     }
 
-    /// A scene with an unported element kind (tet) is declined by the device
-    /// path as an unsupported scene (#350 seam): one counted fallback per
-    /// step, and the body still steps on the CPU. Cloth is ported since M2;
-    /// volumetric tets are M3.
+    /// A deformable body with mass-proportional damping is declined by the
+    /// device path as an unsupported scene (#350 seam): damping has no device
+    /// scene record yet. One counted fallback per step, and the body still
+    /// steps on the CPU. Every element kind is ported since M3.
     #[test]
-    fn unported_element_scene_declines_device_with_unsupported_reason() {
+    fn damped_element_scene_declines_device_with_unsupported_reason() {
         let Some((device, queue)) = device() else {
             return;
         };
         let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
         engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0));
-        let solid = engine.add_deformable(super::DeformableBody::tet_cube(super::TetDesc::new(
-            Vec3::ZERO,
-            1.0,
-            1,
-        )));
+        let mut solid_body =
+            super::DeformableBody::tet_cube(super::TetDesc::new(Vec3::ZERO, 1.0, 1));
+        solid_body.damping = 1.0;
+        let solid = engine.add_deformable(solid_body);
         let solver = std::sync::Arc::new(
             crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 4096)
                 .expect("multi solver"),

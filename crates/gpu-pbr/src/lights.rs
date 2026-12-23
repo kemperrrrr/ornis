@@ -6,6 +6,10 @@
 //! is where the three shadow selectors live: cascaded, spot/atlas and cube.
 
 use ornis_gpu_openpbr::layers::normalize3;
+use ornis_gpu_openpbr::math::add3;
+use ornis_gpu_openpbr::math::disk_closest;
+use ornis_gpu_openpbr::math::rectangle_closest_offset;
+use ornis_gpu_openpbr::math::rectangle_radius;
 use ornis_gpu_openpbr::math::scale3;
 use ornis_gpu_openpbr::math::sub3;
 use ornis_gpu_openpbr::math::v3;
@@ -16,12 +20,16 @@ use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::Vec3;
+use ornis_gpu_shader::clamp;
 use ornis_gpu_shader::dot3;
 use ornis_gpu_shader::length3;
 use ornis_gpu_shader::mix;
 use ornis_gpu_shader::smoothstep;
 
 use crate::layout::GROUP;
+use crate::layout::LANE_W;
+use crate::layout::LANE_Y;
+use crate::layout::LANE_Z;
 use crate::layout::LIGHT_COLOR_WORD;
 use crate::layout::LIGHT_DIRECTION_WORD;
 use crate::layout::LIGHT_INTENSITY_WORD;
@@ -42,6 +50,10 @@ const EPS: f32 = 0.000001;
 pub const POINT_OR_SPOT_KIND_EDGE: f32 = 0.5;
 /// `kind` at or above which a point light is a spot.
 pub const SPOT_KIND_EDGE: f32 = 1.5;
+/// `kind` at or above which a light is an area emitter (rectangle/disk).
+pub const AREA_KIND_EDGE: f32 = 2.5;
+/// Kind scalar of a disk area light (`LIGHT_KIND_DISK`).
+pub const DISK_KIND: f32 = 4.0;
 /// Fraction of the range at which the cutoff starts falling off.
 const RANGE_CUTOFF_INNER_FRACTION: f32 = 0.99;
 /// `params.x` at or above which a directional light casts cascaded shadows.
@@ -146,8 +158,82 @@ pub fn light_base<const CIB: u32>(
     }
 }
 
+/// Closest point on the emitter to `p`: the rectangle or disk surface for
+/// area lights, the light centre for punctual kinds.
+///
+/// Area layout (no struct growth): a rectangle carries its centre in
+/// `position.xyz`, its `u` axis in `direction.xyz` and its `v` axis in
+/// `kind.yzw`; a disk carries its centre in `position.xyz` and its normal in
+/// `kind.yzw`. `direction.w` is unused (`0`).
+#[inline(always)]
+pub fn light_surface_point<const LIGHTS_B: u32>(
+    lights: &Storage<u32, GROUP, LIGHTS_B, ReadOnly>,
+    light: &LightRef,
+    p: Vec3,
+) -> Vec3 {
+    let kind = light.word::<LIGHTS_B>(lights, LIGHT_KIND_WORD);
+    let center = light.xyz::<LIGHTS_B>(lights, LIGHT_POSITION_WORD);
+    if kind < AREA_KIND_EDGE {
+        return center;
+    }
+    let shape = v3(
+        light.word::<LIGHTS_B>(lights, LIGHT_KIND_WORD + LANE_Y),
+        light.word::<LIGHTS_B>(lights, LIGHT_KIND_WORD + LANE_Z),
+        light.word::<LIGHTS_B>(lights, LIGHT_KIND_WORD + LANE_W),
+    );
+    if kind < DISK_KIND {
+        let u = normalize3(light.xyz::<LIGHTS_B>(lights, LIGHT_DIRECTION_WORD));
+        let hx = light.word::<LIGHTS_B>(lights, LIGHT_PARAMS_WORD + 1);
+        let hy = light.word::<LIGHTS_B>(lights, LIGHT_PARAMS_WORD + 2);
+        return add3(
+            center,
+            rectangle_closest_offset(sub3(p, center), u, normalize3(shape), hx, hy),
+        );
+    }
+    let radius = light.word::<LIGHTS_B>(lights, LIGHT_PARAMS_WORD + 1);
+    disk_closest(center, normalize3(shape), radius, p)
+}
+
+/// Radius of the sphere that encloses the emitter: the rectangle's half
+/// diagonal `sqrt(hx² + hy²)`, the disk radius, `0` for punctual kinds.
+#[inline(always)]
+pub fn light_described_radius<const LIGHTS_B: u32>(
+    lights: &Storage<u32, GROUP, LIGHTS_B, ReadOnly>,
+    light: &LightRef,
+) -> f32 {
+    let kind = light.word::<LIGHTS_B>(lights, LIGHT_KIND_WORD);
+    if kind < AREA_KIND_EDGE {
+        return 0.0;
+    }
+    if kind < DISK_KIND {
+        let hx = light.word::<LIGHTS_B>(lights, LIGHT_PARAMS_WORD + 1);
+        let hy = light.word::<LIGHTS_B>(lights, LIGHT_PARAMS_WORD + 2);
+        return rectangle_radius(hx, hy);
+    }
+    light.word::<LIGHTS_B>(lights, LIGHT_PARAMS_WORD + 1)
+}
+
+/// Angular radius of the emitter seen from `p`, used to widen the specular
+/// lobe: `0` for punctual lights and for zero-size emitters, so an area light
+/// of size zero shades bit-exactly like a point light.
+#[inline(always)]
+pub fn light_area_spread<const LIGHTS_B: u32>(
+    lights: &Storage<u32, GROUP, LIGHTS_B, ReadOnly>,
+    light: &LightRef,
+    p: Vec3,
+) -> f32 {
+    let radius = light_described_radius::<LIGHTS_B>(lights, light);
+    if radius <= 0.0 {
+        return 0.0;
+    }
+    let offset = sub3(light_surface_point::<LIGHTS_B>(lights, light, p), p);
+    let dist = length3(offset.x, offset.y, offset.z);
+    clamp(radius / max_f32(dist, EPS), 0.0, 1.0)
+}
+
 /// Unit vector toward the light: the stored direction for a directional or spot
-/// light, the direction to the light centre for a point light.
+/// light, the direction to the light centre for a point light and to the
+/// nearest emitter point for an area light.
 #[inline(always)]
 pub fn light_dir<const LIGHTS_B: u32>(
     lights: &Storage<u32, GROUP, LIGHTS_B, ReadOnly>,
@@ -156,17 +242,22 @@ pub fn light_dir<const LIGHTS_B: u32>(
 ) -> Vec3 {
     let kind = light.word::<LIGHTS_B>(lights, LIGHT_KIND_WORD);
     let to_light = sub3(
-        light.xyz::<LIGHTS_B>(lights, LIGHT_POSITION_WORD),
+        light_surface_point::<LIGHTS_B>(lights, light, frame.world_pos),
         frame.world_pos,
     );
     let dist = length3(to_light.x, to_light.y, to_light.z);
     let to_point = scale3(to_light, 1.0 / max_f32(dist, EPS));
     let use_point = step(POINT_OR_SPOT_KIND_EDGE, kind);
-    normalize3(mix3(
-        normalize3(light.xyz::<LIGHTS_B>(lights, LIGHT_DIRECTION_WORD)),
-        to_point,
-        use_point,
-    ))
+    let dir = normalize3(light.xyz::<LIGHTS_B>(lights, LIGHT_DIRECTION_WORD));
+    // A zero-size area emitter is a point light: take the punctual path with
+    // the point direction word so the result is bit-identical (the mix at
+    // factor 1 is not exactly its second argument in floating point).
+    let is_area = step(AREA_KIND_EDGE, kind);
+    let is_zero = 1.0 - step(EPS, light_described_radius::<LIGHTS_B>(lights, light));
+    if is_area * is_zero > LIGHT_SELECTOR_SPLIT {
+        return normalize3(mix3(v3(0.0, 0.0, 1.0), to_point, use_point));
+    }
+    normalize3(mix3(dir, to_point, use_point))
 }
 
 /// Radiance arriving from one light: colour × intensity, range cutoff, spot
@@ -194,10 +285,8 @@ pub fn shaded_radiance<
     let world_pos = &frame.world_pos;
     let cam_pos = &frame.cam_pos;
     let kind = light.word::<LIGHTS_B>(lights, LIGHT_KIND_WORD);
-    let to_light = sub3(
-        light.xyz::<LIGHTS_B>(lights, LIGHT_POSITION_WORD),
-        *world_pos,
-    );
+    let surface = light_surface_point::<LIGHTS_B>(lights, light, *world_pos);
+    let to_light = sub3(surface, *world_pos);
     let dist = length3(to_light.x, to_light.y, to_light.z);
     let use_point = step(POINT_OR_SPOT_KIND_EDGE, kind);
     let range = light.word::<LIGHTS_B>(lights, LIGHT_PARAMS_WORD);
@@ -211,6 +300,8 @@ pub fn shaded_radiance<
     ));
     let axis = normalize3(light.xyz::<LIGHTS_B>(lights, LIGHT_DIRECTION_WORD));
     let cos_theta = dot3(axis.x, axis.y, axis.z, to_frag.x, to_frag.y, to_frag.z);
+    // Area lights have no cone: only a genuine spot applies the falloff.
+    let is_spot = step(SPOT_KIND_EDGE, kind) * (1.0 - step(AREA_KIND_EDGE, kind));
     let cone = mix(
         1.0,
         smoothstep(
@@ -218,7 +309,7 @@ pub fn shaded_radiance<
             light.word::<LIGHTS_B>(lights, LIGHT_PARAMS_WORD + 1),
             cos_theta,
         ),
-        step(SPOT_KIND_EDGE, kind),
+        is_spot,
     );
     let attenuation = mix(1.0, 1.0 / max_f32(dist * dist, EPS), use_point);
     let mut radiance = scale3(

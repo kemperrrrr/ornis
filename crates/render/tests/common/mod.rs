@@ -8,7 +8,8 @@
 //! Skip contract: [`HeadlessScene::new`] returns `None` when no wgpu
 //! adapter is available. [`adapter_or_skip`] prints the SKIP note, so
 //! the gate stays green on machines without GPU drivers (CI provides
-//! lavapipe). `ORNIS_REQUIRE_GPU=1` panics instead of skipping.
+//! lavapipe). `ORNIS_REQUIRE_GPU` (non-empty, not `0`) panics instead of
+//! skipping.
 
 /// Scene pieces of the 320×180 culling pixel gates.
 pub mod cull_scene;
@@ -72,9 +73,9 @@ pub fn request_device_with(
 
 /// Adapter triple, or `None` when the gate should skip.
 ///
-/// `ORNIS_REQUIRE_GPU=1` (the CI `test` shard) panics instead of
-/// skipping: a missing adapter must not turn a GPU gate into a pass.
-/// An explicit `ORNIS_REQUIRE_GPU=0` keeps the skip.
+/// `ORNIS_REQUIRE_GPU` (non-empty, not `0`; the CI `test` shard sets
+/// `1`) panics instead of skipping: a missing adapter must not turn a GPU
+/// gate into a pass. An explicit `ORNIS_REQUIRE_GPU=0` keeps the skip.
 pub fn adapter_or_skip() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     finish_adapter(request_device())
 }
@@ -93,7 +94,7 @@ pub fn adapter_or_skip_with(
 fn finish_adapter(
     found: Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)>,
 ) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let require_gpu = matches!(std::env::var("ORNIS_REQUIRE_GPU").as_deref(), Ok("1"));
+    let require_gpu = ornis_render::gpu_required();
     match found {
         Some(device) => Some(device),
         None if require_gpu => {

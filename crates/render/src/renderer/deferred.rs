@@ -394,6 +394,7 @@ impl Renderer3D {
                 "ao_tex" => Some(wgpu::BindingResource::TextureView(
                     screen_ao.unwrap_or_else(|| self.ao_white_view()),
                 )),
+                "ies_atlas" => Some(wgpu::BindingResource::TextureView(self.ies_atlas.view())),
                 _ => self.clusters.entry(r.name),
             })
             .unwrap_or_default(),
@@ -479,7 +480,7 @@ impl Renderer3D {
     /// Deferred g-buffer plus lighting into `target`, without the forward
     /// pass. Test-only: the edge probe needs the deferred term alone.
     #[cfg(test)]
-    pub(super) fn render_deferred_frame(
+    pub(crate) fn render_deferred_frame(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -546,6 +547,9 @@ impl Renderer3D {
         mesh: &Mesh,
         instance_count: u32,
     ) {
+        // One non-blocking reap per frame: the previous frame's occupancy
+        // publishes here when its map is done; this frame arms the next.
+        self.poll_cluster_stats(device);
         let g = self.scene_gbuffer_targets();
         self.render_gbuffer(device, encoder, &g, mesh, instance_count);
         // Depth pre-passes for shadowed lights (no-op when none).

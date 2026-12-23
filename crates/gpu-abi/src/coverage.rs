@@ -261,15 +261,15 @@ pub fn wasm32_installed() -> bool {
 /// Whether this environment requires the wasm32 target to be installed.
 ///
 /// `ORNIS_REQUIRE_WASM` is set by the shards that run `rustup target add
-/// wasm32-unknown-unknown`; `ORNIS_REQUIRE_GPU` implies it, because the GPU
-/// parity gates compile a wasm32 kernel. Coverage Nightly sets the latter, so it
-/// requires the target too and installs it. Only an environment that sets
-/// neither — a developer shell — may skip.
+/// wasm32-unknown-unknown`; a GPU requirement ([`crate::gpu_required`], the
+/// `ORNIS_REQUIRE_GPU` contract of [`crate::gpu_env`]) implies it, because the
+/// GPU parity gates compile a wasm32 kernel. Coverage Nightly sets the latter,
+/// so it requires the target too and installs it. Only an environment that
+/// sets neither — a developer shell — may skip.
 // qual:api — nested-build guard; in-tree callers are the integration tests.
 #[must_use]
 pub fn wasm32_required() -> bool {
-    std::env::var_os("ORNIS_REQUIRE_GPU").is_some()
-        || std::env::var_os("ORNIS_REQUIRE_WASM").is_some()
+    crate::gpu_required() || std::env::var_os("ORNIS_REQUIRE_WASM").is_some()
 }
 
 #[cfg(test)]

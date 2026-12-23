@@ -2,13 +2,8 @@
 use super::ao::ao_white_staging_bytes;
 use super::*;
 /// Usage of the per-object record buffer (growth keeps it, see
-/// `grown_storage_buffer`).
-#[cfg(not(test))]
-const PER_OBJECT_USAGE: wgpu::BufferUsages =
-    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
-/// Test builds add `COPY_SRC`: the dirty-run upload tests read the
-/// resident records back.
-#[cfg(test)]
+/// `grown_storage_buffer`). `COPY_SRC` feeds the attach motion history: the
+/// GPU-IK pass publishes the model it wrote, never reading it back.
 const PER_OBJECT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
@@ -121,6 +116,7 @@ impl Renderer3D {
         let palette_buffer = Self::create_palette_buffer(device, 1);
         let previous_palette_buffer = Self::create_palette_buffer(device, 1);
         let palette_history = Self::create_palette_buffer(device, 1);
+        let attach_model_history = Self::create_attach_history_buffer(device, max_objects);
         let (skinned_pipeline, skinned_motion_pipeline, skinned_bind_group_layout) =
             Self::create_skinned_pipeline(
                 device,
@@ -191,6 +187,7 @@ impl Renderer3D {
             max_objects: std::sync::atomic::AtomicU32::new(max_objects),
             max_materials: std::sync::atomic::AtomicU32::new(max_materials),
             format,
+            output_format: std::sync::RwLock::new(None),
             width,
             height,
             gbuffer,
@@ -212,6 +209,10 @@ impl Renderer3D {
             previous_palette_buffer: std::sync::RwLock::new(previous_palette_buffer),
             palette_history: std::sync::RwLock::new(palette_history),
             previous_ik_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
+            attach_model_history: std::sync::RwLock::new(attach_model_history),
+            previous_attach_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
+            staged_attach_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
+            attach_motion: std::sync::RwLock::new(std::collections::HashMap::new()),
             previous_skin_palettes: std::sync::RwLock::new(std::collections::HashMap::new()),
             custom_mesh_cache: std::sync::RwLock::new(super::mesh_cache::CustomMeshCache::default()),
             plain_geometry: std::sync::Mutex::default(),
@@ -275,10 +276,7 @@ impl Renderer3D {
             }),
             clusters,
             clustered_enabled: std::sync::atomic::AtomicBool::new(false),
-            last_cluster_stats: std::sync::RwLock::new(ClusterLightStats {
-                clustered: 0,
-                dropped: 0,
-            }),
+            last_cluster_stats: std::sync::RwLock::new(ClusterLightStats::default()),
             shadow_cube_maps,
             shadow_cube_views,
             shadow_cube_array_view,
@@ -306,6 +304,9 @@ impl Renderer3D {
             ibl_weight_explicit: std::sync::atomic::AtomicBool::new(false),
             ibl_max_mip_bits: std::sync::atomic::AtomicU32::new(0),
             shading_debug: std::sync::atomic::AtomicU32::new(ShadingDebug::Beauty as u32),
+            ies_atlas: ies::IesAtlas::new(device),
+            ies_profile_count: std::sync::atomic::AtomicU32::new(0),
+            last_ies_stats: std::sync::RwLock::new(IesProfileStats::default()),
         }
     }
 
@@ -565,6 +566,19 @@ impl Renderer3D {
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// One model matrix per per-object slot: the GPU attach history the
+    /// motion-vector copies rotate (see `Renderer3D::attach_model_history`).
+    /// `COPY_SRC` feeds the record's previous model, `COPY_DST` the next
+    /// frame's history.
+    pub(super) fn create_attach_history_buffer(device: &wgpu::Device, slots: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("attach model history buffer"),
+            size: crate::ik::MATRIX_BYTES * u64::from(slots.max(1)),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
     }

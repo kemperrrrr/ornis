@@ -7,11 +7,11 @@
 
 /// `f32` words of one particle record.
 ///
-/// The record is fully self-contained: spawn state, the curves' endpoints (so
-/// the shared simulate pass never needs per-emitter data) and the values the
-/// sort and the draw need. Survivors and spawns append to a compact list
-/// without a side table.
-pub const RECORD_WORDS: u32 = 24;
+/// The record is fully self-contained: spawn state, the curves' endpoints and
+/// the flipbook playback settings (so the shared simulate pass never needs
+/// per-emitter data) and the values the sort and the draw need. Survivors and
+/// spawns append to a compact list without a side table.
+pub const RECORD_WORDS: u32 = 30;
 /// First word of the world-space position (`vec3`).
 pub const POSITION: u32 = 0;
 /// First word of the world-space velocity (`vec3`).
@@ -47,6 +47,26 @@ pub const ANGLE: u32 = 22;
 /// Rotation speed in radians per second, sampled from the emitter's
 /// `angular_speed` range.
 pub const ANGULAR_SPEED: u32 = 23;
+/// Flipbook frame index the sprite samples from the atlas.
+///
+/// The spawn starts it at `0`; the simulation re-selects it from the age (see
+/// [`FLIPBOOK_RATE`]) every step, so the draw only reads it.
+pub const FLIPBOOK_FRAME: u32 = 24;
+/// Flipbook playback rate in frames per second.
+pub const FLIPBOOK_RATE: u32 = 25;
+/// Frames in the sprite atlas (`1..=columns · rows`).
+pub const FLIPBOOK_COUNT: u32 = 26;
+/// Flipbook mode: [`FLIPBOOK_LOOP`] or [`FLIPBOOK_ONCE`].
+pub const FLIPBOOK_MODE: u32 = 27;
+/// Columns of the sprite atlas grid.
+pub const ATLAS_COLUMNS: u32 = 28;
+/// Rows of the sprite atlas grid.
+pub const ATLAS_ROWS: u32 = 29;
+
+/// Flipbook mode that wraps to the first frame after the last.
+pub const FLIPBOOK_LOOP: f32 = 0.0;
+/// Flipbook mode that clamps on the last frame.
+pub const FLIPBOOK_ONCE: f32 = 1.0;
 
 /// Draw style of a camera-facing billboard sprite.
 pub const STYLE_BILLBOARD: f32 = 0.0;
@@ -61,7 +81,7 @@ pub const STYLE_ALL: f32 = -1.0;
 /// the shader unpacks with `vec4_lane`, so the WGSL uniform layout (16-byte
 /// aligned vectors) and the plain `[[f32; 4]; N]` host struct agree by
 /// construction.
-pub const PARAM_COLUMNS: usize = 28;
+pub const PARAM_COLUMNS: usize = 30;
 /// `(dt, spawn_count, first_birth, seed)`.
 pub const COL_FRAME: usize = 0;
 /// `(capacity, counter_write, sort_k_shift, sort_j_shift)`.
@@ -141,6 +161,15 @@ pub const COL_ANGULAR: usize = 26;
 /// the counter and a saturated list keeps the first slots in (survivor, then
 /// spawn) order.
 pub const COL_SPAWN: usize = 27;
+/// `(frames_per_second, frame_count, columns, rows)` of the sprite atlas.
+///
+/// The spawn kernel copies the four values into the particle record, where
+/// the shared simulate pass and the draw read them.
+pub const COL_FLIPBOOK: usize = 28;
+/// `(mode, reserved, reserved, reserved)` of the flipbook.
+///
+/// `mode` is [`FLIPBOOK_LOOP`] or [`FLIPBOOK_ONCE`]; the other lanes are zero.
+pub const COL_FLIPBOOK_MODE: usize = 29;
 
 /// Field kind that adds no acceleration.
 pub const FIELD_NONE: u32 = 0;
@@ -283,6 +312,9 @@ pub const STREAM_LIFETIME: u32 = 7;
 pub const STREAM_ANGLE: u32 = 8;
 /// Hash stream of the rotation speed.
 pub const STREAM_ANGULAR_SPEED: u32 = 9;
+/// Hash stream of the flipbook phase, outside the per-birth block so it never
+/// collides with a spawn stream.
+pub const STREAM_FLIPBOOK: u32 = STREAMS_PER_BIRTH;
 
 /// Fourth lane of a `vec4`: the `w` component, the alpha, the 4th field.
 pub const LANE_W: usize = 3;

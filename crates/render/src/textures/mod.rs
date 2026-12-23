@@ -182,6 +182,10 @@ pub struct GpuTexture {
     pub sampler: wgpu::Sampler,
     /// Role the image was uploaded under (selects format and binding).
     pub role: TextureRole,
+    /// True for a camera output texture: it is a frame render target, not an
+    /// uploaded image, so it serves every role and its dimensions follow the
+    /// camera.
+    pub render_target: bool,
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
@@ -414,6 +418,41 @@ impl TextureCache {
         self.used.insert(key);
         Ok(handle)
     }
+
+    /// Registers `entry` under an explicit caller-owned `key` and returns its
+    /// handle, keeping the frame's live set.
+    ///
+    /// For entries without image content to hash (camera render targets, see
+    /// [`crate::render_targets`]): the key is stable while the entry lives, so
+    /// a caller can resolve its handle again after [`Self::evict_unused`]
+    /// renumbers survivors. A key that is already present is replaced in
+    /// place: the handle (and every material binding to it) survives.
+    pub(crate) fn insert_keyed(&mut self, key: u64, entry: GpuTexture) -> TextureHandle {
+        self.used.insert(key);
+        if let Some(&handle) = self.index.get(&key) {
+            self.entries[handle.index()] = entry;
+            return handle;
+        }
+        let handle = TextureHandle::from(self.entries.len());
+        self.entries.push(entry);
+        self.index.insert(key, handle);
+        handle
+    }
+
+    /// Marks the entry stored under `key` live for this frame.
+    pub(crate) fn mark_key_used(&mut self, key: u64) -> bool {
+        if self.index.contains_key(&key) {
+            self.used.insert(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handle currently stored under `key`, if it survived eviction.
+    pub(crate) fn handle_of_key(&self, key: u64) -> Option<TextureHandle> {
+        self.index.get(&key).copied()
+    }
 }
 
 /// Tangent-space normal layout. One definition, shared with scene files.
@@ -537,7 +576,7 @@ impl MaterialTextureSet {
         let live = |role| {
             self.binding(role)
                 .and_then(|handle| cache.get(handle))
-                .is_some_and(|texture| texture.role == role)
+                .is_some_and(|texture| texture.render_target || texture.role == role)
         };
         [
             if live(TextureRole::Normal) {

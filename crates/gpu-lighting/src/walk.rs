@@ -6,7 +6,7 @@
 //! accumulators live here rather than being summed away inside the walk. They
 //! are plain locals: a `&mut` record carried across the loop is outside the
 //! translator's subset.
-// qual:allow(srp, file_length=520) reason: "the walk, its two shadow-selector helpers and the decode frame read as one shader source; splitting them would move the accumulators away from the loop that feeds them"
+// qual:allow(srp, file_length=522) reason: "the walk, its two shadow-selector helpers and the decode frame read as one shader source; splitting them would move the accumulators away from the loop that feeds them"
 
 use ornis_gpu_openpbr::layers::debug_view;
 use ornis_gpu_openpbr::layers::evaluate_base_layer;
@@ -32,9 +32,7 @@ use ornis_gpu_openpbr::math::thin_film_weight_mix;
 use ornis_gpu_openpbr::math::v3;
 use ornis_gpu_pbr::CSM_ACTIVE_EDGE;
 use ornis_gpu_pbr::Frame;
-use ornis_gpu_pbr::LIGHT_DIRECTION_WORD;
 use ornis_gpu_pbr::LIGHT_KIND_WORD;
-use ornis_gpu_pbr::LIGHT_POSITION_WORD;
 use ornis_gpu_pbr::LIGHT_RANGE_WORD;
 use ornis_gpu_pbr::LIGHT_SELECTOR_SPLIT;
 use ornis_gpu_pbr::LIGHT_SHADOW_LAYER_WORD;
@@ -43,7 +41,9 @@ use ornis_gpu_pbr::Material;
 use ornis_gpu_pbr::POINT_OR_SPOT_KIND_EDGE;
 use ornis_gpu_pbr::SPOT_KIND_EDGE;
 use ornis_gpu_pbr::csm_visibility;
+use ornis_gpu_pbr::light_area_spread;
 use ornis_gpu_pbr::light_base;
+use ornis_gpu_pbr::light_dir;
 use ornis_gpu_pbr::point_shadow;
 use ornis_gpu_pbr::shaded_radiance;
 use ornis_gpu_pbr::spot_shadow;
@@ -60,12 +60,14 @@ use ornis_gpu_shader::Vec3;
 use ornis_gpu_shader::cross_lane;
 use ornis_gpu_shader::dot3;
 
+use crate::ies::ies_intensity;
 use crate::layout::BRDF_LUT_BINDING;
 use crate::layout::CLUSTER_INDICES_BINDING;
 use crate::layout::CLUSTERED_LIGHTS_BINDING;
 use crate::layout::CSM_TEX_BINDING;
 use crate::layout::GROUP;
 use crate::layout::IBL_SAMPLER_BINDING;
+use crate::layout::IES_ATLAS_BINDING;
 use crate::layout::IRRADIANCE_BINDING;
 use crate::layout::LIGHTING_BINDING;
 use crate::layout::PREFILTER_BINDING;
@@ -238,7 +240,7 @@ fn light_visibility(
 
 /// `1.0` when `x >= edge`, `0.0` otherwise — the WGSL `step`.
 #[inline(always)]
-fn step(edge: f32, x: f32) -> f32 {
+pub(crate) fn step(edge: f32, x: f32) -> f32 {
     if x < edge { 0.0 } else { 1.0 }
 }
 
@@ -249,7 +251,7 @@ fn step(edge: f32, x: f32) -> f32 {
 /// the caller has already discarded. `ao` scales the ambient and IBL terms
 /// only — direct light, emission and unlit sprites stay untouched.
 // qual:allow(complexity, max_function_lines=300) reason: "one light walk plus the five additive terms and the debug picker it feeds; splitting the walk from its accumulators is what the debug views measure"
-// qual:allow(srp, max_parameters=12) reason: "the fragment sample and one parameter per binding the walk reads; the entry's attributes above are the table"
+// qual:allow(srp, max_parameters=13) reason: "the fragment sample, one parameter per binding the walk reads and the IES atlas; the entry's attributes above are the table"
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn shade(
@@ -265,6 +267,7 @@ pub(crate) fn shade(
     csm_tex: &DepthTexture2dArray<GROUP, CSM_TEX_BINDING>,
     clustered_lights: &Storage<u32, GROUP, CLUSTERED_LIGHTS_BINDING, ReadOnly>,
     cluster_light_indices: &Storage<u32, GROUP, CLUSTER_INDICES_BINDING, ReadOnly>,
+    ies_atlas: &Texture2d<GROUP, IES_ATLAS_BINDING>,
 ) -> Vec3 {
     let mat = sample.mat;
     let frame = sample.frame;
@@ -283,22 +286,25 @@ pub(crate) fn shade(
             sample.light_count,
             sample.span_offset,
         ));
-        let radiance = shaded_radiance::<
-            LIGHTING_BINDING,
-            SHADOW_TEX_BINDING,
-            SHADOW_CUBE_BINDING,
-            CSM_TEX_BINDING,
-            SHADOW_SAMPLER_BINDING,
-            CLUSTERED_LIGHTS_BINDING,
-        >(
-            lighting,
-            shadow_tex,
-            shadow_cube_tex,
-            csm_tex,
-            shadow_sampler,
-            &light,
-            clustered_lights,
-            &frame,
+        let radiance = scale3(
+            shaded_radiance::<
+                LIGHTING_BINDING,
+                SHADOW_TEX_BINDING,
+                SHADOW_CUBE_BINDING,
+                CSM_TEX_BINDING,
+                SHADOW_SAMPLER_BINDING,
+                CLUSTERED_LIGHTS_BINDING,
+            >(
+                lighting,
+                shadow_tex,
+                shadow_cube_tex,
+                csm_tex,
+                shadow_sampler,
+                &light,
+                clustered_lights,
+                &frame,
+            ),
+            ies_intensity(ies_atlas, clustered_lights, &light, &frame),
         );
         if sample.debug_view == debug_view::SHADOW {
             shadow_vis = min_f32(
@@ -316,22 +322,17 @@ pub(crate) fn shade(
             );
         }
         // Unit vector toward the light: the stored direction for a
-        // directional or spot light, the direction to the centre for a point.
-        let to_light = sub3(
-            light.xyz::<CLUSTERED_LIGHTS_BINDING>(clustered_lights, LIGHT_POSITION_WORD),
+        // directional or spot light, the direction to the centre for a point
+        // and to the nearest emitter point for an area light.
+        let l = light_dir::<CLUSTERED_LIGHTS_BINDING>(clustered_lights, &light, &frame);
+        // Area lights widen the specular lobe by their angular size; a
+        // zero-size emitter adds exactly 0 and stays a point light.
+        let area_spread = light_area_spread::<CLUSTERED_LIGHTS_BINDING>(
+            clustered_lights,
+            &light,
             frame.world_pos,
         );
-        let use_point = step(
-            POINT_OR_SPOT_KIND_EDGE,
-            light.word::<CLUSTERED_LIGHTS_BINDING>(clustered_lights, LIGHT_KIND_WORD),
-        );
-        let l = normalize3(mix3(
-            normalize3(
-                light.xyz::<CLUSTERED_LIGHTS_BINDING>(clustered_lights, LIGHT_DIRECTION_WORD),
-            ),
-            normalize3(to_light),
-            use_point,
-        ));
+        let spec_rough = min_f32(mat.specular_roughness + area_spread, 1.0);
         let h = normalize3(add3(add3(v, l), v3(0.0, 0.0, EPS)));
         let nol = max_f32(dot3(n.x, n.y, n.z, l.x, l.y, l.z), EPS);
         if nol > EPS {
@@ -352,7 +353,7 @@ pub(crate) fn shade(
                     mat.metalness,
                     mat.diffuse_roughness,
                     mat.specular_weight,
-                    mat.specular_roughness,
+                    spec_rough,
                     mat.specular_ior,
                     mat.specular_anisotropy,
                     mat.specular_edge_tint,
@@ -376,7 +377,7 @@ pub(crate) fn shade(
                         mat.base_color,
                         mat.metalness,
                         mat.specular_weight,
-                        mat.specular_roughness,
+                        spec_rough,
                         mat.specular_ior,
                         mat.specular_anisotropy,
                         mat.specular_edge_tint,
@@ -555,6 +556,7 @@ pub(crate) fn shade(
         mat.specular_roughness,
         mat.metalness,
         shadow_vis,
+        sample.span_count,
         raw,
     )
 }

@@ -24,6 +24,7 @@
 //! none of its triangles can reach a pixel of that view: color and depth
 //! stay bit-identical to the unculled draw. Custom and skinned entries keep
 //! drawing unconditionally (their meshes are not unit-bounded).
+use crate::gpu_culling::PINNED_RADIUS;
 
 mod audit;
 mod gpu;
@@ -96,6 +97,17 @@ const VERIFY_PERIOD_UPLOADS: u64 = 240;
 fn same_sphere(a: (Vec3, f32), b: (Vec3, f32)) -> bool {
     a.0.to_array().map(f32::to_bits) == b.0.to_array().map(f32::to_bits)
         && a.1.to_bits() == b.1.to_bits()
+}
+
+/// Bounding sphere of `record` at `slot`, widened to always-visible when the
+/// slot is `pinned`: its model is decided on the GPU (the CPU mirror is the
+/// reference, not the drawn pose), so the frame culler must not drop it.
+fn sphere_of(pinned: &[u32], slot: u32, record: &PerObjectGpu) -> (Vec3, f32) {
+    let (center, radius) = record_sphere(record);
+    match pinned.binary_search(&slot) {
+        Ok(_) => (center, PINNED_RADIUS),
+        Err(_) => (center, radius),
+    }
 }
 
 /// Relative slack of every culling sphere: the tessellation overshoot of
@@ -259,6 +271,9 @@ pub(crate) struct FrameCull {
     pub(crate) detail: DetailCulling,
     /// Mesh LOD selection of the camera list (#126) and its per-slot state.
     pub(crate) lod: LodState,
+    /// Slots whose pose is decided on the GPU (attached objects): the host
+    /// sphere is a reference the pass may overwrite, so these are kept.
+    pinned: Vec<u32>,
 }
 
 /// Mesh LOD of the listed views (#126, #373): the selection, the camera
@@ -411,16 +426,42 @@ impl FrameCull {
         }
     }
 
+    /// [`Self::sync_records`] with the slots whose pose the GPU writes after
+    /// this mirror (`pinned`, the attached objects): their spheres are kept
+    /// whatever the host reference says, because the host cannot read the
+    /// written matrix back. A changed pin set re-mirrors densely once.
+    pub(crate) fn sync_records_pinned(
+        &mut self,
+        records: &[PerObjectGpu],
+        dirty: Option<&[u32]>,
+        pinned: &[u32],
+    ) {
+        let mut pinned = pinned.to_vec();
+        pinned.sort_unstable();
+        pinned.dedup();
+        if pinned != self.pinned {
+            self.pinned = pinned;
+            // The cached spheres of these slots were tested as ordinary ones.
+            self.mirrored = false;
+        }
+        self.sync_records(records, dirty);
+    }
+
     /// Keeps the queue of an instance upload for the list buffers and
-    /// mirrors its records (see [`Self::sync_records`]).
-    pub(crate) fn adopt_upload(
+    /// mirrors its records, with the slots whose pose the GPU writes
+    /// (`pinned`, the attached objects) kept by the view tests: their sphere
+    /// in the mirror is the host reference, not the drawn pose, and the host
+    /// cannot read the written matrix back. A changed pin set re-mirrors
+    /// densely once.
+    pub(crate) fn adopt_upload_pinned(
         &mut self,
         queue: &wgpu::Queue,
         records: &[PerObjectGpu],
         dirty: Option<&[u32]>,
+        pinned: &[u32],
     ) {
         self.lists.adopt_queue(queue);
-        self.sync_records(records, dirty);
+        self.sync_records_pinned(records, dirty, pinned);
     }
 
     /// Forgets the mirror, the tree epoch, and the report.
@@ -457,7 +498,13 @@ impl FrameCull {
         self.mirrored = true;
         if reshaped {
             self.spheres.clear();
-            self.spheres.extend(records.iter().map(record_sphere));
+            let pinned = &self.pinned;
+            self.spheres.extend(
+                records
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, record)| sphere_of(pinned, slot as u32, record)),
+            );
             self.lanes.rebuild(&self.spheres);
             return true;
         }
@@ -471,11 +518,12 @@ impl FrameCull {
 
     /// Re-mirrors the records at `slots`, collecting the changed ones.
     fn diff(&mut self, records: &[PerObjectGpu], slots: impl Iterator<Item = u32>) {
+        let pinned = &self.pinned;
         for slot in slots {
             let Some(record) = records.get(slot as usize) else {
                 continue;
             };
-            let sphere = record_sphere(record);
+            let sphere = sphere_of(pinned, slot, record);
             if !same_sphere(sphere, self.spheres[slot as usize]) {
                 self.spheres[slot as usize] = sphere;
                 self.lanes.set(slot as usize, sphere);

@@ -1,7 +1,8 @@
 //! Element region staging: element records and the per-vertex CSR ranges the
-//! kernel reads from `row_start`/`row_count` (#350 M1/M2).
+//! kernel reads from `row_start`/`row_count` (#350 M1-M3).
 
 use super::super::element::Element;
+use super::super::tet::Tet;
 use super::AvbdEngine;
 use crate::gpu::GpuElement;
 
@@ -17,6 +18,8 @@ const EDGE_VERTS: u32 = 2;
 const MEMBRANE_VERTS: u32 = 3;
 /// Vertices of a bending hinge.
 const BEND_VERTS: u32 = 4;
+/// Vertices of a tetrahedron.
+const TET_VERTS: u32 = 4;
 
 impl AvbdEngine {
     /// Element CSR range `(start, count)` of every vertex in roster order.
@@ -53,10 +56,10 @@ impl AvbdEngine {
             for element in &body.elements {
                 let mut vertices = [0u32; ELEMENT_VERTEX_SLOTS];
                 let mut payload = [0.0f32; ELEMENT_PAYLOAD_WORDS];
-                // Element rows are primal-only through M2: no ALM multiplier
+                // Element rows are primal-only through M3: no ALM multiplier
                 // is staged. `pen` carries the scalar penalty of a
-                // penalty-row kind (edge); energy kinds (membrane, bending)
-                // derive their block from the material payload instead.
+                // penalty-row kind (edge); energy kinds (membrane, bending,
+                // tet) derive their block from the material payload instead.
                 let lam = [0.0f32; ELEMENT_DUAL_SLOTS];
                 let mut pen = [0.0f32; ELEMENT_DUAL_SLOTS];
                 let (kind, vertex_count) = match element {
@@ -96,9 +99,8 @@ impl AvbdEngine {
                         pen[0] = edge.stiffness;
                         (ornis_gpu_avbd::ELEMENT_KIND_EDGE, EDGE_VERTS)
                     }
-                    Element::Tet(_) => {
-                        debug_assert!(false, "unported element kind reached the scene packing");
-                        continue;
+                    Element::Tet(tet) => {
+                        pack_tet(tet, rigid, base[body_index], &mut vertices, &mut payload)
                     }
                 };
                 elements.push(GpuElement {
@@ -113,6 +115,20 @@ impl AvbdEngine {
         }
         elements
     }
+}
+
+/// Pack one Neo-Hookean tet: roster vertices and the shared payload
+/// (`Dm^-1`, rest volume, `mu`, `lambda`; the dual slots stay reserved).
+fn pack_tet(
+    tet: &Tet,
+    rigid: u32,
+    base: u32,
+    vertices: &mut [u32; ELEMENT_VERTEX_SLOTS],
+    payload: &mut [f32; ELEMENT_PAYLOAD_WORDS],
+) -> (u32, u32) {
+    stage_vertices(vertices, &tet.v, rigid, base);
+    *payload = tet.payload();
+    (ornis_gpu_avbd::ELEMENT_KIND_TET, TET_VERTS)
 }
 
 /// Write the roster indices of `vertices` into the record's vertex slots.

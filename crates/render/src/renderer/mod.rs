@@ -43,6 +43,7 @@ mod forward;
 mod frame_cull;
 mod gbuffer;
 mod ibl_bind;
+mod ies;
 mod lights;
 mod mesh_cache;
 mod meshes;
@@ -55,7 +56,7 @@ mod post;
 mod shadow_atlas;
 mod shadows;
 #[cfg(test)]
-mod test_util;
+pub(crate) mod test_util;
 mod triangle_cull;
 
 pub(crate) use aa::{AaPipelines, AaState, AaUniform};
@@ -68,11 +69,12 @@ pub(crate) use ao::{AoPipelines, AoUniform};
 pub use buffers::{InstanceData, MaterialIdx, PerObjectGpu};
 pub use clusters::ClusterLightStats;
 pub(crate) use clusters::{ClusterParams, ClusterSpan, ClusteredLights};
-// Cluster-assignment reference and readback selector for the GPU parity
-// gate (test-only, like the extraction culler's CPU mirror).
+// Cluster-assignment reference, heat ramp mirror and readback selector for
+// the GPU parity gates (test-only, like the extraction culler's CPU mirror).
 #[cfg(test)]
 pub(crate) use clusters::{
-    CLUSTER_COUNT, ClusterBuffer, MAX_CLUSTERED_LIGHTS, cpu::cpu_assign_lights_to_clusters,
+    CLUSTER_COUNT, ClusterBuffer, ClusterOccupancy, MAX_CLUSTERED_LIGHTS,
+    cpu::cpu_assign_lights_to_clusters,
 };
 // Path-stability re-export: `crate::renderer::staging_capacity_for_instances`
 // before the split; no in-crate users outside its module right now.
@@ -86,6 +88,7 @@ pub use forward::{
 };
 pub use frame_cull::{CullDisengaged, FrameCullStats, FrameCulling, ViewCullCounts};
 pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferDraw, TexturedGbufferPass};
+pub use ies::{IesProfileStats, MAX_IES_PROFILES};
 pub use lights::CsmCamera;
 pub(crate) use lights::{GpuLight, LIGHT_KIND_DIRECTIONAL, LightingUniform};
 pub use lights::{LightUploadStats, MAX_LIGHTS, ShadingDebug, count_light_drops};
@@ -103,7 +106,9 @@ pub use triangle_cull::{TriangleCullSnapshot, triangle_cull_reference};
 // Path-stability re-exports: `crate::renderer::X` before the split; no
 // in-crate users outside their module right now.
 #[allow(unused_imports)]
-pub(crate) use lights::{GpuLightKind, LIGHT_KIND_POINT, LIGHT_KIND_SPOT};
+pub(crate) use lights::{
+    GpuLightKind, LIGHT_KIND_DISK, LIGHT_KIND_POINT, LIGHT_KIND_RECTANGLE, LIGHT_KIND_SPOT,
+};
 pub use meshes::{
     CustomGbufferDraw, StagedCustomMesh, custom_draw_items, upload_custom_mesh,
     upload_skinned_mesh, upload_vertex_rows,
@@ -448,6 +453,9 @@ pub struct Renderer3D {
     max_objects: std::sync::atomic::AtomicU32,
     max_materials: std::sync::atomic::AtomicU32,
     format: wgpu::TextureFormat,
+    /// Format override of the next composite output (camera render targets,
+    /// see [`Renderer3D::set_output_format`]); `None` means [`Self::format`].
+    output_format: std::sync::RwLock<Option<wgpu::TextureFormat>>,
     width: u32,
     height: u32,
     gbuffer: GBufferTextures,
@@ -502,6 +510,19 @@ pub struct Renderer3D {
     palette_history: std::sync::RwLock<wgpu::Buffer>,
     /// Palette slot each entity held last frame (GPU-IK history lookup).
     previous_ik_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// GPU-side copy of the last presented frame's model matrix per
+    /// per-object slot: the motion-vector history of attach records the
+    /// GPU-IK pass patches in place. Slots reorder between frames, so
+    /// [`Self::previous_attach_slots`] keys the lookup by entity.
+    attach_model_history: std::sync::RwLock<wgpu::Buffer>,
+    /// Per-object slot each attached object held in the last presented
+    /// frame (the attach history lookup).
+    previous_attach_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// Per-object slot each attached object holds in the staged frame.
+    staged_attach_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// Motion-vector validity of the staged attached objects: valid only
+    /// when their entity has a previous slot in the GPU history.
+    attach_motion: std::sync::RwLock<HashMap<Entity, crate::antialias::MotionValidity>>,
     /// CPU shadow of the previous frame's palettes keyed by stable entity
     /// identity; palette-slot reordering cannot borrow another skin's pose.
     previous_skin_palettes: std::sync::RwLock<HashMap<Entity, Vec<u8>>>,
@@ -671,8 +692,10 @@ pub struct Renderer3D {
     /// [`set_clustered_lights`](Self::set_clustered_lights)); default
     /// off — frames are bit-identical to the legacy window loop.
     clustered_enabled: std::sync::atomic::AtomicBool,
-    /// Cluster-side report of the last [`set_lights`](Self::set_lights)
-    /// call; read via [`cluster_light_stats`](Self::cluster_light_stats).
+    /// Upload side of the cluster report (`clustered`/`dropped`) of the
+    /// last [`set_lights`](Self::set_lights) call; the occupancy fields are
+    /// read from the cluster readback. Read via
+    /// [`cluster_light_stats`](Self::cluster_light_stats).
     last_cluster_stats: std::sync::RwLock<ClusterLightStats>,
     /// Point-light shadow cubes: one depth cube per slot (6 faces),
     /// per-face views, sampling array view, per-face VP uniforms, and
@@ -742,6 +765,16 @@ pub struct Renderer3D {
     /// [`ShadingDebug`] discriminant, so [`set_lights`](Self::set_lights)
     /// (`&self`) can rewrite the uniform without clearing the debug view.
     shading_debug: std::sync::atomic::AtomicU32,
+    /// IES photometric atlas bound to the deferred lighting entries: slot 0
+    /// is the flat-1.0 sentinel, [`set_ies_profiles`](Self::set_ies_profiles)
+    /// fills the rest.
+    ies_atlas: ies::IesAtlas,
+    /// Profiles accepted by the last IES upload; valid light slots are
+    /// `1..=count`.
+    ies_profile_count: std::sync::atomic::AtomicU32,
+    /// Report of the last IES upload, read via
+    /// [`ies_profile_stats`](Self::ies_profile_stats).
+    last_ies_stats: std::sync::RwLock<IesProfileStats>,
 }
 
 impl Renderer3D {
@@ -1041,8 +1074,8 @@ impl Renderer3D {
     /// Bytes allocated by the persistent renderer textures: the five
     /// g-buffer MRTs plus depth, lighting and forward targets, temporal
     /// history targets (only after the first TAA resolve), shadow-map
-    /// arrays/cubes and the CSM pool, and — when [`MSAA_SAMPLE_COUNT`] is
-    /// active — the single-sample resolve targets.
+    /// arrays/cubes and the CSM pool, the IES photometric atlas, and — when
+    /// [`MSAA_SAMPLE_COUNT`] is active — the single-sample resolve targets.
     pub fn texture_budget(&self) -> u64 {
         let bpp = crate::transient_pool::format_bytes_per_pixel;
         let w = self.width as u64;
@@ -1091,12 +1124,15 @@ impl Renderer3D {
             * csm_size.height as u64
             * csm_size.depth_or_array_layers as u64;
         let atlas = self.atlas_image_bytes();
+        let ies = bpp(wgpu::TextureFormat::R32Float) as u64
+            * ornis_texture::IES_ATLAS_SIZE as u64
+            * ornis_texture::IES_ATLAS_SIZE as u64;
         let history = if self.aa_passes.has_history() {
             2 * bpp(crate::renderer::aa::HISTORY_FORMAT) as u64 * w * h
         } else {
             0
         };
-        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm + atlas
+        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm + atlas + ies
     }
 
     /// Bytes of the atlas depth image, or zero until the first enable.

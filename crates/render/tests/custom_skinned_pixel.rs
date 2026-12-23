@@ -347,6 +347,11 @@ fn push_ik_triangle(engine: &mut Engine, mode: ornis_animation::IkMode) {
         let store = engine.world_mut().store_mut().expect("store");
         let mesh = store.create_entity();
         store.insert(mesh, TransformDesc::IDENTITY);
+        // A skinned mesh under the node: its palette carries the CPU world
+        // pose, so the attach pass composes the GPU-vs-CPU node delta into
+        // the palette before the vertex stage blends it.
+        store.insert(mesh, ornis_core::ChildOf(node));
+        store.insert(mesh, ornis_core::GlobalTransform::default());
         store.insert(
             mesh,
             MeshDesc::Custom {
@@ -394,20 +399,45 @@ fn ik_frame(scene: &common::HeadlessScene, mode: ornis_animation::IkMode) -> Vec
         );
     }
     // qual:allow(dry, fragment) reason: "the staging/upload sequence is the production call order every gate in this file repeats; a harness helper would hide it"
-    let staged =
-        scene
-            .renderer
-            .stage_custom_meshes(&scene.device, &scene.queue, &upload.custom_meshes);
+    // The slot-aware staging resolves the attach targets against the final
+    // per-object slots, so the pixel gate really draws the GPU node patch.
+    let known_slots: Vec<(ornis_core::Entity, u32)> = upload
+        .instance_entities
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| (*entity, index as u32))
+        .collect();
+    let custom_base = upload.instances.len() as u32;
+    let staged = scene.renderer.stage_custom_meshes_at(
+        &scene.device,
+        &scene.queue,
+        &upload.custom_meshes,
+        &known_slots,
+        custom_base,
+    );
     scene
         .renderer
         .upload_materials(&scene.device, &scene.queue, &upload.materials);
     assert_eq!(staged.len(), 2, "valid entries stage");
-    let instances: Vec<ornis_render::InstanceData> =
-        staged.iter().map(|entry| entry.instance).collect();
+    if mode.is_gpu() {
+        // The attached skinned mesh draws through a palette, so its node
+        // delta must be routed into that palette (#563), not the per-object
+        // model the vertex stage multiplies after skinning.
+        let draw = staged
+            .iter()
+            .find_map(|entry| entry.ik.as_deref())
+            .expect("the GPU solve is staged");
+        assert!(
+            draw.palette_attaches,
+            "the skinned attachment composes its node delta into the palette"
+        );
+    }
+    let mut instances: Vec<ornis_render::InstanceData> = upload.instances.clone();
+    instances.extend(staged.iter().map(|entry| entry.instance));
     scene
         .renderer
         .upload_instances(&scene.device, &scene.queue, &instances);
-    let items = ornis_render::custom_draw_items(&staged, 0);
+    let items = ornis_render::custom_draw_items(&staged, custom_base);
     common::render_frame_pixels(scene, |plan, context| {
         plan.render_with_custom(context, &scene.renderer, &scene.mesh, 0, &items);
     })

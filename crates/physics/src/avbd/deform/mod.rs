@@ -44,7 +44,8 @@
 //!   the volumetric term is the VBD quadratic penalty (no log in the volume
 //!   term). `det F` is clamped for inversion handling (inversion-free
 //!   formulations are a measured option from `avbd-deform-2`), and the exact
-//!   per-vertex block is projected to PSD.
+//!   per-vertex block is projected to PSD. The gradient, block and energy are
+//!   the shared `ornis_gpu_avbd` tet math the device kernel runs.
 //!
 //! # Solver
 //!
@@ -61,9 +62,9 @@
 //! same sweep (#349): particle-particle, vertex-triangle, edge-edge and
 //! particle-rigid with friction. Attachment joints between a particle and a
 //! rigid body are still absent (S4). Sleep is an `Engine`-level concern (S6).
-//! Membrane, bending and distance rows run on the GPU device path since #350
-//! M2 (tets follow in M3); the CPU sweep stays authoritative and is what a
-//! declined scene falls back to.
+//! Membrane, bending, tet and distance rows run on the GPU device path since
+//! #350 M3; the CPU sweep stays authoritative and is what a declined scene
+//! falls back to.
 
 mod api;
 mod bend;

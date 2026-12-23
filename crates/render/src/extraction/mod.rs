@@ -95,6 +95,7 @@ pub(crate) fn images_have_textures(images: &MaterialImages) -> bool {
         || images.emissive.is_some()
         || images.normal.is_some()
         || images.occlusion.is_some()
+        || !images.render_targets.is_empty()
 }
 
 use self::materials::MaterialKey;
@@ -680,15 +681,33 @@ fn content_changed<T: 'static + Send + Sync>(store: &SmartStore) -> bool {
     let changes = lane.take_changes();
     changes.exhaustive || !changes.ids.is_empty()
 }
-/// Receiver layer of an entity's draws (`0..=15`), for masks such as a
-/// decal's receiver mask. Absent means layer 0.
+/// Layer of an entity's draws (`0..=15`), for masks such as a decal's
+/// receiver mask or a camera's visibility mask. Absent means layer 0.
 ///
 /// The layer rides in the material-id word
 /// ([`MaterialIdx::with_layer`](crate::renderer::MaterialIdx::with_layer)): the
 /// g-buffer stores it, and a pass that wants to exclude receivers (decals over
-/// characters, say) tests it against a bitmask.
+/// characters, say) tests it against a bitmask. A camera sees an object when
+/// its [`CameraLayers`](ornis_assets::scene::CameraLayers) mask contains this
+/// layer's bit, which is how a texture camera excludes the screen showing its
+/// own output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderLayer(u8);
+
+impl serde::Serialize for RenderLayer {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RenderLayer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let index = <u8 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(index).ok_or_else(|| {
+            serde::de::Error::custom(format!("render layer {index} out of range (max 15)"))
+        })
+    }
+}
 
 impl RenderLayer {
     /// Highest valid layer index (four bits in the material id).
@@ -1019,6 +1038,19 @@ fn extract_with_stats(
                 skin_motion_validity(skinning)
             };
             let member = extracted.custom_meshes.len();
+            // A skinned mesh attached under a node follows the node's GPU
+            // solve through its palette: the correction (identity instance)
+            // is the node's GPU-vs-CPU delta, and the attach pass composes it
+            // into the skeleton's palette after every solve (#563).
+            record_pending_attach(
+                entity,
+                AttachKind::Custom(member as u32),
+                Mat4::IDENTITY,
+                &node_owner,
+                hierarchy_parents.as_deref(),
+                globals.as_deref(),
+                &mut pending_attaches,
+            );
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
                 vertices: vertices.into(),
@@ -1381,7 +1413,11 @@ fn finalize_ik_entries(
                 };
                 let attach = IkAttachGpu {
                     instance_slot: slot,
-                    _pad: [0; ornis_animation::IK_ATTACH_PAD_WORDS],
+                    // Palette fields are filled at staging, when the final
+                    // palette slot of a skinned target is known.
+                    palette_slot: 0,
+                    palette_joints: 0,
+                    _pad: 0,
                     local: plan.correction.to_cols_array_2d(),
                 };
                 entry

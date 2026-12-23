@@ -302,9 +302,10 @@ impl DeformableBody {
             e = edges(&v);
             det = e[0].dot(e[1].cross(e[2]));
         }
-        let Some(dm_inv) = invert_3(columns_3(e)) else {
+        let mut dm_inv = [[0.0f32; AXES]; AXES];
+        if !invert_3(columns_3(e), &mut dm_inv) {
             return;
-        };
+        }
         self.push_element(Element::Tet(Tet {
             v,
             dm_inv,

@@ -7,10 +7,12 @@ use super::shadows::{
 use super::*;
 /// One GPU light: direction + color packed as `vec4`s.
 ///
-/// Evaluation kind of a [`GpuLight`] entry: directional, point, or spot.
+/// Evaluation kind of a [`GpuLight`] entry: directional, point, spot,
+/// rectangle or disk.
 /// Float (not enum): the lighting walk (gpu-lighting `walk.rs`) branches on
 /// the kind word with step thresholds, so the constants must keep the
-/// `directional < point < spot` ordering the thresholds encode.
+/// `directional < point < spot < rectangle < disk` ordering the thresholds
+/// encode.
 pub(crate) const LIGHT_KIND_DIRECTIONAL: f32 = 0.0;
 
 /// Evaluation kind of a [`GpuLight`] entry: point light.
@@ -18,6 +20,12 @@ pub(crate) const LIGHT_KIND_POINT: f32 = 1.0;
 
 /// Evaluation kind of a [`GpuLight`] entry: spotlight.
 pub(crate) const LIGHT_KIND_SPOT: f32 = 2.0;
+
+/// Evaluation kind of a [`GpuLight`] entry: rectangular area light.
+pub(crate) const LIGHT_KIND_RECTANGLE: f32 = 3.0;
+
+/// Evaluation kind of a [`GpuLight`] entry: disk area light.
+pub(crate) const LIGHT_KIND_DISK: f32 = 4.0;
 
 /// Maximum lights uploaded per frame: the `LightingUniform` WGSL block
 /// spells `array<Light, 8>`, and [`Renderer3D::set_lights`] uploads the
@@ -49,7 +57,9 @@ pub struct LightUploadStats {
     /// layers ([`SHADOW_LAYERS`]) for directional/spot lights and cube
     /// slots ([`POINT_SHADOW_CUBES`]) for point lights, including requests
     /// on dropped excess lights. While the atlas is on, lights that did
-    /// not fit the atlas are included too. These lights render unshadowed.
+    /// not fit the atlas are included too. Area-light requests are always
+    /// included: shape shadows are not implemented yet (#161). These
+    /// lights render unshadowed.
     pub dropped_shadows: u32,
 }
 
@@ -70,17 +80,22 @@ const LIGHT_RANGE_EPS: f32 = 1e-3;
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
 #[wgsl(name = "Light")]
 pub(crate) struct GpuLight {
-    /// Evaluation kind in `x`: 0.0 directional, 1.0 point, 2.0 spot.
+    /// Evaluation kind in `x`: 0.0 directional, 1.0 point, 2.0 spot,
+    /// 3.0 rectangle, 4.0 disk. For area lights `yzw` carries the second
+    /// emitter axis (rectangle) or the disk normal.
     pub(crate) kind: [f32; 4],
     /// Direction toward the light (directional) or spot axis from the
-    /// light into the scene (spot); `[0, 0, 1, 0]` for points.
+    /// light into the scene (spot); rectangle u axis for rectangles
+    /// (`w = 0` for area lights); `[0, 0, 1, 0]` for points and disks.
     pub(crate) direction: [f32; 4],
-    /// World-space position (point/spot); unused by directionals.
+    /// World-space position (point/spot) or emitter centre (area);
+    /// unused by directionals.
     pub(crate) position: [f32; 4],
     /// Emission color RGB + radiometric intensity in alpha.
     pub(crate) color: [f32; 4],
-    /// `(range, cos_inner, cos_outer, shadow_layer)`: range cutoff for
-    /// point/spot, spot cone cosines, shadow-map layer or -1.0.
+    /// `(range, cos_inner, cos_outer, shadow_layer)` for point/spot;
+    /// `(range, half_width, half_height, shadow_layer)` for rectangles;
+    /// `(range, radius, 0, shadow_layer)` for disks.
     pub params: [f32; 4],
     /// Light-space clip matrix for the shadow map (`params.w` layer);
     /// identity when the light casts no shadow.
@@ -88,7 +103,8 @@ pub(crate) struct GpuLight {
 }
 
 /// Typed evaluation kind of a [`GpuLight`] entry (mirrors `LIGHT_KIND_*`
-/// scalars carried in `kind.x`).
+/// scalars carried in `kind.x`; the declaration order is the scalar order,
+/// pinned by the layout test).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum GpuLightKind {
     /// Directional light (`0.0`).
@@ -97,31 +113,38 @@ pub(crate) enum GpuLightKind {
     Point,
     /// Spotlight (`2.0`).
     Spot,
+    /// Rectangular area light (`3.0`).
+    Rectangle,
+    /// Disk area light (`4.0`).
+    Disk,
 }
 
 impl GpuLightKind {
     /// Raw kind scalar (`kind.x`).
     #[allow(dead_code)]
     pub(crate) fn as_scalar(self) -> f32 {
-        match self {
-            Self::Directional => LIGHT_KIND_DIRECTIONAL,
-            Self::Point => LIGHT_KIND_POINT,
-            Self::Spot => LIGHT_KIND_SPOT,
-        }
+        self as u8 as f32
     }
 
     /// Classifies a raw kind scalar; `None` for unknown values.
     #[allow(dead_code)]
     pub(crate) fn from_scalar(v: f32) -> Option<Self> {
         if v == LIGHT_KIND_DIRECTIONAL {
-            Some(Self::Directional)
-        } else if v == LIGHT_KIND_POINT {
-            Some(Self::Point)
-        } else if v == LIGHT_KIND_SPOT {
-            Some(Self::Spot)
-        } else {
-            None
+            return Some(Self::Directional);
         }
+        if v == LIGHT_KIND_POINT {
+            return Some(Self::Point);
+        }
+        if v == LIGHT_KIND_SPOT {
+            return Some(Self::Spot);
+        }
+        if v == LIGHT_KIND_RECTANGLE {
+            return Some(Self::Rectangle);
+        }
+        if v == LIGHT_KIND_DISK {
+            return Some(Self::Disk);
+        }
+        None
     }
 }
 
@@ -188,6 +211,10 @@ pub enum ShadingDebug {
     /// Pre-tonemap heat: magenta if non-finite, red if luma exceeds 1,
     /// otherwise the beauty color.
     Heat = 7,
+    /// Cluster occupancy: the number of point/spot lights in the pixel's
+    /// cluster as a blue → green → yellow → red ramp (8 or more is red).
+    /// The uniform-window lights are not part of the cluster span.
+    ClusterHeat = 8,
 }
 
 /// One cascade light-space VP: mat4 wrapper so [`CsmBlock`] can spell an
@@ -299,6 +326,20 @@ fn pack_light_color(color: [f32; 3], intensity: f32, exposure: f32) -> [f32; 4] 
     ]
 }
 
+/// Second emitter axis: `v` with its `u` component removed and normalized
+/// (the shader trusts `u`/`v` to be orthonormal). Falls back to any axis
+/// perpendicular to `u` when `v` is parallel to it.
+fn orthonormal_axis(u: [f32; 3], v: [f32; 3]) -> [f32; 3] {
+    let u = glam::Vec3::from_array(u)
+        .try_normalize()
+        .unwrap_or(glam::Vec3::Z);
+    let v = glam::Vec3::from_array(v);
+    (v - u * u.dot(v))
+        .try_normalize()
+        .unwrap_or_else(|| u.any_orthonormal_vector())
+        .to_array()
+}
+
 /// Pure result of [`build_lighting_uniform`]: the uploadable uniform, the
 /// shadow VPs the depth pre-pass publishes (layers in assignment order,
 /// cube faces in slot-major order), and the upload report.
@@ -322,6 +363,7 @@ pub(super) struct BuiltLighting {
 /// directional entry whose cascades ride in [`CsmBlock`]: it consumes no
 /// generic layer and carries the cascade count in `params.x`.
 #[allow(clippy::too_many_arguments)]
+// qual:allow(srp, max_parameters=10) reason: "the light pack reads every field of the frame's lighting block and the per-light IES slots; a bundle would be the block itself"
 pub(super) fn build_lighting_uniform(
     ambient: [f32; 3],
     ambient_intensity: f32,
@@ -332,6 +374,7 @@ pub(super) fn build_lighting_uniform(
     ibl_weight: f32,
     ibl_max_mip: f32,
     debug_view: u32,
+    ies_slots: &[u32],
 ) -> BuiltLighting {
     /// Normalize a direction, falling back to +Z on degenerate input.
     fn norm_dir(d: [f32; VEC3_COMPONENTS]) -> [f32; VEC4_COMPONENTS] {
@@ -477,7 +520,71 @@ pub(super) fn build_lighting_uniform(
                     shadow_vp: vp,
                 }
             }
+            LightDesc::Rectangle {
+                position,
+                u_axis,
+                v_axis,
+                half_width,
+                half_height,
+                intensity,
+                color,
+                range,
+                shadow,
+            } => {
+                let u = u_axis.get();
+                let v = orthonormal_axis(u.to_array(), v_axis.get().to_array());
+                // Shape shadows are not in this slice (#161); the request is
+                // reported, never silently ignored.
+                if shadow.is_enabled() {
+                    dropped_shadows += 1;
+                }
+                GpuLight {
+                    kind: [LIGHT_KIND_RECTANGLE, v[0], v[1], v[2]],
+                    // `w` stays 0: area lights do not use the IES slot (#305).
+                    direction: [u.x, u.y, u.z, 0.0],
+                    position: [position.x, position.y, position.z, 1.0],
+                    color: pack_light_color(*color, *intensity, exposure),
+                    params: [
+                        range.get().max(LIGHT_RANGE_EPS),
+                        half_width.get().max(0.0),
+                        half_height.get().max(0.0),
+                        -1.0,
+                    ],
+                    shadow_vp: NO_SHADOW_VP,
+                }
+            }
+            LightDesc::Disk {
+                position,
+                normal,
+                radius,
+                intensity,
+                color,
+                range,
+                shadow,
+            } => {
+                if shadow.is_enabled() {
+                    dropped_shadows += 1;
+                }
+                let normal = normal.get();
+                GpuLight {
+                    kind: [LIGHT_KIND_DISK, normal.x, normal.y, normal.z],
+                    direction: [0.0, 0.0, 1.0, 0.0],
+                    position: [position.x, position.y, position.z, 1.0],
+                    color: pack_light_color(*color, *intensity, exposure),
+                    params: [
+                        range.get().max(LIGHT_RANGE_EPS),
+                        radius.get().max(0.0),
+                        0.0,
+                        -1.0,
+                    ],
+                    shadow_vp: NO_SHADOW_VP,
+                }
+            }
         };
+        // `direction.w` is the IES atlas slot. Only point and spot lights
+        // use a profile: directional lights keep 0, and so does any future
+        // area kind (#304), whose `direction.w` is reserved as 0.
+        gpu_lights[i].direction[3] = super::ies::ies_slot_for(light, i, ies_slots) as f32;
     }
     // Excess lights beyond the upload window never reach the GPU; a
     // shadow request on one is a dropped shadow too.
@@ -536,10 +643,14 @@ pub(super) fn pack_cluster_light_records(
     head_count: usize,
     exposure: f32,
     capacity: usize,
+    ies_slots: &[u32],
 ) -> (Vec<GpuLight>, u32) {
     let mut records = Vec::new();
     let mut dropped = 0u32;
-    for light in lights.iter().skip(head_count) {
+    for (index, light) in lights.iter().enumerate().skip(head_count) {
+        // Profiles belong to point/spot only; a future area kind keeps 0
+        // in `direction.w` (#304).
+        let ies_slot = super::ies::ies_slot_for(light, index, ies_slots);
         let record = match light {
             LightDesc::Directional { .. } => None,
             LightDesc::Point {
@@ -583,14 +694,79 @@ pub(super) fn pack_cluster_light_records(
                     pack_light_color(*color, *intensity, exposure),
                 ))
             }
+            LightDesc::Rectangle { .. } | LightDesc::Disk { .. } => {
+                cluster_area_record(light, exposure)
+            }
         };
         match record {
-            Some(record) if records.len() < capacity => records.push(record),
+            Some(mut record) if records.len() < capacity => {
+                // Same slot word as the uniform window.
+                record.direction[3] = ies_slot as f32;
+                records.push(record)
+            }
             Some(_) => dropped += 1,
             None => {}
         }
     }
     (records, dropped)
+}
+
+/// Cluster record of an area light: the shape words in `kind.yzw`, the
+/// centre, the range and the emitter extents (no shadow slot). `None` for
+/// the punctual kinds, which [`pack_cluster_light_records`] packs itself.
+fn cluster_area_record(light: &LightDesc, exposure: f32) -> Option<GpuLight> {
+    match light {
+        LightDesc::Rectangle {
+            position,
+            u_axis,
+            v_axis,
+            half_width,
+            half_height,
+            intensity,
+            color,
+            range,
+            ..
+        } => {
+            let u = u_axis.get();
+            let v = orthonormal_axis(u.to_array(), v_axis.get().to_array());
+            Some(cluster_record(
+                [LIGHT_KIND_RECTANGLE, v[0], v[1], v[2]],
+                [position.x, position.y, position.z, 1.0],
+                [u.x, u.y, u.z, 0.0],
+                [
+                    range.get().max(LIGHT_RANGE_EPS),
+                    half_width.get().max(0.0),
+                    half_height.get().max(0.0),
+                    -1.0,
+                ],
+                pack_light_color(*color, *intensity, exposure),
+            ))
+        }
+        LightDesc::Disk {
+            position,
+            normal,
+            radius,
+            intensity,
+            color,
+            range,
+            ..
+        } => {
+            let normal = normal.get();
+            Some(cluster_record(
+                [LIGHT_KIND_DISK, normal.x, normal.y, normal.z],
+                [position.x, position.y, position.z, 1.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [
+                    range.get().max(LIGHT_RANGE_EPS),
+                    radius.get().max(0.0),
+                    0.0,
+                    -1.0,
+                ],
+                pack_light_color(*color, *intensity, exposure),
+            ))
+        }
+        LightDesc::Directional { .. } | LightDesc::Point { .. } | LightDesc::Spot { .. } => None,
+    }
 }
 
 /// Write the view-projection hash onto each request. A zero stamp is the
@@ -657,6 +833,11 @@ fn atlas_tile_vp(
             };
             (vp, false)
         }
+        // Area lights carry their shape axes in `kind.yzw`, which the atlas
+        // tile packing also uses, and shape shadows are not in this slice
+        // (#161): no atlas request is made for them (`atlas_pose` returns
+        // `None`), so this arm is only a shape fallback.
+        LightDesc::Rectangle { .. } | LightDesc::Disk { .. } => (NO_SHADOW_VP, false),
     }
 }
 
@@ -826,6 +1007,7 @@ pub fn count_light_drops(lights: &[LightDesc]) -> LightUploadStats {
         0.0,
         0.0,
         0,
+        &[],
     )
     .stats
 }
@@ -850,6 +1032,20 @@ impl Renderer3D {
     /// was set via [`set_shadow_bounds`](Self::set_shadow_bounds).
     pub fn set_lights(&self, queue: &wgpu::Queue, ambient: [f32; 3], lights: &[LightDesc]) {
         self.set_lights_full(queue, ambient, 1.0, self.exposure, lights);
+    }
+
+    /// [`set_lights`](Self::set_lights) with one IES atlas slot per light
+    /// (see [`set_lights_full_with_ies`](Self::set_lights_full_with_ies)):
+    /// `ies_slots[i]` is the slot of `lights[i]`, `0` or missing means no
+    /// profile.
+    pub fn set_lights_with_ies(
+        &self,
+        queue: &wgpu::Queue,
+        ambient: [f32; 3],
+        lights: &[LightDesc],
+        ies_slots: &[u32],
+    ) -> LightUploadStats {
+        self.set_lights_full_with_ies(queue, ambient, 1.0, self.exposure, lights, ies_slots)
     }
 
     /// Publish CSM cascade VPs for the depth pre-pass (as camera
@@ -898,6 +1094,36 @@ impl Renderer3D {
         exposure: f32,
         lights: &[LightDesc],
     ) -> LightUploadStats {
+        self.set_lights_full_with_ies(queue, ambient, ambient_intensity, exposure, lights, &[])
+    }
+
+    /// [`set_lights_full`](Self::set_lights_full) with one IES atlas slot per
+    /// light: `ies_slots[i]` is the slot of `lights[i]`, `0` (or a missing
+    /// entry) means no profile.
+    ///
+    /// Slots are validated against the profiles of the last
+    /// [`set_ies_profiles`](Self::set_ies_profiles): a slot past them is
+    /// rejected with a warning and falls back to `0`, never clamped into a
+    /// neighbouring profile. Only point and spot lights read the profile; the
+    /// slot value is written to `GpuLight::direction.w` for every kind.
+    ///
+    /// A point light's profile is oriented by its stored direction (the
+    /// renderer stages `+Z`); a spot light's by its aim axis.
+    // qual:allow(iosp) reason: "the frame's light upload: uniform pack, atlas plan, cluster tail and shadow publishing in one sequenced pass"
+    // qual:allow(srp, max_parameters=6) reason: "the light list and its per-light IES slots are two parallel slices of one upload"
+    pub fn set_lights_full_with_ies(
+        &self,
+        queue: &wgpu::Queue,
+        ambient: [f32; 3],
+        ambient_intensity: f32,
+        exposure: f32,
+        lights: &[LightDesc],
+        ies_slots: &[u32],
+    ) -> LightUploadStats {
+        let accepted = self
+            .ies_profile_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ies_slots = super::ies::resolve_ies_slots(ies_slots, lights.len(), accepted);
         let fit = *read_lock(&self.shadow_fit);
         let ibl_weight = f32::from_bits(
             self.ibl_weight_bits
@@ -926,6 +1152,7 @@ impl Renderer3D {
             ibl_weight,
             ibl_max_mip,
             debug_view,
+            &ies_slots,
         );
         if let Some((_, block)) = csm {
             built.uniform.csm = block;
@@ -951,6 +1178,7 @@ impl Renderer3D {
             lights,
             &built.uniform.lights[..head_count],
             exposure,
+            &ies_slots,
         );
         self.publish_shadow_uniforms(queue, &built);
         *write_lock(&self.last_light_stats) = built.stats;
@@ -1073,13 +1301,14 @@ impl Renderer3D {
         lights: &[LightDesc],
         head: &[GpuLight],
         exposure: f32,
+        ies_slots: &[u32],
     ) -> ClusterLightStats {
         let clustered_on = self
             .clustered_enabled
             .load(std::sync::atomic::Ordering::Relaxed);
         let capacity = (MAX_CLUSTERED_LIGHTS as usize).saturating_sub(head.len());
         let (mut cluster_records, dropped) = if clustered_on {
-            pack_cluster_light_records(lights, head.len(), exposure, capacity)
+            pack_cluster_light_records(lights, head.len(), exposure, capacity, ies_slots)
         } else {
             (Vec::new(), 0)
         };
@@ -1106,6 +1335,7 @@ impl Renderer3D {
         ClusterLightStats {
             clustered: cluster_records.len() as u32,
             dropped,
+            ..Default::default()
         }
     }
 
@@ -1172,7 +1402,6 @@ impl Renderer3D {
 
     /// Whether clustered point/spot lighting is enabled (see
     /// [`set_clustered_lights`](Self::set_clustered_lights)).
-    // qual:api — public render API; in-tree callers are the flag-roundtrip tests.
     pub fn clustered_lights_enabled(&self) -> bool {
         self.clustered_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1256,13 +1485,43 @@ impl Renderer3D {
             .store(stamp, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Cluster-side report of the last [`set_lights`](Self::set_lights)
-    /// call: point/spot lights uploaded into the cluster storage beyond
-    /// the uniform window, and how many were dropped for storage
-    /// capacity. Zeroed while clustering is off.
-    // qual:api — public render API; in-tree callers are the golden-cluster tests.
+    /// Cluster-side report: point/spot lights of the last
+    /// [`set_lights`](Self::set_lights) call uploaded into the cluster
+    /// storage beyond the uniform window, how many were dropped for
+    /// storage capacity, and the occupancy of the last completed grid
+    /// readback (max/mean lights per cluster, clusters at the cap).
+    ///
+    /// The occupancy fields lag the frame by at least one, are zero before
+    /// the first readback lands, and are zeroed while clustering is off.
     pub fn cluster_light_stats(&self) -> ClusterLightStats {
-        *read_lock(&self.last_cluster_stats)
+        let mut stats = *read_lock(&self.last_cluster_stats);
+        if self.clustered_lights_enabled() {
+            let occupancy = self.clusters.occupancy();
+            stats.max_per_cluster = occupancy.max_per_cluster;
+            stats.mean_per_cluster = occupancy.mean_per_cluster;
+            stats.overflowed_clusters = occupancy.overflowed_clusters;
+        }
+        stats
+    }
+
+    /// Reap the cluster occupancy readback for one frame: exactly one
+    /// non-blocking device poll, no wait loop. Called by the frame entry
+    /// points before any pass records; a slot whose map is not done yet
+    /// stays pending until a later frame.
+    pub(crate) fn poll_cluster_stats(&self, device: &wgpu::Device) {
+        if self
+            .clustered_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.clusters.poll_readback(device);
+        }
+    }
+
+    /// Test-only: cluster-stats reaps run so far, one per frame on the
+    /// render path.
+    #[cfg(test)]
+    pub(crate) fn cluster_readback_polls(&self) -> u32 {
+        self.clusters.readback_poll_count()
     }
 
     /// Record the cluster assignment pass on `encoder` while clustering
@@ -1327,9 +1586,16 @@ mod tests {
             0.0,
             0.0,
             ShadingDebug::Shadow as u32,
+            &[],
         );
         assert_eq!(built.uniform.debug_view, ShadingDebug::Shadow as u32);
         assert_eq!(ShadingDebug::Beauty as u32, 0);
+        assert_eq!(ShadingDebug::ClusterHeat as u32, 8);
+        assert_eq!(
+            ShadingDebug::ClusterHeat as u32,
+            ornis_gpu_openpbr::layers::debug_view::CLUSTER_HEAT,
+            "the shader's debug-view copy must match the enum"
+        );
         assert_eq!(built.uniform.csm.cascade_count, 0);
     }
 
@@ -1338,8 +1604,18 @@ mod tests {
         let lights: Vec<LightDesc> = (0..10)
             .map(|_| dir_probe([1.0, 1.0, 1.0], ornis_assets::scene::ShadowCast::Disabled))
             .collect();
-        let built =
-            build_lighting_uniform([0.1, 0.1, 0.15], 1.0, 1.0, &lights, None, None, 0.0, 0.0, 0);
+        let built = build_lighting_uniform(
+            [0.1, 0.1, 0.15],
+            1.0,
+            1.0,
+            &lights,
+            None,
+            None,
+            0.0,
+            0.0,
+            0,
+            &[],
+        );
         assert_eq!(
             built.stats,
             LightUploadStats {
@@ -1353,14 +1629,142 @@ mod tests {
         assert_eq!(count_light_drops(&lights), built.stats);
     }
 
+    /// One point light at `position`: shadowless, unit intensity.
+    fn point_probe(position: glam::Vec3) -> LightDesc {
+        LightDesc::Point {
+            position,
+            intensity: 1.0,
+            color: [1.0; VEC3_COMPONENTS],
+            range: ornis_core::units::Meters::new(5.0),
+            shadow: ornis_assets::scene::ShadowCast::Disabled,
+        }
+    }
+
+    #[test]
+    fn ies_slots_ride_in_direction_w() {
+        let lights = [
+            point_probe(glam::Vec3::ZERO),
+            LightDesc::Spot {
+                position: glam::Vec3::new(1.0, 2.0, 0.0),
+                direction: ornis_core::units::UnitVec3::Y,
+                intensity: 1.0,
+                color: [1.0; VEC3_COMPONENTS],
+                range: ornis_core::units::Meters::new(5.0),
+                inner_angle: ornis_core::units::Degrees::new(10.0),
+                outer_angle: ornis_core::units::Degrees::new(20.0),
+                shadow: ornis_assets::scene::ShadowCast::Disabled,
+            },
+            LightDesc::Rectangle {
+                position: glam::Vec3::new(0.0, 3.0, 0.0),
+                u_axis: ornis_core::units::UnitVec3::X,
+                v_axis: ornis_core::units::UnitVec3::Z,
+                half_width: ornis_core::units::Meters::new(0.5),
+                half_height: ornis_core::units::Meters::new(0.2),
+                intensity: 1.0,
+                color: [1.0; VEC3_COMPONENTS],
+                range: ornis_core::units::Meters::new(5.0),
+                shadow: ornis_assets::scene::ShadowCast::Disabled,
+            },
+            LightDesc::Disk {
+                position: glam::Vec3::new(0.0, 3.0, 1.0),
+                normal: ornis_core::units::UnitVec3::Y,
+                radius: ornis_core::units::Meters::new(0.3),
+                intensity: 1.0,
+                color: [1.0; VEC3_COMPONENTS],
+                range: ornis_core::units::Meters::new(5.0),
+                shadow: ornis_assets::scene::ShadowCast::Disabled,
+            },
+        ];
+        let built = build_lighting_uniform(
+            [0.0; VEC3_COMPONENTS],
+            1.0,
+            1.0,
+            &lights,
+            None,
+            None,
+            0.0,
+            0.0,
+            0,
+            &[1, 2, 3, 4],
+        );
+        assert_eq!(built.uniform.lights[0].direction[3], 1.0);
+        assert_eq!(built.uniform.lights[1].direction[3], 2.0);
+        // Area kinds reserve `direction.w` as 0 (#304): a slot passed for
+        // them is not written.
+        assert_eq!(built.uniform.lights[2].direction[3], 0.0);
+        assert_eq!(built.uniform.lights[3].direction[3], 0.0);
+        // A short slot list leaves the remaining lights without a profile.
+        let built = build_lighting_uniform(
+            [0.0; VEC3_COMPONENTS],
+            1.0,
+            1.0,
+            &lights,
+            None,
+            None,
+            0.0,
+            0.0,
+            0,
+            &[3],
+        );
+        assert_eq!(built.uniform.lights[0].direction[3], 3.0);
+        assert_eq!(built.uniform.lights[1].direction[3], 0.0);
+        assert_eq!(built.uniform.lights[2].direction[3], 0.0);
+        assert_eq!(built.uniform.lights[3].direction[3], 0.0);
+        // A directional light never carries a slot, even when one is passed:
+        // `direction.w` stays 0 for non-punctual kinds (area lights too, #304).
+        let directional = [dir_probe(
+            [1.0, 1.0, 1.0],
+            ornis_assets::scene::ShadowCast::Disabled,
+        )];
+        let built = build_lighting_uniform(
+            [0.0; VEC3_COMPONENTS],
+            1.0,
+            1.0,
+            &directional,
+            None,
+            None,
+            0.0,
+            0.0,
+            0,
+            &[5],
+        );
+        assert_eq!(built.uniform.lights[0].direction[3], 0.0);
+    }
+
+    #[test]
+    fn cluster_tail_records_carry_their_global_ies_slot() {
+        // Three lights: one in the uniform head, two clustered. Slots are
+        // indexed by the global light index, not by the tail position.
+        let lights = [
+            point_probe(glam::Vec3::ZERO),
+            point_probe(glam::Vec3::new(1.0, 0.0, 0.0)),
+            point_probe(glam::Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let (records, dropped) = pack_cluster_light_records(&lights, 1, 1.0, 8, &[0, 3, 4]);
+        assert_eq!(dropped, 0);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].direction[3], 3.0);
+        assert_eq!(records[1].direction[3], 4.0);
+    }
+
     #[test]
     fn csm_owner_skips_generic_layer_and_flags_cascades() {
         let lights = [dir_probe(
             [1.0, 1.0, 1.0],
             ornis_assets::scene::ShadowCast::Enabled,
         )];
-        let legacy =
-            build_lighting_uniform([0.1, 0.1, 0.15], 1.0, 1.0, &lights, None, None, 0.0, 0.0, 0);
+        let legacy = build_lighting_uniform(
+            [0.1, 0.1, 0.15],
+            1.0,
+            1.0,
+            &lights,
+            None,
+            None,
+            0.0,
+            0.0,
+            0,
+            &[],
+        );
         assert_eq!(legacy.uniform.lights[0].params[3], 0.0);
         assert_eq!(legacy.stats.dropped_shadows, 0);
         let csm = build_lighting_uniform(
@@ -1373,6 +1777,7 @@ mod tests {
             0.0,
             0.0,
             0,
+            &[],
         );
         assert_eq!(csm.uniform.lights[0].params[3], -1.0);
         assert_eq!(csm.uniform.lights[0].params[0], CSM_CASCADES as f32);
@@ -1426,5 +1831,112 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// The area kinds extend the record without growing it: every field
+    /// keeps its offset and the struct stays 144 bytes (nine `vec4`s).
+    #[test]
+    fn gpu_light_layout_is_pinned() {
+        assert_eq!(std::mem::size_of::<GpuLight>(), 144);
+        assert_eq!(std::mem::offset_of!(GpuLight, kind), 0);
+        assert_eq!(std::mem::offset_of!(GpuLight, direction), 16);
+        assert_eq!(std::mem::offset_of!(GpuLight, position), 32);
+        assert_eq!(std::mem::offset_of!(GpuLight, color), 48);
+        assert_eq!(std::mem::offset_of!(GpuLight, params), 64);
+        assert_eq!(std::mem::offset_of!(GpuLight, shadow_vp), 80);
+        assert_eq!(
+            GpuLight::FIELD_NAMES,
+            &[
+                "kind",
+                "direction",
+                "position",
+                "color",
+                "params",
+                "shadow_vp"
+            ]
+        );
+        assert_eq!(
+            GpuLightKind::Directional.as_scalar(),
+            LIGHT_KIND_DIRECTIONAL
+        );
+        assert_eq!(GpuLightKind::Point.as_scalar(), LIGHT_KIND_POINT);
+        assert_eq!(GpuLightKind::Spot.as_scalar(), LIGHT_KIND_SPOT);
+        assert_eq!(GpuLightKind::Rectangle.as_scalar(), LIGHT_KIND_RECTANGLE);
+        assert_eq!(GpuLightKind::Disk.as_scalar(), LIGHT_KIND_DISK);
+        for kind in [
+            GpuLightKind::Directional,
+            GpuLightKind::Point,
+            GpuLightKind::Spot,
+            GpuLightKind::Rectangle,
+            GpuLightKind::Disk,
+        ] {
+            assert_eq!(GpuLightKind::from_scalar(kind.as_scalar()), Some(kind));
+        }
+        assert_eq!(GpuLightKind::from_scalar(2.5), None);
+    }
+
+    /// Rectangle and disk share the punctual record fields by re-purposing
+    /// `kind.yzw` and `params.yz`; `direction.w` stays 0 for the IES slot
+    /// (#305).
+    #[test]
+    fn area_lights_pack_without_growing_the_record() {
+        let rectangle = LightDesc::Rectangle {
+            position: glam::Vec3::new(1.0, 2.0, 3.0),
+            u_axis: ornis_core::units::UnitVec3::X,
+            v_axis: ornis_core::units::UnitVec3::Z,
+            half_width: ornis_core::units::Meters::new(2.0),
+            half_height: ornis_core::units::Meters::new(0.5),
+            intensity: 4.0,
+            color: [1.0, 1.0, 1.0],
+            range: ornis_core::units::Meters::new(8.0),
+            // Shape shadows are not in this slice: the request is
+            // reported, never silently dropped.
+            shadow: ornis_assets::scene::ShadowCast::Enabled,
+        };
+        let built = build_lighting_uniform(
+            [0.0; VEC3_COMPONENTS],
+            1.0,
+            1.0,
+            &[rectangle],
+            None,
+            None,
+            0.0,
+            0.0,
+            0,
+            &[],
+        );
+        assert_eq!(built.stats.dropped_shadows, 1);
+        let gpu = built.uniform.lights[0];
+        assert_eq!(gpu.kind, [LIGHT_KIND_RECTANGLE, 0.0, 0.0, 1.0]);
+        assert_eq!(gpu.direction, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(gpu.position, [1.0, 2.0, 3.0, 1.0]);
+        assert_eq!(gpu.params, [8.0, 2.0, 0.5, -1.0]);
+
+        let disk = LightDesc::Disk {
+            position: glam::Vec3::new(0.0, 1.0, 0.0),
+            normal: ornis_core::units::UnitVec3::Y,
+            radius: ornis_core::units::Meters::new(2.0),
+            intensity: 3.0,
+            color: [1.0, 1.0, 1.0],
+            range: ornis_core::units::Meters::new(6.0),
+            shadow: ornis_assets::scene::ShadowCast::Disabled,
+        };
+        let built = build_lighting_uniform(
+            [0.0; VEC3_COMPONENTS],
+            1.0,
+            1.0,
+            &[disk],
+            None,
+            None,
+            0.0,
+            0.0,
+            0,
+            &[],
+        );
+        let gpu = built.uniform.lights[0];
+        assert_eq!(gpu.kind, [LIGHT_KIND_DISK, 0.0, 1.0, 0.0]);
+        assert_eq!(gpu.direction, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(gpu.position, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(gpu.params, [6.0, 2.0, 0.0, -1.0]);
     }
 }

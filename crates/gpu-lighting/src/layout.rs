@@ -50,6 +50,8 @@ pub const CLUSTER_PARAMS_BINDING: u32 = 19;
 pub const CLUSTERED_LIGHTS_BINDING: u32 = 20;
 /// Binding of the per-cluster light index list.
 pub const CLUSTER_INDICES_BINDING: u32 = 21;
+/// Binding of the IES photometric atlas.
+pub const IES_ATLAS_BINDING: u32 = 24;
 
 /// Lane of `x` as a `usize` field index.
 pub const X_LANE_U: usize = 0;

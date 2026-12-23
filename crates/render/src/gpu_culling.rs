@@ -52,6 +52,11 @@ use crate::renderer::PerObjectGpu;
 
 /// Threads per compute workgroup in [`CULL_COMPUTE_WGSL`].
 pub const CULL_WORKGROUP_SIZE: u32 = 64;
+/// Radius of a slot whose pose is decided on the GPU: larger than any scene
+/// extent, finite so the BVH still gets a real (huge) box instead of an
+/// inverted one. Used by the CPU frame culler, whose mirror cannot know a
+/// GPU-written pose.
+pub(crate) const PINNED_RADIUS: f32 = 1e30;
 
 /// Frustum planes per frame (matches [`Frustum`]).
 pub const FRUSTUM_PLANE_COUNT: usize = 6;
@@ -396,12 +401,12 @@ pub fn cull_workgroup_count(instance_count: u32) -> u32 {
 /// `crates/gpu-shaders` through stable rustc LLVM IR and
 /// `ornis-llvm2gpu`.
 ///
-/// One invocation per source instance: the sphere-vs-six-planes test runs
-/// against the instance's 16-byte bounding sphere (center, radius — the
-/// culler derives it from the record when it writes the record, #127),
-/// the indirect-args atomic reserves a dense slot, and the slot stores the
-/// source index (`u32`). The vertex stage
-/// resolves `per_objects[visible_indices[instance_index]]`.
+/// One invocation per source instance: the kernel reads the instance's
+/// per-object record, derives its bounding sphere from the model matrix on
+/// the device (center = translation, radius = longest column, #563), runs
+/// the sphere-vs-six-planes test, reserves a dense slot with the
+/// indirect-args atomic, and the slot stores the source index (`u32`). The
+/// vertex stage resolves `per_objects[visible_indices[instance_index]]`.
 ///
 /// `cargo xtask build-shaders --artifact <this file>` regenerates the
 /// WGSL; CI runs the same command with `--check` so the checked-in
@@ -968,6 +973,70 @@ mod tests {
             );
             assert_visible_indices_match(&device, &queue, &culler, &instances, &expected);
         }
+    }
+
+    #[test]
+    fn the_kernel_culls_the_model_written_on_the_gpu() {
+        // The compaction derives the sphere from the record in the source
+        // buffer, so a model the GPU rewrites after staging (the IK pass
+        // patches attached objects in place) is culled against the pose
+        // that is actually drawn (#563) instead of being pinned.
+        let Some((device, queue)) = try_device() else {
+            return;
+        };
+        let (instances, view_proj, expected) = cull_test_scene();
+        let extra = instances.len() as u32;
+        let mut staged = instances.clone();
+        // Far behind the camera: the plain sphere test drops it.
+        staged.push(test_instance(-10_000.0));
+        let culler = Culler::try_new(&device, staged.len() as u32).expect("capacity");
+        let patch = |record: PerObjectGpu| {
+            queue.write_buffer(
+                &culler.src_buffer,
+                u64::from(extra) * std::mem::size_of::<PerObjectGpu>() as u64,
+                bytemuck::bytes_of(&record),
+            );
+        };
+        let record = |model: Mat4| {
+            let mut record = PerObjectGpu::default();
+            record.model = model.to_cols_array_2d();
+            record
+        };
+        // Frame 1: the staged record is offscreen.
+        culler
+            .compact(&queue, &view_proj, TEST_INDEX_COUNT, &staged)
+            .expect("fits");
+        cull_test_dispatch(&device, &queue, &culler);
+        assert_eq!(
+            read_args(&culler, &device, &queue).instance_count,
+            expected.len() as u32,
+            "premise: the extra record is outside the view"
+        );
+        // Frame 2: the GPU rewrites it in front of the camera after the
+        // host staged the frame (args reset by the new staging).
+        culler
+            .compact(&queue, &view_proj, TEST_INDEX_COUNT, &staged)
+            .expect("fits");
+        patch(record(Mat4::IDENTITY));
+        cull_test_dispatch(&device, &queue, &culler);
+        assert_eq!(
+            read_args(&culler, &device, &queue).instance_count,
+            expected.len() as u32 + 1,
+            "the record as written on the GPU is kept"
+        );
+        // Frame 3: written back offscreen, it drops again.
+        culler
+            .compact(&queue, &view_proj, TEST_INDEX_COUNT, &staged)
+            .expect("fits");
+        patch(record(Mat4::from_translation(glam::Vec3::new(
+            -10_000.0, 0.0, 0.0,
+        ))));
+        cull_test_dispatch(&device, &queue, &culler);
+        assert_eq!(
+            read_args(&culler, &device, &queue).instance_count,
+            expected.len() as u32,
+            "an offscreen GPU-written model is culled"
+        );
     }
 
     #[test]

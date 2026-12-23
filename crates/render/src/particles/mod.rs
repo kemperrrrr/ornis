@@ -2,8 +2,9 @@
 //!
 //! [`ParticleEmitter`] is the ECS component: an emitter shape, a spawn rate
 //! (plus a one-shot burst), lifetime/speed/rotation ranges, linear colour/size
-//! curves, a blend mode, a draw style and a seed. Extraction places it on the
-//! entity transform ([`EmitterInstance`]); the renderer advances one
+//! curves, a blend mode, a draw style, a sprite-sheet flipbook and a seed.
+//! Extraction places it on the entity transform ([`EmitterInstance`]); the
+//! renderer advances one
 //! [`EmitterRuntime`] per entity, spawns the frame's particles with a
 //! stateless hash of `(seed, birth id)`, integrates them in a compute pass and
 //! draws billboards or instances of the frame's shared mesh with draw-indirect
@@ -128,6 +129,12 @@ const DEFAULT_SOFT_DISTANCE: f32 = 0.1;
 const DEFAULT_FRAME_RATE: f32 = 60.0;
 /// Longest frame step the spawn accounting accepts, in seconds.
 const MAX_FRAME_DT: f32 = 0.25;
+/// Default flipbook rate, frames per second.
+const DEFAULT_FRAMES_PER_SECOND: f32 = 12.0;
+/// Largest atlas side a flipbook accepts.
+const MAX_ATLAS_SIDE: u32 = 256;
+/// Largest flipbook rate, frames per second.
+const MAX_FRAMES_PER_SECOND: f32 = 1000.0;
 
 /// Shape a spawn point is drawn from.
 #[repr(u32)]
@@ -357,6 +364,87 @@ impl ParticleStyle {
     }
 }
 
+/// How a flipbook plays past its last frame.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FlipbookMode {
+    /// Wrap to the first frame.
+    #[default]
+    Loop = 0,
+    /// Hold the last frame.
+    Once = 1,
+}
+
+impl FlipbookMode {
+    /// Mode id the shader reads.
+    pub fn kernel_id(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Sprite-sheet animation of an emitter's particles.
+///
+/// The bound sprite texture is an atlas of `columns × rows` cells; a particle
+/// plays `frame_count` of them at `frames_per_second` from a per-particle
+/// random phase. [`FlipbookMode::Loop`] wraps after the last frame,
+/// [`FlipbookMode::Once`] holds it. The default (1×1 atlas, one frame) samples
+/// the whole texture exactly like the unatlased path.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ParticleFlipbook {
+    /// Atlas grid columns (`>= 1`).
+    pub columns: u32,
+    /// Atlas grid rows (`>= 1`).
+    pub rows: u32,
+    /// Frames to play, `1..=columns · rows`.
+    pub frame_count: u32,
+    /// What happens after the last frame.
+    pub mode: FlipbookMode,
+    /// Playback rate, frames per second.
+    pub frames_per_second: f32,
+}
+
+impl Default for ParticleFlipbook {
+    fn default() -> Self {
+        Self {
+            columns: 1,
+            rows: 1,
+            frame_count: 1,
+            mode: FlipbookMode::Loop,
+            frames_per_second: DEFAULT_FRAMES_PER_SECOND,
+        }
+    }
+}
+
+impl ParticleFlipbook {
+    /// A copy with the grid at least one cell, the frame count inside the
+    /// grid and the rate finite and non-negative.
+    pub fn sanitized(self) -> Self {
+        let columns = self.columns.clamp(1, MAX_ATLAS_SIDE);
+        let rows = self.rows.clamp(1, MAX_ATLAS_SIDE);
+        let cells = columns.saturating_mul(rows);
+        Self {
+            columns,
+            rows,
+            frame_count: self.frame_count.clamp(1, cells),
+            mode: self.mode,
+            frames_per_second: finite_or(self.frames_per_second, DEFAULT_FRAMES_PER_SECOND, 0.0)
+                .min(MAX_FRAMES_PER_SECOND),
+        }
+    }
+
+    /// `(frames_per_second, frame_count, columns, rows)` packed into
+    /// [`COL_FLIPBOOK`](ornis_gpu_abi::particles::COL_FLIPBOOK).
+    pub fn lanes(self) -> (f32, f32, f32, f32) {
+        let sanitized = self.sanitized();
+        (
+            sanitized.frames_per_second,
+            sanitized.frame_count as f32,
+            sanitized.columns as f32,
+            sanitized.rows as f32,
+        )
+    }
+}
+
 /// The ECS particle emitter.
 ///
 /// The entity transform places the emitter: its translation is the spawn
@@ -404,6 +492,9 @@ pub struct ParticleEmitter {
     pub blend: ParticleBlend,
     /// Draw style: camera-facing billboards or instances of the frame mesh.
     pub style: ParticleStyle,
+    /// Sprite-sheet animation of the particle texture.
+    #[serde(default)]
+    pub flipbook: ParticleFlipbook,
     /// Hash seed of the spawns.
     pub seed: u32,
     /// Upper bound of live particles of this emitter.
@@ -429,6 +520,7 @@ impl Default for ParticleEmitter {
             color_end: Vec4::new(1.0, 1.0, 1.0, 0.0),
             blend: ParticleBlend::Additive,
             style: ParticleStyle::Billboard,
+            flipbook: ParticleFlipbook::default(),
             seed: 0,
             max_particles: DEFAULT_MAX_PARTICLES,
             enabled: true,
@@ -455,6 +547,7 @@ impl ParticleEmitter {
         ];
         copy.color_start = finite_vec4(copy.color_start, Vec4::ONE);
         copy.color_end = finite_vec4(copy.color_end, Vec4::new(1.0, 1.0, 1.0, 0.0));
+        copy.flipbook = copy.flipbook.sanitized();
         copy.max_particles = if copy.max_particles == 0 {
             DEFAULT_MAX_PARTICLES
         } else {

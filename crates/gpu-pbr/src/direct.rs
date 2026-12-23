@@ -37,6 +37,7 @@ use crate::layout::SHADOW_SAMPLER_BINDING;
 use crate::layout::SHADOW_TEX_BINDING;
 use crate::lights::Frame;
 use crate::lights::LightRef;
+use crate::lights::light_area_spread;
 use crate::lights::light_base;
 use crate::lights::light_dir;
 use crate::lights::shaded_radiance;
@@ -99,6 +100,11 @@ pub(crate) fn direct(
             frame,
         );
         let l = light_dir::<CLUSTERED_LIGHTS_BINDING>(lights, &light, frame);
+        // Area lights widen the specular lobe by their angular size; a
+        // zero-size emitter adds exactly 0 and stays a point light.
+        let area_spread =
+            light_area_spread::<CLUSTERED_LIGHTS_BINDING>(lights, &light, frame.world_pos);
+        let spec_rough = (mat.specular_roughness + area_spread).min(1.0);
         let h = normalize3(add3(add3(frame.v, l), v3(0.0, 0.0, EPS)));
         let nol = max_f32(dot3(frame.n.x, frame.n.y, frame.n.z, l.x, l.y, l.z), EPS);
         let noh = max_f32(dot3(frame.n.x, frame.n.y, frame.n.z, h.x, h.y, h.z), EPS);
@@ -119,7 +125,7 @@ pub(crate) fn direct(
                     mat.metalness,
                     mat.diffuse_roughness,
                     mat.specular_weight,
-                    mat.specular_roughness,
+                    spec_rough,
                     mat.specular_ior,
                     mat.specular_anisotropy,
                     mat.specular_edge_tint,

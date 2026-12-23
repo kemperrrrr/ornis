@@ -1508,7 +1508,7 @@ fn level1(stages: &mut StageList<'_>) {
         "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
          --test frame_cull_parity --test detail_cull_parity --test occlusion_parity \
          --test triangle_cull_parity --test meshlet_cull_parity --test cluster_lod_parity \
-         -- --test-threads=1 auto_exposure:: gpu_parity_ motion_history_gpu::",
+         -- --test-threads=1 --nocapture auto_exposure:: gpu_parity_ motion_history_gpu::",
         stages.cargo(&[
             "test",
             "-p",
@@ -1532,6 +1532,9 @@ fn level1(stages: &mut StageList<'_>) {
             "cluster_lod_parity",
             "--",
             "--test-threads=1",
+            // The shared GPU context prints the adapter name and backend once;
+            // `--nocapture` keeps that line in the CI log.
+            "--nocapture",
             "auto_exposure::",
             "gpu_parity_",
             "motion_history_gpu::",
@@ -2464,6 +2467,13 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
     check_shader_artifact(
         stages,
+        Some("ornis-gpu-avbd"),
+        Some("cs_main_chain"),
+        "crates/physics/src/gpu/aba_generated.wgsl",
+        "cargo xtask build-shaders --check (ragdoll ABA chain WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
         Some("ornis-gpu-si"),
         Some("cs_main_contact"),
         "crates/physics/src/gpu/si_contact_generated.wgsl",
@@ -2493,7 +2503,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
     check_shader_artifact(
         stages,
         Some("ornis-gpu-ik"),
-        Some("cs_main"),
+        Some("all"),
         "crates/render/src/shaders/ik_generated.wgsl",
         "cargo xtask build-shaders --check (IK pre-pass WGSL drift)",
     );

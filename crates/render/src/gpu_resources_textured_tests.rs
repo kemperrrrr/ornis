@@ -78,7 +78,7 @@ fn add_mesh(store: &mut SmartStore, x: f32, textured: bool) -> ornis_core::Entit
     entity
 }
 
-fn setup(
+pub(super) fn setup(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     forward: bool,
@@ -108,17 +108,7 @@ fn setup(
     );
     add_mesh(store, -1.0, false);
     let textured = add_mesh(store, 1.0, true);
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        width: 64,
-        height: 64,
-        present_mode: wgpu::PresentMode::AutoNoVsync,
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        view_formats: vec![],
-        desired_maximum_frame_latency: 2,
-        color_space: wgpu::SurfaceColorSpace::Auto,
-    };
+    let config = super::tests::surface_config(64);
     let mut renderer = Renderer3D::new(device, &config, 1);
     renderer.set_anti_alias(crate::AntiAliasMode::Off);
     let frame3d = if forward {
@@ -154,7 +144,7 @@ fn setup(
 }
 
 // qual:allow(dry, boilerplate) reason: "the readback copies the surface into a byte buffer the assertions compare"
-fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
+pub(super) fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
     let resources = engine.world().resources();
     let customs = resources
         .get::<GpuCustomMeshes>()
@@ -168,7 +158,7 @@ fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8
         .0
         .lock()
         .unwrap();
-    let (plain, textured) = mixed_draws(&customs, state.instance_count, &state);
+    let (plain, textured) = mixed_draws(&customs, state.instance_count, &state, &|_| true);
     assert!(!textured.is_empty());
     assert_eq!(
         plain.iter().map(|d| d.instance_slot).collect::<Vec<_>>(),
@@ -259,10 +249,9 @@ fn pixels(engine: &Engine, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8
 #[test]
 fn native_deferred_emissive_images_reach_the_frame() {
     let Some((device, queue)) = crate::try_headless_device() else {
-        assert_ne!(
-            std::env::var("ORNIS_REQUIRE_GPU").as_deref(),
-            Ok("1"),
-            "GPU required"
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
         );
         return;
     };
@@ -314,10 +303,9 @@ fn native_deferred_emissive_images_reach_the_frame() {
 #[test]
 fn forward_mixed_preserves_depth_and_samples_emission() {
     let Some((device, queue)) = crate::try_headless_device() else {
-        assert_ne!(
-            std::env::var("ORNIS_REQUIRE_GPU").as_deref(),
-            Ok("1"),
-            "GPU required"
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
         );
         return;
     };
@@ -438,10 +426,9 @@ fn native_submit_accepts_textured_screen_ao_plans() {
 // qual:allow(complexity, max_function_lines=162) reason: "one submit covers the mixed instances and the rejected image in the same engine"
 fn submit_routes_mixed_instances_and_reports_bad_images() {
     let Some((device, queue)) = crate::try_headless_device() else {
-        assert_ne!(
-            std::env::var("ORNIS_REQUIRE_GPU").as_deref(),
-            Ok("1"),
-            "GPU required"
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
         );
         return;
     };
@@ -897,10 +884,9 @@ fn a_repeated_present_error_keeps_one_message() {
 fn native_textured_submit_uses_split_view_and_falls_back_when_stale() {
     use ornis_assets::mesh_views::{ImportedMeshView, ImportedMeshViews, TexturedView};
     let Some((device, queue)) = crate::try_headless_device() else {
-        assert_ne!(
-            std::env::var("ORNIS_REQUIRE_GPU").as_deref(),
-            Ok("1"),
-            "GPU required"
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
         );
         return;
     };

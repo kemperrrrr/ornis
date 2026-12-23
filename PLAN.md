@@ -1177,9 +1177,11 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
   1 — свет в storage-буфер, 2 — сетка и GPU-отбор, 3 — шейдинг через
   кластеры, 4 — атлас теней с бюджетом и кэшем статики, 5 — CSM,
   6 — отладка (heatmap), метрики, бенч 1000 источников.
-  **Статус 2026-10-18**: фазы 1–3 ✅ (#130; `renderer/clusters*`,
-  флаг `RenderBackendConfig::clustered_lights`, off = бит-в-бит);
-  CSM закрыт раньше в #121; фазы 4/6 — не начаты.
+  **Статус 2026-12-22**: фазы 1–5 ✅ (1–3: #130, `renderer/clusters*`,
+  флаг `RenderBackendConfig::clustered_lights`, off = бит-в-бит; 4:
+  атлас теней #161; 5: CSM #121); фаза 6 в #306 — `ClusterHeat`,
+  статистика кластеров неблокирующим readback'ом и бенч 1000 источников;
+  вид тайлов атласа и 32 тени в бенче ещё ждут #161.
   Разбор, гейты и риски:
   [`docs/rendering/clustered-lighting.md`](docs/rendering/clustered-lighting.md).
 

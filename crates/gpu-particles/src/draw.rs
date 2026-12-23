@@ -1,4 +1,5 @@
-// qual:allow(srp, file_length=320) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/mesh vertex stages plus the fragment stage"
+// qual:allow(srp, file_length=331) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/mesh vertex stages plus the fragment stage"
+// qual:allow(srp, max_independent_clusters=3) reason: "the atlas UV window is one small mapping beside the view helpers; both vertex stages share it"
 //! Particle draw: the indirect args kernel plus the vertex/fragment stages.
 //!
 //! The args kernel publishes two indirect records of the same live count: the
@@ -46,6 +47,7 @@ use ornis_gpu_shader::Texture2d;
 use ornis_gpu_shader::Vec3;
 use ornis_gpu_shader::clamp;
 use ornis_gpu_shader::cos;
+use ornis_gpu_shader::floor;
 use ornis_gpu_shader::fragment_input_lane;
 use ornis_gpu_shader::fragment_position_lane;
 use ornis_gpu_shader::fragment_sample_index;
@@ -229,6 +231,23 @@ fn view_rotate(offset: Vec3, right: Vec3, up: Vec3, forward: Vec3, angle: f32) -
     )
 }
 
+/// UV window of `particle`'s flipbook frame, applied to the sprite UV
+/// `(u, v)`.
+///
+/// The atlas indexes frames row-major (`frame % columns` is the cell column,
+/// `frame / columns` its row). Texture rows run top-down like the quad's v, so
+/// the window is `(u + column) / columns, (v + row) / rows`. A 1x1 atlas is
+/// the identity: the default path samples the whole texture exactly as before.
+#[inline(always)]
+fn atlas_uv(particle: Particle, u: f32, v: f32) -> (f32, f32) {
+    let frame = particle.flipbook.frame;
+    let columns = particle.flipbook.columns;
+    let rows = particle.flipbook.rows;
+    let row = floor(frame / columns);
+    let column = frame - row * columns;
+    ((u + column) / columns, (v + row) / rows)
+}
+
 /// Size of a particle the draw gates accept, `0` (a zero-area quad) for the
 /// other style or blend mode.
 ///
@@ -281,7 +300,8 @@ pub fn vs_main(
         clip_lane::<2>(params, world_x, world_y, world_z, 1.0),
         clip_lane::<{ W_COLUMN }>(params, world_x, world_y, world_z, 1.0),
     );
-    vertex_store_2::<{ UV_LOCATION }>(sx * UV_HALF + UV_HALF, UV_HALF - sy * UV_HALF);
+    let (u, v) = atlas_uv(particle, sx * UV_HALF + UV_HALF, UV_HALF - sy * UV_HALF);
+    vertex_store_2::<{ UV_LOCATION }>(u, v);
     vertex_store_4::<{ COLOR_LOCATION }>(
         particle.color_lane::<0>(),
         particle.color_lane::<1>(),
@@ -328,10 +348,10 @@ pub fn vs_main_mesh(
         clip_lane::<2>(params, world_x, world_y, world_z, 1.0),
         clip_lane::<{ W_COLUMN }>(params, world_x, world_y, world_z, 1.0),
     );
-    vertex_store_2::<{ UV_LOCATION }>(
-        vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 0>(),
-        vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 1>(),
-    );
+    let input_u = vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 0>();
+    let input_v = vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 1>();
+    let (u, v) = atlas_uv(particle, input_u, input_v);
+    vertex_store_2::<{ UV_LOCATION }>(u, v);
     vertex_store_4::<{ COLOR_LOCATION }>(
         particle.color_lane::<0>(),
         particle.color_lane::<1>(),

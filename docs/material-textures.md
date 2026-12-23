@@ -105,6 +105,41 @@ and does not write motion.
 The editor's scalar `scene_from_model` conversion still discards texture
 bindings and mesh UVs.
 
+## Camera output textures
+
+A camera can render into a named texture instead of the window:
+`CameraDesc::output` is `CameraTarget::Window` by default (absent on the
+wire) or `CameraTarget::Texture { id, width, height, format }`. A material slot
+then samples that texture by the same name through
+`MaterialImages::render_targets` (`(base_color: "screen")`; only the color
+roles, base color and emissive, sample a camera output, and a set render
+target wins over a CPU image in the same slot).
+
+- The texture lives in the material `TextureCache` as a render-target entry
+  (`GpuTexture::render_target`), so the existing bind-group assembly resolves
+  it like an uploaded image; it serves every role.
+- `CameraTextures` keys entries by name. A resize or format change replaces
+  the GPU texture under the same key, and the material slot resolves through
+  that key: the binding survives (a changed handle still rebuilds the
+  material table through its key hash).
+- Texture cameras render before the window view, ordered by
+  `CameraDesc::order`; each pass submits before the next one because all
+  passes share one camera uniform buffer.
+- `CameraDesc::layers` is a visibility bitmask over the entity's
+  `RenderLayer` component (default: every layer). The screen object that
+  samples a camera's texture is kept out of that camera's view by giving it
+  another layer, and a draw that still samples the texture it renders into is
+  skipped as a feedback loop.
+- Supported formats are `Rgba8UnormSrgb` (default), `Rgba8Unorm` and
+  `Rgba16Float`; the composite pipeline is created per format on first use.
+- The offscreen path needs a textured host (the material table and textured
+  g-buffer passes); a plain deferred host warns once and leaves texture
+  cameras unrendered. Decal materials are not filtered against the camera
+  output.
+- The camera image is the composited (tonemapped) frame, like Bevy's
+  `RenderTarget::Image` example; sampling it as base color applies the main
+  view's tone mapping on top.
+
 ## Tests and memory accounting
 
 ```sh

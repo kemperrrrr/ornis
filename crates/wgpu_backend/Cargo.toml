@@ -11,6 +11,8 @@ description = "GPU execution backend built on wgpu"
 wgpu = "31"
 bytemuck = { version = "1", features = ["derive"] }
 ornis-core = { path = "../core", version = "0.1.0" }
+# The shared `ORNIS_REQUIRE_GPU` contract (`gpu_env`), test-only here.
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0", optional = true }
 pollster = "1.0"
 bitflags = "2"
 serde = { version = "1", features = ["derive"] }
@@ -21,7 +23,12 @@ thiserror = "2.0"
 
 [features]
 # Opt-in helpers shared by integration tests and benchmarks, not production API.
-test-util = []
+# `ornis-gpu-abi` is optional in the normal graph (the `gpu_env` contract is
+# only read by test code) and plain in the dev graph.
+test-util = ["dep:ornis-gpu-abi"]
+
+[dev-dependencies]
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
 
 [lints]
 workspace = true

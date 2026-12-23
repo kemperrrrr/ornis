@@ -5,8 +5,8 @@
 //! hand-written oracle kept test-only until the gates pass. Both read the
 //! same frustum and the same eight spheres: the oracle encoded as
 //! `PerObject` model matrices (its `instance_sphere` reads the center from
-//! column 3 and the radius from the column lengths), the production kernel
-//! as the `vec4` spheres the host derives from those records (#127).
+//! column 3 and the radius from the column lengths), and the production
+//! kernel from the same records (it derives the sphere on the device, #127).
 //! Compaction order is scheduler dependent, so the contract is a sorted
 //! set of slot ids (the oracle's `material_index`, the kernel's source
 //! index) plus the atomic count, not byte order.
@@ -95,7 +95,7 @@ fn run_cull(
     let params = gpu_buffer(device, "prod-cull-params", CULL_PARAMS_BYTE_SIZE, uniform);
     let source = match output {
         CullOutput::Record => pack_prod_objects(),
-        CullOutput::Index => bytemuck::cast_slice(&SPHERES).to_vec(),
+        CullOutput::Index => pack_prod_objects(),
     };
     let src = storage_buffer(device, "prod-cull-src", source.len() as u64);
     let dst = storage_buffer(
@@ -299,7 +299,7 @@ fn llvm2gpu_cull_matches_legacy_oracle() {
                 "llvm2gpu cull parity: legacy {legacy_visible:?} == llvm2gpu {llvm_visible:?}"
             );
         }
-        None if std::env::var_os("ORNIS_REQUIRE_GPU").is_some() => {
+        None if ornis_render::gpu_required() => {
             panic!("ORNIS_REQUIRE_GPU is set and no wgpu adapter was found");
         }
         None => eprintln!("llvm2gpu_cull_matches_legacy_oracle: no wgpu adapter — skipped"),

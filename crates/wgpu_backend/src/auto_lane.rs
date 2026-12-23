@@ -173,35 +173,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     /// Adapter if the machine has one; `None` (skip the test) otherwise.
     /// Unlike [`WgpuContext::new_blocking`](crate::context::WgpuContext::new_blocking),
     /// this never panics, so GPU-path tests degrade to no-ops on headless CI.
-    async fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::empty(),
-            memory_budget_thresholds: Default::default(),
-            backend_options: Default::default(),
-            display: None,
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            })
-            .await
-            .ok()?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: None,
-                default_queue: wgpu::QueueDescriptor { label: None },
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-            })
-            .await
-            .ok()
+    fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        crate::test_gpu::for_tests_or_skip(
+            wgpu::Features::empty(),
+            wgpu::Limits::downlevel_defaults(),
+        )
     }
 
     fn test_pipeline(
@@ -261,7 +237,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn cpu_verdict_runs_closure_and_keeps_result() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut sync = CommandSync::new(device.clone(), queue.clone());
@@ -284,7 +260,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn gpu_verdict_dispatches_and_downloads() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut sync = CommandSync::new(device.clone(), queue.clone());
@@ -314,7 +290,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn gpu_verdict_without_pipeline_falls_back_to_cpu() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut sync = CommandSync::new(device.clone(), queue.clone());
@@ -336,7 +312,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn gpu_cpu_gpu_round_trip_reuploads() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut sync = CommandSync::new(device.clone(), queue.clone());
@@ -376,7 +352,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn gpu_verdict_dispatches_madd_kernel() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut sync = CommandSync::new(device.clone(), queue.clone());
@@ -405,7 +381,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn madd_kernel_gpu_cpu_gpu_round_trip() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut sync = CommandSync::new(device.clone(), queue.clone());
@@ -451,7 +427,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     /// on macOS it runs on the real Metal adapter.
     #[test]
     fn cpu_and_gpu_agree_within_tolerance_not_bit_identical() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let input: Vec<f32> = (0..64).map(|i| i as f32 * 0.25 - 4.0).collect();
@@ -504,7 +480,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn gpu_verdict_supports_u32_lanes() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut sync = CommandSync::new(device.clone(), queue.clone());
@@ -526,7 +502,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     #[test]
     fn empty_lane_executes_nothing() {
-        let Some((device, queue)) = pollster::block_on(try_device()) else {
+        let Some((device, queue)) = try_device() else {
             return;
         };
         let mut sync = CommandSync::new(device.clone(), queue.clone());

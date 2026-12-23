@@ -47,7 +47,7 @@ struct Scene {
 fn main() {
     let Some(device) = device() else {
         eprintln!("llvm2gpu_cull_ab: no wgpu adapter — skipped");
-        if std::env::var_os("ORNIS_REQUIRE_GPU").is_some() {
+        if ornis_render::gpu_required() {
             std::process::exit(1);
         }
         return;

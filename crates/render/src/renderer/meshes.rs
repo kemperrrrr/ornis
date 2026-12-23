@@ -1,9 +1,10 @@
-// qual:allow(srp, file_length=806) reason: "one staging module: custom/skinned mesh uploads, the instance slot map and every draw-recording variant are the renderer's mesh seam"
+// qual:allow(srp, file_length=900) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant and the attach motion staging are the renderer's mesh seam"
 //! Custom and skinned mesh upload, staging, and draw recording (color and shadow entries) for `Renderer3D`.
 use super::gbuffer::GbufferResolveSlot;
 use super::shadows::CUBE_FACE_COUNT;
 use super::*;
 use crate::antialias::MotionValidity;
+use crate::ik::{AttachPalette, AttachStage};
 use ornis_core::Entity;
 /// Upload one inline `MeshDesc::Custom` soup as its own [`Mesh`].
 ///
@@ -314,6 +315,75 @@ fn staged_motion_validity(
     }
 }
 
+/// One attached object resolved for staging: its entity and final
+/// per-object slot.
+type AttachedSlot = (Entity, u32);
+/// Motion gate of one attached object: its entity and whether the attach
+/// history can reproject it.
+type AttachValidity = (Entity, MotionValidity);
+
+/// Palette target of every staged skinned entry that draws through a palette:
+/// entity → slot and joint count, the fields the attach pass needs.
+///
+/// Only entries with a staged palette handle qualify (GPU skinning that really
+/// draws); a CPU-skinned target keeps the per-object patch.
+fn attach_palettes(
+    entries: &[CustomMeshEntry],
+    slots: &[Option<PaletteHandle>],
+) -> std::collections::HashMap<Entity, AttachPalette> {
+    entries
+        .iter()
+        .zip(slots)
+        .filter_map(|(entry, handle)| {
+            let handle = (*handle)?;
+            let joints = match (&entry.ik, &entry.joint_palette) {
+                (Some(ik), _) => *ik.roots.get(crate::ik::META_JOINT_COUNT as usize)?,
+                (None, Some(palette)) => palette.len() as u32,
+                (None, None) => return None,
+            };
+            (joints > 0).then_some((
+                entry.entity,
+                AttachPalette {
+                    slot: handle.get(),
+                    joints,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Resolves the attached objects of one IK group against the final slot map:
+/// the `(entity, slot)` records the node stage patches (only targets that
+/// staged) and the motion validity each gets from the previous frame's
+/// attach history.
+///
+/// An entity without a previous slot has no GPU history to reproject from,
+/// so its motion stays invalid even though the record exists; the first
+/// frame it draws publishes its model.
+fn resolve_attach_targets(
+    targets: &[Entity],
+    resolved: &std::collections::HashMap<Entity, u32>,
+    previous: &std::collections::HashMap<Entity, u32>,
+) -> (Vec<AttachedSlot>, Vec<AttachValidity>) {
+    let mut staged = Vec::with_capacity(targets.len());
+    let mut motion = Vec::with_capacity(targets.len());
+    for target in targets {
+        let Some(slot) = resolved.get(target).copied() else {
+            continue;
+        };
+        staged.push((*target, slot));
+        motion.push((
+            *target,
+            if previous.contains_key(target) {
+                MotionValidity::Valid
+            } else {
+                MotionValidity::Invalid
+            },
+        ));
+    }
+    (staged, motion)
+}
+
 impl Renderer3D {
     /// Skinned g-buffer pipeline: the palette-blend vertex stage
     /// ([`wgsl_vertex_source_skinned`]) with the classic fragment stage and
@@ -604,10 +674,14 @@ impl Renderer3D {
     /// Stages one IK compute record per skeleton root and returns, per
     /// entry, the shared draw record and the previous frame's palette slot
     /// (the motion-history source).
-    ///
     /// Entries of the same root share one `IkDraw`: the kernel solves once
     /// and writes every slot of the group. The per-root buffers come from
     /// [`IkBufferCache`](crate::ik::IkBufferCache), rewritten in place.
+    ///
+    /// The attached objects the group patches are resolved against
+    /// `resolved` (the final slot of every staged object): their slots key
+    /// the GPU attach history, and their motion validity drops to invalid
+    /// when the previous frame left no history entry for the same entity.
     fn stage_ik_groups(
         &self,
         device: &wgpu::Device,
@@ -632,6 +706,12 @@ impl Renderer3D {
         }
         let mut ik_draws: Vec<Option<crate::ik::Shared<crate::ik::IkDraw>>> =
             (0..entries.len()).map(|_| None).collect();
+        let palettes = attach_palettes(entries, entry_slots);
+        let previous_attach = read_lock(&self.previous_attach_slots);
+        let mut staged_attach: std::collections::HashMap<Entity, u32> =
+            std::collections::HashMap::new();
+        let mut attach_motion: std::collections::HashMap<Entity, MotionValidity> =
+            std::collections::HashMap::new();
         for (input, members) in groups {
             let slots: Vec<u32> = members.iter().map(|(_, slot)| *slot).collect();
             let history: Vec<(u32, u32)> = members
@@ -642,21 +722,75 @@ impl Renderer3D {
                         .map(|previous| (*previous, *slot))
                 })
                 .collect();
+            // Attached objects this group patches: their final slot is known
+            // now, and the previous slot (if any) is the GPU history source.
+            // A skinned one also names its palette, so the attach pass can
+            // compose the node delta inside the skeleton's palette (#563).
+            let (attach_targets, motion) =
+                resolve_attach_targets(&input.attach_targets, resolved, &previous_attach);
+            let attach_targets: Vec<AttachStage> = attach_targets
+                .into_iter()
+                .map(|(entity, instance_slot)| AttachStage {
+                    entity,
+                    instance_slot,
+                    palette: palettes.get(&entity).copied(),
+                })
+                .collect();
+            for target in &attach_targets {
+                staged_attach.insert(target.entity, target.instance_slot);
+            }
+            attach_motion.extend(motion);
             let nodes = input.nodes_with_slots(resolved);
             let draw = {
                 let mut ik_cache = self
                     .ik_buffer_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                crate::ik::Shared::new(
-                    ik_cache.stage_with_nodes(device, queue, input, &nodes, &slots, history),
-                )
+                crate::ik::Shared::new(ik_cache.stage_group(
+                    device,
+                    queue,
+                    crate::ik::IkStage {
+                        entry: input,
+                        nodes: &nodes,
+                        slots: &slots,
+                        history,
+                        attach_targets,
+                    },
+                ))
             };
             for (index, _) in members {
                 ik_draws[index] = Some(crate::ik::Shared::clone(&draw));
             }
         }
+        // A palette the attach pass patches but no IK draw publishes has no
+        // GPU motion history (the CPU previous palette does not know the
+        // delta): keep its motion invalid instead of reprojecting stale data.
+        let published: std::collections::HashSet<u32> = ik_draws
+            .iter()
+            .flatten()
+            .flat_map(|draw| draw.palette_slots.iter().copied())
+            .collect();
+        for (entity, validity) in attach_motion.iter_mut() {
+            if let Some(palette) = palettes.get(entity)
+                && !published.contains(&palette.slot)
+            {
+                *validity = MotionValidity::Invalid;
+            }
+        }
+        drop(previous_attach);
+        *write_lock(&self.staged_attach_slots) = staged_attach;
+        *write_lock(&self.attach_motion) = attach_motion;
         ik_draws
+    }
+
+    /// The motion-vector validity of the staged attached objects (see
+    /// [`Self::stage_custom_meshes_at`]): their per-object records are
+    /// patched on the GPU, so the host can only trust the history the
+    /// attach pass will actually rotate in.
+    pub(crate) fn attach_motion(
+        &self,
+    ) -> std::collections::HashMap<Entity, crate::antialias::MotionValidity> {
+        read_lock(&self.attach_motion).clone()
     }
 
     /// Stage one frame's custom entries into per-entity GPU meshes.
@@ -1104,6 +1238,31 @@ mod tests {
     use super::super::*;
     use super::*;
     use ornis_assets::scene::ShadowCast;
+
+    #[test]
+    fn attach_targets_resolve_slots_and_history() {
+        use ornis_core::Entity;
+        let seen = Entity::new(1);
+        let fresh = Entity::new(2);
+        let unstaged = Entity::new(3);
+        let resolved = std::collections::HashMap::from([(seen, 5u32), (fresh, 7u32)]);
+        let previous = std::collections::HashMap::from([(seen, 4u32)]);
+        let (staged, motion) =
+            resolve_attach_targets(&[seen, fresh, unstaged], &resolved, &previous);
+        assert_eq!(
+            staged,
+            vec![(seen, 5), (fresh, 7)],
+            "only staged targets are patched"
+        );
+        assert_eq!(
+            motion,
+            vec![
+                (seen, MotionValidity::Valid),
+                (fresh, MotionValidity::Invalid)
+            ],
+            "motion is trusted only with a previous slot; unstaged targets have none"
+        );
+    }
 
     #[test]
     fn staged_motion_validity_requires_matching_previous_data() {

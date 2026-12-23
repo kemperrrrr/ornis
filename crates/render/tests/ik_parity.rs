@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=896) reason: "one gate binary: the scene, the reference and the readback are one test file, now covering the Ragdoll and node-attach paths too; splitting it would duplicate the harness"
+// qual:allow(srp, file_length=1100) reason: "one gate binary: the scene, the reference and the readback are one test file, now covering the Ragdoll, node-attach and attach motion-history paths too; splitting it would duplicate the harness"
 //! GPU-IK palette parity (issue #381): the compute pass `IK → FK →`
 //! palette` must write the same `SkinJoint` records as the CPU reference
 //! `apply_ik_stack` → `compose_model_matrices` → `skinning_matrices` →
@@ -817,10 +817,12 @@ fn dielectric() -> MaterialDesc {
 }
 
 /// One dispatched frame's readable outputs: the solver scratch (node models
-/// live there) and the per-object records the node stage patches.
+/// live there), the per-object records the node stage patches, and the
+/// attached objects its history rotates.
 struct GpuNodeFrame {
     scratch: Vec<u32>,
     per_object: Vec<u32>,
+    attach_targets: Vec<Entity>,
 }
 
 /// Model matrix at word `at` of a `u32` buffer of `f32` bits.
@@ -864,7 +866,31 @@ fn run_gpu_nodes(
     });
     let mut cache = IkBufferCache::default();
     let nodes = ik.nodes_with_slots(resolved);
-    let draw = cache.stage_with_nodes(device, queue, ik, &nodes, &[SLOT], Vec::new());
+    // The slot-aware stage carries the attached objects whose records the
+    // solve patches: the motion history rotates them by entity. The palette
+    // target is only set for entries that draw skinned on the GPU; this
+    // fixture's attached objects are a sphere and a static custom.
+    let attach_targets: Vec<ornis_render::ik::AttachStage> = ik
+        .attach_targets
+        .iter()
+        .filter_map(|entity| resolved.get(entity).map(|slot| (*entity, *slot)))
+        .map(|(entity, instance_slot)| ornis_render::ik::AttachStage {
+            entity,
+            instance_slot,
+            palette: None,
+        })
+        .collect();
+    let draw = cache.stage_group(
+        device,
+        queue,
+        ornis_render::ik::IkStage {
+            entry: ik,
+            nodes: &nodes,
+            slots: &[SLOT],
+            history: Vec::new(),
+            attach_targets,
+        },
+    );
     let compute = IkCompute::new(device);
     let mut encoder = device.create_command_encoder(&Default::default());
     compute.record(device, &mut encoder, &draw, &palette, &per_object);
@@ -890,20 +916,24 @@ fn run_gpu_nodes(
         u64::from(per_object_slots) * 52 * 4,
     );
     queue.submit(Some(encoder.finish()));
-    let read = |buffer: &wgpu::Buffer| -> Vec<u8> {
-        let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll readback");
-        slice.get_mapped_range().expect("mapped range").to_vec()
-    };
-    let scratch = bytemuck::cast_slice::<u8, u32>(&read(&scratch_read)).to_vec();
-    let per_object = bytemuck::cast_slice::<u8, u32>(&read(&object_read)).to_vec();
+    let scratch = bytemuck::cast_slice::<u8, u32>(&read_buffer(device, &scratch_read)).to_vec();
+    let per_object = bytemuck::cast_slice::<u8, u32>(&read_buffer(device, &object_read)).to_vec();
     GpuNodeFrame {
         scratch,
         per_object,
+        attach_targets: draw.attach_targets.clone(),
     }
+}
+
+/// Maps `buffer` and returns its bytes (test-only readback; the frame path
+/// never does this).
+fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll readback");
+    slice.get_mapped_range().expect("mapped range").to_vec()
 }
 
 #[test]
@@ -945,6 +975,10 @@ fn node_poses_and_attached_objects_are_written_on_the_gpu() {
         "both attached objects are discovered"
     );
     let frame = run_gpu_nodes(&device, &queue, entry, slots, &resolved);
+    assert_eq!(
+        frame.attach_targets, ik.attach_targets,
+        "the staged draw carries every attached object to the motion history"
+    );
     let store = engine.world().store().expect("store");
     let globals = store.read_lane::<GlobalTransform>().expect("globals");
     let node_offset = ik.roots[ornis_render::ik::META_NODE_OFFSET as usize] as usize;

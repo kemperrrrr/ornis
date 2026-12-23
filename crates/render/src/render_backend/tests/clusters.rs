@@ -9,7 +9,8 @@ use crate::renderer::cpu_assign_lights_to_clusters;
 use crate::renderer::{CLUSTER_COUNT, ClusterBuffer, MAX_CLUSTERED_LIGHTS};
 use crate::renderer::{
     CameraUniform, ClusterParams, ClusterSpan, ClusteredLights, GpuLight, InstanceData,
-    LIGHT_KIND_DIRECTIONAL, LIGHT_KIND_POINT, LIGHT_KIND_SPOT, MaterialIdx, Renderer3D,
+    LIGHT_KIND_DIRECTIONAL, LIGHT_KIND_DISK, LIGHT_KIND_POINT, LIGHT_KIND_RECTANGLE,
+    LIGHT_KIND_SPOT, MaterialIdx, Renderer3D, ShadingDebug,
 };
 use ornis_assets::scene::ShadowCast;
 
@@ -54,6 +55,8 @@ const NDC_HALF: f32 = 0.5;
 const SAMPLE_RADIUS: i32 = 2;
 /// Camera eye of the assignment-parity scene.
 const PARITY_EYE: glam::Vec3 = glam::Vec3::new(0.0, 2.5, 9.0);
+/// Records of the parity scene that sit in the uniform window.
+pub(super) const HEAD_COUNT: u32 = 2;
 
 /// The 128-light grid: colored point lights over the origin plane.
 fn light_grid() -> Vec<LightDesc> {
@@ -117,13 +120,23 @@ fn probe_config() -> wgpu::SurfaceConfiguration {
     }
 }
 
-/// Render the plane scene with `lights` through `renderer` and read
-/// the RGBA8 pixels back.
+/// Which frame API the probe records through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FramePath {
+    /// The legacy all-in-one [`Renderer3D::render_scene`].
+    Legacy,
+    /// The plan API (`RenderFrame3D::render_schedule_with_custom`).
+    Plan,
+}
+
+/// Render the plane scene with `lights` through `renderer` on `path`
+/// and read the RGBA8 pixels back.
 fn render_scene_pixels(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &Renderer3D,
     lights: &[LightDesc],
+    path: FramePath,
 ) -> Vec<u8> {
     let (target, target_view, _) =
         probe::probe_color_target(device, "cluster probe", PROBE_W, PROBE_H);
@@ -151,7 +164,32 @@ fn render_scene_pixels(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("cluster probe encoder"),
     });
-    renderer.render_scene(device, queue, &mut encoder, &target_view, &mesh, 1);
+    match path {
+        FramePath::Legacy => {
+            renderer.render_scene(device, queue, &mut encoder, &target_view, &mesh, 1);
+        }
+        FramePath::Plan => {
+            let mut plan = crate::frame_exec::RenderFrame3D::new_with(
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                (PROBE_W, PROBE_H),
+                crate::Technique::Hybrid,
+                crate::Bloom::Off,
+            );
+            plan.render_schedule_with_custom(
+                RenderContext {
+                    device,
+                    queue,
+                    encoder: &mut encoder,
+                    target: &target_view,
+                },
+                renderer,
+                &mesh,
+                1,
+                &[],
+            )
+            .expect("the standard plan projects");
+        }
+    }
     probe::read_color_target(device, queue, encoder, &target, (PROBE_W, PROBE_H))
 }
 
@@ -199,23 +237,14 @@ fn clustered_flag_roundtrips() {
     assert!(!renderer.clustered_lights_enabled());
 }
 
-/// The assignment compute pass reproduces the CPU reference: same
-/// per-cluster counts and index lists, no overflow, cursor equal to
-/// the total.
-#[test]
-fn gpu_assignment_matches_cpu_reference() {
-    let Some((device, queue)) = try_device() else {
-        eprintln!("no GPU adapter; skipping cluster assignment parity");
-        return;
-    };
-    let view = glam::camera::rh::view::look_at_mat4(PARITY_EYE, glam::Vec3::ZERO, glam::Vec3::Y);
-    let proj =
-        glam::camera::rh::proj::directx::perspective(FOV.to_radians(), 16.0 / 9.0, 0.1, 100.0);
-    let view_proj = proj * view;
+/// Records of the assignment-parity scene: two head directionals (kind only
+/// — the assignment never reads their color), twelve ranged points along x,
+/// one far offscreen point, one downward spot, and two area records (a
+/// rectangle with `kind.yzw` = v axis, `params.yz` = half extents; a disk
+/// with `kind.yzw` = normal, `params.y` = radius) whose bounds are the range
+/// sphere grown by the described emitter sphere.
+fn parity_records() -> Vec<GpuLight> {
     let mut records = Vec::new();
-    // Two head directionals (kind only — the assignment never reads
-    // their color), twelve ranged points along x, one far offscreen
-    // point and one downward spot.
     for _ in 0..2u32 {
         records.push(gpu_record(
             LIGHT_KIND_DIRECTIONAL,
@@ -244,7 +273,36 @@ fn gpu_assignment_matches_cpu_reference() {
         [0.0, -1.0, 0.0, 0.0],
         [6.0, 0.9, 0.8, -1.0],
     ));
+    let mut area = gpu_record(
+        LIGHT_KIND_RECTANGLE,
+        [0.3, 0.6, 1.0, 1.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [3.0, 1.0, 0.5, -1.0],
+    );
+    area.kind = [LIGHT_KIND_RECTANGLE, 0.0, 0.0, 1.0];
+    records.push(area);
+    let mut disk = gpu_record(
+        LIGHT_KIND_DISK,
+        [-0.4, 0.4, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [3.0, 0.7, 0.0, -1.0],
+    );
+    disk.kind = [LIGHT_KIND_DISK, 0.0, 1.0, 0.0];
+    records.push(disk);
+    records
+}
 
+/// Cluster rig, parity records and view-projection of the assignment
+/// gates.
+pub(super) fn assignment_rig(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> (ClusteredLights, Vec<GpuLight>, glam::Mat4) {
+    let view = glam::camera::rh::view::look_at_mat4(PARITY_EYE, glam::Vec3::ZERO, glam::Vec3::Y);
+    let proj =
+        glam::camera::rh::proj::directx::perspective(FOV.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+    let view_proj = proj * view;
+    let records = parity_records();
     let camera = CameraUniform {
         view_proj: view_proj.to_cols_array_2d(),
         inv_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
@@ -258,19 +316,31 @@ fn gpu_assignment_matches_cpu_reference() {
         mapped_at_creation: false,
     });
     queue.write_buffer(&camera_buffer, 0, bytemuck::bytes_of(&camera));
-    let clusters = ClusteredLights::new(&device, &camera_buffer);
-    let head_count = 2u32;
+    let clusters = ClusteredLights::new(device, &camera_buffer);
+    (clusters, records, view_proj)
+}
+
+/// The assignment compute pass reproduces the CPU reference: same
+/// per-cluster counts and index lists, no overflow, cursor equal to
+/// the total.
+#[test]
+fn gpu_assignment_matches_cpu_reference() {
+    let Some((device, queue)) = try_device() else {
+        eprintln!("no GPU adapter; skipping cluster assignment parity");
+        return;
+    };
+    let (clusters, records, view_proj) = assignment_rig(&device, &queue);
     let params = ClusterParams {
         light_count: records.len() as u32,
-        head_count,
+        head_count: HEAD_COUNT,
         clustered: 1,
         _pad: 0,
     };
     clusters.write_frame(
         &queue,
         &params,
-        &records[..head_count as usize],
-        &records[head_count as usize..],
+        &records[..HEAD_COUNT as usize],
+        &records[HEAD_COUNT as usize..],
     );
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("cluster test encoder"),
@@ -278,7 +348,7 @@ fn gpu_assignment_matches_cpu_reference() {
     clusters.dispatch(&mut encoder);
     queue.submit(std::iter::once(encoder.finish()));
 
-    let reference = cpu_assign_lights_to_clusters(&records, head_count, &view_proj);
+    let reference = cpu_assign_lights_to_clusters(&records, HEAD_COUNT, &view_proj);
     let grid_bytes = clusters
         .read_back(
             &device,
@@ -318,6 +388,112 @@ fn gpu_assignment_matches_cpu_reference() {
     }
 }
 
+/// Lights in the uniform window of the heat probe: they never enter a
+/// cluster span, whatever their position.
+const HEAT_HEAD: u32 = 8;
+/// Ground-plane groups beyond the head, in upload order: (lights, world x).
+/// Each group's span is its size, so the ramp shows red (8), green-yellow
+/// (4) and blue (0, sampled off every group).
+const HEAT_GROUPS: [(u32, f32); 2] = [(8, -10.0), (4, 0.0)];
+/// Range of every heat-probe light: reaches the ground pixel a couple of
+/// metres behind its projection, not the group ten metres away.
+const HEAT_RANGE: f32 = 3.5;
+/// Channel margin for the hue checks (post-tonemap sRGB bytes).
+const HEAT_MARGIN: i32 = 24;
+
+/// Range of the window fillers: they shade nothing, they only fill slots.
+const HEAT_FILLER_RANGE: f32 = 0.01;
+
+/// [`HEAT_HEAD`] window fillers: they never enter a cluster span.
+fn heat_head_lights() -> impl Iterator<Item = LightDesc> {
+    (0..HEAT_HEAD).map(|_| LightDesc::Point {
+        position: glam::Vec3::new(0.0, LIGHT_Y, 0.0),
+        intensity: 0.0,
+        color: [1.0, 1.0, 1.0],
+        range: ornis_core::units::Meters::new(HEAT_FILLER_RANGE),
+        shadow: ShadowCast::Disabled,
+    })
+}
+
+/// The heat-probe lights: the window fillers, then [`HEAT_GROUPS`]
+/// coincident sources.
+fn heat_lights() -> Vec<LightDesc> {
+    let mut lights: Vec<LightDesc> = heat_head_lights().collect();
+    for (count, x) in HEAT_GROUPS {
+        for _ in 0..count {
+            lights.push(LightDesc::Point {
+                position: glam::Vec3::new(x, LIGHT_Y, 0.0),
+                intensity: LIGHT_INTENSITY,
+                color: [1.0, 1.0, 1.0],
+                range: ornis_core::units::Meters::new(HEAT_RANGE),
+                shadow: ShadowCast::Disabled,
+            });
+        }
+    }
+    lights
+}
+
+/// `ClusterHeat` tints a pixel by its cluster's span on the fixed ramp:
+/// a known number of sources per cluster gives the expected hue
+/// (red at the saturation count, green-yellow halfway, blue for an empty
+/// cluster), the beauty frame is untouched once the view is off, and each
+/// frame reaps once.
+#[test]
+fn cluster_heat_paints_the_span_and_beauty_is_unchanged() {
+    let Some((device, queue)) = try_device() else {
+        eprintln!("no GPU adapter; skipping cluster heat probe");
+        return;
+    };
+    let renderer = Renderer3D::new(&device, &probe_config(), 1);
+    renderer.set_clustered_lights(true);
+    let lights = heat_lights();
+    let beauty = render_scene_pixels(&device, &queue, &renderer, &lights, FramePath::Legacy);
+    let polls = renderer.cluster_readback_polls();
+    renderer.set_shading_debug(ShadingDebug::ClusterHeat);
+    let heat = render_scene_pixels(&device, &queue, &renderer, &lights, FramePath::Legacy);
+    assert_eq!(
+        renderer.cluster_readback_polls() - polls,
+        1,
+        "one reap per frame"
+    );
+    let (view, proj, _) = scene_camera();
+    let view_proj = proj * view;
+    // Saturated group: span 8 is the red end of the ramp.
+    let (px, py) = project_pixel(&view_proj, glam::Vec3::new(HEAT_GROUPS[0].1, LIGHT_Y, 0.0));
+    let (r, g, b) = pixel_at(&heat, px, py);
+    assert!(
+        i32::from(r) > i32::from(g) + HEAT_MARGIN && i32::from(r) > i32::from(b) + HEAT_MARGIN,
+        "span 8 must be red: {r}/{g}/{b}"
+    );
+    // Halfway group: span 4 is between green and yellow.
+    let (px, py) = project_pixel(&view_proj, glam::Vec3::new(HEAT_GROUPS[1].1, LIGHT_Y, 0.0));
+    let (r, g, b) = pixel_at(&heat, px, py);
+    assert!(
+        i32::from(g) > i32::from(r) + HEAT_MARGIN && i32::from(g) > i32::from(b) + HEAT_MARGIN,
+        "span 4 must lean green: {r}/{g}/{b}"
+    );
+    // Empty cluster: nothing in the span, the blue end.
+    let (px, py) = project_pixel(&view_proj, glam::Vec3::new(0.0, 0.0, -15.0));
+    let (r, g, b) = pixel_at(&heat, px, py);
+    assert!(
+        i32::from(b) > i32::from(r) + HEAT_MARGIN && i32::from(b) > i32::from(g) + HEAT_MARGIN,
+        "an empty cluster must be blue: {r}/{g}/{b}"
+    );
+    // The selector is only a view: beauty is byte-identical once it is off.
+    renderer.set_shading_debug(ShadingDebug::Beauty);
+    let beauty_again = render_scene_pixels(&device, &queue, &renderer, &lights, FramePath::Legacy);
+    assert_eq!(beauty, beauty_again, "beauty must not depend on the view");
+    // The plan path dispatches the assignment too, so it owes the same
+    // single non-blocking reap per frame.
+    let polls = renderer.cluster_readback_polls();
+    let _ = render_scene_pixels(&device, &queue, &renderer, &lights, FramePath::Plan);
+    assert_eq!(
+        renderer.cluster_readback_polls() - polls,
+        1,
+        "the plan path reaps once per frame"
+    );
+}
+
 /// 128 point lights over a plane: the uniform window keeps 8 and drops
 /// 120, the cluster storage carries all 120 beyond it, and every light
 /// tints the ground below with its own color — the gate that the
@@ -330,7 +506,7 @@ fn hundred_point_lights_reach_the_frame() {
     };
     let renderer = Renderer3D::new(&device, &probe_config(), 1);
     renderer.set_clustered_lights(true);
-    let pixels = render_scene_pixels(&device, &queue, &renderer, &light_grid());
+    let pixels = render_scene_pixels(&device, &queue, &renderer, &light_grid(), FramePath::Legacy);
     // Upload accounting: the window dropped 120 lights, the cluster
     // storage uploaded exactly those.
     assert_eq!(renderer.light_upload_stats().dropped_lights, 120);
@@ -404,8 +580,8 @@ fn clustered_window_is_bit_identical_below_eight_lights() {
     let off = Renderer3D::new(&device, &config, 1);
     let on = Renderer3D::new(&device, &config, 1);
     on.set_clustered_lights(true);
-    let pixels_off = render_scene_pixels(&device, &queue, &off, &lights);
-    let pixels_on = render_scene_pixels(&device, &queue, &on, &lights);
+    let pixels_off = render_scene_pixels(&device, &queue, &off, &lights, FramePath::Legacy);
+    let pixels_on = render_scene_pixels(&device, &queue, &on, &lights, FramePath::Legacy);
     assert_eq!(
         off.light_upload_stats().dropped_lights,
         0,
@@ -418,7 +594,12 @@ fn clustered_window_is_bit_identical_below_eight_lights() {
 /// One packed assignment-gate record from the raw fields (#130): color
 /// is irrelevant to the assignment (never read), the shadow slot stays
 /// zeroed.
-fn gpu_record(kind: f32, position: [f32; 4], direction: [f32; 4], params: [f32; 4]) -> GpuLight {
+pub(super) fn gpu_record(
+    kind: f32,
+    position: [f32; 4],
+    direction: [f32; 4],
+    params: [f32; 4],
+) -> GpuLight {
     GpuLight {
         kind: [kind, 0.0, 0.0, 0.0],
         direction,

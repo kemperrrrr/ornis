@@ -426,7 +426,7 @@ mod tests {
             near: Meters::new(0.1),
             far: Meters::new(100.0),
             projection: CameraProjection::Perspective,
-            active: false,
+            ..CameraDesc::default()
         }
     }
 
@@ -485,7 +485,7 @@ mod tests {
             near: Meters::new(0.25),
             far: Meters::new(250.0),
             projection: CameraProjection::Perspective,
-            active: false,
+            ..CameraDesc::default()
         };
         let orbit = OrbitCamera::from_desc(&desc);
         let view = orbit.view_parameters();

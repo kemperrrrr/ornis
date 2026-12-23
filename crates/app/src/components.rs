@@ -45,6 +45,8 @@ pub(crate) static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register_default_component::<LightDesc>();
     registry.register_default_component::<CameraDesc>();
     registry.register_default_component::<AmbientDesc>();
+    // Object layer: decal receiver masks and camera visibility masks.
+    registry.register::<ornis_render::extraction::RenderLayer>("RenderLayer");
     registry.register::<ModelRef>(ModelRef::NAME);
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();

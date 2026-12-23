@@ -50,11 +50,14 @@ mod element;
 mod math;
 
 pub use element::{
-    AXES, ELEMENT_PAYLOAD_WORDS, MAX_ELEMENT_VERTICES, bend_energy, bend_vertex, dihedral,
+    AXES, ELEMENT_PAYLOAD_WORDS, J_MIN, MAX_ELEMENT_VERTICES, bend_energy, bend_vertex, dihedral,
     edge_vertex, element_kind_ported, element_kind_vertices, element_rows, element_vertex,
-    membrane_energy, membrane_vertex, stamp_lower_3,
+    membrane_energy, membrane_vertex, stamp_lower_3, tet_energy, tet_vertex,
 };
-pub use math::{clamp_psd_2, identity_3, mat_mul_3, psd_project_3, transpose_3};
+pub use math::{
+    clamp_psd_2, det_3, frobenius_sq, identity_3, invert_3, mat_mul_3, psd_project_3, transpose_3,
+};
+pub mod aba;
 
 /// Body count uniform: the count and three pad words.
 pub struct BodyCount;
@@ -500,8 +503,8 @@ pub const DOF_KIND_PARTICLE: u32 = 1;
 ///
 /// Elements are appended after the joint incidence list and read through a
 /// per-particle CSR. The record is `[kind, v0..v3, vertex_count, extra_start,
-/// extra_count, payload[16], lam[4], pen[4]]`; M2 stages membrane, bending and
-/// edge elements.
+/// extra_count, payload[16], lam[4], pen[4]]`; every kind (membrane, bending,
+/// tet, edge) is staged since M3.
 pub const SCENE_ELEMENT_WORDS: u32 = 32;
 /// Vertex slots in an element record (`v0..v3`).
 pub const SCENE_ELEMENT_VERTEX_SLOTS: u32 = 4;
@@ -542,8 +545,9 @@ pub const ELEMENT_KIND_MEMBRANE: u32 = 0;
 /// Gauss-Newton block `k g gᵀ` per vertex (payload in
 /// [`ELEMENT_BEND_REST_ANGLE`]..).
 pub const ELEMENT_KIND_BEND: u32 = 1;
-/// Element kind code of a Neo-Hookean tetrahedron (not ported to the device
-/// yet: M3).
+/// Element kind code of a Neo-Hookean tetrahedron: one PSD-projected
+/// per-vertex block from the shared Neo-Hookean tangent (payload in
+/// [`ELEMENT_TET_DM_INV`]..).
 pub const ELEMENT_KIND_TET: u32 = 2;
 /// Element kind code of a distance (edge) element: one primal row
 /// `C = |x1 - x0| - rest` at the record's penalty stiffness.
@@ -563,6 +567,18 @@ pub const ELEMENT_MEMBRANE_LAMBDA: u32 = 6;
 pub const ELEMENT_MEMBRANE_DAMPING: u32 = 7;
 /// Last of the four membrane `Dm^-1` payload words (`dm_inv[1][1]`).
 pub const ELEMENT_MEMBRANE_DM_INV_LAST: u32 = ELEMENT_MEMBRANE_DM_INV + 3;
+
+/// First tet payload word: the nine `Dm^-1` entries in row-major order.
+pub const ELEMENT_TET_DM_INV: u32 = 0;
+/// Tet payload word: rest volume (m^3).
+pub const ELEMENT_TET_REST_VOLUME: u32 = 9;
+/// Tet payload word: shear modulus.
+pub const ELEMENT_TET_MU: u32 = 10;
+/// Tet payload word: first Lamé parameter.
+pub const ELEMENT_TET_LAMBDA: u32 = 11;
+/// Tet payload word: damping rate (1/s, `0`: body damping is declined by the
+/// device projection).
+pub const ELEMENT_TET_DAMPING: u32 = 12;
 
 /// Bend payload word: rest dihedral angle (rad).
 pub const ELEMENT_BEND_REST_ANGLE: u32 = 0;
@@ -3836,12 +3852,12 @@ fn load_vertex(
 /// Stamp element rows for one particle from the packed scene and live poses.
 ///
 /// One filtered pass per kind over the vertex's element CSR range, in the
-/// order membrane, bending, edge: a single kind test per pass keeps each
+/// order membrane, bending, tet, edge: a single kind test per pass keeps each
 /// loop's control flow the plain M1 shape the llvm2gpu subset lowers. Within a
 /// pass the order is ascending element index, and the per-kind gradient and
-/// block are the shared [`membrane_vertex`]/[`bend_vertex`]/[`edge_vertex`]
-/// entries the CPU sweep also runs, so the math cannot drift between host and
-/// device.
+/// block are the shared
+/// [`membrane_vertex`]/[`bend_vertex`]/[`tet_vertex`]/[`edge_vertex`] entries
+/// the CPU sweep also runs, so the math cannot drift between host and device.
 ///
 /// # Accumulation order
 ///
@@ -3860,7 +3876,8 @@ fn stamp_scene_element_rows<S: StorageAccess>(
     sweep: ElementSweep,
 ) {
     stamp_membrane_rows(poses, scene, h, b, sweep);
-    stamp_bend_rows(poses, scene, h, b, sweep);
+    stamp_four_vertex_rows::<{ ELEMENT_KIND_BEND }, S>(poses, scene, h, b, sweep);
+    stamp_four_vertex_rows::<{ ELEMENT_KIND_TET }, S>(poses, scene, h, b, sweep);
     stamp_edge_rows(poses, scene, h, b, sweep);
 }
 
@@ -3935,9 +3952,16 @@ fn stamp_membrane_rows<S: StorageAccess>(
     }
 }
 
-/// Dihedral bending pass: every incident hinge stamps its vertex block.
-// qual:allow(test_quality, untested) reason: "shader helper; the device cloth parity test runs it through cs_main_multi"
-fn stamp_bend_rows<S: StorageAccess>(
+/// Four-vertex element pass: every incident hinge or tetrahedron of `KIND`
+/// stamps its vertex block.
+///
+/// `KIND` is a const generic, so after monomorphisation the per-kind branch
+/// folds and the kernel lowers exactly one vertex entry per pass. The two
+/// kinds share this walk because their packed records and vertex entries have
+/// the same shape (four vertices, one PSD block per vertex); writing it twice
+/// would be two copies of the same accumulation-order contract.
+// qual:allow(test_quality, untested) reason: "shader helper; the device cloth and tet parity tests run it through cs_main_multi"
+fn stamp_four_vertex_rows<const KIND: u32, S: StorageAccess>(
     poses: &Storage<f32, 0, 6, ReadWrite>,
     scene: &Storage<f32, 0, 7, S>,
     h: &mut [f32; MATRIX_ELEMS],
@@ -3949,7 +3973,7 @@ fn stamp_bend_rows<S: StorageAccess>(
     while entry < sweep.count {
         let element = scene.load(incidence_off + sweep.start + entry) as u32;
         let base = sweep.elements_off + element * SCENE_ELEMENT_WORDS;
-        if scene.load(base + SCENE_ELEMENT_KIND) == ELEMENT_KIND_BEND as f32 {
+        if scene.load(base + SCENE_ELEMENT_KIND) == KIND as f32 {
             let v0 = scene.load(base + SCENE_ELEMENT_V0) as u32;
             let v1 = scene.load(base + SCENE_ELEMENT_V1) as u32;
             let v2 = scene.load(base + SCENE_ELEMENT_V0 + 2) as u32;
@@ -3976,7 +4000,11 @@ fn stamp_bend_rows<S: StorageAccess>(
             load_payload(scene, base, &mut payload);
             let mut grad = [0.0f32; LINEAR];
             let mut hess = [[0.0f32; LINEAR]; LINEAR];
-            bend_vertex(&x, &payload, local, &mut grad, &mut hess);
+            if KIND == ELEMENT_KIND_BEND {
+                bend_vertex(&x, &payload, local, &mut grad, &mut hess);
+            } else {
+                tet_vertex(&x, &payload, local, &mut grad, &mut hess);
+            }
             stamp_element_block(h, b, &grad, &hess);
         }
         entry += 1;
@@ -4679,6 +4707,11 @@ mod tests {
             (ELEMENT_BEND_REST_ANGLE, 0),
             (ELEMENT_BEND_STIFFNESS, ELEMENT_BEND_REST_ANGLE + 1),
             (ELEMENT_BEND_DAMPING, ELEMENT_BEND_STIFFNESS + 1),
+            (ELEMENT_TET_DM_INV, 0),
+            (ELEMENT_TET_REST_VOLUME, ELEMENT_TET_DM_INV + 9),
+            (ELEMENT_TET_MU, ELEMENT_TET_REST_VOLUME + 1),
+            (ELEMENT_TET_LAMBDA, ELEMENT_TET_MU + 1),
+            (ELEMENT_TET_DAMPING, ELEMENT_TET_LAMBDA + 1),
             (ELEMENT_EDGE_REST, 0),
             (ELEMENT_EDGE_STIFFNESS, ELEMENT_EDGE_REST + 1),
             (ELEMENT_EDGE_DAMPING, ELEMENT_EDGE_STIFFNESS + 1),

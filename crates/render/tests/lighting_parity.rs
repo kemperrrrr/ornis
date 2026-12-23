@@ -436,6 +436,8 @@ struct Inputs {
     cluster_light_indices: wgpu::Buffer,
     /// Group 0 binding 22.
     cluster_grid: wgpu::Buffer,
+    /// Group 0 binding 24.
+    ies_atlas: wgpu::TextureView,
 }
 
 impl Inputs {
@@ -515,6 +517,7 @@ impl Inputs {
                 "lighting cluster grid",
                 &cluster_grid_bytes(),
             ),
+            ies_atlas: ies_atlas_view(device, queue),
         }
     }
 
@@ -544,6 +547,7 @@ impl Inputs {
             self.clustered_lights.as_entire_binding_entry(20),
             self.cluster_light_indices.as_entire_binding_entry(21),
             self.cluster_grid.as_entire_binding_entry(22),
+            texture(24, &self.ies_atlas),
         ]
     }
 }
@@ -874,6 +878,12 @@ fn layout_entries(multisampled: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
         storage_binding(20, true),
         storage_binding(21, true),
         storage_binding(22, true),
+        sampled_binding(
+            24,
+            wgpu::TextureSampleType::Float { filterable: false },
+            wgpu::TextureViewDimension::D2,
+            false,
+        ),
     ]
 }
 
@@ -1215,6 +1225,38 @@ fn clustered_lights_bytes() -> Vec<u8> {
     let mut records = light_records();
     records.resize(8 * LIGHT_BYTES, 0);
     records
+}
+
+/// The IES atlas binding: the parity lights carry no profile (slot 0), so one
+/// flat texel is enough and the shader never reads it.
+fn ies_atlas_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lighting ies atlas"),
+        size: extent(1, 1, 1),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &1.0f32.to_le_bytes(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        extent(1, 1, 1),
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// The albedo map: a colour ramp whose alpha crosses nothing but stays

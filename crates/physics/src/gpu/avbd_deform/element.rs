@@ -1,4 +1,4 @@
-//! Element rows of the CPU colour-ordered reference (#350 M1/M2).
+//! Element rows of the CPU colour-ordered reference (#350 M1/M2/M3).
 //!
 //! Mirrors the kernel's `stamp_scene_element_rows`: a vertex walks its element
 //! CSR range in ascending element order and stamps each element's block into
@@ -9,10 +9,10 @@ use super::frame::h_add;
 use super::{DOF, LINEAR, Sweep};
 use crate::gpu::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
 use ornis_gpu_avbd::{
-    ELEMENT_KIND_BEND, ELEMENT_KIND_EDGE, ELEMENT_KIND_MEMBRANE, ELEMENT_PAYLOAD_WORDS,
-    MAX_ELEMENT_VERTICES, SCENE_ELEMENT_KIND, SCENE_ELEMENT_LAM, SCENE_ELEMENT_PAYLOAD,
-    SCENE_ELEMENT_PEN, SCENE_ELEMENT_V0, SCENE_ELEMENT_VERTEX_COUNT, SCENE_ELEMENT_WORDS,
-    element_vertex,
+    ELEMENT_KIND_BEND, ELEMENT_KIND_EDGE, ELEMENT_KIND_MEMBRANE, ELEMENT_KIND_TET,
+    ELEMENT_PAYLOAD_WORDS, MAX_ELEMENT_VERTICES, SCENE_ELEMENT_KIND, SCENE_ELEMENT_LAM,
+    SCENE_ELEMENT_PAYLOAD, SCENE_ELEMENT_PEN, SCENE_ELEMENT_V0, SCENE_ELEMENT_VERTEX_COUNT,
+    SCENE_ELEMENT_WORDS, element_vertex,
 };
 
 /// One vertex block being stamped plus the scene inputs the element rows read.
@@ -31,9 +31,9 @@ impl Sweep<'_> {
     /// Stamp one vertex's incident elements into its top-left 3×3 block,
     /// mirroring the kernel's `stamp_scene_element_rows`.
     ///
-    /// The kernel walks the CSR range once per kind (membrane, bending, edge),
-    /// filtering by the packed kind word; this does the same so the device and
-    /// the reference accumulate in the same order.
+    /// The kernel walks the CSR range once per kind (membrane, bending, tet,
+    /// edge), filtering by the packed kind word; this does the same so the
+    /// device and the reference accumulate in the same order.
     // qual:allow(iosp) reason: "the kind-pass loop is the accumulation-order contract and each match issues one shared block call; there is no second call graph to split off"
     pub(super) fn stamp_elements(
         &self,
@@ -41,7 +41,12 @@ impl Sweep<'_> {
         elements: &[usize],
         vertex: usize,
     ) {
-        for kind in [ELEMENT_KIND_MEMBRANE, ELEMENT_KIND_BEND, ELEMENT_KIND_EDGE] {
+        for kind in [
+            ELEMENT_KIND_MEMBRANE,
+            ELEMENT_KIND_BEND,
+            ELEMENT_KIND_TET,
+            ELEMENT_KIND_EDGE,
+        ] {
             for &element in elements {
                 let base = self.elements_off + element * SCENE_ELEMENT_WORDS as usize;
                 if block.words[base + SCENE_ELEMENT_KIND as usize] as u32 != kind {

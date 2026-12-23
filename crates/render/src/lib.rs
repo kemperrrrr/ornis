@@ -107,6 +107,8 @@ pub mod particles;
 pub mod pass_profiler;
 /// Backend-neutral rendering trait plus its factory.
 pub mod render_backend;
+/// Camera output textures and multi-camera draw order (render to texture).
+pub mod render_targets;
 /// The deferred [`renderer::Renderer3D`] and its passes.
 pub mod renderer;
 /// E1 (S5e) bridge: frame passes projected as ordinary core `Schedule`
@@ -146,10 +148,14 @@ pub use color_grading::{ColorGrading, Lut3d, LutError, Tonemapper, Vignette, Whi
 /// crate root that never compiles under `cfg(test)` — shares this one
 /// definition with the in-crate tests. `#[doc(hidden)]`: a cross-target
 /// implementation detail, not a stable API.
+///
+/// The contract is [`ornis_gpu_abi::gpu_env`]'s; this wrapper keeps the
+/// variable read local so the function stays available on wasm32, where the
+/// GPU ABI crate is `no_std`.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn gpu_required() -> bool {
-    std::env::var("ORNIS_REQUIRE_GPU").is_ok_and(|value| !value.is_empty() && value != "0")
+    ornis_gpu_abi::gpu_required_from(std::env::var("ORNIS_REQUIRE_GPU").ok().as_deref())
 }
 /// Headless adapter/device pair, or `None` on a host with no wgpu adapter.
 /// It requests [`meshlet_cull::MESHLET_DRAW_FEATURES`] where the adapter
@@ -228,7 +234,7 @@ fn headless_device(
     wanted: wgpu::Features,
     raise_storage_limit: bool,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
-    if let Err(error) = gpu_test::context() {
+    if let Err(error) = gpu_test::adapter() {
         assert!(
             !gpu_required(),
             "ORNIS_REQUIRE_GPU is set but no wgpu adapter: {error}"
@@ -372,6 +378,8 @@ pub use renderer::{
     TransparencyOptions, TriangleCulling, ViewCullCounts, custom_draw_items, forward_blend_state,
     negotiate_sample_count, normalize_sample_count, sort_by_depth, upload_vertex_rows,
 };
+// The IES profile upload report and atlas capacity (see `set_ies_profiles`).
+pub use renderer::{IesProfileStats, MAX_IES_PROFILES};
 /// Test-util readbacks of the Hi-Z occlusion pass (#233) and its CPU
 /// reference (#160).
 #[cfg(feature = "test-util")]
