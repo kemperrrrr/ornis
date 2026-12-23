@@ -91,7 +91,6 @@ impl DebugStyle {
     }
 
     /// The same style with another depth mode.
-    // qual:api — host builder; in-tree callers are the pixel gate and unit tests.
     pub const fn with_depth(mut self, depth: DebugDepth) -> Self {
         self.depth = depth;
         self

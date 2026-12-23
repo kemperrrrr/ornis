@@ -2030,8 +2030,6 @@ fn clear_pose_records(pose: &Storage<u32, 0, ABA_POSE, ReadWrite>, joints: u32) 
 /// record (weight zero) instead: the consumer never blends a broken pose.
 // qual:allow(complexity, max_function_lines=100) reason: "one record: the parent-relative seam, its validity checks and the twelve lane writes"
 // qual:allow(complexity, magic_numbers) reason: "quaternion lanes and pose record offsets"
-// qual:allow(srp, max_parameters=5) reason: "the three buffers and the two record bases"
-// qual:allow(dry, fragment) reason: "the twelve record lanes are written one by one, like the tether's wrench lanes; a loop over storage addresses would obscure the layout"
 // qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn store_pose_record(
     constants: &Storage<u32, 0, ABA_CONSTANTS>,
@@ -2134,7 +2132,6 @@ fn store_pose_record(
 /// Writes the pose output of one chain: clears the joint records, then fills
 /// every bone record from the post-step body poses. Disabled
 /// (`P_POSE_JOINTS == 0`) leaves the buffer untouched.
-// qual:allow(srp, max_parameters=5) reason: "the four buffers plus the chain length"
 // qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn write_pose_records(
     params: &Storage<u32, 0, ABA_PARAMS>,

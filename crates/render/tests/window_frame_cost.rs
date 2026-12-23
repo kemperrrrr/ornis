@@ -31,7 +31,6 @@ const INSTANCES: u32 = 8;
 #[test]
 #[ignore = "manual timing probe; run with --ignored --nocapture"]
 fn window_camera_frame_cost() {
-    // qual:allow(dry, fragment) reason: "the headless-GPU skip line is the shared shape of every GPU gate"
     let Some((device, queue)) = ornis_render::try_headless_device() else {
         eprintln!("SKIP: no wgpu adapter");
         return;

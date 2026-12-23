@@ -679,9 +679,6 @@ impl WgpuAbaSolver {
     /// # Panics
     /// When the device exposes fewer than [`REQUIRED_STORAGE_BUFFERS`]
     /// storage buffers per compute stage.
-    // qual:allow(complexity, max_function_lines=110) reason: "pipeline, bind group and the four chain buffers: one device object's construction"
-    // qual:allow(dry, boilerplate) reason: "the wgpu descriptor constructors are the API's shape, not copy-paste"
-    // qual:allow(complexity, magic_numbers) reason: "word and byte strides of the record layout"
     pub fn new(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
@@ -1189,7 +1186,6 @@ fn clear_impulse_lanes(state: &mut [u32]) {
 /// Copies `size` bytes of `source` into `readback` on the device, waits and
 /// returns the mapped words. The readback buffer must be `MAP_READ` and at
 /// least `size` bytes; the caller sizes both.
-// qual:allow(test_quality, untested) reason: "the shared body of the two test/tooling readbacks, exercised through them"
 fn read_back(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
