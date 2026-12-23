@@ -1,4 +1,5 @@
 //! CPU research: sampled surface distances and posed edge gaps on static cuts.
+mod junctions;
 mod seams;
 mod surface;
 
@@ -19,6 +20,7 @@ use surface::Surface;
 struct Cut {
     triangles: Vec<[u32; 3]>,
     levels: BTreeSet<usize>,
+    owners: Vec<usize>,
 }
 
 struct Fixture<'a> {
@@ -62,6 +64,7 @@ fn build_cut(dag: &ClusterDag, eye: Vec3) -> Cut {
     let clusters = dag.clusters();
     let mut levels = BTreeSet::new();
     let mut triangles = Vec::new();
+    let mut owners = Vec::new();
     for index in selected {
         let level = clusters
             .levels
@@ -69,10 +72,18 @@ fn build_cut(dag: &ClusterDag, eye: Vec3) -> Cut {
             .position(|range| range.contains(&index))
             .expect("cluster level");
         levels.insert(level);
-        triangles.extend(clusters.corners(&clusters.meshlets[index as usize]));
+        let corners: Vec<_> = clusters
+            .corners(&clusters.meshlets[index as usize])
+            .collect();
+        owners.extend(std::iter::repeat_n(index as usize, corners.len()));
+        triangles.extend(corners);
     }
     assert!(!triangles.is_empty());
-    Cut { triangles, levels }
+    Cut {
+        triangles,
+        levels,
+        owners,
+    }
 }
 
 fn fixture<'a>(mesh: &'a LoadedMesh, center: Vec3, extent: f32) -> Fixture<'a> {
@@ -106,6 +117,7 @@ fn views<'a>(
         .map(|(i, fixture)| MeshView {
             raw: &fixture.mesh.positions,
             posed: &skinned[i],
+            owners: cuts.map(|indices| fixture.cuts[indices[i]].owners.as_slice()),
             triangles: cuts.map_or(&fixture.source, |indices| {
                 &fixture.cuts[indices[i]].triangles
             }),
@@ -135,6 +147,7 @@ fn report_pose(fixtures: &[Fixture<'_>], name: &str, skinned: &[Vec<Vec3>]) {
         assert!(same.max < 1e-4, "self surface comparison");
     }
     let baseline = seams::measure(&sources, &sources);
+    let source_junction = junctions::measure(&sources);
     assert_eq!(baseline.raw_boundary_delta, 0);
     let scenes = [
         ("near", [0, 0]),
@@ -143,12 +156,15 @@ fn report_pose(fixtures: &[Fixture<'_>], name: &str, skinned: &[Vec<Vec3>]) {
         ("mixed_material", [0, 2]),
     ];
     let mut report = format!(
-        "pose={name} baseline[raw_unmatched={},internal_gaps={},material_gaps={},max_internal={:.6},max_material={:.6}]",
+        "pose={name} baseline[raw_unmatched={},internal_gaps={},material_gaps={},max_internal={:.6},max_material={:.6}, material_junctions={},junction_gaps={},junction_max={:.6}]",
         baseline.raw_unmatched,
         baseline.gapped_internal,
         baseline.gapped_material,
         baseline.max_internal,
-        baseline.max_material
+        baseline.max_material,
+        source_junction.material_candidates,
+        source_junction.material_gaps,
+        source_junction.max_material
     );
     let probe = SceneProbe {
         fixtures,
@@ -186,7 +202,8 @@ impl SceneProbe<'_> {
         }
         let candidate = views(self.fixtures, self.skinned, Some(cuts));
         let seam = seams::measure(&candidate, self.source_views);
-        write!(report, " {label}[{details} raw_delta={}/{} unmatched={} pairs={}/{}, gaps={}/{}, max_gaps={:.6}/{:.6}]", seam.raw_boundary_delta, seam.per_material_boundary_delta, seam.raw_unmatched, seam.paired_internal, seam.paired_material, seam.gapped_internal, seam.gapped_material, seam.max_internal, seam.max_material).unwrap();
+        let junction = junctions::measure(&candidate);
+        write!(report, " {label}[{details} raw_delta={}/{} unmatched={} pairs={}/{}, gaps={}/{}, max_gaps={:.6}/{:.6}, cluster_pairs={}, cluster_gaps={}, cluster_max={:.6}, junction_candidates={}/{}, junction_gaps={}/{}, junction_max={:.6}/{:.6}]", seam.raw_boundary_delta, seam.per_material_boundary_delta, seam.raw_unmatched, seam.paired_internal, seam.paired_material, seam.gapped_internal, seam.gapped_material, seam.max_internal, seam.max_material, seam.paired_cluster, seam.gapped_cluster, seam.max_cluster, junction.cluster_candidates, junction.material_candidates, junction.cluster_gaps, junction.material_gaps, junction.max_cluster, junction.max_material).unwrap();
     }
 }
 
