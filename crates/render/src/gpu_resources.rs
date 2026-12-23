@@ -1168,6 +1168,7 @@ impl System for RenderSubmit {
             .reads_lane::<ornis_animation::MorphTargets>()
             .reads_lane::<ornis_assets::scene::MeshAttributes>()
             .reads_lane::<ornis_assets::material_images::MaterialImages>()
+            .reads_lane::<crate::decal::Decal>()
             .reads_lane::<ornis_assets::scene::CameraDesc>()
             .reads_lane::<crate::extraction::RenderLayer>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
@@ -1520,6 +1521,14 @@ impl System for RenderPresent {
             .reads_lane::<ornis_animation::MorphTargets>()
             .reads_lane::<ornis_assets::scene::MeshAttributes>()
             .reads_lane::<ornis_assets::material_images::MaterialImages>()
+            // The shared extraction canon reads these too (same lanes as
+            // RenderSubmit): decals, camera layer masks, IK poses and the
+            // hierarchy fields.
+            .reads_lane::<crate::decal::Decal>()
+            .reads_lane::<crate::extraction::RenderLayer>()
+            .reads_lane::<ornis_animation::IkLocalPose>()
+            .reads_lane::<ornis_core::ChildOf>()
+            .reads_lane::<ornis_core::Transform>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<crate::particles::ParticleEmitter>()
             .reads_lane::<crate::particles::ParticleEffect>()
