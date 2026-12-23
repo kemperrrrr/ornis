@@ -96,7 +96,6 @@ pub struct Culler {
     /// is culled exactly and no second sphere buffer exists.
     pub(crate) src_buffer: wgpu::Buffer,
     /// Resident CPU-side staging: `prev` is the last uploaded frame,
-    /// Resident CPU-side staging: `prev` is the last uploaded frame,
     /// `next` is reused across frames (no per-frame allocation), so a
     /// static scene re-uploads nothing — only the dirty runs tracked
     /// by the fused convert-and-diff pass are written.
