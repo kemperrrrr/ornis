@@ -2,9 +2,10 @@
 //!
 //! (a) drop-settle in the plane on SI, (a') tilt lock across a half turn,
 //! (a'') snap and unsupported paths, (b) Strong-Confluence 1 vs 32 threads
-//! (nightly, `#[ignore]`), (d) the AVBD known limit (`known_limit_*`,
-//! expected to fail). Canonical snapshots are exercised by the existing
-//! `si_step` / `avbd_engine` suites and stay untouched here.
+//! (nightly, `#[ignore]`), (d) the AVBD planar drop-settle (formerly a known
+//! limit, now closed by the anchored SixDof projection). Canonical snapshots
+//! are exercised by the existing `si_step` / `avbd_engine` suites and stay
+//! untouched here.
 
 use std::f32::consts::PI;
 
@@ -468,21 +469,12 @@ fn planar_si_confluence_one_vs_many_threads() {
     assert_eq!(run(1), run(32));
 }
 
-// EXPECTED TO FAIL is named `known_limit_*` and stays `#[ignore]`d. Determinism
-// Nightly runs `--ignored --skip regenerate --skip known_limit_`, so a plain
-// `#[ignore]` means "slow but must pass" (gates), never "known broken".
+// The former AVBD known limit is closed by the anchored SixDof projection
+// (`project_anchored_sixdof_locks`): the penalty race leaves a residual
+// swing whose BDF1 read is a nonzero off-normal spin, and the projection
+// puts the pose exactly on the plane-lock manifold. It keeps its historical
+// `known_limit_*` name as the issue's identifier; it is a plain gate now.
 #[test]
-#[ignore = "K1, AVBD — известный лимит (в этом срезе не чинится): \
-    1) пошаговый гейт off-normal spin (1e-3 рад/с) не выдерживается: \
-    мягкий penalty-lock оставляет остаток наклона, и его BDF1-скорость \
-    не масштабируется жёсткостью (замерено: 1.34e-3 при pen 1e5, \
-    1.00e-3 при pen 1e6) — нужен жёсткий проекционный lock или другая \
-    стабилизация; \
-    2) часть тел к 600-му шагу не успокоилась (|v| до 0.15 м/с при \
-    пороге 0.05). Взрыв сцены устранён: locked-оси SixDof меряют \
-    twist-независимый swing, манифолд hull/цилиндра многоточечный, сцена \
-    остаётся в плоскости (max tilt 0.004, max |v| около 2) и не \
-    проваливается в пол."]
 fn known_limit_avbd_planar_drop_settle_stays_in_plane() {
     let mut e = AvbdEngine::new(G);
     let plane = MotionPlane::XY;
