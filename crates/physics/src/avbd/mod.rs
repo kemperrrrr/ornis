@@ -122,11 +122,13 @@ mod assembly;
 mod deform;
 mod joints_ext;
 mod pair_csr;
+mod parity;
 mod rows;
 mod sleep;
 
 pub use deform::{ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc};
 use deform::{ContactCsr, SoftContact};
+pub use parity::{ParityChannel, ParityError, ParityLimits, ParityViolation};
 
 #[cfg(test)]
 mod contact_tests;
