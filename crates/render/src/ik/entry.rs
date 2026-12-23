@@ -33,6 +33,13 @@ pub struct IkEntry {
     /// They ride the side-data buffer after the palette slot list (binding 6),
     /// so the per-object buffer keeps binding 7 for the attach patch.
     pub ragdoll: Vec<u32>,
+    /// Device-resident pose of a GPU ragdoll chain that overwrites
+    /// [`Self::ragdoll`] GPU→GPU before the solve (the handler is
+    /// [`IkDraw::record_ragdoll_pose`](super::IkDraw::record_ragdoll_pose)):
+    /// the chain's owner stages one [`RagdollPoseSource`](super::RagdollPoseSource)
+    /// per skeleton root, and the extraction attaches it here when it fits
+    /// the packed region. `None` keeps the CPU-packed blend.
+    pub ragdoll_pose: Option<super::RagdollPoseSource>,
     /// Node and attachment records appended to the solver scratch
     /// ([`IK_NODE_WORDS`](ornis_animation::IK_NODE_WORDS) /
     /// [`IK_ATTACH_WORDS`](ornis_animation::IK_ATTACH_WORDS) each): the
@@ -134,6 +141,7 @@ impl Default for IkEntry {
             skeleton: Vec::new(),
             effectors: Vec::new(),
             ragdoll: Vec::new(),
+            ragdoll_pose: None,
             nodes: Vec::new(),
             node_entities: Vec::new(),
             attach_targets: Vec::new(),

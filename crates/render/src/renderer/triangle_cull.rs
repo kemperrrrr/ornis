@@ -541,8 +541,12 @@ impl Renderer3D {
         let draws = Self::ik_draws(customs);
         self.record_previous_history(device, encoder, &draws, &per_object);
         // Solve every root: the pass also writes the node globals and the
-        // attach records of objects attached to solved nodes.
+        // attach records of objects attached to solved nodes. A root whose
+        // ragdoll chain runs on the device first copies its pose GPU→GPU
+        // into the side-data region, so the solve blends it without a CPU
+        // round-trip.
         for ik in &draws {
+            ik.record_ragdoll_source(encoder);
             self.ik_compute
                 .record(device, encoder, ik, &palette, &per_object);
         }

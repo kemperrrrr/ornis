@@ -464,7 +464,11 @@ ABA-цепи на bind-кадре, бленд «физика → анимаци�
 прокси-тела звеньев в мировом солвере, `ragdoll_proxy_sync` перед
 шагом мира, дренаж контактных импульсов → `apply_impulse` в ABA,
 self-collision слоями; интеграционные тесты — приземление на тело
-мира и бит-детерминизм) — дизайн `docs/ragdoll-design.md`, срезы — `PLAN.md` п. 6. Ломающее изменение
+мира и бит-детерминизм); GPU-цепь ABA — opt-in feature `gpu` у
+`ornis-app` (нативно): владелец цепи на фикс-плане берёт device/queue из
+рендер-ресурсов, степает цепь без ожидания и отдаёт pose-буфер в
+IK-проход GPU→GPU без readback (`docs/ragdoll-design.md` §8.7) — дизайн
+`docs/ragdoll-design.md`, срезы — `PLAN.md` п. 6. Ломающее изменение
 API (PR #180): старое `play_animation(entity)` (резюм) теперь
 `resume_animation`; `PlaybackError` — enum `Missing`/`UnknownClip`/
 `InvalidClip`/`TreeDriven` (больше не `Copy`; `InvalidClip` — `fade_to_clip`
