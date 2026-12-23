@@ -168,7 +168,8 @@ cargo xtask quality            # регресс-гейт: падает толь�
 | `src/` | Бинарь `ornis`: нативный режим (winit + wgpu) и `editor-only` (HTTP-сервер) | Активен |
 | `editor-v2/` | Статика Dioxus-фронтенда: entry `index.html`, общие стили, иконки, обвязка вьюпорта `viewport.js`, wasm-пакеты `pkg/` и `pkg-web/` | Активен |
 | `editor/` | Сцена по умолчанию `scene.ron`; легаси-фронтенд удалён (#268) | Ассет |
-| `crates/editor-web` | Dioxus web-фронтенд: лаунчер (`/`) и редактор одного проекта (`/editor`), панели на Rust | Активен |
+| `crates/editor-web` | Dioxus web-фронтенд: лаунчер (`/`), редактор одного проекта (`/editor`) и игровой HUD (`/game`, `?root=game`), панели на Rust | Активен |
+| `crates/ui-web` | Dioxus-компоненты игрового интерфейса для оверлея WebView: стилизованный текст и шрифты, панели 9-patch, кнопки, флажки, прокрутка, модальные окна; модель HUD и обмен сообщениями движок ↔ интерфейс | Активен |
 | `crates/editor-protocol` | Общие serde-типы провода (`/api/scene`, `/api/status`, команды, события) для бэкенда и wasm | Активен |
 | `xtask/` | Команды `cargo xtask`: `editor`, `e2e`, `quality`, `fuzz`, `mutants` | Активен |
 | `crates/core` | Sparse Sets, Entity (генерационные индексы), диспетчер, Command Sync | Активен |
