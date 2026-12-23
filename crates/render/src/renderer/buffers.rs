@@ -359,10 +359,8 @@ impl Renderer3D {
             write_lock(&self.previous_attach_slots).clear();
             // The per-object history was recreated empty too: the next
             // history pass must not reproject from it. The generation bump
-            // invalidates every alignment snapshot an upload could still
-            // claim from before the growth.
-            self.history_reset
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            // and the cleared snapshot invalidate every alignment an upload
+            // could still claim from before the growth.
             self.history_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             *write_lock(&self.published_history) = crate::ik::HistoryAlignment::default();

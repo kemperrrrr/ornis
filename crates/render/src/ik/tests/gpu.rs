@@ -245,10 +245,19 @@ impl HistoryRig {
         })
     }
 
-    /// Writes the source block: the order flag and the slot mapping.
+    /// Writes the source block: the order flag and the slot mapping. A short
+    /// mapping keeps the sentinel for the slots it does not name (the kernel
+    /// reads one word per record, so the block always covers every slot).
     fn source(&self, order_flag: u32, mapping: &[u32]) {
+        assert!(
+            mapping.len() <= self.records as usize,
+            "the source block holds one mapping word per record"
+        );
         let mut words = vec![self.records, order_flag, 0];
-        words.extend_from_slice(mapping);
+        words.extend(
+            (0..self.records as usize)
+                .map(|slot| mapping.get(slot).copied().unwrap_or(HISTORY_SLOT_NONE)),
+        );
         self.queue
             .write_buffer(&self.source, 0, bytemuck::cast_slice(&words));
     }

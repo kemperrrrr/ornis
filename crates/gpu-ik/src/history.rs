@@ -4,17 +4,19 @@
 //! after the host staged them, so the host can no longer rebuild
 //! `previous_model` from the CPU reference for those slots. This pass keeps
 //! one model matrix per per-object slot on the GPU instead: before the solve
-//! it copies last frame's model into every record's `previous_model`, after
-//! the attach pass it publishes the solved model as next frame's history.
+//! it copies the last published model into every record's `previous_model`,
+//! after the attach pass it publishes the solved model as next frame's
+//! history.
 //!
 //! The source buffer carries the slot count, an order flag and a mapping of
 //! current dense slot → dense slot at publication. When the dense slot order
 //! did not change, history slot `i` belongs to the entity at slot `i` and the
 //! previous-model copy is the identity. When it changed, the mapping restores
 //! the per-entity correspondence: slot `i`'s previous model is the history of
-//! the slot its entity occupied last frame, or the copy is skipped when the
-//! entity has no published history (the CPU-staged previous model stays).
-//! The publish then re-aligns the history to the new order.
+//! the slot its entity occupied at the last publication (which may be older
+//! than the previous frame), or the copy is skipped when the entity has no
+//! published history (the CPU-staged previous model stays). The publish then
+//! re-aligns the history to the new order.
 //!
 //! Both entries are part of the `ornis-gpu-ik` artifact (`--entry all`).
 
