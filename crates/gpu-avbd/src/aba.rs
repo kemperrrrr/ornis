@@ -1,5 +1,5 @@
-// qual:allow(srp, file_length=1470) reason: "one GPU chain kernel: the ABA passes and the ragdoll drive share one word contract; splitting them would scatter the layout"
-// qual:allow(srp, max_independent_clusters=6) reason: "word I/O, scalar helpers, the drive, the three ABA passes and integration are the stages of one kernel"
+// qual:allow(srp, file_length=1719) reason: "one GPU chain kernel: the ABA passes and the ragdoll drive share one word contract; splitting them would scatter the layout"
+// qual:allow(srp, max_independent_clusters=9) reason: "word I/O, scalar helpers, the drive, the three ABA passes, the tether, resync and integration are the stages of one kernel"
 //! GPU ragdoll chain tick: hinge drives, the Featherstone ABA passes and
 //! semi-implicit integration, one invocation per chain.
 //!
@@ -22,19 +22,24 @@
 //!
 //! Slice scope (documented limits of this kernel):
 //! - joints: revolute, fixed and a floating root (6-DOF);
-//! - no external contact impulses and no floating-root servo tether yet:
-//!   both are zero in this slice;
-//! - the CPU step's `resync_coordinates` is not repeated: the chain is
-//!   stepped from its own generalized coordinates (no host teleports
-//!   between ticks).
+//! - external contact impulses ride the state record (`S_EXT_*`) exactly
+//!   like the CPU `ext_impulses`: `impulse / dt` in the bias force of one
+//!   step, consumed once;
+//! - the floating root's servo tether is the CPU `base_tether` (PD pull to
+//!   the captured pose, acceleration- or force-based);
+//! - `resync_coordinates` is repeated at the start of every tick, so a host
+//!   teleport of a body pose re-derives the generalized coordinate like the
+//!   CPU step.
 
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::StorageAccess;
+use ornis_gpu_shader::acos;
 use ornis_gpu_shader::atan2;
 use ornis_gpu_shader::cos;
 use ornis_gpu_shader::exp;
+use ornis_gpu_shader::floor;
 use ornis_gpu_shader::gpu_entry;
 use ornis_gpu_shader::sin;
 use ornis_gpu_shader::sqrt;
@@ -181,8 +186,13 @@ pub const S_SERVO_MODEL: u32 = 25;
 pub const S_ANIM: u32 = 26;
 /// Live blend weight of the bone (`1` = physics owns the joint).
 pub const S_WEIGHT: u32 = 30;
+/// External contact impulse, angular part (world, N·m·s): the pending
+/// `ext_impulses` torque, consumed by the next step.
+pub const S_EXT_ANG: u32 = 32;
+/// External contact impulse, linear part (world, N·s).
+pub const S_EXT_LIN: u32 = 35;
 /// Words per state record.
-pub const S_WORDS: u32 = 32;
+pub const S_WORDS: u32 = 38;
 
 // ── Scratch layout ──────────────────────────────────────────────────
 
@@ -242,6 +252,11 @@ const AUGMENTED: u32 = 7;
 /// Finiteness bound (`ornis_gpu_ik`'s `FINITE_BOUND`: exact `f32::MAX` prints
 /// one ulp differently across platforms).
 const FINITE_BOUND: f32 = 1.0e30;
+/// Half-angle below which the tether attitude error is zero (`base_tether`).
+const SMALL_HALF_ANGLE: f32 = 1e-6;
+/// Floor under `sin(half)` when the tether turns a quaternion delta into an
+/// axis-angle.
+const SIN_HALF_FLOOR: f32 = 1e-9;
 
 // ── Word I/O ────────────────────────────────────────────────────────
 
@@ -789,6 +804,89 @@ fn stage_drive(
     }
 }
 
+/// `value` wrapped to `[-PI, PI]` (CPU `wrap_pi`): `rem_euclid` without an
+/// `f32` remainder (the translator has no `frem`), the same reduction for a
+/// positive modulus.
+fn wrap_pi(value: f32) -> f32 {
+    const PI: f32 = core::f32::consts::PI;
+    const TAU: f32 = core::f32::consts::TAU;
+    value - TAU * floor((value + PI) / TAU)
+}
+
+/// Re-derives every revolute generalized coordinate from the live body poses
+/// (CPU `resync_coordinates`): raw assembly-relative twist, unwrapped against
+/// the previous `q` so continuous spinning survives. Host teleports through
+/// the state record take effect here, exactly like `get_body_mut` on the CPU.
+// qual:allow(complexity, magic_numbers) reason: "the quaternion lanes of the parent and child orientations"
+fn resync_coordinates(
+    constants: &Storage<u32, 0, ABA_CONSTANTS>,
+    state: &Storage<u32, 0, ABA_STATE, ReadWrite>,
+    link_count: u32,
+) {
+    let mut i = 0u32;
+    while i < link_count {
+        let cbase = i * C_WORDS;
+        let sbase = i * S_WORDS;
+        if constants.load(cbase + C_KIND) == KIND_REVOLUTE {
+            let parent = constants.load(cbase + C_PARENT);
+            if parent != NONE {
+                let pbase = parent * S_WORDS;
+                let ax = load_f32(constants, cbase + C_AXIS);
+                let ay = load_f32(constants, cbase + C_AXIS + 1);
+                let az = load_f32(constants, cbase + C_AXIS + 2);
+                let qax = load_f32(state, pbase + S_QUAT);
+                let qay = load_f32(state, pbase + S_QUAT + 1);
+                let qaz = load_f32(state, pbase + S_QUAT + 2);
+                let qaw = load_f32(state, pbase + S_QUAT + 3);
+                let qbx = load_f32(state, sbase + S_QUAT);
+                let qby = load_f32(state, sbase + S_QUAT + 1);
+                let qbz = load_f32(state, sbase + S_QUAT + 2);
+                let qbw = load_f32(state, sbase + S_QUAT + 3);
+                // conj(qa) · qb
+                let rx = qaw * qbx - qax * qbw - qay * qbz + qaz * qby;
+                let ry = qaw * qby + qax * qbz - qay * qbw - qaz * qbx;
+                let rz = qaw * qbz - qax * qby + qay * qbx - qaz * qbw;
+                let rw = qaw * qbw + qax * qbx + qay * qby + qaz * qbz;
+                let twist = wrap_pi(2.0 * atan2(rx * ax + ry * ay + rz * az, rw));
+                let raw = twist - load_f32(constants, cbase + C_REF);
+                let prev = load_f32(state, sbase + S_Q);
+                store_f32(state, sbase + S_Q, prev + wrap_pi(raw - prev));
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Writes the link's spatial inertia at the COM: the diagonal (principal
+/// inertia then mass) and zeros elsewhere.
+// qual:allow(complexity, magic_numbers) reason: "the diagonal lane indices of the 6×6 inertia block"
+// qual:allow(srp, max_parameters=6) reason: "the buffer, the link base and the four inertia scalars"
+// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
+fn store_link_inertia(
+    scratch: &Storage<u32, 0, ABA_SCRATCH, ReadWrite>,
+    link: u32,
+    mass: f32,
+    inertia_x: f32,
+    inertia_y: f32,
+    inertia_z: f32,
+) {
+    let mut r = 0u32;
+    while r < DOF {
+        let mut c = 0u32;
+        while c < DOF {
+            store_f32(scratch, link + L_IA + r * DOF + c, 0.0);
+            c += 1;
+        }
+        r += 1;
+    }
+    store_f32(scratch, link + L_IA, inertia_x);
+    store_f32(scratch, link + L_IA + DOF + 1, inertia_y);
+    store_f32(scratch, link + L_IA + 2 * DOF + 2, inertia_z);
+    store_f32(scratch, link + L_IA + 3 * DOF + 3, mass);
+    store_f32(scratch, link + L_IA + 4 * DOF + 4, mass);
+    store_f32(scratch, link + L_IA + 5 * DOF + 5, mass);
+}
+
 /// Pass 1 of the ABA: outward kinematics and bias forces.
 // qual:allow(complexity, max_function_lines=197) reason: "one pass of the ABA over one link: kinematics, joint motion, bias force and inertia are the pass"
 // qual:allow(complexity, magic_numbers) reason: "spatial lane indices and the 6×6 block stride"
@@ -959,37 +1057,29 @@ fn pass1_outward(
         let c0 = [1.0 - (yy + zz), xy + wz, xz - wy];
         let c1 = [xy - wz, 1.0 - (xx + zz), yz + wx];
         let c2 = [xz + wy, yz - wx, 1.0 - (xx + yy)];
-        let tx = load_f32(state, sbase + S_TORQUE);
-        let ty = load_f32(state, sbase + S_TORQUE + 1);
-        let tz = load_f32(state, sbase + S_TORQUE + 2);
+        let inv_h = 1.0 / load_f32(params, P_DT);
+        // Pending external contact impulses (§10.4) ride the same bias force
+        // as `impulse / dt`, world frame rotated into the link frame exactly
+        // like the body torque and gravity; the step consumes them
+        // (propagate_velocities).
+        let tx = load_f32(state, sbase + S_TORQUE) + load_f32(state, sbase + S_EXT_ANG) * inv_h;
+        let ty =
+            load_f32(state, sbase + S_TORQUE + 1) + load_f32(state, sbase + S_EXT_ANG + 1) * inv_h;
+        let tz =
+            load_f32(state, sbase + S_TORQUE + 2) + load_f32(state, sbase + S_EXT_ANG + 2) * inv_h;
         let gx = load_f32(params, P_GRAVITY);
         let gy = load_f32(params, P_GRAVITY + 1);
         let gz = load_f32(params, P_GRAVITY + 2);
-        let fg0 = mass * gx;
-        let fg1 = mass * gy;
-        let fg2 = mass * gz;
+        let fg0 = mass * gx + load_f32(state, sbase + S_EXT_LIN) * inv_h;
+        let fg1 = mass * gy + load_f32(state, sbase + S_EXT_LIN + 1) * inv_h;
+        let fg2 = mass * gz + load_f32(state, sbase + S_EXT_LIN + 2) * inv_h;
         p0 -= c0[0] * tx + c0[1] * ty + c0[2] * tz;
         p1 -= c1[0] * tx + c1[1] * ty + c1[2] * tz;
         p2 -= c2[0] * tx + c2[1] * ty + c2[2] * tz;
         p3 -= c0[0] * fg0 + c0[1] * fg1 + c0[2] * fg2;
         p4 -= c1[0] * fg0 + c1[1] * fg1 + c1[2] * fg2;
         p5 -= c2[0] * fg0 + c2[1] * fg1 + c2[2] * fg2;
-        // I is diagonal at the COM; every other IA entry starts at zero.
-        let mut r = 0u32;
-        while r < DOF {
-            let mut c = 0u32;
-            while c < DOF {
-                store_f32(scratch, link + L_IA + r * DOF + c, 0.0);
-                c += 1;
-            }
-            r += 1;
-        }
-        store_f32(scratch, link + L_IA, inertia_x);
-        store_f32(scratch, link + L_IA + DOF + 1, inertia_y);
-        store_f32(scratch, link + L_IA + 2 * DOF + 2, inertia_z);
-        store_f32(scratch, link + L_IA + 3 * DOF + 3, mass);
-        store_f32(scratch, link + L_IA + 4 * DOF + 4, mass);
-        store_f32(scratch, link + L_IA + 5 * DOF + 5, mass);
+        store_link_inertia(scratch, link, mass, inertia_x, inertia_y, inertia_z);
         store_f32(scratch, link + L_PA, p0);
         store_f32(scratch, link + L_PA + 1, p1);
         store_f32(scratch, link + L_PA + 2, p2);
@@ -1213,14 +1303,250 @@ fn solve6(
     }
 }
 
+/// Stores the floating-root tether wrench (body frame, six lanes at `at`) —
+/// the CPU `base_tether`: a PD pull to the pose captured when the servo was
+/// set. Acceleration-based motors (the default) scale by the root's
+/// articulated inertia, force-based ones apply absolute gains; force and
+/// torque are each clamped to the budget. Zero without a position/servo
+/// override on the link.
+// qual:allow(complexity, max_function_lines=154) reason: "one wrench: the attitude error, the two motor models and the two clamps in the CPU order"
+// qual:allow(complexity, magic_numbers) reason: "quaternion lanes, spatial lane indices and the 6×6 row stride"
+// qual:allow(srp, max_parameters=7) reason: "the three buffers, the three record bases and the output lanes"
+// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
+fn store_base_tether(
+    scratch: &Storage<u32, 0, ABA_SCRATCH, ReadWrite>,
+    constants: &Storage<u32, 0, ABA_CONSTANTS>,
+    state: &Storage<u32, 0, ABA_STATE, ReadWrite>,
+    link: u32,
+    cbase: u32,
+    sbase: u32,
+    at: u32,
+) {
+    let servo = state.load(sbase + S_SERVO);
+    let kind = state.load(sbase + S_SERVO_KIND);
+    if servo == 0 || (kind != 1 && kind != 2) {
+        let mut k = 0u32;
+        while k < DOF {
+            store_f32(scratch, at + k, 0.0);
+            k += 1;
+        }
+        return;
+    }
+    let stiffness = load_f32(state, sbase + S_SERVO_STIFF);
+    let damping = load_f32(state, sbase + S_SERVO_DAMP);
+    let max_force = load_f32(state, sbase + S_SERVO_MAX);
+    let model = state.load(sbase + S_SERVO_MODEL);
+    let qx = load_f32(state, sbase + S_QUAT);
+    let qy = load_f32(state, sbase + S_QUAT + 1);
+    let qz = load_f32(state, sbase + S_QUAT + 2);
+    let qw = load_f32(state, sbase + S_QUAT + 3);
+    let lin0 = load_f32(constants, cbase + C_TETHER_P) - load_f32(state, sbase + S_POS);
+    let lin1 = load_f32(constants, cbase + C_TETHER_P + 1) - load_f32(state, sbase + S_POS + 1);
+    let lin2 = load_f32(constants, cbase + C_TETHER_P + 2) - load_f32(state, sbase + S_POS + 2);
+    let tqx = load_f32(constants, cbase + C_TETHER_Q);
+    let tqy = load_f32(constants, cbase + C_TETHER_Q + 1);
+    let tqz = load_f32(constants, cbase + C_TETHER_Q + 2);
+    let tqw = load_f32(constants, cbase + C_TETHER_Q + 3);
+    // dq = tether⁻¹ · body, flipped to the short arc.
+    let mut d0 = tqw * qx - tqx * qw - tqy * qz + tqz * qy;
+    let mut d1 = tqw * qy + tqx * qz - tqy * qw - tqz * qx;
+    let mut d2 = tqw * qz - tqx * qy + tqy * qx - tqz * qw;
+    let mut d3 = tqw * qw + tqx * qx + tqy * qy + tqz * qz;
+    if d3 < 0.0 {
+        d0 = -d0;
+        d1 = -d1;
+        d2 = -d2;
+        d3 = -d3;
+    }
+    let half = acos(clamp_f32(d3, -1.0, 1.0));
+    let mut le0 = 0.0;
+    let mut le1 = 0.0;
+    let mut le2 = 0.0;
+    if half >= SMALL_HALF_ANGLE {
+        let factor = 2.0 * half / max_f32(sin(half), SIN_HALF_FLOOR);
+        le0 = d0 * factor;
+        le1 = d1 * factor;
+        le2 = d2 * factor;
+    }
+    // The error quaternion lives in the reference frame: express it in world.
+    let ae0 = rotate_x(tqx, tqy, tqz, tqw, le0, le1, le2);
+    let ae1 = rotate_y(tqx, tqy, tqz, tqw, le0, le1, le2);
+    let ae2 = rotate_z(tqx, tqy, tqz, tqw, le0, le1, le2);
+    let w0 = load_f32(state, sbase + S_ANGVEL);
+    let w1 = load_f32(state, sbase + S_ANGVEL + 1);
+    let w2 = load_f32(state, sbase + S_ANGVEL + 2);
+    let v0 = load_f32(state, sbase + S_LINVEL);
+    let v1 = load_f32(state, sbase + S_LINVEL + 1);
+    let v2 = load_f32(state, sbase + S_LINVEL + 2);
+    let mut n0 = ae0 * (-stiffness) - w0 * damping;
+    let mut n1 = ae1 * (-stiffness) - w1 * damping;
+    let mut n2 = ae2 * (-stiffness) - w2 * damping;
+    let mut f0 = lin0 * stiffness - v0 * damping;
+    let mut f1 = lin1 * stiffness - v1 * damping;
+    let mut f2 = lin2 * stiffness - v2 * damping;
+    if model == 0 {
+        let alpha0 = ae0 * (-stiffness) - w0 * damping;
+        let alpha1 = ae1 * (-stiffness) - w1 * damping;
+        let alpha2 = ae2 * (-stiffness) - w2 * damping;
+        let accel0 = lin0 * stiffness - v0 * damping;
+        let accel1 = lin1 * stiffness - v1 * damping;
+        let accel2 = lin2 * stiffness - v2 * damping;
+        // Body-frame input: rotᵀ·u is the conjugate rotation.
+        store_f32(
+            scratch,
+            at,
+            rotate_x(-qx, -qy, -qz, qw, alpha0, alpha1, alpha2),
+        );
+        store_f32(
+            scratch,
+            at + 1,
+            rotate_y(-qx, -qy, -qz, qw, alpha0, alpha1, alpha2),
+        );
+        store_f32(
+            scratch,
+            at + 2,
+            rotate_z(-qx, -qy, -qz, qw, alpha0, alpha1, alpha2),
+        );
+        store_f32(
+            scratch,
+            at + 3,
+            rotate_x(-qx, -qy, -qz, qw, accel0, accel1, accel2),
+        );
+        store_f32(
+            scratch,
+            at + 4,
+            rotate_y(-qx, -qy, -qz, qw, accel0, accel1, accel2),
+        );
+        store_f32(
+            scratch,
+            at + 5,
+            rotate_z(-qx, -qy, -qz, qw, accel0, accel1, accel2),
+        );
+        let mut wr0 = 0.0;
+        let mut wr1 = 0.0;
+        let mut wr2 = 0.0;
+        let mut wr3 = 0.0;
+        let mut wr4 = 0.0;
+        let mut wr5 = 0.0;
+        let mut c = 0u32;
+        while c < DOF {
+            let input = load_f32(scratch, at + c);
+            wr0 += load_f32(scratch, link + L_IA + c) * input;
+            wr1 += load_f32(scratch, link + L_IA + DOF + c) * input;
+            wr2 += load_f32(scratch, link + L_IA + 2 * DOF + c) * input;
+            wr3 += load_f32(scratch, link + L_IA + 3 * DOF + c) * input;
+            wr4 += load_f32(scratch, link + L_IA + 4 * DOF + c) * input;
+            wr5 += load_f32(scratch, link + L_IA + 5 * DOF + c) * input;
+            c += 1;
+        }
+        n0 = rotate_x(qx, qy, qz, qw, wr0, wr1, wr2);
+        n1 = rotate_y(qx, qy, qz, qw, wr0, wr1, wr2);
+        n2 = rotate_z(qx, qy, qz, qw, wr0, wr1, wr2);
+        f0 = rotate_x(qx, qy, qz, qw, wr3, wr4, wr5);
+        f1 = rotate_y(qx, qy, qz, qw, wr3, wr4, wr5);
+        f2 = rotate_z(qx, qy, qz, qw, wr3, wr4, wr5);
+    }
+    let nl = sqrt(n0 * n0 + n1 * n1 + n2 * n2);
+    if max_force <= 0.0 {
+        n0 = 0.0;
+        n1 = 0.0;
+        n2 = 0.0;
+    } else if nl > max_force && finite(nl) == 1 {
+        let scale = max_force / nl;
+        n0 *= scale;
+        n1 *= scale;
+        n2 *= scale;
+    }
+    let fl = sqrt(f0 * f0 + f1 * f1 + f2 * f2);
+    if max_force <= 0.0 {
+        f0 = 0.0;
+        f1 = 0.0;
+        f2 = 0.0;
+    } else if fl > max_force && finite(fl) == 1 {
+        let scale = max_force / fl;
+        f0 *= scale;
+        f1 *= scale;
+        f2 *= scale;
+    }
+    store_f32(scratch, at, rotate_x(-qx, -qy, -qz, qw, n0, n1, n2));
+    store_f32(scratch, at + 1, rotate_y(-qx, -qy, -qz, qw, n0, n1, n2));
+    store_f32(scratch, at + 2, rotate_z(-qx, -qy, -qz, qw, n0, n1, n2));
+    store_f32(scratch, at + 3, rotate_x(-qx, -qy, -qz, qw, f0, f1, f2));
+    store_f32(scratch, at + 4, rotate_y(-qx, -qy, -qz, qw, f0, f1, f2));
+    store_f32(scratch, at + 5, rotate_z(-qx, -qy, -qz, qw, f0, f1, f2));
+}
+
+/// Solves the floating root's 6×6 system: the tether wrench, then
+/// `u = tether − pA − IA·a_in`, the solve and the spatial acceleration.
+// qual:allow(srp, max_parameters=7) reason: "the three buffers, the three record bases and the chain temporary block"
+// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
+fn solve_floating_root(
+    scratch: &Storage<u32, 0, ABA_SCRATCH, ReadWrite>,
+    constants: &Storage<u32, 0, ABA_CONSTANTS>,
+    state: &Storage<u32, 0, ABA_STATE, ReadWrite>,
+    link: u32,
+    cbase: u32,
+    sbase: u32,
+    temp: u32,
+) {
+    store_base_tether(
+        scratch,
+        constants,
+        state,
+        link,
+        cbase,
+        sbase,
+        temp + T_SOLVE,
+    );
+    let mut k = 0u32;
+    while k < DOF {
+        let mut sum = 0.0;
+        let mut c = 0u32;
+        while c < DOF {
+            sum +=
+                load_f32(scratch, link + L_IA + k * DOF + c) * load_f32(scratch, temp + T_SIX + c);
+            c += 1;
+        }
+        let rhs = load_f32(scratch, temp + T_SOLVE + k) - load_f32(scratch, link + L_PA + k) - sum;
+        store_f32(scratch, link + L_ACC + k, rhs);
+        k += 1;
+    }
+    solve6(
+        scratch,
+        link + L_IA,
+        link + L_ACC,
+        link + L_ACC,
+        temp + T_SOLVE,
+    );
+    k = 0;
+    while k < DOF {
+        let value = load_f32(scratch, link + L_ACC + k) + load_f32(scratch, temp + T_SIX + k);
+        store_f32(scratch, link + L_AL + k, value);
+        k += 1;
+    }
+}
+
+/// Clears the one-shot bias channels of a link after the step: the consumed
+/// body torque and the external contact impulse (the CPU clears
+/// `body.torque` and `ext_impulses` at the same point).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
+fn clear_one_shot(state: &Storage<u32, 0, ABA_STATE, ReadWrite>, sbase: u32) {
+    let mut k = 0u32;
+    while k < VEC3_LANES {
+        store_f32(state, sbase + S_TORQUE + k, 0.0);
+        store_f32(state, sbase + S_EXT_ANG + k, 0.0);
+        store_f32(state, sbase + S_EXT_LIN + k, 0.0);
+        k += 1;
+    }
+}
+
 /// Pass 3 of the ABA: outward accelerations.
-// qual:allow(complexity, max_cognitive=36) reason: "three joint kinds in one pass plus the floating 6×6 solve: the reference branch for branch"
-// qual:allow(complexity, max_nesting_depth=5) reason: "link → joint kind → 6×6 solve: the pass's own shape"
-// qual:allow(complexity, magic_numbers) reason: "spatial lane indices and the 6×6 block stride"
-// qual:allow(srp, max_parameters=6) reason: "the three buffers plus the chain geometry"
+// qual:allow(complexity, max_cognitive=23) reason: "three joint kinds in one pass plus the floating 6×6 solve: the reference branch for branch"
+// qual:allow(srp, max_parameters=7) reason: "the four buffers plus the chain geometry"
 fn pass3_acceleration(
     params: &Storage<u32, 0, ABA_PARAMS>,
     constants: &Storage<u32, 0, ABA_CONSTANTS>,
+    state: &Storage<u32, 0, ABA_STATE, ReadWrite>,
     scratch: &Storage<u32, 0, ABA_SCRATCH, ReadWrite>,
     link_count: u32,
     scratch_base: u32,
@@ -1232,6 +1558,7 @@ fn pass3_acceleration(
         let i = params.load(order_base + slot);
         let link = scratch_base + i * L_WORDS;
         let cbase = i * C_WORDS;
+        let sbase = i * S_WORDS;
         let parent = constants.load(cbase + C_PARENT);
         let has_parent = if parent == NONE { 0 } else { 1 };
         let source = if has_parent != 0 {
@@ -1265,34 +1592,7 @@ fn pass3_acceleration(
                 k += 1;
             }
         } else if kind == KIND_FLOATING {
-            // No floating-root tether in this slice: `base_tether` is zero.
-            let mut k = 0u32;
-            while k < DOF {
-                let mut sum = 0.0;
-                let mut c = 0u32;
-                while c < DOF {
-                    sum += load_f32(scratch, link + L_IA + k * DOF + c)
-                        * load_f32(scratch, temp + T_SIX + c);
-                    c += 1;
-                }
-                let rhs = -load_f32(scratch, link + L_PA + k) - sum;
-                store_f32(scratch, link + L_ACC + k, rhs);
-                k += 1;
-            }
-            solve6(
-                scratch,
-                link + L_IA,
-                link + L_ACC,
-                link + L_ACC,
-                temp + T_SOLVE,
-            );
-            let mut k = 0u32;
-            while k < DOF {
-                let value =
-                    load_f32(scratch, link + L_ACC + k) + load_f32(scratch, temp + T_SIX + k);
-                store_f32(scratch, link + L_AL + k, value);
-                k += 1;
-            }
+            solve_floating_root(scratch, constants, state, link, cbase, sbase, temp);
         } else {
             let mut k = 0u32;
             while k < DOF {
@@ -1665,9 +1965,7 @@ fn propagate_velocities(
             sbase + S_LINVEL + 2,
             rotate_z(qx, qy, qz, qw, v3, v4, v5),
         );
-        store_f32(state, sbase + S_TORQUE, 0.0);
-        store_f32(state, sbase + S_TORQUE + 1, 0.0);
-        store_f32(state, sbase + S_TORQUE + 2, 0.0);
+        clear_one_shot(state, sbase);
         slot += 1;
     }
 }
@@ -1704,6 +2002,7 @@ pub fn cs_main_chain(
         }
         i += 1;
     }
+    resync_coordinates(&constants, &state, link_count);
     pass1_outward(
         &params,
         &constants,
@@ -1726,6 +2025,7 @@ pub fn cs_main_chain(
     pass3_acceleration(
         &params,
         &constants,
+        &state,
         &scratch,
         link_count,
         scratch_base,
@@ -1762,5 +2062,24 @@ const _: () = {
     assert!(C_TETHER_P + 3 == C_TETHER_Q);
     assert!(C_TETHER_Q + 4 == C_DRIVE_AXIS);
     assert!(C_MOTOR_MAX + 1 == C_WORDS);
+    assert!(S_WEIGHT + 2 == S_EXT_ANG);
+    assert!(S_EXT_LIN + 3 == S_WORDS);
     assert!(T_WORDS == T_SOLVE + DOF * AUGMENTED);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_pi;
+
+    /// The host arm of the wrap is `rem_euclid` to the signed half turn: the
+    /// exact form the device evaluates through `floor`.
+    #[test]
+    fn wrap_pi_maps_to_the_signed_half_turn() {
+        let pi = core::f32::consts::PI;
+        let tau = core::f32::consts::TAU;
+        assert!((wrap_pi(0.3) - 0.3).abs() < 1e-6);
+        assert!((wrap_pi(pi + 0.1) - (-pi + 0.1)).abs() < 1e-5);
+        assert!((wrap_pi(-pi - 0.1) - (pi - 0.1)).abs() < 1e-5);
+        assert!(wrap_pi(tau).abs() < 1e-5);
+    }
+}

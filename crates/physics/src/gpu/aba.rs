@@ -12,9 +12,10 @@
 //! only [`WgpuAbaSolver::try_download`] copies it back (tests and tooling,
 //! never the frame path).
 //!
-//! Slice scope: revolute/fixed joints and a floating root; no external
-//! contact impulses and no floating-root tether (the kernel documents the
-//! same limits).
+//! Slice scope: revolute/fixed joints and a floating root; external contact
+//! impulses stage into the state record ([`GpuAbaChain::apply_impulse`]) and
+//! the floating root's servo tether and the CPU `resync_coordinates` are part
+//! of the kernel step.
 
 use glam::{Quat, Vec3};
 
@@ -28,9 +29,9 @@ use ornis_gpu_avbd::aba::{
     C_MOTOR_DAMP, C_MOTOR_MAX, C_PARENT, C_QOFF, C_REF, C_REL_P, C_REL_Q, C_REST_R, C_RPJ, C_S0,
     C_SANG, C_SPEC, C_SPEC_KIND, C_TETHER_P, C_TETHER_Q, C_WORDS, KIND_FIXED, KIND_FLOATING,
     KIND_REVOLUTE, L_WORDS, NONE, P_DT, P_GRAVITY, P_LINKS, P_ORDER, P_ORDER_BASE, P_SCRATCH,
-    S_ANGVEL, S_ANIM, S_LINVEL, S_POS, S_Q, S_QD, S_QUAT, S_SERVO, S_SERVO_DAMP, S_SERVO_KIND,
-    S_SERVO_MAX, S_SERVO_MODEL, S_SERVO_POS, S_SERVO_STIFF, S_SERVO_TVEL, S_TORQUE, S_WEIGHT,
-    S_WORDS, T_WORDS,
+    S_ANGVEL, S_ANIM, S_EXT_ANG, S_EXT_LIN, S_LINVEL, S_POS, S_Q, S_QD, S_QUAT, S_SERVO,
+    S_SERVO_DAMP, S_SERVO_KIND, S_SERVO_MAX, S_SERVO_MODEL, S_SERVO_POS, S_SERVO_STIFF,
+    S_SERVO_TVEL, S_TORQUE, S_WEIGHT, S_WORDS, T_WORDS,
 };
 
 /// Entry point of the translated chain kernel.
@@ -110,6 +111,8 @@ pub struct GpuAbaChain {
 
 /// Words of the dispatch parameter block before the order array.
 const PARAM_WORDS: usize = P_ORDER_BASE as usize;
+/// Bytes per storage word.
+const WORD_BYTES: u64 = 4;
 
 impl GpuAbaChain {
     /// Stages `engine`'s chain plus the drive inputs of one tick.
@@ -167,6 +170,31 @@ impl GpuAbaChain {
                 S_WEIGHT,
                 drive.weights.get(index).copied().unwrap_or(0.0),
             );
+        }
+    }
+
+    /// Adds one world-frame contact impulse at `point` to chain link `link`
+    /// (the GPU mirror of [`FeatherstoneEngine::apply_impulse`]): the kernel
+    /// folds it into the next step's bias force as `impulse / dt` and
+    /// consumes it, exactly like the CPU's one-shot `ext_impulses` channel
+    /// (`docs/ragdoll-design.md` §8.5, §10.4). The linear part acts at the
+    /// link's COM, the torque follows from `point`. Out-of-range links and
+    /// non-finite inputs are ignored (never a NaN source downstream).
+    // qual:test_helper
+    pub fn apply_impulse(&mut self, link: usize, point: Vec3, impulse: Vec3) {
+        if link >= self.link_count || !point.is_finite() || !impulse.is_finite() {
+            return;
+        }
+        let base = link * S_WORDS as usize;
+        let lane = |at: u32| f32::from_bits(self.state[base + at as usize]);
+        let center = Vec3::new(lane(S_POS), lane(S_POS + 1), lane(S_POS + 2));
+        let torque = (point - center).cross(impulse);
+        for (at, delta) in [(S_EXT_LIN, impulse), (S_EXT_ANG, torque)] {
+            for (axis, value) in delta.to_array().iter().enumerate() {
+                let word = base + at as usize + axis;
+                let old = f32::from_bits(self.state[word]);
+                self.state[word] = (old + *value).to_bits();
+            }
         }
     }
 
@@ -597,6 +625,35 @@ impl WgpuAbaSolver {
             .write_buffer(&self.state_buf, 0, bytemuck::cast_slice(&chain.state));
     }
 
+    /// Writes the tick length into the params record and records the chain
+    /// dispatch into `encoder` without submitting or waiting: the frame path
+    /// can enqueue the fixed tick next to its other GPU work and consume the
+    /// state buffer on the device, while [`Self::step`] keeps the
+    /// submit-and-wait form for tests and host code.
+    ///
+    /// # Panics
+    /// On a non-finite or non-positive `dt` (the CPU step is a no-op there;
+    /// the caller checks first).
+    // qual:test_helper
+    pub fn record(&self, encoder: &mut wgpu::CommandEncoder, dt: f32) {
+        assert!(
+            dt.is_finite() && dt > 0.0,
+            "chain step needs a finite positive dt"
+        );
+        self.queue.write_buffer(
+            &self.params_buf,
+            u64::from(P_DT) * WORD_BYTES,
+            bytemuck::cast_slice(&[dt]),
+        );
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("physics_aba_chain_pass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.pipeline);
+        cpass.set_bind_group(0, &self.bind_group, &[]);
+        cpass.dispatch_workgroups(1, 1, 1);
+    }
+
     /// Dispatches one fixed chain step of `dt` and waits for it. The state
     /// buffer is updated in place; nothing is read back.
     ///
@@ -604,31 +661,13 @@ impl WgpuAbaSolver {
     /// On a non-finite or non-positive `dt` (the CPU step is a no-op there;
     /// the caller checks first).
     // qual:test_helper
-    // qual:allow(complexity, magic_numbers) reason: "the dt word offset inside the params record"
     pub fn step(&self, dt: f32) {
-        assert!(
-            dt.is_finite() && dt > 0.0,
-            "chain step needs a finite positive dt"
-        );
-        self.queue.write_buffer(
-            &self.params_buf,
-            (P_DT * 4) as u64,
-            bytemuck::cast_slice(&[dt]),
-        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_aba_chain_step"),
             });
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("physics_aba_chain_pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.pipeline);
-            cpass.set_bind_group(0, &self.bind_group, &[]);
-            cpass.dispatch_workgroups(1, 1, 1);
-        }
+        self.record(&mut encoder, dt);
         self.queue.submit([encoder.finish()]);
         self.device
             .poll(wgpu::PollType::Wait {
@@ -781,5 +820,32 @@ mod tests {
         // Position into Velocity here.
         assert_eq!(servo.kind, MotorKind::Position);
         assert_eq!(servo.model, MotorModel::AccelerationBased);
+    }
+
+    /// A world impulse stages as its linear lanes plus the torque about the
+    /// link COM, accumulates like the CPU's one-shot list, and rejects
+    /// non-finite input and out-of-range links.
+    #[test]
+    fn apply_impulse_stages_world_impulse() {
+        let (engine, child, _) = chain();
+        let mut staged = GpuAbaChain::capture(&engine, &GpuDriveTick::default());
+        let center = engine.get_body(child).expect("child body").position;
+        let point = center + Vec3::X;
+        let impulse = Vec3::new(0.0, 2.0, 0.0);
+        staged.apply_impulse(child.index(), point, impulse);
+        staged.apply_impulse(child.index(), point, impulse);
+        let base = child.index() * S_WORDS as usize;
+        let lane = |at: u32| f32::from_bits(staged.state[base + at as usize]);
+        assert_eq!(lane(S_EXT_LIN), 0.0);
+        assert_eq!(lane(S_EXT_LIN + 1), 2.0 * 2.0);
+        assert_eq!(lane(S_EXT_LIN + 2), 0.0);
+        // (point - center) × impulse = +Z·2.0, twice.
+        assert_eq!(lane(S_EXT_ANG + 2), 2.0 * 2.0);
+        staged.apply_impulse(child.index(), Vec3::NAN, impulse);
+        staged.apply_impulse(staged.link_count + 1, point, impulse);
+        let lin1 = f32::from_bits(staged.state[base + (S_EXT_LIN + 1) as usize]);
+        let ang2 = f32::from_bits(staged.state[base + (S_EXT_ANG + 2) as usize]);
+        assert_eq!(lin1, 2.0 * 2.0);
+        assert_eq!(ang2, 2.0 * 2.0);
     }
 }
