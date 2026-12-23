@@ -174,20 +174,17 @@ impl Renderer3D {
     /// order is unchanged) and the slot count the history passes cover.
     ///
     /// The mapping is only meaningful against the order the history was
-    /// actually published for: a build that did not follow that publication
-    /// (another upload in between, a growth) cannot claim it and writes the
-    /// sentinel instead. A history recreated empty by buffer growth must not
-    /// reproject from zeros: the frame after the growth falls back to the CPU
-    /// previous model and its publish re-fills the history.
+    /// actually published for: an upload whose generation does not match the
+    /// publication (a growth invalidated the history) writes the sentinel
+    /// instead. A history recreated empty by buffer growth must not reproject
+    /// from zeros: the frame after the growth falls back to the CPU previous
+    /// model and its publish re-fills the history.
     fn write_history_source(&self, queue: &wgpu::Queue, frame: &InstanceFrame<'_>, slots: u32) {
-        let reset = self
-            .history_reset
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
         let generation = self
             .history_generation
             .load(std::sync::atomic::Ordering::Relaxed);
         let alignment = read_lock(&self.published_history);
-        let source = history_source_words(&alignment, generation, frame.entities, slots, reset);
+        let source = history_source_words(&alignment, generation, frame.entities, slots);
         drop(alignment);
         queue.write_buffer(
             &read_lock(&self.history_source),
@@ -441,14 +438,17 @@ fn history_source_too_small(current: u64, needed: u64) -> bool {
 /// The history source words of one upload: the header, then the mapping of
 /// current dense slot → dense slot at publication when the order changed
 /// (the sentinel for a slot whose entity has no published history).
+///
+/// The mapping is only claimed against the publication generation it was
+/// computed for; the generation word itself is diagnostic (the kernel only
+/// reads the order flag), the host decides alignment with its own counter.
 fn history_source_words(
     alignment: &crate::ik::HistoryAlignment,
     generation: u32,
     entities: &[Entity],
     slots: u32,
-    reset: bool,
 ) -> Vec<u32> {
-    let aligned = !reset && alignment.generation == generation;
+    let aligned = alignment.generation == generation;
     let count = slots as usize;
     let identity = aligned
         && entities.len() >= count
@@ -513,7 +513,7 @@ mod tests {
     use super::super::MaterialIdx;
     use super::super::test_util;
     use super::test_hooks::StagedRecords;
-    use super::{InstanceData, InstanceFrame, MotionValidity, PerObjectGpu};
+    use super::{InstanceData, InstanceFrame, MotionValidity, PerObjectGpu, history_source_words};
     use glam::{Mat4, Vec3};
     use ornis_core::{ComponentChanges, Entity};
 
@@ -767,5 +767,99 @@ mod tests {
         );
         assert_eq!(patched.records[1], base[1]);
         assert_eq!(patched.records[2], base[2]);
+    }
+
+    /// A published alignment over `entities`, pinned to `generation`.
+    fn alignment(entities: &[Entity], generation: u32) -> crate::ik::HistoryAlignment {
+        crate::ik::HistoryAlignment {
+            entities: entities.to_vec(),
+            index: entities
+                .iter()
+                .enumerate()
+                .map(|(index, entity)| (*entity, index as u32))
+                .collect(),
+            generation,
+        }
+    }
+
+    /// The source header: slot count, order flag, generation word.
+    fn header(source: &[u32]) -> [u32; 3] {
+        [source[0], source[1], source[2]]
+    }
+
+    /// The same dense order in the same generation needs no mapping: the
+    /// source is the header alone and the kernel takes the identity path.
+    #[test]
+    fn history_source_keeps_a_same_order_to_the_header() {
+        let entities = [Entity::new(1), Entity::new(2), Entity::new(3)];
+        let source = history_source_words(&alignment(&entities, 7), 7, &entities, 3);
+        assert_eq!(header(&source), [3, 0, 7]);
+        assert_eq!(
+            source.len(),
+            crate::ik::HISTORY_SOURCE_WORDS as usize,
+            "an unchanged order writes no mapping word"
+        );
+    }
+
+    /// A reordered dense order maps every slot to the slot its entity held at
+    /// publication.
+    #[test]
+    fn history_source_maps_a_reordered_order() {
+        let published = [Entity::new(1), Entity::new(2), Entity::new(3)];
+        let current = [published[2], published[0], published[1]];
+        let source = history_source_words(&alignment(&published, 7), 7, &current, 3);
+        assert_eq!(
+            header(&source),
+            [3, 1, 7],
+            "the order flag turns the mapping on"
+        );
+        assert_eq!(&source[3..], &[2, 0, 1]);
+    }
+
+    /// An upload that did not follow the publication (a growth bumped the
+    /// generation) maps nothing: every slot keeps its CPU-staged previous
+    /// model instead of borrowing history that was never written.
+    #[test]
+    fn history_source_drops_a_stale_generation() {
+        let entities = [Entity::new(1), Entity::new(2)];
+        let source = history_source_words(&alignment(&entities, 7), 8, &entities, 2);
+        assert_eq!(header(&source), [2, 1, 0], "a stale mapping is discarded");
+        assert_eq!(&source[3..], &[crate::ik::HISTORY_SLOT_NONE; 2]);
+    }
+
+    /// Slots naming an entity the publication does not know, or naming no
+    /// entity at all, keep the sentinel: no history is borrowed for them.
+    #[test]
+    fn history_source_maps_unknown_and_unlisted_slots_to_the_sentinel() {
+        let published = [Entity::new(1), Entity::new(2)];
+        let current = [Entity::new(9), published[1], Entity::new(8)];
+        let source = history_source_words(&alignment(&published, 3), 3, &current, 3);
+        assert_eq!(header(&source), [3, 1, 3]);
+        assert_eq!(
+            &source[3..],
+            &[
+                crate::ik::HISTORY_SLOT_NONE,
+                1,
+                crate::ik::HISTORY_SLOT_NONE
+            ]
+        );
+    }
+
+    /// A shorter frame entity list than the slot count leaves the tail at the
+    /// sentinel instead of reading past the list.
+    #[test]
+    fn history_source_clips_a_short_entity_list() {
+        let published = [Entity::new(1), Entity::new(2)];
+        let current = [published[0]];
+        let source = history_source_words(&alignment(&published, 3), 3, &current, 3);
+        assert_eq!(header(&source), [3, 1, 3]);
+        assert_eq!(
+            &source[3..],
+            &[
+                0,
+                crate::ik::HISTORY_SLOT_NONE,
+                crate::ik::HISTORY_SLOT_NONE
+            ]
+        );
     }
 }

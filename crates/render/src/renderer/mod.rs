@@ -509,7 +509,12 @@ pub struct Renderer3D {
     /// GPU-side copy of the last frame's palette slots: the motion-vector
     /// history of GPU-IK entries, whose palette never reaches the host.
     palette_history: std::sync::RwLock<wgpu::Buffer>,
-    /// Palette slot each entity held last frame (GPU-IK history lookup).
+    /// Palette slot each entity held at the last window staging (GPU-IK
+    /// history lookup). Only the window staging writes it: a texture-camera
+    /// pass reuses the staged custom draws instead of re-staging, so it
+    /// cannot replace the map with its filtered subset, and the window upload
+    /// rewrites it with the full set afterwards. Palette growth clears it
+    /// (the palette history is recreated empty).
     previous_ik_slots: std::sync::RwLock<HashMap<Entity, u32>>,
     /// GPU-side copy of the last presented frame's model matrix per
     /// per-object slot: the motion-vector history of every record, including
@@ -542,9 +547,6 @@ pub struct Renderer3D {
     /// Per-object slots the history pass covers this frame (the record
     /// count of the last upload).
     history_slots: std::sync::atomic::AtomicU32,
-    /// Set when the per-object history was recreated empty (buffer growth):
-    /// the next history pass must not reproject from it.
-    history_reset: std::sync::atomic::AtomicBool,
     /// Per-object slot each attached object holds in the staged frame.
     staged_attach_slots: std::sync::RwLock<HashMap<Entity, u32>>,
     /// Motion-vector validity of the staged attached objects: valid only

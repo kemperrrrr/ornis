@@ -219,7 +219,6 @@ impl Renderer3D {
             published_history: std::sync::RwLock::new(crate::ik::HistoryAlignment::default()),
             history_generation: std::sync::atomic::AtomicU32::new(1),
             history_slots: std::sync::atomic::AtomicU32::new(0),
-            history_reset: std::sync::atomic::AtomicBool::new(false),
             staged_attach_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
             attach_motion: std::sync::RwLock::new(std::collections::HashMap::new()),
             previous_skin_palettes: std::sync::RwLock::new(std::collections::HashMap::new()),
