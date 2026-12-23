@@ -178,6 +178,7 @@ fn example_engine(device: &wgpu::Device, queue: &wgpu::Queue) -> (Engine, ornis_
     engine.world_mut().insert(GpuSurfaceState {
         size: (64, 64),
         format: config.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
     });
     engine
         .world_mut()

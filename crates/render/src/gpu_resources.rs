@@ -85,6 +85,10 @@ pub struct GpuSurfaceState {
     pub size: (u32, u32),
     /// Surface format.
     pub format: wgpu::TextureFormat,
+    /// Usage the surface was configured with: always a render target, plus
+    /// `COPY_SRC` when the platform supports the video recorder's readback
+    /// (#493, see [`crate::render_backend::surface_usage`]).
+    pub usage: wgpu::TextureUsages,
 }
 
 /// GPU surface as an ECS resource.
@@ -1580,7 +1584,7 @@ impl System for RenderPresent {
                     guard.configure(
                         &device.0,
                         &wgpu::SurfaceConfiguration {
-                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            usage: surface_state.usage,
                             format: surface_state.format,
                             width: surface_state.size.0.max(1),
                             height: surface_state.size.1.max(1),
@@ -1760,9 +1764,13 @@ impl System for RenderFlush {
 
     fn access(&self) -> SystemAccess {
         SystemAccess::new()
+            .reads::<GpuDevice>()
             .reads::<GpuQueue>()
             .writes::<FrameCommandBuffers>()
             .writes::<FramePresentTarget>()
+            // Optional: the present path captures the final image when a
+            // host installed a video recorder (#493).
+            .writes::<crate::recording::VideoRecorderSlot>()
     }
 
     fn run(&self, resources: &Resources) {
@@ -1780,7 +1788,30 @@ impl System for RenderFlush {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        let device = resources.get::<GpuDevice>();
+        let recorder = resources.get::<crate::recording::VideoRecorderSlot>();
+        // #493: record the readback copy of the final image into the same
+        // submit as the frame, so capturing adds no extra queue submission.
+        if let (Some(device), Some(frame), Some(slot)) = (device, frame.as_ref(), recorder) {
+            let mut slot = slot
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(recorder) = slot.as_mut() {
+                recorder.record_frame(&device.0, buffers, &frame.texture);
+            }
+        }
         buffers.flush(&queue.0);
+        // Drive the asynchronous maps only after their copies were submitted.
+        if let Some(slot) = recorder {
+            let mut slot = slot
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(recorder) = slot.as_mut() {
+                recorder.poll();
+            }
+        }
         if let Some(frame) = frame {
             queue.0.present(frame);
         }
@@ -1998,11 +2029,21 @@ mod tests {
         );
         assert!(present.writes.contains(&TypeId::of::<FramePresentTarget>()));
 
-        // RenderFlush drains exactly the handover pair (E2).
+        // RenderFlush drains exactly the handover pair (E2) and drives the
+        // optional video recorder (#493): the device for the readback maps,
+        // the recorder slot when a host installed one.
         let flush = RenderFlush.access();
-        assert_eq!(flush.reads, vec![TypeId::of::<GpuQueue>()]);
+        assert_eq!(
+            flush.reads,
+            vec![TypeId::of::<GpuDevice>(), TypeId::of::<GpuQueue>()]
+        );
         assert!(flush.writes.contains(&TypeId::of::<FrameCommandBuffers>()));
         assert!(flush.writes.contains(&TypeId::of::<FramePresentTarget>()));
+        assert!(
+            flush
+                .writes
+                .contains(&TypeId::of::<crate::recording::VideoRecorderSlot>())
+        );
     }
 
     #[test]
