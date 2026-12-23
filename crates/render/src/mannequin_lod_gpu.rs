@@ -183,25 +183,35 @@ pub(super) fn renderers(device: &wgpu::Device, queue: &wgpu::Queue, lod: bool) -
     })
 }
 
+/// The same two meshes, LOD chains and independent renderers for both probes.
+pub(super) fn lod_fixture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Option<([Mesh; 2], [Mesh; 2], [Renderer3D; 2], [Renderer3D; 2])> {
+    let mut assets = AssetServer::new();
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
+    let id = assets.load_gltf_file(&path).ok()?;
+    let model = assets.model(id)?;
+    let (norm, meshes, dags) = joint_geometry(device, model);
+    let lods: [Mesh; 2] =
+        std::array::from_fn(|i| lod_mesh(device, &meshes[i], &model.primitives[i], norm));
+    assert!(lods.iter().all(|mesh| mesh.lods.len() > 1));
+    let dag_renderers = renderers(device, queue, false);
+    let lod_renderers = renderers(device, queue, true);
+    for (renderer, (mesh, dag)) in dag_renderers.iter().zip(meshes.iter().zip(&dags)) {
+        assert!(renderer.set_shared_cluster_dag(device, mesh, dag));
+    }
+    Some((meshes, lods, dag_renderers, lod_renderers))
+}
+
 #[test]
 fn gpu_parity_mannequin_source_dag_and_lod_views() {
     let Some((device, queue)) = test_util::try_device() else {
         return;
     };
-    let mut assets = AssetServer::new();
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
-    let id = assets.load_gltf_file(&path).expect("mannequin");
-    let model = assets.model(id).expect("model");
-    let (norm, meshes, dags) = joint_geometry(&device, model);
-    let lods: [Mesh; 2] =
-        std::array::from_fn(|i| lod_mesh(&device, &meshes[i], &model.primitives[i], norm));
-    assert!(lods.iter().all(|mesh| mesh.lods.len() > 1));
-    let dag_renderers = renderers(&device, &queue, false);
-    let lod_renderers = renderers(&device, &queue, true);
-    for (renderer, (mesh, dag)) in dag_renderers.iter().zip(meshes.iter().zip(&dags)) {
-        assert!(renderer.set_shared_cluster_dag(&device, mesh, dag));
-    }
+    let (meshes, lods, dag_renderers, lod_renderers) =
+        lod_fixture(&device, &queue).expect("mannequin fixture");
     let mut csv = String::from(
         "view,distance,mode,triangles_part0,triangles_part1,lod_part0,lod_part1,source_pixels,missing_pixels,added_pixels,interior_missing,source_seam_pixels,seam_background_pixels,changed_rgb_pixels\n",
     );

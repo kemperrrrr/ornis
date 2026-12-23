@@ -81,11 +81,9 @@ pub(super) fn stage_joint(
 
 /// Record the two g-buffer passes on one shared target, including GPU culling.
 pub(super) fn draw_joint(
-    device: &wgpu::Device,
-    encoder: &mut wgpu::CommandEncoder,
+    (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
     targets: &super::GbufferTargets<'_>,
-    renderers: &[Renderer3D; 2],
-    meshes: &[Mesh; 2],
+    (renderers, meshes): (&[Renderer3D; 2], &[Mesh; 2]),
     mode: JointMode,
 ) {
     if matches!(mode, JointMode::Source) {
@@ -130,7 +128,7 @@ pub(super) fn joint_frame(
 ) -> Vec<u8> {
     stage_joint((device, queue), renderers, meshes, vp, mode);
     offscreen_frame(device, queue, &renderers[0], |encoder, targets| {
-        draw_joint(device, encoder, targets, renderers, meshes, mode);
+        draw_joint((device, encoder), targets, (renderers, meshes), mode);
     })
 }
 

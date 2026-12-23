@@ -9,12 +9,11 @@
 use std::path::PathBuf;
 
 use glam::{Mat4, Vec3};
-use ornis_assets::AssetServer;
 
 use super::Renderer3D;
 use super::indirect_draw_gpu::offscreen_frame;
-use super::mannequin_joint_gpu::{JointMode, capture, joint_frame, joint_geometry};
-use super::mannequin_lod_gpu::{dag_triangles, lod_draw, lod_mesh, pixel_metrics, renderers};
+use super::mannequin_joint_gpu::{JointMode, capture, joint_frame};
+use super::mannequin_lod_gpu::{dag_triangles, lod_draw, lod_fixture, pixel_metrics};
 use super::mannequin_timer_gpu::Timer;
 use crate::lod::LodSelection;
 use crate::mesh::Mesh;
@@ -65,8 +64,7 @@ struct Candidate {
 /// only on equal scores, the fewest submitted triangles.
 fn sweep(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
-    renderers: &[Renderer3D; 2],
-    meshes: &[Mesh; 2],
+    (renderers, meshes): (&[Renderer3D; 2], &[Mesh; 2]),
     (vp, projected_size): (Mat4, f32),
     (source, empty, dag): (&[u8], &[u8], [u64; 7]),
     rows: &mut String,
@@ -120,6 +118,36 @@ fn timing(value: Option<(f64, f64)>) -> (String, String) {
     })
 }
 
+/// One calibrated view's source errors, GPU triangle counts, and timings.
+fn summary_row(
+    (view, distance): (&str, f32),
+    (metrics, dag_triangles): ([u64; 7], u32),
+    best: &Candidate,
+    (dag_time, lod_time): ((String, String), (String, String)),
+) -> String {
+    format!(
+        "{view},{distance},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+        metrics[0],
+        dag_triangles,
+        best.levels[0],
+        best.levels[1],
+        best.triangles[0] + best.triangles[1],
+        metrics[1],
+        metrics[2],
+        metrics[3],
+        metrics[5],
+        best.metrics[1],
+        best.metrics[2],
+        best.metrics[3],
+        best.metrics[5],
+        best.score,
+        dag_time.0,
+        dag_time.1,
+        lod_time.0,
+        lod_time.1,
+    )
+}
+
 #[test]
 fn gpu_parity_mannequin_per_view_lod_oracle_and_timestamps() {
     let wanted = crate::meshlet_cull::MESHLET_DRAW_FEATURES | wgpu::Features::TIMESTAMP_QUERY;
@@ -138,19 +166,8 @@ fn gpu_parity_mannequin_per_view_lod_oracle_and_timestamps() {
         queue.get_timestamp_period()
     );
     eprintln!("mannequin calibration {adapter_info}");
-    let mut assets = AssetServer::new();
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
-    let id = assets.load_gltf_file(&path).expect("mannequin");
-    let model = assets.model(id).expect("model");
-    let (norm, meshes, dags) = joint_geometry(&device, model);
-    let lods: [Mesh; 2] =
-        std::array::from_fn(|i| lod_mesh(&device, &meshes[i], &model.primitives[i], norm));
-    let dag_renderers = renderers(&device, &queue, false);
-    let lod_renderers = renderers(&device, &queue, true);
-    for (renderer, (mesh, dag)) in dag_renderers.iter().zip(meshes.iter().zip(&dags)) {
-        assert!(renderer.set_shared_cluster_dag(&device, mesh, dag));
-    }
+    let (meshes, lods, dag_renderers, lod_renderers) =
+        lod_fixture(&device, &queue).expect("mannequin fixture");
     let mut summary = String::from(
         "view,distance,foreground,dag_triangles,lod0,lod1,lod_triangles,dag_missing,dag_added,dag_interior,dag_seam_missing,lod_missing,lod_added,lod_interior,lod_seam_missing,score,dag_median_us,dag_p90_us,lod_median_us,lod_p90_us\n",
     );
@@ -197,8 +214,7 @@ fn gpu_parity_mannequin_per_view_lod_oracle_and_timestamps() {
             let mut rows = String::new();
             let best = sweep(
                 (&device, &queue),
-                &lod_renderers,
-                &lods,
+                (&lod_renderers, &lods),
                 (vp, size),
                 (&source, &empty, metrics),
                 &mut rows,
@@ -227,26 +243,11 @@ fn gpu_parity_mannequin_per_view_lod_oracle_and_timestamps() {
                 (dag_measure(), lod)
             };
             let (dag_time, lod_time) = (timing(dag_sample), timing(lod_sample));
-            summary.push_str(&format!(
-                "{view},{distance},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-                metrics[0],
-                dag_triangles,
-                best.levels[0],
-                best.levels[1],
-                best.triangles[0] + best.triangles[1],
-                metrics[1],
-                metrics[2],
-                metrics[3],
-                metrics[5],
-                best.metrics[1],
-                best.metrics[2],
-                best.metrics[3],
-                best.metrics[5],
-                best.score,
-                dag_time.0,
-                dag_time.1,
-                lod_time.0,
-                lod_time.1
+            summary.push_str(&summary_row(
+                (view, distance),
+                (metrics, dag_triangles),
+                &best,
+                (dag_time, lod_time),
             ));
             if let Some(dir) = std::env::var_os("ORNIS_MANNEQUIN_CAPTURE_DIR") {
                 let dir = PathBuf::from(dir);

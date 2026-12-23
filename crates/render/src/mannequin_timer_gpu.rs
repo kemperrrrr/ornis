@@ -60,19 +60,6 @@ impl Timer {
         })
     }
 
-    fn bracket(&self, encoder: &mut wgpu::CommandEncoder, first: u32) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("mannequin bracket"),
-            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                query_set: &self.queries,
-                beginning_of_pass_write_index: Some(first),
-                end_of_pass_write_index: Some(first + 1),
-            }),
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-
     /// Median and p90 microseconds. The first five samples are warmup;
     /// all timestamps are read once, only after all measured submits.
     pub(super) fn measure(
@@ -99,9 +86,14 @@ impl Timer {
                 label: Some("mannequin timed gbuffer"),
             });
             let first = sample * SLOTS;
-            self.bracket(&mut encoder, first);
-            draw_joint(device, &mut encoder, &g, renderers, meshes, mode);
-            self.bracket(&mut encoder, first + 2);
+            crate::gpu_test::timestamp_bracket(&mut encoder, &self.pipeline, &self.queries, first);
+            draw_joint((device, &mut encoder), &g, (renderers, meshes), mode);
+            crate::gpu_test::timestamp_bracket(
+                &mut encoder,
+                &self.pipeline,
+                &self.queries,
+                first + 2,
+            );
             queue.submit([encoder.finish()]);
         }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
