@@ -4012,6 +4012,7 @@ dependencies = [
  "editor-protocol",
  "gloo-timers",
  "js-sys",
+ "ornis-ui-web",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -4542,6 +4543,19 @@ dependencies = [
  "ruzstd",
  "texture2ddecoder",
  "thiserror 2.0.23",
+]
+
+[[package]]
+name = "ornis-ui-web"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "crossbeam-channel",
+ "dioxus",
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

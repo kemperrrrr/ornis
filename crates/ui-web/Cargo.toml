@@ -1,0 +1,27 @@
+[package]
+name = "ornis-ui-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dioxus game UI for the Ornis WebView overlay: styled text, panels, controls, scrolling and modal windows"
+
+[dependencies]
+# Components only: no `web` feature, so the same tree renders in a browser
+# webview today and under Dioxus Native/Blitz later. Browser APIs stay in the
+# host crate (`ornis-editor-web`) behind the `Bridge` seam.
+dioxus = { version = "0.7", default-features = false, features = ["minimal"] }
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+# Golden-frame test: rasterize the wrapped text with the same Inter font
+# the page loads, then compare against the checked-in PNG.
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = "1"
+
+[lints]
+workspace = true

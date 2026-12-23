@@ -148,6 +148,7 @@ paths = ["crates/app/**", "crates/editor/**"]
 paths = [
     "crates/editor-backend/**",
     "crates/editor-web/**",
+    "crates/ui-web/**",
     "crates/wasm/**",
     "crates/runner/**",
     "crates/shell/**",
@@ -216,6 +217,7 @@ editor_backend = "adapters"
 editor_protocol = "foundation"
 ornis_editor = "application"
 ornis_editor_web = "adapters"
+ornis_ui_web = "adapters"
 ornis_wasm = "adapters"
 
 # Solver isolation: the two physics solvers meet only at the seams
