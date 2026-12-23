@@ -15,7 +15,6 @@ use crate::renderer::GpuLight;
 use std::borrow::Cow;
 
 /// Which cluster buffer a test readback pulls (#130 parity gate).
-// qual:api — test-visible selector; in-tree callers are the parity gates.
 #[cfg(test)]
 pub(crate) enum ClusterBuffer {
     /// The per-cluster `array<ClusterSpan>` grid.

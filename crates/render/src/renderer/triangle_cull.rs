@@ -418,6 +418,20 @@ pub(crate) enum PrepassRole {
     Camera,
 }
 
+/// The frame's unique IK draws: one per shared solve record. Every mesh
+/// of a root references the same draw, so the solve runs once. Sorted by
+/// pointer, deduped.
+fn ik_draws<'a>(customs: &[CustomGbufferDraw<'a>]) -> Vec<&'a crate::ik::IkDraw> {
+    let mut draws: Vec<&crate::ik::IkDraw> = customs
+        .iter()
+        .filter(|custom| matches!(custom.draw, SkinnedDraw::Gpu(_)))
+        .filter_map(|custom| custom.ik)
+        .collect();
+    draws.sort_unstable_by_key(|ik| *ik as *const crate::ik::IkDraw);
+    draws.dedup_by_key(|ik| *ik as *const crate::ik::IkDraw);
+    draws
+}
+
 impl Renderer3D {
     /// Opt-in triangle culling of custom meshes in the camera passes (see
     /// the module docs); default [`TriangleCulling::Off`]. Switching drops
@@ -488,20 +502,6 @@ impl Renderer3D {
         self.record_triangle_cull(device, encoder, customs);
     }
 
-    /// The frame's unique IK draws: one per shared solve record. Every mesh
-    /// of a root references the same draw, so the solve runs once. Sorted by
-    /// pointer, deduped.
-    fn ik_draws<'a>(customs: &[CustomGbufferDraw<'a>]) -> Vec<&'a crate::ik::IkDraw> {
-        let mut draws: Vec<&crate::ik::IkDraw> = customs
-            .iter()
-            .filter(|custom| matches!(custom.draw, SkinnedDraw::Gpu(_)))
-            .filter_map(|custom| custom.ik)
-            .collect();
-        draws.sort_unstable_by_key(|ik| *ik as *const crate::ik::IkDraw);
-        draws.dedup_by_key(|ik| *ik as *const crate::ik::IkDraw);
-        draws
-    }
-
     /// Records every entry's IK compute pre-pass into `encoder` (issue
     /// #381): the pass writes each GPU-IK entry's palette slot and patches
     /// the attached objects' per-object records (or their target palettes),
@@ -538,7 +538,7 @@ impl Renderer3D {
         }
         let palette = read_lock(&self.palette_buffer);
         let per_object = read_lock(&self.per_object_buffer);
-        let draws = Self::ik_draws(customs);
+        let draws = ik_draws(customs);
         self.record_previous_history(device, encoder, &draws, &per_object);
         // Solve every root: the pass also writes the node globals and the
         // attach records of objects attached to solved nodes. A root whose

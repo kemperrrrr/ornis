@@ -143,15 +143,21 @@ pub(super) fn pixel_metrics(source: &[u8], candidate: &[u8], empty: &[u8]) -> [u
     metrics
 }
 
-/// Emit one CSV row; image-space columns use reference foreground/colour.
-fn row(
-    view: &str,
-    distance: f32,
-    mode: &str,
+/// One measured row: triangle counts, selected LOD levels and the pixel
+/// metrics of the candidate against the reference.
+struct RowStats {
     triangles: [u32; 2],
     levels: [i32; 2],
     metrics: [u64; 7],
-) -> String {
+}
+
+/// Emit one CSV row; image-space columns use reference foreground/colour.
+fn row(view: &str, distance: f32, mode: &str, stats: RowStats) -> String {
+    let RowStats {
+        triangles,
+        levels,
+        metrics,
+    } = stats;
     format!(
         "{view},{distance},{mode},{},{},{},{},{},{},{},{},{},{},{}\n",
         triangles[0],
@@ -294,7 +300,16 @@ fn gpu_parity_mannequin_source_dag_and_lod_views() {
                 metrics[0] > 0 && metrics[0] > metrics[1],
                 "{view} {distance} {mode}: source or candidate empty"
             );
-            csv.push_str(&row(view, distance, mode, tris, levels, metrics));
+            csv.push_str(&row(
+                view,
+                distance,
+                mode,
+                RowStats {
+                    triangles: tris,
+                    levels,
+                    metrics,
+                },
+            ));
         }
         if let Some(dir) = std::env::var_os("ORNIS_MANNEQUIN_CAPTURE_DIR") {
             let dir = PathBuf::from(dir);
