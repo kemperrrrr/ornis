@@ -235,42 +235,6 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
-      - name: Diagnose inherited quality regression
-        if: failure()
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/rq-clean"
-          git archive 3f2119ad | tar -x -C "$RUNNER_TEMP/rq-clean"
-          (cd "$RUNNER_TEMP/rq-clean" && "$GITHUB_WORKSPACE/third_party/rustqual/target/release/rustqual" --format ai-json > "$GITHUB_WORKSPACE/target/rq-clean.json") || true
-          ./third_party/rustqual/target/release/rustqual --format ai-json > target/rq-current.json || true
-          python3 - <<'PYDIAG'
-          import collections, json
-          old = json.load(open('target/rq-clean.json')).get('findings_by_file', {})
-          new = json.load(open('target/rq-current.json')).get('findings_by_file', {})
-          def key(file, entry):
-              return (file, entry.get('category'), entry.get('fn'))
-          counts = collections.Counter(key(file, e) for file, entries in old.items() for e in entries)
-          additions = collections.defaultdict(list)
-          for file, entries in new.items():
-              for entry in entries:
-                  identity = key(file, entry)
-                  if counts[identity]:
-                      counts[identity] -= 1
-                  else:
-                      additions[entry.get('category')].append({'file': file, **entry})
-          for category, entries in additions.items():
-              text = json.dumps(entries, separators=(',', ':'))[:3500].replace('%', '%25').replace('\n', '%0A')
-              print(f'::notice title=Inherited {category}::{text}')
-          PYDIAG
-
-      - name: Diagnose mannequin fragments
-        if: failure()
-        shell: bash
-        run: |
-          grep -E 'mannequin_.*FRAGMENT' target/quality-fast.log | while IFS= read -r line; do
-            printf '::notice title=Mannequin fragment::%s\n' "$line"
-          done || true
-
       - name: Upload shard log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
