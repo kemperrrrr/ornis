@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/input",
     "crates/macros",
+    "crates/demo",
     "crates/gpu-abi",
     "crates/gpu-abi-macros",
     "crates/wasm2gpu",

@@ -3993,6 +3993,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-demo"
+version = "0.1.0"
+dependencies = [
+ "ornis-core",
+ "ron",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ornis-editor"
 version = "0.1.0"
 dependencies = [
