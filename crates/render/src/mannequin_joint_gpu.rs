@@ -50,15 +50,14 @@ pub(super) enum JointMode {
     Lod,
 }
 
-/// A source or DAG frame. Both parts depth-test against the same target;
-/// each has its own renderer/culler so GPU state is not overwritten.
-pub(super) fn joint_frame(
+/// Upload and arm each part before recording a joint test frame.
+pub(super) fn stage_joint(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderers: &[Renderer3D; 2],
     meshes: &[Mesh; 2],
     vp: Mat4,
     mode: JointMode,
-) -> Vec<u8> {
+) {
     for (index, renderer) in renderers.iter().enumerate() {
         let instance = InstanceData {
             model_matrix: Mat4::IDENTITY,
@@ -78,24 +77,33 @@ pub(super) fn joint_frame(
             );
         }
     }
-    let pixels = offscreen_frame(device, queue, &renderers[0], |encoder, targets| {
-        if !matches!(mode, JointMode::Source) {
-            renderers[0].render_gbuffer_with_custom(device, encoder, targets, &meshes[0], 1, &[]);
-        } else {
-            renderers[0].render_gbuffer(device, encoder, targets, &meshes[0], 1);
-        }
-        assert!(
-            renderers[1].append_test_batch(
-                device,
-                encoder,
-                targets,
-                &meshes[1],
-                !matches!(mode, JointMode::Source),
-                matches!(mode, JointMode::Dag(_)),
-            ),
-            "part 1: appended draw failed"
-        );
-    });
+}
+
+/// Record the two g-buffer passes on one shared target, including GPU culling.
+pub(super) fn draw_joint(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    targets: &super::GbufferTargets<'_>,
+    renderers: &[Renderer3D; 2],
+    meshes: &[Mesh; 2],
+    mode: JointMode,
+) {
+    if matches!(mode, JointMode::Source) {
+        renderers[0].render_gbuffer(device, encoder, targets, &meshes[0], 1);
+    } else {
+        renderers[0].render_gbuffer_with_custom(device, encoder, targets, &meshes[0], 1, &[]);
+    }
+    assert!(
+        renderers[1].append_test_batch(
+            device,
+            encoder,
+            targets,
+            &meshes[1],
+            !matches!(mode, JointMode::Source),
+            matches!(mode, JointMode::Dag(_)),
+        ),
+        "part 1: appended draw failed"
+    );
     if let JointMode::Dag(walk) = mode {
         for (index, renderer) in renderers.iter().enumerate() {
             assert_eq!(
@@ -110,7 +118,20 @@ pub(super) fn joint_frame(
             );
         }
     }
-    pixels
+}
+
+/// A joint composite image; the timed probe calls stage/draw without readback.
+pub(super) fn joint_frame(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    renderers: &[Renderer3D; 2],
+    meshes: &[Mesh; 2],
+    vp: Mat4,
+    mode: JointMode,
+) -> Vec<u8> {
+    stage_joint((device, queue), renderers, meshes, vp, mode);
+    offscreen_frame(device, queue, &renderers[0], |encoder, targets| {
+        draw_joint(device, encoder, targets, renderers, meshes, mode);
+    })
 }
 
 /// Classifies a reference pixel against a truly empty frame, not its alpha.

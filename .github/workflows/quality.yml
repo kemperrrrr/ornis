@@ -580,6 +580,10 @@ jobs:
           if [ -f target/mannequin-frames/lod-comparison.csv ]; then
             printf '::notice title=Mannequin DAG and LOD::%s\n' "$(paste -sd ';' target/mannequin-frames/lod-comparison.csv)"
           fi
+          if [ -f target/mannequin-frames/lod-oracle-summary.csv ]; then
+            printf '::notice title=Mannequin oracle adapter::%s\n' "$(cat target/mannequin-frames/lod-oracle-info.txt)"
+            printf '::notice title=Mannequin oracle timings::%s\n' "$(paste -sd ';' target/mannequin-frames/lod-oracle-summary.csv)"
+          fi
 
       # Keep the rendered source and DAG frames available for visual review,
       # including when the seam assertion fails after producing captures.
@@ -591,6 +595,7 @@ jobs:
           path: |
             target/mannequin-frames/*.png
             target/mannequin-frames/*.csv
+            target/mannequin-frames/*.txt
           retention-days: 7
           if-no-files-found: warn
 
