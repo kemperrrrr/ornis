@@ -1,5 +1,5 @@
-// qual:allow(srp, file_length=1719) reason: "one GPU chain kernel: the ABA passes and the ragdoll drive share one word contract; splitting them would scatter the layout"
-// qual:allow(srp, max_independent_clusters=9) reason: "word I/O, scalar helpers, the drive, the three ABA passes, the tether, resync and integration are the stages of one kernel"
+// qual:allow(srp, file_length=1857) reason: "one GPU chain kernel: the ABA passes and the ragdoll drive share one word contract; splitting them would scatter the layout"
+// qual:allow(srp, max_independent_clusters=11) reason: "word I/O, scalar helpers, the drive, the three ABA passes, the tether, resync, integration and the pose record are the stages of one kernel"
 //! GPU ragdoll chain tick: hinge drives, the Featherstone ABA passes and
 //! semi-implicit integration, one invocation per chain.
 //!
@@ -26,10 +26,16 @@
 //!   like the CPU `ext_impulses`: `impulse / dt` in the bias force of one
 //!   step, consumed once;
 //! - the floating root's servo tether is the CPU `base_tether` (PD pull to
-//!   the captured pose, acceleration- or force-based);
+//!   the captured pose, acceleration- or force-based); the pose is the one
+//!   staged on the constant record, so a host that moves the tether
+//!   recaptures;
 //! - `resync_coordinates` is repeated at the start of every tick, so a host
 //!   teleport of a body pose re-derives the generalized coordinate like the
-//!   CPU step.
+//!   CPU step;
+//! - the pose output (`ABA_POSE`, `POSE_WORDS` per joint) is the §4.1
+//!   local pose of every bone in the GPU IK pass's ragdoll record layout:
+//!   a plain GPU copy feeds the pass, no readback. `P_POSE_JOINTS == 0`
+//!   disables the write.
 
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::ReadWrite;
@@ -54,6 +60,9 @@ pub const ABA_CONSTANTS: u32 = 1;
 pub const ABA_STATE: u32 = 2;
 /// Binding 3: solver scratch (read-write).
 pub const ABA_SCRATCH: u32 = 3;
+/// Binding 4: per-joint pose output (`POSE_WORDS` each, read-write) — the
+/// ragdoll §4.1 local pose in the GPU IK pass's ragdoll record layout.
+pub const ABA_POSE: u32 = 4;
 
 // ── Dispatch parameters ──────────────────────────────────────────────
 
@@ -63,6 +72,8 @@ pub const P_LINKS: u32 = 0;
 pub const P_SCRATCH: u32 = 1;
 /// Word offset of the outward link order inside the params buffer.
 pub const P_ORDER: u32 = 2;
+/// Joint count of the pose output (`0` disables the pose write).
+pub const P_POSE_JOINTS: u32 = 3;
 /// Gravity `xyz` (m/s²).
 pub const P_GRAVITY: u32 = 4;
 /// Fixed timestep (s).
@@ -133,9 +144,9 @@ pub const C_SPEC_MODEL: u32 = 43;
 pub const C_REL_P: u32 = 44;
 /// Fixed-joint relative rotation `xyzw`.
 pub const C_REL_Q: u32 = 47;
-/// Floating-root tether position (reserved; the tether is out of slice).
+/// Floating-root tether position: the pose captured when the servo was set.
 pub const C_TETHER_P: u32 = 51;
-/// Floating-root tether rotation `xyzw` (reserved).
+/// Floating-root tether rotation `xyzw` (captured with the position).
 pub const C_TETHER_Q: u32 = 54;
 /// Hinge axis of the ragdoll bone in its bind frame (drive projection).
 pub const C_DRIVE_AXIS: u32 = 58;
@@ -147,8 +158,15 @@ pub const C_DRIVE_STIFF: u32 = 65;
 pub const C_MOTOR_DAMP: u32 = 66;
 /// Torque budget of the ragdoll drive.
 pub const C_MOTOR_MAX: u32 = 67;
+/// Parent link of the bone's pose record (`NONE` at the chain root).
+pub const C_POSE_PARENT: u32 = 68;
+/// Accumulated bind scale of the parent bone (`xyz`): the inverse seam of
+/// the pose record divides it out (rigid bodies carry no scale).
+pub const C_POSE_SCALE: u32 = 69;
+/// Output joint slot of the bone's pose record (`NONE`: no record).
+pub const C_POSE_SLOT: u32 = 72;
 /// Words per constant record.
-pub const C_WORDS: u32 = 68;
+pub const C_WORDS: u32 = 73;
 
 // ── Per-link state record ───────────────────────────────────────────
 
@@ -193,6 +211,18 @@ pub const S_EXT_ANG: u32 = 32;
 pub const S_EXT_LIN: u32 = 35;
 /// Words per state record.
 pub const S_WORDS: u32 = 38;
+
+// ── Pose output record ─────────────────────────────────────────────
+
+/// Words per pose record: translation `vec4`, rotation `vec4`, weight
+/// `vec4` — the `IkRagdollJoint` layout of the GPU IK pass.
+pub const POSE_WORDS: u32 = 12;
+/// Pose record translation lane (`xyz`, `w` padding).
+pub const POSE_T: u32 = 0;
+/// Pose record rotation lane (`xyzw`).
+pub const POSE_R: u32 = 4;
+/// Pose record weight lane (`x` weight, rest padding).
+pub const POSE_W: u32 = 8;
 
 // ── Scratch layout ──────────────────────────────────────────────────
 
@@ -1970,6 +2000,155 @@ fn propagate_velocities(
     }
 }
 
+/// Clears every pose record to the inert identity (`JointTrs::IDENTITY` at
+/// weight zero, the blend's initial value): joints outside the chain never
+/// blend stale data.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
+fn clear_pose_records(pose: &Storage<u32, 0, ABA_POSE, ReadWrite>, joints: u32) {
+    let mut joint = 0u32;
+    while joint < joints {
+        let at = joint * POSE_WORDS;
+        let mut lane = 0u32;
+        while lane < POSE_WORDS {
+            let mut value = 0.0;
+            if lane == POSE_R + VEC3_LANES {
+                value = 1.0;
+            }
+            store_f32(pose, at + lane, value);
+            lane += 1;
+        }
+        joint += 1;
+    }
+}
+
+/// Writes the §4.1 local pose of `link` into its pose record: the body pose
+/// against the parent body (rotation `R_p⁻¹·R_c`, translation
+/// `R_p⁻¹·(p_c − p_p)` divided by the parent's accumulated bind scale), and
+/// the live blend weight. A non-finite frame or a degenerate bind scale
+/// writes the inert identity record (weight zero) instead: the consumer
+/// never blends a broken pose.
+// qual:allow(complexity, max_function_lines=130) reason: "one record: the parent-relative seam, its validity checks and the twelve lane writes"
+// qual:allow(complexity, magic_numbers) reason: "quaternion lanes and pose record offsets"
+// qual:allow(srp, max_parameters=5) reason: "the three buffers and the two record bases"
+// qual:allow(dry, fragment) reason: "the twelve record lanes are written one by one, like the tether's wrench lanes; a loop over storage addresses would obscure the layout"
+// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
+fn store_pose_record(
+    constants: &Storage<u32, 0, ABA_CONSTANTS>,
+    state: &Storage<u32, 0, ABA_STATE, ReadWrite>,
+    pose: &Storage<u32, 0, ABA_POSE, ReadWrite>,
+    cbase: u32,
+    sbase: u32,
+) {
+    let at = constants.load(cbase + C_POSE_SLOT) * POSE_WORDS;
+    let q = load_vec3(state, sbase + S_QUAT);
+    let qw = load_f32(state, sbase + S_QUAT + 3);
+    let mut tx = load_f32(state, sbase + S_POS);
+    let mut ty = load_f32(state, sbase + S_POS + 1);
+    let mut tz = load_f32(state, sbase + S_POS + 2);
+    let mut rx = q.x;
+    let mut ry = q.y;
+    let mut rz = q.z;
+    let mut rw = qw;
+    let parent = constants.load(cbase + C_POSE_PARENT);
+    if parent != NONE {
+        let pbase = parent * S_WORDS;
+        let pq = load_vec3(state, pbase + S_QUAT);
+        let pqw = load_f32(state, pbase + S_QUAT + 3);
+        let ox = tx - load_f32(state, pbase + S_POS);
+        let oy = ty - load_f32(state, pbase + S_POS + 1);
+        let oz = tz - load_f32(state, pbase + S_POS + 2);
+        tx = rotate_x(-pq.x, -pq.y, -pq.z, pqw, ox, oy, oz);
+        ty = rotate_y(-pq.x, -pq.y, -pq.z, pqw, ox, oy, oz);
+        tz = rotate_z(-pq.x, -pq.y, -pq.z, pqw, ox, oy, oz);
+        // conj(parent) · child.
+        rx = pqw * q.x - pq.x * qw - pq.y * q.z + pq.z * q.y;
+        ry = pqw * q.y + pq.x * q.z - pq.y * qw - pq.z * q.x;
+        rz = pqw * q.z - pq.x * q.y + pq.y * q.x - pq.z * qw;
+        rw = pqw * qw + pq.x * q.x + pq.y * q.y + pq.z * q.z;
+    }
+    let scale = load_vec3(constants, cbase + C_POSE_SCALE);
+    // The seam fails closed: any non-finite lane (or a degenerate bind
+    // scale) writes the inert record instead of a garbage pose.
+    let mut ok = 1u32;
+    let local = [tx, ty, tz, rx, ry, rz, rw];
+    let mut k = 0u32;
+    while k < 7 {
+        if finite(local[k as usize]) == 0 {
+            ok = 0;
+        }
+        k += 1;
+    }
+    if ok == 1
+        && scale.x != 0.0
+        && scale.y != 0.0
+        && scale.z != 0.0
+        && finite(scale.x) == 1
+        && finite(scale.y) == 1
+        && finite(scale.z) == 1
+    {
+        tx /= scale.x;
+        ty /= scale.y;
+        tz /= scale.z;
+    } else {
+        ok = 0;
+    }
+    let scaled = [tx, ty, tz];
+    k = 0;
+    while k < 3 {
+        if finite(scaled[k as usize]) == 0 {
+            ok = 0;
+        }
+        k += 1;
+    }
+    let mut weight = load_f32(state, sbase + S_WEIGHT);
+    if ok == 0 {
+        tx = 0.0;
+        ty = 0.0;
+        tz = 0.0;
+        rx = 0.0;
+        ry = 0.0;
+        rz = 0.0;
+        rw = 1.0;
+        weight = 0.0;
+    }
+    store_f32(pose, at + POSE_T, tx);
+    store_f32(pose, at + POSE_T + 1, ty);
+    store_f32(pose, at + POSE_T + 2, tz);
+    store_f32(pose, at + POSE_R, rx);
+    store_f32(pose, at + POSE_R + 1, ry);
+    store_f32(pose, at + POSE_R + 2, rz);
+    store_f32(pose, at + POSE_R + 3, rw);
+    store_f32(pose, at + POSE_W, weight);
+}
+
+/// Writes the pose output of one chain: clears the joint records, then fills
+/// every bone record from the post-step body poses. Disabled
+/// (`P_POSE_JOINTS == 0`) leaves the buffer untouched.
+// qual:allow(srp, max_parameters=5) reason: "the four buffers plus the chain length"
+// qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
+fn write_pose_records(
+    params: &Storage<u32, 0, ABA_PARAMS>,
+    constants: &Storage<u32, 0, ABA_CONSTANTS>,
+    state: &Storage<u32, 0, ABA_STATE, ReadWrite>,
+    pose: &Storage<u32, 0, ABA_POSE, ReadWrite>,
+    link_count: u32,
+) {
+    let joints = params.load(P_POSE_JOINTS);
+    if joints == 0 {
+        return;
+    }
+    clear_pose_records(pose, joints);
+    let mut i = 0u32;
+    while i < link_count {
+        let cbase = i * C_WORDS;
+        let sbase = i * S_WORDS;
+        if constants.load(cbase + C_POSE_SLOT) != NONE {
+            store_pose_record(constants, state, pose, cbase, sbase);
+        }
+        i += 1;
+    }
+}
+
 /// GPU ragdoll chain tick: drives, one ABA step and integration for one
 /// chain. `id` past zero is a no-op (one chain per dispatch).
 // qual:api — wasm export declared by `#[gpu_entry]`.
@@ -1982,6 +2161,7 @@ pub fn cs_main_chain(
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] constants: Storage<u32>,
     #[gpu(storage_buffer, group = 0, binding = 2)] state: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 3)] scratch: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 4)] pose: Storage<u32, ReadWrite>,
 ) {
     if id != 0 {
         return;
@@ -2050,6 +2230,7 @@ pub fn cs_main_chain(
         scratch_base,
         order_base,
     );
+    write_pose_records(&params, &constants, &state, &pose, link_count);
 }
 
 /// ABI invariants the host staging (`ornis-physics`'s `gpu::aba`) relies on:
@@ -2061,7 +2242,11 @@ const _: () = {
     assert!(C_REF + 1 == C_DAMPING);
     assert!(C_TETHER_P + 3 == C_TETHER_Q);
     assert!(C_TETHER_Q + 4 == C_DRIVE_AXIS);
-    assert!(C_MOTOR_MAX + 1 == C_WORDS);
+    assert!(C_POSE_PARENT + 1 == C_POSE_SCALE);
+    assert!(C_POSE_SCALE + 3 == C_POSE_SLOT);
+    assert!(C_POSE_SLOT + 1 == C_WORDS);
+    assert!(POSE_R + 4 == POSE_W);
+    assert!(POSE_W + 4 == POSE_WORDS);
     assert!(S_WEIGHT + 2 == S_EXT_ANG);
     assert!(S_EXT_LIN + 3 == S_WORDS);
     assert!(T_WORDS == T_SOLVE + DOF * AUGMENTED);
