@@ -50,6 +50,26 @@
 //! bounded by design, so the `O(n log² n)` network stays cheap; OIT would add
 //! two full-screen targets and a resolve pass to every plan.
 //!
+//! # Trails
+//!
+//! [`ParticleEmitter::trail_length`] turns a particle's recent path into a
+//! ribbon: the simulation keeps a ring of the last
+//! [`MAX_TRAIL_SEGMENTS`](ornis_gpu_abi::particles::MAX_TRAIL_SEGMENTS)
+//! positions (with the age each was recorded at) inside the record, and a
+//! second vertex stage expands it into a triangle strip. The ring lives in the
+//! record on purpose: records travel through compaction and sorting, so the
+//! history needs no identity mapping of its own, and one particle's trail
+//! costs a fixed ring of `MAX_TRAIL_SEGMENTS × 4` words whatever its lifetime
+//! (the list memory is `capacity × RECORD_WORDS`). A long lifetime wraps the
+//! ring instead of growing it, and a trail length past the maximum is clamped.
+//!
+//! The ribbon is one instance per particle, drawn with the particle's sort key
+//! and the same premultiplied fragment stage as the sprite: additive emitters
+//! need no order, alpha emitters are ordered per particle (segments of one
+//! ribbon are not sorted against each other). With `trail_length == 0` the
+//! ring is never advanced and the ribbon stage is not recorded, so the frame
+//! is bit-identical to one without trails.
+//!
 //! # Depth collision
 //!
 //! [`ParticleCollision`] (a [`ParticleForces`] field) resolves particles
@@ -97,6 +117,7 @@ use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
 use ornis_gpu_abi::particles::FIELD_NONE;
 use ornis_gpu_abi::particles::FIELD_TURBULENCE;
 use ornis_gpu_abi::particles::MAX_FIELD_FREQUENCY;
+use ornis_gpu_abi::particles::MAX_TRAIL_SEGMENTS;
 use ornis_gpu_abi::particles::MIN_FIELD_FREQUENCY;
 use ornis_gpu_abi::particles::MIN_FIELD_RADIUS;
 use ornis_macros::RegisterComponent;
@@ -495,6 +516,16 @@ pub struct ParticleEmitter {
     /// Sprite-sheet animation of the particle texture.
     #[serde(default)]
     pub flipbook: ParticleFlipbook,
+    /// Trail length in history segments: `0` (the default) draws the point
+    /// sprite only, a value draws a ribbon through the last `n` recorded
+    /// positions as well, clamped to
+    /// [`MAX_TRAIL_SEGMENTS`](ornis_gpu_abi::particles::MAX_TRAIL_SEGMENTS).
+    ///
+    /// The history is sampled once per simulation step and lives in the
+    /// particle record (a fixed ring), so one particle's trail memory is
+    /// bounded by the maximum whatever its lifetime.
+    #[serde(default)]
+    pub trail_length: u32,
     /// Hash seed of the spawns.
     pub seed: u32,
     /// Upper bound of live particles of this emitter.
@@ -521,6 +552,7 @@ impl Default for ParticleEmitter {
             blend: ParticleBlend::Additive,
             style: ParticleStyle::Billboard,
             flipbook: ParticleFlipbook::default(),
+            trail_length: 0,
             seed: 0,
             max_particles: DEFAULT_MAX_PARTICLES,
             enabled: true,
@@ -548,6 +580,7 @@ impl ParticleEmitter {
         copy.color_start = finite_vec4(copy.color_start, Vec4::ONE);
         copy.color_end = finite_vec4(copy.color_end, Vec4::new(1.0, 1.0, 1.0, 0.0));
         copy.flipbook = copy.flipbook.sanitized();
+        copy.trail_length = copy.trail_length.min(MAX_TRAIL_SEGMENTS);
         copy.max_particles = if copy.max_particles == 0 {
             DEFAULT_MAX_PARTICLES
         } else {

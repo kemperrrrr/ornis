@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=490) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
+// qual:allow(srp, file_length=497) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
 // qual:allow(srp, max_independent_clusters=8) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers are separate small formulas"
 //! Spawn and simulate kernels.
 //!
@@ -40,6 +40,7 @@ use ornis_gpu_abi::particles::COL_SHAPE;
 use ornis_gpu_abi::particles::COL_SPAWN;
 use ornis_gpu_abi::particles::COL_SPEED;
 use ornis_gpu_abi::particles::COL_STEP;
+use ornis_gpu_abi::particles::COL_TRAIL;
 use ornis_gpu_abi::particles::COL_VIEW;
 use ornis_gpu_abi::particles::COL_VIEW_PROJ;
 use ornis_gpu_abi::particles::COL_WIND;
@@ -443,6 +444,10 @@ fn with_motion(
         angle: particle.angle,
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook,
+        trail_segments: particle.trail_segments,
+        trail_count: particle.trail_count,
+        trail_head: particle.trail_head,
+        trail: particle.trail,
     }
 }
 
@@ -604,6 +609,7 @@ pub fn cs_main_spawn(
     let (angular_min, angular_max, _, _) = column::<{ COL_ANGULAR }>(params);
     let (frame_rate, frame_count, atlas_columns, atlas_rows) = column::<{ COL_FLIPBOOK }>(params);
     let (frame_mode, _, _, _) = column::<{ COL_FLIPBOOK_MODE }>(params);
+    let (trail_length, _, _, _) = column::<{ COL_TRAIL }>(params);
     let (camera, forward) = camera_axes(params);
     let spawns = spawn_count as u32;
     if id < spawns {
@@ -639,6 +645,7 @@ pub fn cs_main_spawn(
                 frame_mode,
                 atlas_columns,
                 atlas_rows,
+                trail_length: trail_length as u32,
                 camera,
                 forward,
             };

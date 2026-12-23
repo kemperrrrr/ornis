@@ -1,5 +1,5 @@
-// qual:allow(srp, file_length=506) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
-// qual:allow(srp, max_independent_clusters=3) reason: "the field math, the bounce and the facing normal are independent helpers of one reference"
+// qual:allow(srp, file_length=560) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
+// qual:allow(srp, max_independent_clusters=5) reason: "the field math, the bounce, the facing normal and the trail ring are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
 //! A plain Rust mirror of the shader arithmetic with the same shared constants
@@ -21,6 +21,7 @@ use ornis_gpu_abi::particles::HASH_SHIFT_A;
 use ornis_gpu_abi::particles::HASH_SHIFT_B;
 use ornis_gpu_abi::particles::HASH_SHIFT_C;
 use ornis_gpu_abi::particles::MAX_BOUNCE_CORRECTION;
+use ornis_gpu_abi::particles::MAX_TRAIL_SEGMENTS;
 use ornis_gpu_abi::particles::MIN_FIELD_DISTANCE2;
 use ornis_gpu_abi::particles::MIN_JITTER_LEN2;
 use ornis_gpu_abi::particles::MIN_NORMAL_LEN2;
@@ -36,6 +37,8 @@ use ornis_gpu_abi::particles::STREAM_SHAPE_Z;
 use ornis_gpu_abi::particles::STREAM_SPEED;
 use ornis_gpu_abi::particles::STREAMS_PER_BIRTH;
 use ornis_gpu_abi::particles::TAU;
+use ornis_gpu_abi::particles::TRAIL_WORDS;
+use ornis_gpu_abi::particles::TRAIL_WORDS_PER_SEGMENT;
 use ornis_gpu_abi::particles::UNIT_SCALE;
 
 use crate::particles::EmitterRuntime;
@@ -141,6 +144,14 @@ pub struct SimParticle {
     pub angular_speed: f32,
     /// Flipbook playback state of the sprite atlas.
     pub flipbook: Flipbook,
+    /// Trail length in segments (`0` keeps the point sprite).
+    pub trail_segments: u32,
+    /// Valid history entries, at most [`Self::trail_segments`].
+    pub trail_count: u32,
+    /// Ring index of the newest history entry.
+    pub trail_head: u32,
+    /// History ring of `(x, y, z, age)` entries.
+    pub trail: [f32; TRAIL_WORDS as usize],
     /// View forward axis the key is measured along; [`collide`] mirrors the
     /// kernel's response relative to it.
     pub forward: Vec3,
@@ -165,6 +176,10 @@ impl SimParticle {
             angle: 0.0,
             angular_speed: 0.0,
             flipbook: Flipbook::NONE,
+            trail_segments: 0,
+            trail_count: 0,
+            trail_head: 0,
+            trail: [0.0; TRAIL_WORDS as usize],
             forward: Vec3::ZERO,
         }
     }
@@ -284,6 +299,8 @@ pub struct SpawnInput {
     pub atlas_columns: f32,
     /// Atlas grid rows.
     pub atlas_rows: f32,
+    /// Trail length in segments (`0` keeps the point sprite).
+    pub trail_length: u32,
     /// Camera eye.
     pub camera: Vec3,
     /// Camera forward axis.
@@ -325,6 +342,7 @@ impl SpawnInput {
             frame_mode: flipbook.mode.kernel_id() as f32,
             atlas_columns: flipbook.columns as f32,
             atlas_rows: flipbook.rows as f32,
+            trail_length: emitter.trail_length.min(MAX_TRAIL_SEGMENTS),
             camera,
             forward,
         }
@@ -383,7 +401,47 @@ pub fn spawn(input: &SpawnInput, birth: u32) -> SimParticle {
             columns: input.atlas_columns,
             rows: input.atlas_rows,
         },
+        trail_segments: input.trail_length,
+        trail_count: if input.trail_length > 0 { 1 } else { 0 },
+        trail_head: 0,
+        trail: initial_trail(position),
         forward: input.forward,
+    }
+}
+
+/// The history ring of a spawn: entry 0 is `position` at age 0.
+// qual:allow(dry, duplicate) reason: "the host reference mirrors the kernel's ring on purpose: a parity gate must not share the code it checks"
+fn initial_trail(position: Vec3) -> [f32; TRAIL_WORDS as usize] {
+    let mut trail = [0.0; TRAIL_WORDS as usize];
+    trail[0] = position.x;
+    trail[1] = position.y;
+    trail[2] = position.z;
+    trail[3] = 0.0;
+    trail
+}
+
+/// Pushes the particle's current position and age into its history ring, if
+/// it has a trail: the ring wraps at [`MAX_TRAIL_SEGMENTS`] and the count
+/// saturates at the trail length, so a long lifetime never grows it.
+fn push_trail(particle: &mut SimParticle) {
+    if particle.trail_segments == 0 {
+        return;
+    }
+    let position = particle.position;
+    let age = particle.age;
+    let head = if particle.trail_head + 1 < MAX_TRAIL_SEGMENTS {
+        particle.trail_head + 1
+    } else {
+        0
+    };
+    particle.trail_head = head;
+    let slot = (head * TRAIL_WORDS_PER_SEGMENT) as usize;
+    particle.trail[slot] = position.x;
+    particle.trail[slot + 1] = position.y;
+    particle.trail[slot + 2] = position.z;
+    particle.trail[slot + 3] = age;
+    if particle.trail_count < particle.trail_segments {
+        particle.trail_count += 1;
     }
 }
 
@@ -499,6 +557,7 @@ pub fn integrate(particle: &mut SimParticle, env: &StepEnv) {
     particle.flipbook = particle.flipbook.at(particle.age, particle.birth);
     particle.forward = env.forward;
     particle.key = -dot(particle.position - env.camera, env.forward);
+    push_trail(particle);
 }
 
 /// Wraps `angle` into `[0, 2π)` through the fractional part (the kernel's

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1530) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
+// qual:allow(srp, file_length=1711) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate, trail coverage and trail history)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -883,6 +883,12 @@ fn gpu_parity_particle_sort_orders_the_list() {
     assert_eq!(args[abi::ARGS_VERTEX_COUNT as usize], 4);
     assert_eq!(args[abi::ARGS_INSTANCE_COUNT as usize], count);
     assert_eq!(
+        args[abi::ARGS_TRAIL_VERTEX_COUNT as usize],
+        abi::TRAIL_VERTEX_COUNT,
+        "the ribbon strip has two vertices per history point"
+    );
+    assert_eq!(args[abi::ARGS_TRAIL_INSTANCE_COUNT as usize], count);
+    assert_eq!(
         args[abi::ARGS_INDEX_COUNT as usize],
         0,
         "no shared mesh, no indexed draw"
@@ -1663,4 +1669,200 @@ fn gpu_parity_mesh_style_draws_the_shared_mesh() {
         mesh.num_indices,
         "the mesh index count round-trips through the bitcast"
     );
+}
+
+/// Frames the trail tests run: one spawn, then history.
+const TRAIL_FRAMES: u32 = 8;
+/// Frame step of the trail tests.
+const TRAIL_DT: f32 = 0.05;
+
+/// One particle moving along +X, spawned on the first frame; `trail` is the
+/// emitter's history length in segments.
+fn trail_emitter(trail: u32) -> ParticleEmitter {
+    ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [10.0, 10.0],
+        speed: [2.0, 2.0],
+        direction: Vec3::X,
+        spread_degrees: 0.0,
+        size: [0.05, 0.05],
+        color_start: Vec4::ONE,
+        color_end: Vec4::ONE,
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        trail_length: trail,
+        ..Default::default()
+    }
+}
+
+/// Frame settings of the trail tests: no gravity, a fixed step.
+fn trail_settings() -> ParticleSettings {
+    ParticleSettings {
+        dt: TRAIL_DT,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    }
+}
+
+/// Number of target texels with a non-zero alpha.
+fn lit_pixels(words: &[u16]) -> usize {
+    words
+        .chunks_exact(4)
+        .filter(|texel| half_to_f32(texel[3]) > 0.0)
+        .count()
+}
+
+/// Leftmost lit column of the target (`TARGET_SIDE` when nothing drew).
+fn leftmost_lit(words: &[u16]) -> usize {
+    let mut left = TARGET_SIDE;
+    for y in 0..TARGET_SIDE {
+        for x in 0..TARGET_SIDE {
+            if half_to_f32(words[(y * TARGET_SIDE + x) * 4 + 3]) > 0.0 && x < left {
+                left = x;
+            }
+        }
+    }
+    left
+}
+
+/// Alpha-weighted mean column of the target.
+fn centroid_x(words: &[u16]) -> f32 {
+    let mut weight = 0.0;
+    let mut sum = 0.0;
+    for y in 0..TARGET_SIDE {
+        for x in 0..TARGET_SIDE {
+            let alpha = half_to_f32(words[(y * TARGET_SIDE + x) * 4 + 3]);
+            weight += alpha;
+            sum += alpha * x as f32;
+        }
+    }
+    if weight > 0.0 { sum / weight } else { 0.0 }
+}
+
+#[test]
+fn gpu_parity_trail_covers_more_pixels_along_the_path() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    // The history needs several frames, but only the last frame is drawn into
+    // a cleared target: earlier frames would stack the same head sprite along
+    // the path and hide what the ribbon adds.
+    let render = |trail: u32| -> Vec<u16> {
+        let (target, target_view) = target_texture(&device);
+        let placed = instance(trail_emitter(trail));
+        let mut state = ParticleState::default();
+        for _ in 0..TRAIL_FRAMES - 1 {
+            state.update(std::slice::from_ref(&placed), trail_settings());
+            submit_frame(
+                &device,
+                &queue,
+                &mut state,
+                &camera,
+                &depth_view,
+                &target_view,
+            );
+        }
+        clear_target(&device, &queue, &target_view);
+        state.update(std::slice::from_ref(&placed), trail_settings());
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        read_target(&device, &queue, &target)
+    };
+    let plain = render(0);
+    let trailed = render(abi::MAX_TRAIL_SEGMENTS);
+    assert!(lit_pixels(&plain) > 0, "the head sprite draws");
+    assert!(
+        lit_pixels(&trailed) > lit_pixels(&plain),
+        "the ribbon covers more than the head: {} vs {}",
+        lit_pixels(&trailed),
+        lit_pixels(&plain)
+    );
+    // The particle moves +X (screen right) from the origin, so the history
+    // extends left of the head sprite and pulls the centroid back.
+    assert!(
+        leftmost_lit(&trailed) + 6 < leftmost_lit(&plain),
+        "the trail reaches back to the spawn: {} vs {}",
+        leftmost_lit(&trailed),
+        leftmost_lit(&plain)
+    );
+    assert!(
+        centroid_x(&trailed) < centroid_x(&plain),
+        "the lit pixels follow the trajectory: {} vs {}",
+        centroid_x(&trailed),
+        centroid_x(&plain)
+    );
+}
+
+#[test]
+fn gpu_parity_trail_history_matches_the_cpu_reference() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let placed = instance(trail_emitter(abi::MAX_TRAIL_SEGMENTS));
+    let settings = trail_settings();
+    let mut state = ParticleState::default();
+    run_frames(
+        &device,
+        &queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+        &placed,
+        settings,
+        TRAIL_FRAMES,
+    );
+    let capacity = state.gpu().expect("particle gpu resources").capacity();
+    let (words, count) = read_list(&device, &queue, &state);
+    assert_eq!(count, 1, "one burst particle");
+    let mut expected = simulate(
+        &placed.emitter,
+        placed.origin,
+        placed.direction,
+        settings,
+        camera.position,
+        camera.forward,
+        capacity,
+        TRAIL_FRAMES,
+    );
+    assert_eq!(expected.len(), 1, "the reference spawned one particle");
+    let particle = expected.swap_remove(0);
+    let record = &words[..abi::RECORD_WORDS as usize];
+    assert_eq!(
+        record[abi::TRAIL_SEGMENTS as usize] as u32,
+        particle.trail_segments
+    );
+    assert_eq!(
+        record[abi::TRAIL_COUNT as usize] as u32,
+        particle.trail_count,
+        "both sides recorded the same history length"
+    );
+    assert_eq!(
+        record[abi::TRAIL_HEAD as usize] as u32,
+        particle.trail_head,
+        "both sides wrapped the ring at the same entry"
+    );
+    for word in 0..abi::TRAIL_WORDS as usize {
+        let gpu = record[abi::TRAIL_BASE as usize + word];
+        let cpu = particle.trail[word];
+        assert!(
+            (gpu - cpu).abs() < 2.0e-3,
+            "trail word {word}: {gpu} vs {cpu}"
+        );
+    }
 }

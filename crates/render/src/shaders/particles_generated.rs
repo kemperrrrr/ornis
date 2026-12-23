@@ -28,6 +28,8 @@ pub const ARGS_ENTRY: &str = "cs_main_args";
 pub const VS_ENTRY: &str = "vs_main";
 /// Mesh-particle vertex entry point.
 pub const VS_MESH_ENTRY: &str = "vs_main_mesh";
+/// Trail-ribbon vertex entry point.
+pub const VS_TRAIL_ENTRY: &str = "vs_main_trail";
 /// Billboard fragment entry point.
 pub const FS_ENTRY: &str = "fs_main";
 
@@ -200,6 +202,10 @@ mod tests {
         );
         assert_eq!(
             super::super::entry_stage(&module, VS_MESH_ENTRY),
+            Some(naga::ShaderStage::Vertex)
+        );
+        assert_eq!(
+            super::super::entry_stage(&module, VS_TRAIL_ENTRY),
             Some(naga::ShaderStage::Vertex)
         );
         assert_eq!(

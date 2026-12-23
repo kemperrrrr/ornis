@@ -11,6 +11,7 @@
 //! first stage, so the network always sorts a full power of two and the live
 //! records end up in its first `count` slots.
 
+use ornis_gpu_abi::particles::BIRTH;
 use ornis_gpu_abi::particles::COL_LIST;
 use ornis_gpu_abi::particles::KEY;
 use ornis_gpu_abi::particles::RECORD_WORDS;
@@ -20,11 +21,10 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::gpu_entry;
 
 use crate::Params;
-use crate::Particle;
 use crate::ParticleParams;
 use crate::column;
-use crate::record::store_dst;
 use crate::record::swap_dst;
+use ornis_gpu_abi::particles::SENTINEL_KEY;
 use ornis_gpu_shader::Uniform;
 
 /// The destination counter word of the ping-pong pair.
@@ -55,8 +55,12 @@ pub fn cs_main_clear(
     counters.atomic_add(word, 0u32.wrapping_sub(old));
 }
 
-/// Overwrites every slot past the live count with a sentinel record, so the
+/// Overwrites every slot past the live count with a sentinel key, so the
 /// bitonic network sorts a full padded list.
+///
+/// Only the sort key (and the sentinel id, for readbacks) is written: the
+/// padded slots are never drawn, and storing a whole constant record lowers
+/// to a constant memcpy the shader subset does not support.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
 #[gpu_entry(compute(threads(64)))]
 pub fn cs_main_pad(
@@ -70,7 +74,12 @@ pub fn cs_main_pad(
     let live = if count < capacity { count } else { capacity };
     let slot = live + id;
     if slot < capacity {
-        store_dst(dst, slot * RECORD_WORDS, Particle::sentinel());
+        // The padded slots are never drawn: the sort compares the key only,
+        // so the sentinel writes its maximal key and id instead of a whole
+        // constant record (a full-record store lowers to a constant memcpy
+        // the shader subset does not support).
+        dst.store(slot * RECORD_WORDS + KEY, SENTINEL_KEY);
+        dst.store(slot * RECORD_WORDS + BIRTH, f32::from_bits(u32::MAX));
     }
 }
 

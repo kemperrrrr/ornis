@@ -5,13 +5,19 @@
 //! these constants instead of restating the layout, and the host asserts in
 //! tests that its struct sizes match the word counts here.
 
-/// `f32` words of one particle record.
+/// Largest trail history one particle keeps, in segments.
 ///
-/// The record is fully self-contained: spawn state, the curves' endpoints and
-/// the flipbook playback settings (so the shared simulate pass never needs
-/// per-emitter data) and the values the sort and the draw need. Survivors and
-/// spawns append to a compact list without a side table.
-pub const RECORD_WORDS: u32 = 30;
+/// The record embeds a fixed ring of this many history entries, so a
+/// particle's trail memory is bounded whatever its lifetime; the emitter
+/// chooses how many of them it uses ([`TRAIL_SEGMENTS`]), the rest stay
+/// unused. Powers of two keep the ring index a plain modulo.
+pub const MAX_TRAIL_SEGMENTS: u32 = 8;
+/// Words of one history entry: the recorded position (`vec3`) and its age.
+pub const TRAIL_WORDS_PER_SEGMENT: u32 = 4;
+/// Words of the whole history ring.
+pub const TRAIL_WORDS: u32 = MAX_TRAIL_SEGMENTS * TRAIL_WORDS_PER_SEGMENT;
+/// Vertices of one trail strip: two sides per history point.
+pub const TRAIL_VERTEX_COUNT: u32 = (MAX_TRAIL_SEGMENTS + 1) * 2;
 /// First word of the world-space position (`vec3`).
 pub const POSITION: u32 = 0;
 /// First word of the world-space velocity (`vec3`).
@@ -62,6 +68,35 @@ pub const FLIPBOOK_MODE: u32 = 27;
 pub const ATLAS_COLUMNS: u32 = 28;
 /// Rows of the sprite atlas grid.
 pub const ATLAS_ROWS: u32 = 29;
+/// Trail length of the emitter, in segments (`0` draws the point sprite only).
+///
+/// Copied from the emitter at spawn; the record keeps it for the draw, which
+/// expands a ribbon through the history next to the point sprite.
+pub const TRAIL_SEGMENTS: u32 = 30;
+/// Valid history entries, at most [`TRAIL_SEGMENTS`].
+///
+/// Starts at one (the spawn point) and grows by one per simulation step until
+/// it reaches the trail length; a longer lifetime never overflows it.
+pub const TRAIL_COUNT: u32 = 31;
+/// Ring index of the newest history entry.
+///
+/// Entry `k` (0 is newest) sits at `(head + MAX_TRAIL_SEGMENTS - k) %
+/// MAX_TRAIL_SEGMENTS`; the ring wraps by overwriting the oldest entry, so
+/// the history is bounded by [`MAX_TRAIL_SEGMENTS`] regardless of age.
+pub const TRAIL_HEAD: u32 = 32;
+/// First word of the history ring: [`MAX_TRAIL_SEGMENTS`] entries of
+/// `(x, y, z, age)`.
+pub const TRAIL_BASE: u32 = 33;
+
+/// `f32` words of one particle record.
+///
+/// The record is fully self-contained: spawn state, the curves' endpoints,
+/// the flipbook playback settings (so the shared simulate pass never needs
+/// per-emitter data), the trail history ring and the values the sort and the
+/// draw need. Survivors and spawns append to a compact list without a side
+/// table; the history travels with the record through compaction and sorting,
+/// so it needs no identity mapping of its own.
+pub const RECORD_WORDS: u32 = TRAIL_BASE + TRAIL_WORDS;
 
 /// Flipbook mode that wraps to the first frame after the last.
 pub const FLIPBOOK_LOOP: f32 = 0.0;
@@ -81,7 +116,7 @@ pub const STYLE_ALL: f32 = -1.0;
 /// the shader unpacks with `vec4_lane`, so the WGSL uniform layout (16-byte
 /// aligned vectors) and the plain `[[f32; 4]; N]` host struct agree by
 /// construction.
-pub const PARAM_COLUMNS: usize = 30;
+pub const PARAM_COLUMNS: usize = 31;
 /// `(dt, spawn_count, first_birth, seed)`.
 pub const COL_FRAME: usize = 0;
 /// `(capacity, counter_write, sort_k_shift, sort_j_shift)`.
@@ -170,6 +205,11 @@ pub const COL_FLIPBOOK: usize = 28;
 ///
 /// `mode` is [`FLIPBOOK_LOOP`] or [`FLIPBOOK_ONCE`]; the other lanes are zero.
 pub const COL_FLIPBOOK_MODE: usize = 29;
+/// `(trail_length, reserved, reserved, reserved)` of the emitter.
+///
+/// `trail_length` is the emitter's history length in segments, clamped to
+/// [`MAX_TRAIL_SEGMENTS`] by the host; the spawn copies it into the record.
+pub const COL_TRAIL: usize = 30;
 
 /// Field kind that adds no acceleration.
 pub const FIELD_NONE: u32 = 0;
@@ -227,12 +267,14 @@ pub const MIN_NORMAL_LEN2: f32 = 1.0e-30;
 
 /// `u32` words of the draw-indirect buffer.
 ///
-/// Two records follow each other: the non-indexed billboard record at
+/// Three records follow each other: the non-indexed billboard record at
 /// [`ARGS_BILLBOARD`] (`DrawIndirectArgs`: `(vertex_count, instance_count,
-/// first_vertex, first_instance)`) and the indexed mesh record at
-/// [`ARGS_MESH`] (`DrawIndexedIndirectArgs`: `(index_count, instance_count,
-/// first_index, base_vertex, first_instance)`).
-pub const ARGS_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_MESH_WORDS;
+/// first_vertex, first_instance)`), the indexed mesh record at [`ARGS_MESH`]
+/// (`DrawIndexedIndirectArgs`: `(index_count, instance_count, first_index,
+/// base_vertex, first_instance)`) and the trail ribbon record at
+/// [`ARGS_TRAIL`], which needs [`TRAIL_VERTEX_COUNT`] vertices instead of the
+/// billboard quad's four.
+pub const ARGS_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_MESH_WORDS + ARGS_TRAIL_WORDS;
 /// First word of the billboard record.
 pub const ARGS_BILLBOARD: u32 = 0;
 /// Words of the non-indexed billboard record.
@@ -259,6 +301,18 @@ pub const ARGS_FIRST_INDEX: u32 = ARGS_MESH + 2;
 pub const ARGS_BASE_VERTEX: u32 = ARGS_MESH + 3;
 /// Word of the first mesh instance.
 pub const ARGS_FIRST_INDEX_INSTANCE: u32 = ARGS_MESH + 4;
+/// First word of the trail ribbon record (a `DrawIndirectArgs`).
+pub const ARGS_TRAIL: u32 = ARGS_MESH + ARGS_MESH_WORDS;
+/// Words of the non-indexed trail record.
+pub const ARGS_TRAIL_WORDS: u32 = 4;
+/// Word of the trail vertex count ([`TRAIL_VERTEX_COUNT`]).
+pub const ARGS_TRAIL_VERTEX_COUNT: u32 = ARGS_TRAIL;
+/// Word of the trail instance count (live particles).
+pub const ARGS_TRAIL_INSTANCE_COUNT: u32 = ARGS_TRAIL + 1;
+/// Word of the first trail vertex.
+pub const ARGS_TRAIL_FIRST_VERTEX: u32 = ARGS_TRAIL + 2;
+/// Word of the first trail instance.
+pub const ARGS_TRAIL_FIRST_INSTANCE: u32 = ARGS_TRAIL + 3;
 
 /// `u32` words of the ping-pong counters.
 ///

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1102) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1144) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
 //! One recording of a frame records five kinds of compute work into the
@@ -16,7 +16,7 @@
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1102) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1144) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;
@@ -344,6 +344,11 @@ struct DrawSet {
     /// no radial coverage of its own, and the additive emitters still get
     /// their `alpha = 0` colour. Only alpha emitters need the sort.
     mesh: wgpu::RenderPipeline,
+    /// Trail ribbon of the deferred layer and of alpha particles: the same
+    /// premultiplied blend as the billboard, expanded by the trail stage.
+    trail: wgpu::RenderPipeline,
+    /// Trail ribbon of additive particles on the forward layer.
+    trail_additive: wgpu::RenderPipeline,
 }
 
 impl ParticlePipelines {
@@ -398,6 +403,20 @@ impl ParticlePipelines {
                     module,
                     alpha_blend(),
                     DrawVertex::Mesh,
+                ),
+                trail: create_draw_pipeline(
+                    device,
+                    &layout,
+                    module,
+                    alpha_blend(),
+                    DrawVertex::Trail,
+                ),
+                trail_additive: create_draw_pipeline(
+                    device,
+                    &layout,
+                    module,
+                    additive_blend(),
+                    DrawVertex::Trail,
                 ),
                 layout,
             }
@@ -548,6 +567,9 @@ enum DrawVertex {
     Billboard,
     /// The frame's shared mesh: indexed, the g-buffer vertex layout.
     Mesh,
+    /// Trail ribbon: two vertices per history point of the particle, no
+    /// buffer (the record holds the history).
+    Trail,
 }
 
 impl DrawVertex {
@@ -556,13 +578,14 @@ impl DrawVertex {
         match self {
             Self::Billboard => shader::VS_ENTRY,
             Self::Mesh => shader::VS_MESH_ENTRY,
+            Self::Trail => shader::VS_TRAIL_ENTRY,
         }
     }
 
     /// Primitive topology the entry emits.
     fn topology(self) -> wgpu::PrimitiveTopology {
         match self {
-            Self::Billboard => wgpu::PrimitiveTopology::TriangleStrip,
+            Self::Billboard | Self::Trail => wgpu::PrimitiveTopology::TriangleStrip,
             Self::Mesh => wgpu::PrimitiveTopology::TriangleList,
         }
     }
@@ -586,7 +609,7 @@ fn create_draw_pipeline(
     // billboard stage takes no vertex buffer.
     let mesh_buffers = [Some(crate::mesh::Vertex::desc())];
     let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = match vertex {
-        DrawVertex::Billboard => &[],
+        DrawVertex::Billboard | DrawVertex::Trail => &[],
         DrawVertex::Mesh => &mesh_buffers,
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -751,6 +774,12 @@ impl ParticleState {
                 .emitters
                 .iter()
                 .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Mesh);
+        // The ribbon stage only runs when an emitter asked for a trail: with
+        // none the frame records exactly the draws it did before trails.
+        let draw_trail = self
+            .emitters
+            .iter()
+            .any(|emitter| emitter.instance.emitter.trail_length > 0);
         let slot_blocks = self.emitters.len() + FIXED_BLOCKS;
         let current = self.gpu.as_ref().map(|gpu| (gpu.capacity, gpu.slot_blocks));
         // The list ping-pong advances once per recorded generation, not per
@@ -804,6 +833,7 @@ impl ParticleState {
             &sprite,
             mesh,
             draw_mesh,
+            draw_trail,
         );
     }
 }
@@ -1000,6 +1030,7 @@ fn emitter_params(instance: &EmitterInstance) -> ParticleParams {
         0,
         emitter.flipbook.mode.kernel_id() as f32,
     );
+    params.set_lane(abi::COL_TRAIL, 0, emitter.trail_length as f32);
     params.set_column(abi::COL_COLOR_START, emitter.color_start.to_array());
     params.set_column(abi::COL_COLOR_END, emitter.color_end.to_array());
     params.set_lane(abi::COL_VIEW, 0, emitter.style.kernel_id() as f32);
@@ -1031,6 +1062,7 @@ fn merge_emitter(frame: &ParticleParams, emitter: &EmitterFrame) -> ParticlePara
         abi::COL_FLIPBOOK_MODE,
         overlay.column(abi::COL_FLIPBOOK_MODE),
     );
+    params.set_column(abi::COL_TRAIL, overlay.column(abi::COL_TRAIL));
     params.set_column(abi::COL_COLOR_START, overlay.column(abi::COL_COLOR_START));
     params.set_column(abi::COL_COLOR_END, overlay.column(abi::COL_COLOR_END));
     params.set_lane(abi::COL_VIEW, 0, overlay.lane(abi::COL_VIEW, 0));
@@ -1179,8 +1211,10 @@ fn upload_block(
 }
 
 /// Records the indirect billboard draw over the destination list and, when
-/// `draw_mesh`, the indexed mesh draw from the frame's shared geometry.
-// qual:allow(srp, max_parameters=12) reason: "one argument per draw input: the gpu state, device, encoder, ring slot, parity, depth, target, sample count, layer, sprite binding, shared mesh and the mesh-draw flag"
+/// `draw_mesh`, the indexed mesh draw from the frame's shared geometry; when
+/// `draw_trail`, the ribbon strip of the same list.
+// qual:allow(srp, max_parameters=13) reason: "one argument per draw input: the gpu state, device, encoder, ring slot, parity, depth, target, sample count, layer, sprite binding, shared mesh and the mesh/trail-draw flags"
+// qual:allow(complexity, max_function_lines=84) reason: "one linear wgpu recording sequence: bind group, pipeline and indirect draw per layer; splitting it would hide the draw order the blending depends on"
 #[allow(clippy::too_many_arguments)]
 fn record_draw(
     gpu: &ParticleGpu,
@@ -1195,6 +1229,7 @@ fn record_draw(
     sprite: &SpriteBinding,
     mesh: Option<&Mesh>,
     draw_mesh: bool,
+    draw_trail: bool,
 ) {
     let variant = gpu.pipelines.draw_for(sample_count);
     let group = |block: usize| {
@@ -1238,16 +1273,34 @@ fn record_draw(
         multiview_mask: None,
     });
     let billboard_args = abi::ARGS_BILLBOARD as u64 * WORD_BYTES;
+    let trail_args = abi::ARGS_TRAIL as u64 * WORD_BYTES;
     match layer {
         ParticleLayer::Deferred => {
+            // The ribbon first: the head sprite then blends over its own
+            // tail, and both keep the list's far-to-near order.
+            if draw_trail {
+                pass.set_pipeline(&variant.trail);
+                pass.set_bind_group(0, &group(gpu.slot_blocks - DEFERRED_BLOCK), &[]);
+                pass.draw_indirect(&gpu.args, trail_args);
+            }
             pass.set_pipeline(&variant.alpha);
             pass.set_bind_group(0, &group(gpu.slot_blocks - DEFERRED_BLOCK), &[]);
             pass.draw_indirect(&gpu.args, billboard_args);
         }
         ParticleLayer::Forward => {
+            if draw_trail {
+                pass.set_pipeline(&variant.trail_additive);
+                pass.set_bind_group(0, &group(gpu.slot_blocks - ADDITIVE_BLOCK), &[]);
+                pass.draw_indirect(&gpu.args, trail_args);
+            }
             pass.set_pipeline(&variant.additive);
             pass.set_bind_group(0, &group(gpu.slot_blocks - ADDITIVE_BLOCK), &[]);
             pass.draw_indirect(&gpu.args, billboard_args);
+            if draw_trail {
+                pass.set_pipeline(&variant.trail);
+                pass.set_bind_group(0, &group(gpu.slot_blocks - ALPHA_BLOCK), &[]);
+                pass.draw_indirect(&gpu.args, trail_args);
+            }
             pass.set_pipeline(&variant.alpha);
             pass.set_bind_group(0, &group(gpu.slot_blocks - ALPHA_BLOCK), &[]);
             pass.draw_indirect(&gpu.args, billboard_args);
