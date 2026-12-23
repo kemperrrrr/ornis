@@ -67,9 +67,12 @@ pub const ATLAS_ROWS: u32 = 29;
 ///
 /// The spawn kernel stamps the emitter's id; survivors copy it along. An
 /// event written when the particle dies or collides carries it, so a
-/// sub-emitter consumes only its parent's events. The id is the emitter index
-/// in the frame's list for a top-level emitter, and a value past that range
-/// for a sub-emitter child, so a child's events never re-trigger the parent.
+/// sub-emitter consumes only its parent's events. The id is stable for the
+/// life of an emitter, not its index in the frame's list: records outlive the
+/// frame, so a list that grows, reorders or loses an emitter must not move an
+/// old particle's attribution to another emitter. Sub-emitter children are
+/// stamped with an id in a separate high range, above every parent id, so a
+/// child's events never re-trigger a parent (the chain cannot loop).
 /// The word holds the id as an exact `f32` integer (ids stay below `2^24`; a
 /// bitcast would make the low ids subnormals a GPU may flush to zero).
 pub const OWNER: u32 = 30;
@@ -192,8 +195,9 @@ pub const COL_FLIPBOOK_MODE: usize = 29;
 pub const COL_EVENT: usize = 30;
 /// `(child owner, reserved, reserved, reserved)`.
 ///
-/// The owner id stamped on the children a sub-emitter spawns: past every
-/// top-level emitter id, so their own events never re-trigger the parent.
+/// The owner id stamped on the children a sub-emitter spawns: in the child
+/// range above every top-level emitter id, so their own events never
+/// re-trigger the parent (or any other parent).
 pub const COL_EVENT_CHILD: usize = 31;
 
 /// `f32` words of one event ring entry.
@@ -208,8 +212,14 @@ pub const EVENT_BIRTH: u32 = 1;
 pub const EVENT_OWNER: u32 = 2;
 /// First word of the world-space position of the event (`vec3`).
 pub const EVENT_POSITION: u32 = 3;
-/// First reserved word of the entry; both are zero.
-pub const EVENT_RESERVED: u32 = 6;
+/// Word of the particle's age at the event, as an `f32`.
+///
+/// The sub-emitter hashes it into the child birth and seed: the repeated
+/// events of one particle (a bounce that survives records a collision every
+/// frame) stay distinct, so a child never reuses the ids of a live sibling.
+pub const EVENT_AGE: u32 = 6;
+/// Last reserved word of the entry; zero.
+pub const EVENT_RESERVED: u32 = 7;
 
 /// Event kind of a particle that died: its lifetime ran out.
 pub const EVENT_DEATH: u32 = 0;
@@ -223,6 +233,10 @@ pub const EVENT_COLLISION: u32 = 1;
 /// overwriting an unread entry. Order within the ring is not deterministic
 /// (the entries are reserved atomically), but the count and the dropped count
 /// are.
+///
+/// One ring serves every sub-emitter of the frame, so a parent that produces
+/// more events than the ring holds can fill it and starve another parent's
+/// events; the drop counter makes that visible but does not prevent it.
 pub const EVENT_CAPACITY: u32 = 256;
 
 /// Counter word of the event ring's write cursor: every produced event

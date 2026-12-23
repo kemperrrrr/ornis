@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1180) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
+// qual:allow(srp, file_length=1299) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
 //! Unit + GPU tests of the particle module.
 //!
 //! The pure tests run everywhere; the device tests skip (loudly, through
@@ -858,6 +858,130 @@ fn sub_emitter_is_off_by_default_and_sanitized() {
         SubEmitterEvent::Collision.mask(),
         1 << ornis_gpu_abi::particles::EVENT_COLLISION
     );
+}
+
+#[test]
+fn sub_emitter_event_tag_separates_repeats_and_mixes_the_seed() {
+    use ornis_gpu_abi::particles::{EVENT_COLLISION, EVENT_DEATH};
+    let bounce = reference::sub_emitter_event_tag(7, 1, EVENT_COLLISION, 0.5);
+    let later = reference::sub_emitter_event_tag(7, 1, EVENT_COLLISION, 0.6);
+    assert_ne!(
+        bounce, later,
+        "a later event of the same particle gets another tag"
+    );
+    assert_ne!(
+        bounce,
+        reference::sub_emitter_event_tag(7, 1, EVENT_DEATH, 0.5),
+        "the event kind separates"
+    );
+    assert_ne!(
+        bounce,
+        reference::sub_emitter_event_tag(8, 1, EVENT_COLLISION, 0.5),
+        "the parent birth separates"
+    );
+    assert_ne!(
+        bounce,
+        reference::sub_emitter_event_tag(7, 2, EVENT_COLLISION, 0.5),
+        "the child owner separates"
+    );
+    assert_ne!(
+        reference::sub_emitter_birth(7, 1, EVENT_COLLISION, 0.5, 0),
+        reference::sub_emitter_birth(7, 1, EVENT_COLLISION, 0.6, 0),
+        "the child birth follows the tag"
+    );
+    assert_ne!(
+        reference::sub_emitter_seed(9, 7, 1, EVENT_COLLISION, 0.5),
+        reference::sub_emitter_seed(9, 7, 1, EVENT_COLLISION, 0.6),
+        "the child seed follows the tag"
+    );
+    assert_ne!(
+        reference::sub_emitter_seed(9, 7, 1, EVENT_COLLISION, 0.5),
+        9,
+        "the seed is mixed, not the emitter seed itself"
+    );
+    let first = reference::sub_emitter_birth(7, 1, EVENT_COLLISION, 0.5, 0);
+    let second = reference::sub_emitter_birth(7, 1, EVENT_COLLISION, 0.5, 1);
+    assert_eq!(
+        second,
+        first.wrapping_add(1),
+        "one event's children are consecutive"
+    );
+}
+
+#[test]
+fn event_ring_of_capacity_zero_records_nothing() {
+    let death = reference::SimEvent {
+        kind: reference::EventKind::Death,
+        birth: 3,
+        owner: 0,
+        position: Vec3::ZERO,
+    };
+    let mut ring = reference::EventRing::new(0);
+    ring.push(death);
+    assert_eq!(ring.head, 0, "a disabled ring does not advance the cursor");
+    assert_eq!(ring.dropped, 0, "and counts no drop");
+    assert!(ring.events.is_empty());
+    // A non-zero ring keeps its accounting: one kept, the rest dropped.
+    let mut ring = reference::EventRing::new(1);
+    for birth in 0..2 {
+        ring.push(reference::SimEvent { birth, ..death });
+    }
+    assert_eq!(ring.head, 2);
+    assert_eq!(ring.events.len(), 1);
+    assert_eq!(ring.dropped, 1);
+}
+
+#[test]
+fn emitter_owner_ids_are_stable_and_retired() {
+    let mut runtimes = EmitterRuntimes::default();
+    let first = Entity::new(1);
+    let second = Entity::new(2);
+    assert_eq!(runtimes.entry(first, 0).owner, 0);
+    assert_eq!(runtimes.entry(second, 0).owner, 1);
+    assert_eq!(runtimes.entry(second, 0).owner, 1, "re-asking keeps it");
+    assert_eq!(runtimes.entry(first, 0).owner, 0, "order does not matter");
+    assert_eq!(runtimes.entry(first, 1).owner, 2, "slots are distinct");
+    runtimes.retain_present(&[(second, 0)]);
+    assert_eq!(
+        runtimes.entry(first, 0).owner,
+        3,
+        "a removed emitter's id is retired, never reissued"
+    );
+    assert!(
+        runtimes.entry(second, 0).owner < SUB_EMITTER_OWNER_BASE,
+        "parent ids stay below the child range"
+    );
+}
+
+#[test]
+fn sub_emitter_children_reach_the_draw_gates() {
+    let parent = ParticleEmitter {
+        sub_emitter: Some(SubEmitter {
+            on: SubEmitterEvent::Death,
+            count: 1,
+            emitter: Box::new(ParticleEmitter {
+                style: ParticleStyle::Mesh,
+                blend: ParticleBlend::Alpha,
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    };
+    let placed = EmitterInstance::placed(Entity::new(1), parent, Vec3::ZERO, Quat::IDENTITY);
+    let mut state = ParticleState::default();
+    state.update(std::slice::from_ref(&placed), ParticleSettings::default());
+    assert!(state.draws_mesh(), "a mesh child needs the mesh pipeline");
+    assert!(state.blends_alpha(), "an alpha child needs the sort");
+    let plain = EmitterInstance::placed(
+        Entity::new(2),
+        ParticleEmitter::default(),
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let mut state = ParticleState::default();
+    state.update(std::slice::from_ref(&plain), ParticleSettings::default());
+    assert!(!state.draws_mesh());
+    assert!(!state.blends_alpha());
 }
 
 #[test]

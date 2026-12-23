@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=588) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
+// qual:allow(srp, file_length=611) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
 // qual:allow(srp, max_independent_clusters=3) reason: "the field math, the bounce and the facing normal are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
@@ -213,20 +213,48 @@ pub fn hash_unit(seed: u32, stream: u32) -> f32 {
     (hash >> HASH_MANTISSA_SHIFT) as f32 * UNIT_SCALE
 }
 
-/// Birth id of child `index` of a parent event: the parent birth and the
-/// child owner hashed, then offset by the index (the kernel's
-/// `spawn_children`).
-// qual:test_helper
-pub fn sub_emitter_birth(parent_birth: u32, child_owner: u32, index: u32) -> u32 {
-    hash_u32(parent_birth ^ child_owner.wrapping_mul(STREAM_GOLDEN)).wrapping_add(index)
+/// Tag of one event consumed by a sub-emitter: the parent birth, the child
+/// owner, the event kind and the parent's age at the event, hashed (the
+/// kernel's `event_tag`).
+///
+/// The age is what keeps the repeated events of one particle distinct: a
+/// bounce that survives records a collision every frame, and the child of the
+/// previous frame may still be alive. Every input is deterministic, so the
+/// tag is too even though the ring order is not.
+pub fn sub_emitter_event_tag(parent_birth: u32, child_owner: u32, kind: u32, age: f32) -> u32 {
+    hash_u32(
+        parent_birth
+            ^ child_owner.wrapping_mul(STREAM_GOLDEN)
+            ^ kind.wrapping_mul(STREAM_GOLDEN)
+            ^ age.to_bits(),
+    )
 }
 
-/// Seed of a child spawn: the child emitter's seed mixed with the parent
-/// birth (the kernel's `spawn_children`), so a child never reuses its
-/// parent's randomness.
+/// Birth id of child `index` of a parent event: the event tag offset by the
+/// index (the kernel's `spawn_children`).
 // qual:test_helper
-pub fn sub_emitter_seed(child_seed: u32, parent_birth: u32) -> u32 {
-    child_seed ^ parent_birth
+pub fn sub_emitter_birth(
+    parent_birth: u32,
+    child_owner: u32,
+    kind: u32,
+    age: f32,
+    index: u32,
+) -> u32 {
+    sub_emitter_event_tag(parent_birth, child_owner, kind, age).wrapping_add(index)
+}
+
+/// Seed of a child spawn: the child emitter's seed mixed with the event tag
+/// (the kernel's `spawn_children`), so a child never reuses its parent's
+/// randomness and the repeated events of one particle get fresh randomness.
+// qual:test_helper
+pub fn sub_emitter_seed(
+    child_seed: u32,
+    parent_birth: u32,
+    child_owner: u32,
+    kind: u32,
+    age: f32,
+) -> u32 {
+    child_seed ^ sub_emitter_event_tag(parent_birth, child_owner, kind, age)
 }
 
 /// `mix` of the shader: `start + (end - start) * factor`.
@@ -600,7 +628,9 @@ pub struct SimEvent {
 ///
 /// Every pushed event advances the cursor; past the capacity the event is
 /// counted as dropped instead of overwriting an unread one, so
-/// `head = kept + dropped` always holds.
+/// `head = kept + dropped` always holds. A ring of capacity `0` records
+/// nothing at all (no cursor, no drop), exactly like the shader when the
+/// frame has no sub-emitters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventRing {
     capacity: u32,
@@ -624,7 +654,13 @@ impl EventRing {
     }
 
     /// Appends `event`, or counts it as dropped when the ring is full.
+    ///
+    /// A zero-capacity ring is disabled: it records neither the event nor a
+    /// drop, mirroring the shader's `ring_capacity > 0` guard.
     pub fn push(&mut self, event: SimEvent) {
+        if self.capacity == 0 {
+            return;
+        }
         if self.head < self.capacity {
             self.events.push(event);
         } else {

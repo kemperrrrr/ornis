@@ -597,11 +597,15 @@ pub fn cs_main_simulate(
             forward,
         };
         let next = integrate_particle(previous, step);
+        // Whether the lifetime ran out before the collision response: the
+        // response is what turns a depth kill into a death (it sets the
+        // lifetime to the age), so the pre-collision state is what tells an
+        // age expiry from a kill.
+        let expired = next.age >= next.lifetime;
         let surface = collision_surface(next, params, depth);
         let collided = collide_particle(next, params, depth, surface);
         if collided.age < collided.lifetime {
-            // A bounce that survived is still a collision event; a death is
-            // a collision only when the surface caused it.
+            // A bounce that survived is still a collision event.
             if surface > 0.0 {
                 push_event(EVENT_COLLISION, collided, params, events, counters);
             }
@@ -610,10 +614,13 @@ pub fn cs_main_simulate(
                 store_dst(dst, slot * RECORD_WORDS, collided);
             }
         } else {
+            // Lifetime first: a particle whose lifetime ran out is a death
+            // even when it also hit the surface this step (a bounce keeps the
+            // lifetime), so only a kill by the depth surface is a collision.
             // Two calls with a literal kind instead of one select: the
             // translator rejects the `uitofp i1` LLVM folds a select of
             // `0`/`1` into.
-            if surface > 0.0 {
+            if surface > 0.0 && !expired {
                 push_event(EVENT_COLLISION, collided, params, events, counters);
             } else {
                 push_event(EVENT_DEATH, collided, params, events, counters);

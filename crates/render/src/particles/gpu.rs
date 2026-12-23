@@ -1,22 +1,25 @@
-// qual:allow(srp, file_length=1221) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1235) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
-//! One recording of a frame records five kinds of compute work into the
-//! frame encoder and then one indirect draw:
+//! One recording of a frame records the frame's compute work into the frame
+//! encoder and then the indirect draws:
 //!
-//! 1. `clear` zeroes the destination counter word,
-//! 2. `simulate` integrates the source list and appends the survivors,
+//! 1. `clear` zeroes the destination counter word and the event ring,
+//! 2. `simulate` integrates the source list, appends the survivors and
+//!    records a death or collision event per particle that left,
 //! 3. `spawn` appends each emitter's new particles (its own parameter block),
-//! 4. `args` publishes the clamped live count as the draw-indirect record,
-//! 5. when any emitter blends alpha, `pad` and the bitonic `sort` stages
-//!    reorder the list far-to-near.
+//! 4. `subevents` runs once per sub-emitter and spawns its children from its
+//!    parent's events,
+//! 5. `args` publishes the clamped live count as the draw-indirect records,
+//! 6. when any drawn emitter blends alpha, `pad` and the bitonic `sort`
+//!    stages reorder the list far-to-near.
 //!
 //! The two list buffers alternate per frame generation: a recording reads
 //! one and writes the other, so recording the same generation twice (two
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1221) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1235) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;
@@ -32,6 +35,7 @@ use super::ParticleForces;
 use super::ParticleParams;
 use super::ParticleSettings;
 use super::ParticleStyle;
+use super::SUB_EMITTER_OWNER_BASE;
 use super::SpawnBatch;
 use crate::mesh::Mesh;
 use crate::renderer::CameraUniform;
@@ -46,9 +50,10 @@ use crate::shaders::particles_generated as shader;
 /// parameter block (`PARAM_COLUMNS` `vec4`s).
 const PARAM_STRIDE: u64 = 512;
 
-/// Parameter blocks one recording needs on top of its emitters: the frame
-/// block (index 0), the deferred billboard block, the mesh block and the
-/// forward additive/alpha blocks (the last four indices of a slot).
+/// Parameter blocks one recording needs on top of its emitters and
+/// sub-emitters: the frame block (index 0), the deferred billboard block, the
+/// mesh block and the forward additive/alpha blocks (the last four indices of
+/// a slot).
 const FIXED_BLOCKS: usize = 5;
 
 /// Distance of the deferred billboard draw block from the end of a slot.
@@ -157,19 +162,25 @@ fn capacity_of(emitters: &[EmitterFrame]) -> u32 {
 }
 
 /// One emitter of the current generation: its extracted instance, its spawn
-/// reservation and the emitter-specific parameter columns.
+/// reservation, its stable owner id and the emitter-specific parameter
+/// columns.
 struct EmitterFrame {
     instance: EmitterInstance,
     batch: SpawnBatch,
+    /// Stable owner id of the emitter: it attributes events to it across
+    /// frames, unlike the emitter's position in this frame's list.
+    owner: u32,
     params: ParticleParams,
 }
 
-/// One emitter frame: the instance and its reservation, parameters packed.
-fn emitter_frame(instance: EmitterInstance, batch: SpawnBatch) -> EmitterFrame {
+/// One emitter frame: the instance, its reservation and owner id, parameters
+/// packed.
+fn emitter_frame(instance: EmitterInstance, batch: SpawnBatch, owner: u32) -> EmitterFrame {
     let params = emitter_params(&instance);
     EmitterFrame {
         instance,
         batch,
+        owner,
         params,
     }
 }
@@ -177,14 +188,16 @@ fn emitter_frame(instance: EmitterInstance, batch: SpawnBatch) -> EmitterFrame {
 /// One sub-emitter of the current generation: the parent's owner id, the
 /// event filter, the children per event and the child emitter's block.
 struct SubEmitterFrame {
-    /// Owner id of the parent emitter: its index in the frame's emitter list.
+    /// Stable owner id of the parent emitter (see [`EmitterFrame::owner`]).
     parent: u32,
     /// Mask of the event kinds that spawn children.
     kinds: u32,
     /// Children spawned per event.
     count: u32,
-    /// Owner id stamped on the children, outside the parent id range so a
-    /// child's events never re-trigger the parent.
+    /// Owner id stamped on the children:
+    /// [`SUB_EMITTER_OWNER_BASE`](super::SUB_EMITTER_OWNER_BASE) plus the
+    /// parent's, above every parent id so a child's events never re-trigger a
+    /// parent.
     child_owner: u32,
     /// The child emitter as an emitter frame; its spawn batch is unused (the
     /// children come from events, not from the frame reservation).
@@ -713,9 +726,10 @@ pub(crate) struct ParticleState {
 impl ParticleState {
     /// Replaces the frame's emitters and advances their spawn accounting.
     ///
-    /// Emitters that disappeared lose their runtime; disabled ones keep it
-    /// but spawn nothing. An empty enabled set records no work, so the frame
-    /// stays bit-identical to one without the pass.
+    /// Emitters that disappeared lose their runtime (and its owner id is
+    /// retired, see [`EmitterRuntimes`]); disabled ones keep it but spawn
+    /// nothing. An empty enabled set records no work, so the frame stays
+    /// bit-identical to one without the pass.
     pub(crate) fn update(&mut self, emitters: &[EmitterInstance], settings: ParticleSettings) {
         let present = emitters
             .iter()
@@ -729,16 +743,16 @@ impl ParticleState {
             if !instance.emitter.enabled {
                 continue;
             }
-            let batch = self
-                .runtimes
-                .entry(instance.entity, instance.slot)
-                .advance(&instance.emitter, settings.dt);
-            self.emitters.push(emitter_frame(instance.clone(), batch));
+            let runtime = self.runtimes.entry(instance.entity, instance.slot);
+            let batch = runtime.advance(&instance.emitter, settings.dt);
+            let owner = runtime.owner;
+            self.emitters
+                .push(emitter_frame(instance.clone(), batch, owner));
         }
-        // A sub-emitter consumes its parent's events: the parent's owner id is
-        // its index in the frame list, and the child owner ids continue past
-        // the last parent so a child's own events attribute to nothing.
-        for (parent, frame) in self.emitters.iter().enumerate() {
+        // A sub-emitter consumes its parent's events: the parent's stable
+        // owner id identifies it, and the child owner ids live in the range
+        // above every parent so a child's own events attribute to nothing.
+        for frame in &self.emitters {
             let Some(sub) = &frame.instance.emitter.sub_emitter else {
                 continue;
             };
@@ -751,12 +765,13 @@ impl ParticleState {
                 frame.instance.origin,
                 frame.instance.rotation,
             );
+            let child_owner = SUB_EMITTER_OWNER_BASE + frame.owner;
             self.subs.push(SubEmitterFrame {
-                parent: parent as u32,
+                parent: frame.owner,
                 kinds: sub.on.mask(),
                 count: sub.children(),
-                child_owner: (self.emitters.len() + self.subs.len()) as u32,
-                frame: emitter_frame(child, SpawnBatch::default()),
+                child_owner,
+                frame: emitter_frame(child, SpawnBatch::default(), child_owner),
             });
         }
         if self.emitters.is_empty() {
@@ -769,6 +784,30 @@ impl ParticleState {
     /// Whether the current generation records any work.
     pub(crate) fn is_empty(&self) -> bool {
         self.emitters.is_empty()
+    }
+
+    /// Whether any drawn source - a top-level emitter or a sub-emitter child -
+    /// uses the mesh style (the mesh pipeline is only recorded then).
+    pub(crate) fn draws_mesh(&self) -> bool {
+        self.emitters
+            .iter()
+            .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Mesh)
+            || self
+                .subs
+                .iter()
+                .any(|sub| sub.frame.instance.emitter.style == ParticleStyle::Mesh)
+    }
+
+    /// Whether any drawn source blends premultiplied alpha, which needs the
+    /// far-to-near sort.
+    pub(crate) fn blends_alpha(&self) -> bool {
+        self.emitters
+            .iter()
+            .any(|emitter| emitter.instance.emitter.blend == ParticleBlend::Alpha)
+            || self
+                .subs
+                .iter()
+                .any(|sub| sub.frame.instance.emitter.blend == ParticleBlend::Alpha)
     }
 
     /// Event ring capacity of the frame: zero without sub-emitters, so a frame
@@ -857,13 +896,10 @@ impl ParticleState {
         let sprite = self.sprite(device, queue);
         let capacity = capacity_of(&self.emitters);
         let index_count = mesh.map_or(0, |mesh| mesh.num_indices);
-        // The mesh draw needs both a mesh-style emitter and an indexed mesh:
-        // the shared mesh is the only geometry a mesh particle can instance.
-        let draw_mesh = index_count > 0
-            && self
-                .emitters
-                .iter()
-                .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Mesh);
+        // The mesh draw needs both a mesh-style emitter (top-level or a
+        // sub-emitter child) and an indexed mesh: the shared mesh is the only
+        // geometry a mesh particle can instance.
+        let draw_mesh = index_count > 0 && self.draws_mesh();
         let slot_blocks = self.emitters.len() + self.subs.len() + FIXED_BLOCKS;
         let current = self.gpu.as_ref().map(|gpu| (gpu.capacity, gpu.slot_blocks));
         // The list ping-pong advances once per recorded generation, not per
@@ -946,7 +982,7 @@ fn upload_blocks(
     for (index, emitter) in emitters.iter().enumerate() {
         let mut block = merge_emitter(&frame_block, emitter);
         block.set_lane(abi::COL_SPAWN, 0, f32::from_bits(spawn_offset));
-        block.set_lane(abi::COL_SPAWN, 2, index as f32);
+        block.set_lane(abi::COL_SPAWN, 2, emitter.owner as f32);
         upload_block(queue, gpu, slot, index + 1, &block);
         spawn_offset = spawn_offset.saturating_add(emitter.batch.count);
     }
@@ -1275,11 +1311,7 @@ fn record_compute(
         frame_offset,
         1,
     );
-    let alpha = state
-        .emitters
-        .iter()
-        .any(|emitter| emitter.instance.emitter.blend == ParticleBlend::Alpha);
-    if alpha {
+    if state.blends_alpha() {
         record_sort(encoder, gpu, compute, &group, frame_offset);
     }
 }
