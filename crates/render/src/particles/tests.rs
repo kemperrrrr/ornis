@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1039) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
+// qual:allow(srp, file_length=1180) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
 //! Unit + GPU tests of the particle module.
 //!
 //! The pure tests run everywhere; the device tests skip (loudly, through
@@ -25,10 +25,11 @@ fn params_are_one_vec4_per_abi_column() {
 // qual:allow(test_quality, no_sut) reason: "a layout pin: the subject is the shared ABI constants, not a function"
 fn record_layout_is_one_power_of_two_record() {
     use ornis_gpu_abi::particles::{
-        AGE, ANGLE, BIRTH, BLEND, COLOR_END, COLOR_START, KEY, LIFETIME, POSITION, RECORD_WORDS,
-        SIZE_END, SIZE_START, STYLE, VELOCITY,
+        AGE, ANGLE, BIRTH, BLEND, COLOR_END, COLOR_START, KEY, LIFETIME, OWNER, POSITION,
+        RECORD_WORDS, SIZE_END, SIZE_START, STYLE, VELOCITY,
     };
-    assert_eq!(RECORD_WORDS, 30);
+    assert_eq!(OWNER, 30);
+    assert_eq!(RECORD_WORDS, OWNER + 1);
     assert_eq!(POSITION, 0);
     assert_eq!(VELOCITY, 3);
     assert_eq!(AGE, 6);
@@ -49,7 +50,7 @@ fn record_layout_is_one_power_of_two_record() {
 fn rotation_and_flipbook_words_close_the_record() {
     use ornis_gpu_abi::particles::{
         ANGLE, ANGULAR_SPEED, ATLAS_COLUMNS, ATLAS_ROWS, FLIPBOOK_COUNT, FLIPBOOK_FRAME,
-        FLIPBOOK_MODE, FLIPBOOK_RATE, RECORD_WORDS,
+        FLIPBOOK_MODE, FLIPBOOK_RATE, OWNER, RECORD_WORDS,
     };
     assert_eq!(ANGLE, 22);
     assert_eq!(ANGULAR_SPEED, ANGLE + 1);
@@ -59,7 +60,8 @@ fn rotation_and_flipbook_words_close_the_record() {
     assert_eq!(FLIPBOOK_MODE, FLIPBOOK_COUNT + 1);
     assert_eq!(ATLAS_COLUMNS, FLIPBOOK_MODE + 1);
     assert_eq!(ATLAS_ROWS, ATLAS_COLUMNS + 1);
-    assert_eq!(ATLAS_ROWS + 1, RECORD_WORDS);
+    assert_eq!(OWNER, ATLAS_ROWS + 1);
+    assert_eq!(OWNER + 1, RECORD_WORDS);
 }
 
 #[test]
@@ -724,6 +726,141 @@ fn collide_bounces_off_an_oblique_normal() {
 }
 
 #[test]
+fn collide_reports_the_hit_that_the_event_records() {
+    let mut killed = view_particle(3.0, Vec3::ZERO);
+    assert!(
+        reference::collide(&mut killed, 2.0, Vec3::Z, ParticleCollision::Kill),
+        "a kill behind the surface is a collision"
+    );
+    let mut front = view_particle(1.0, Vec3::ZERO);
+    assert!(
+        !reference::collide(&mut front, 2.0, Vec3::Z, ParticleCollision::Kill),
+        "a particle in front of the surface does not hit"
+    );
+    let mut bounced = view_particle(3.0, Vec3::new(0.0, 0.0, -1.0));
+    assert!(
+        reference::collide(
+            &mut bounced,
+            2.0,
+            Vec3::Z,
+            ParticleCollision::Bounce {
+                restitution: 0.5,
+                friction: 0.0,
+            },
+        ),
+        "a bounce is a collision too"
+    );
+}
+
+#[test]
+fn reference_events_record_every_death_with_no_drops() {
+    let emitter = ParticleEmitter {
+        spawn_rate: 120.0,
+        lifetime: [0.02, 0.02],
+        max_particles: 32,
+        ..Default::default()
+    };
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let (list, ring) = reference::simulate_events(
+        &emitter,
+        Vec3::ZERO,
+        Vec3::Y,
+        settings,
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+        64,
+        10,
+        1024,
+    );
+    assert!(!list.is_empty(), "the emitter spawned");
+    assert!(ring.head > 0, "particles died");
+    assert_eq!(ring.dropped, 0, "a ring this large drops nothing");
+    assert_eq!(ring.events.len(), ring.head as usize);
+    let mut births: Vec<u32> = ring.events.iter().map(|event| event.birth).collect();
+    births.sort_unstable();
+    births.dedup();
+    assert_eq!(
+        births.len(),
+        ring.events.len(),
+        "a particle dies exactly once"
+    );
+    for event in &ring.events {
+        assert_eq!(
+            event.kind,
+            reference::EventKind::Death,
+            "the depth-free reference dies by age"
+        );
+        assert_eq!(event.owner, 0, "one emitter, owner 0");
+        assert!(event.position.is_finite());
+    }
+}
+
+#[test]
+fn reference_event_ring_drops_past_capacity_and_counts_them() {
+    let emitter = ParticleEmitter {
+        spawn_rate: 240.0,
+        lifetime: [0.01, 0.01],
+        max_particles: 64,
+        ..Default::default()
+    };
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let (_, ring) = reference::simulate_events(
+        &emitter,
+        Vec3::ZERO,
+        Vec3::Y,
+        settings,
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+        64,
+        12,
+        2,
+    );
+    assert!(ring.head > 2, "more deaths than the ring holds");
+    assert_eq!(ring.events.len(), 2, "the ring keeps its first entries");
+    assert_eq!(
+        ring.dropped,
+        ring.head - 2,
+        "every event past the capacity is counted, none is silently lost"
+    );
+}
+
+#[test]
+fn sub_emitter_is_off_by_default_and_sanitized() {
+    assert!(
+        ParticleEmitter::default().sub_emitter.is_none(),
+        "an emitter spawns no children by default"
+    );
+    let sub = SubEmitter {
+        on: SubEmitterEvent::Collision,
+        count: 999,
+        emitter: Box::new(ParticleEmitter {
+            spawn_rate: f32::NAN,
+            ..Default::default()
+        }),
+    };
+    let clean = sub.sanitized();
+    assert_eq!(clean.children(), MAX_SUB_EMITTER_CHILDREN);
+    assert_eq!(clean.emitter.spawn_rate, 0.0, "the child is sanitized too");
+    // The mask bit is the event kind id the shader stores.
+    assert_eq!(
+        SubEmitterEvent::Death.mask(),
+        1 << ornis_gpu_abi::particles::EVENT_DEATH
+    );
+    assert_eq!(
+        SubEmitterEvent::Collision.mask(),
+        1 << ornis_gpu_abi::particles::EVENT_COLLISION
+    );
+}
+
+#[test]
 fn collide_falls_back_to_the_view_axis_on_a_degenerate_normal() {
     // A zero normal has no plane: the response uses the backward view axis
     // (+Z for a camera looking down -Z), so an incoming -Z velocity mirrors.
@@ -1020,6 +1157,15 @@ fn particle_effect_round_trips_through_ron() {
                     spawn_rate: 120.0,
                     lifetime: [0.4, 1.2],
                     seed: 7,
+                    sub_emitter: Some(SubEmitter {
+                        on: SubEmitterEvent::Death,
+                        count: 2,
+                        emitter: Box::new(ParticleEmitter {
+                            spawn_rate: 30.0,
+                            seed: 3,
+                            ..Default::default()
+                        }),
+                    }),
                     ..Default::default()
                 },
                 offset: Vec3::new(0.0, 0.5, 0.0),

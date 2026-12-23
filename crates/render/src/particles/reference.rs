@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=506) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
+// qual:allow(srp, file_length=588) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
 // qual:allow(srp, max_independent_clusters=3) reason: "the field math, the bounce and the facing normal are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
@@ -211,6 +211,22 @@ pub fn hash_unit(seed: u32, stream: u32) -> f32 {
     let stream_hash = hash_u32(stream.wrapping_add(STREAM_GOLDEN));
     let hash = hash_u32(seed ^ stream_hash);
     (hash >> HASH_MANTISSA_SHIFT) as f32 * UNIT_SCALE
+}
+
+/// Birth id of child `index` of a parent event: the parent birth and the
+/// child owner hashed, then offset by the index (the kernel's
+/// `spawn_children`).
+// qual:test_helper
+pub fn sub_emitter_birth(parent_birth: u32, child_owner: u32, index: u32) -> u32 {
+    hash_u32(parent_birth ^ child_owner.wrapping_mul(STREAM_GOLDEN)).wrapping_add(index)
+}
+
+/// Seed of a child spawn: the child emitter's seed mixed with the parent
+/// birth (the kernel's `spawn_children`), so a child never reuses its
+/// parent's randomness.
+// qual:test_helper
+pub fn sub_emitter_seed(child_seed: u32, parent_birth: u32) -> u32 {
+    child_seed ^ parent_birth
 }
 
 /// `mix` of the shader: `start + (end - start) * factor`.
@@ -509,17 +525,20 @@ fn wrap_angle(angle: f32) -> f32 {
 }
 
 /// Applies the kernel's collision response to `particle` against a surface at
-/// `surface_depth` (a positive view depth) with `surface_normal`.
+/// `surface_depth` (a positive view depth) with `surface_normal`, returning
+/// whether the particle hit.
 ///
 /// The depth read and the surface reconstruction need the frame's depth
 /// buffer, which the CPU reference does not have: [`simulate`] stays
 /// depth-free, and this mirrors only the response math given the surface. The
 /// normal is the geometric normal of the surface, oriented toward the camera
 /// (the visible side); a degenerate one falls back to the backward view axis,
-/// like the kernel. [`ParticleCollision::None`] leaves the particle untouched;
-/// [`Kill`] makes the survivor check drop it;
+/// like the kernel. [`ParticleCollision::None`] leaves the particle untouched
+/// and reports no hit; [`Kill`] makes the survivor check drop it;
 /// [`Bounce`](ParticleCollision::Bounce) pushes it out along the normal and
-/// reflects its velocity.
+/// reflects its velocity. The hit flag mirrors the kernel's
+/// `collision_surface` probe: a particle in front of the surface (or with no
+/// collision mode) does not hit.
 ///
 /// [`Kill`]: ParticleCollision::Kill
 pub fn collide(
@@ -527,24 +546,91 @@ pub fn collide(
     surface_depth: f32,
     surface_normal: Vec3,
     collision: ParticleCollision,
-) {
+) -> bool {
     let depth = -particle.key;
     if depth <= surface_depth {
-        return;
+        return false;
     }
     match collision.sanitized() {
-        ParticleCollision::None => {}
-        ParticleCollision::Kill => particle.lifetime = particle.age,
+        ParticleCollision::None => false,
+        ParticleCollision::Kill => {
+            particle.lifetime = particle.age;
+            true
+        }
         ParticleCollision::Bounce {
             restitution,
             friction,
-        } => bounce(
-            particle,
-            surface_depth,
-            surface_normal,
-            restitution,
-            friction,
-        ),
+        } => {
+            bounce(
+                particle,
+                surface_depth,
+                surface_normal,
+                restitution,
+                friction,
+            );
+            true
+        }
+    }
+}
+
+/// Kind of a particle event the ring records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// The particle died: its lifetime ran out.
+    Death = 0,
+    /// The particle hit the scene depth (killed or bounced).
+    Collision = 1,
+}
+
+/// One event of the ring: the host mirror of the shader entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimEvent {
+    /// What happened.
+    pub kind: EventKind,
+    /// Birth id of the particle.
+    pub birth: u32,
+    /// Owner id of its emitter (0 for the single-emitter reference).
+    pub owner: u32,
+    /// World-space position at the event.
+    pub position: Vec3,
+}
+
+/// Bounded event ring with an honest drop counter: the host mirror of the GPU
+/// ring (the write cursor and the dropped count of the counter buffer).
+///
+/// Every pushed event advances the cursor; past the capacity the event is
+/// counted as dropped instead of overwriting an unread one, so
+/// `head = kept + dropped` always holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventRing {
+    capacity: u32,
+    /// The write cursor: every produced event, kept or dropped.
+    pub head: u32,
+    /// The events kept, in push order.
+    pub events: Vec<SimEvent>,
+    /// The events dropped past the capacity.
+    pub dropped: u32,
+}
+
+impl EventRing {
+    /// An empty ring holding at most `capacity` events.
+    pub fn new(capacity: u32) -> Self {
+        Self {
+            capacity,
+            head: 0,
+            events: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    /// Appends `event`, or counts it as dropped when the ring is full.
+    pub fn push(&mut self, event: SimEvent) {
+        if self.head < self.capacity {
+            self.events.push(event);
+        } else {
+            self.dropped += 1;
+        }
+        self.head = self.head.wrapping_add(1);
     }
 }
 
@@ -615,11 +701,47 @@ pub fn simulate(
     capacity: u32,
     frames: u32,
 ) -> Vec<SimParticle> {
+    simulate_events(
+        emitter,
+        origin,
+        direction,
+        settings,
+        camera,
+        forward,
+        capacity,
+        frames,
+        ornis_gpu_abi::particles::EVENT_CAPACITY,
+    )
+    .0
+}
+
+/// [`simulate`] that also mirrors the event accounting: every particle that
+/// leaves the list pushes a [`EventKind::Death`] event into a ring of
+/// `event_capacity` entries.
+///
+/// The depth-free reference never collides, so it records no collision
+/// events; [`collide`] reports a hit for a caller that mirrors that path. Each
+/// event carries the particle's birth id, its position and owner `0` (one
+/// emitter).
+// qual:allow(srp, max_parameters=9) reason: "simulate's inputs plus the event ring capacity; the ring itself is returned, not passed"
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_events(
+    emitter: &ParticleEmitter,
+    origin: Vec3,
+    direction: Vec3,
+    settings: ParticleSettings,
+    camera: Vec3,
+    forward: Vec3,
+    capacity: u32,
+    frames: u32,
+    event_capacity: u32,
+) -> (Vec<SimParticle>, EventRing) {
     let emitter = emitter.sanitized();
     let settings = settings.sanitized();
     let spawn_input = SpawnInput::new(&emitter, origin, direction, camera, forward);
     let env = StepEnv::new(settings, camera, forward);
     let mut runtime = EmitterRuntime::default();
+    let mut events = EventRing::new(event_capacity);
     let mut list: Vec<SimParticle> = Vec::new();
     for _ in 0..frames {
         let mut next: Vec<SimParticle> = Vec::with_capacity(list.len());
@@ -628,6 +750,13 @@ pub fn simulate(
             integrate(&mut stepped, &env);
             if stepped.age < stepped.lifetime {
                 next.push(stepped);
+            } else {
+                events.push(SimEvent {
+                    kind: EventKind::Death,
+                    birth: stepped.birth,
+                    owner: 0,
+                    position: stepped.position,
+                });
             }
         }
         let batch = runtime.advance(&emitter, settings.dt);
@@ -642,7 +771,7 @@ pub fn simulate(
         }
         list = next;
     }
-    list
+    (list, events)
 }
 
 /// Bitonic reference: sorts `list` far-to-near (ascending key) with the

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1530) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
+// qual:allow(srp, file_length=1849) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -21,6 +21,8 @@ use super::ParticleFlipbook;
 use super::ParticleSettings;
 use super::ParticleState;
 use super::ParticleStyle;
+use super::SubEmitter;
+use super::SubEmitterEvent;
 use crate::particles::ParticleLayer;
 use crate::particles::gpu::ParticleCamera;
 use crate::particles::reference;
@@ -1663,4 +1665,339 @@ fn gpu_parity_mesh_style_draws_the_shared_mesh() {
         mesh.num_indices,
         "the mesh index count round-trips through the bitcast"
     );
+}
+
+/// The counter words of the last recording: both list counts and the event
+/// ring cursor/drops.
+fn read_counters(device: &wgpu::Device, queue: &wgpu::Queue, state: &ParticleState) -> Vec<u32> {
+    let gpu = state.gpu().expect("particle gpu resources");
+    let bytes =
+        crate::read_bytes_back(device, queue, gpu.counters(), abi::COUNTER_WORDS as u64 * 4)
+            .expect("counter readback");
+    bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().expect("one word")))
+        .collect()
+}
+
+/// The event entry at `slot` of the last recording: `(kind, birth, owner,
+/// position)`.
+fn read_event(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    state: &ParticleState,
+    slot: u32,
+) -> (u32, u32, u32, Vec3) {
+    let gpu = state.gpu().expect("particle gpu resources");
+    let bytes = crate::read_bytes_back(
+        device,
+        queue,
+        gpu.events(),
+        abi::EVENT_CAPACITY as u64 * abi::EVENT_WORDS as u64 * 4,
+    )
+    .expect("event readback");
+    let words: &[f32] = bytemuck::cast_slice(&bytes);
+    let base = (slot * abi::EVENT_WORDS) as usize;
+    (
+        words[base + abi::EVENT_KIND as usize] as u32,
+        words[base + abi::EVENT_BIRTH as usize].to_bits(),
+        words[base + abi::EVENT_OWNER as usize] as u32,
+        Vec3::new(
+            words[base + abi::EVENT_POSITION as usize],
+            words[base + abi::EVENT_POSITION as usize + 1],
+            words[base + abi::EVENT_POSITION as usize + 2],
+        ),
+    )
+}
+
+/// The parent emitter of the sub-emitter tests: one particle, killed by age.
+fn dying_parent(sub: SubEmitter) -> ParticleEmitter {
+    ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [0.05, 0.05],
+        speed: [0.0, 0.0],
+        max_particles: 16,
+        seed: 5,
+        sub_emitter: Some(sub),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn gpu_parity_without_sub_emitter_records_no_events() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    let placed = instance(ParticleEmitter {
+        spawn_rate: 120.0,
+        lifetime: [0.02, 0.02],
+        max_particles: 32,
+        ..Default::default()
+    });
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    run_frames(
+        &device,
+        &queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+        &placed,
+        settings,
+        4,
+    );
+    let counters = read_counters(&device, &queue, &state);
+    assert_eq!(
+        counters[abi::EVENT_HEAD as usize],
+        0,
+        "a frame without sub-emitters writes no event"
+    );
+    assert_eq!(counters[abi::EVENT_DROPS as usize], 0);
+}
+
+#[test]
+fn gpu_parity_sub_emitter_spawns_children_on_death() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let child = ParticleEmitter {
+        spawn_rate: 0.0,
+        lifetime: [10.0, 10.0],
+        speed: [1.0, 1.0],
+        spread_degrees: 180.0,
+        size: [0.1, 0.1],
+        max_particles: 16,
+        seed: 9,
+        ..Default::default()
+    };
+    let placed = instance(dying_parent(SubEmitter {
+        on: SubEmitterEvent::Death,
+        count: 3,
+        emitter: Box::new(child.clone()),
+    }));
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    let mut measured: Option<(Vec<f32>, u32)> = None;
+    for _ in 0..8 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        let (words, live) = read_list(&device, &queue, &state);
+        if live >= 3 {
+            measured = Some((words, live));
+            break;
+        }
+    }
+    let (words, count) = measured.expect("the dying parent spawned children");
+    assert_eq!(count, 3, "three children of one death");
+    // One parent emitter: the children owner ids start at the emitter count.
+    let child_owner = 1;
+    let parent_birth = 0;
+    let first_birth = reference::sub_emitter_birth(parent_birth, child_owner, 0);
+    let child_input = reference::SpawnInput {
+        seed: reference::sub_emitter_seed(child.seed, parent_birth),
+        ..reference::SpawnInput::new(&child, Vec3::ZERO, Vec3::Y, camera.position, camera.forward)
+    };
+    // The ring order is not deterministic, so the list slots are not in birth
+    // order: compare the records sorted by birth id.
+    let mut records: Vec<(u32, Vec3, Vec3, u32)> = (0..count as usize)
+        .map(|index| {
+            let base = index * abi::RECORD_WORDS as usize;
+            (
+                words[base + abi::BIRTH as usize].to_bits(),
+                Vec3::new(words[base], words[base + 1], words[base + 2]),
+                Vec3::new(
+                    words[base + abi::VELOCITY as usize],
+                    words[base + abi::VELOCITY as usize + 1],
+                    words[base + abi::VELOCITY as usize + 2],
+                ),
+                words[base + abi::OWNER as usize] as u32,
+            )
+        })
+        .collect();
+    records.sort_by_key(|record| record.0);
+    let mut births = Vec::new();
+    for (index, (birth, position, velocity, owner)) in records.iter().enumerate() {
+        births.push(*birth);
+        let expected_birth = first_birth.wrapping_add(index as u32);
+        assert_eq!(
+            *birth, expected_birth,
+            "the child birth is hashed from the event"
+        );
+        let expected = reference::spawn(&child_input, *birth);
+        assert!(
+            (*position - expected.position).length() < 1.0e-5,
+            "child {index} spawns at the event position: {position:?} vs {:?}",
+            expected.position
+        );
+        assert!(
+            (*velocity - expected.velocity).length() < 1.0e-5,
+            "child {index} has the child seed: {velocity:?} vs {:?}",
+            expected.velocity
+        );
+        assert_eq!(
+            *owner, child_owner,
+            "the child owner id is outside the parent range"
+        );
+    }
+    births.sort_unstable();
+    births.dedup();
+    assert_eq!(births.len(), count as usize, "the children are distinct");
+    // The same child fields and birth under the parent's seed hash differently:
+    // the child seed is not the parent's.
+    let parent_seeded = reference::SpawnInput {
+        seed: placed.emitter.seed,
+        ..child_input
+    };
+    let as_parent = reference::spawn(&parent_seeded, first_birth);
+    let as_child = reference::spawn(&child_input, first_birth);
+    assert_ne!(
+        as_parent.velocity, as_child.velocity,
+        "a child does not reuse its parent's seed"
+    );
+}
+
+#[test]
+fn gpu_parity_sub_emitter_spawns_on_collision() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, COLLISION_DEPTH);
+    let placed = instance(dying_parent(SubEmitter {
+        on: SubEmitterEvent::Collision,
+        count: 2,
+        emitter: Box::new(ParticleEmitter {
+            spawn_rate: 0.0,
+            lifetime: [10.0, 10.0],
+            max_particles: 16,
+            seed: 9,
+            ..Default::default()
+        }),
+    }));
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        collision: ParticleCollision::Kill,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    let mut measured: Option<u32> = None;
+    for _ in 0..4 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        let (_, live) = read_list(&device, &queue, &state);
+        if live >= 2 {
+            measured = Some(live);
+            break;
+        }
+    }
+    assert_eq!(
+        measured,
+        Some(2),
+        "the particle killed by the depth surface spawned two children"
+    );
+    let (kind, _, owner, _) = read_event(&device, &queue, &state, 0);
+    assert_eq!(
+        kind,
+        abi::EVENT_COLLISION,
+        "a depth kill records a collision event"
+    );
+    assert_eq!(owner, 0, "the event belongs to the parent emitter");
+}
+
+#[test]
+fn gpu_parity_event_ring_counts_drops() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    // 400 spawns per frame, all dead the next frame: more events than the ring.
+    let placed = instance(ParticleEmitter {
+        spawn_rate: 24_000.0,
+        lifetime: [0.001, 0.001],
+        speed: [0.0, 0.0],
+        max_particles: 400,
+        seed: 1,
+        sub_emitter: Some(SubEmitter {
+            on: SubEmitterEvent::Death,
+            count: 1,
+            emitter: Box::new(ParticleEmitter {
+                spawn_rate: 0.0,
+                lifetime: [10.0, 10.0],
+                max_particles: 16,
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    });
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    for _ in 0..2 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+    }
+    let counters = read_counters(&device, &queue, &state);
+    let head = counters[abi::EVENT_HEAD as usize];
+    let drops = counters[abi::EVENT_DROPS as usize];
+    assert!(
+        head > abi::EVENT_CAPACITY,
+        "the frame produced more events than the ring holds: {head}"
+    );
+    assert_eq!(
+        drops,
+        head - abi::EVENT_CAPACITY,
+        "every event past the capacity is counted exactly once"
+    );
+    let (kind, birth, owner, position) = read_event(&device, &queue, &state, 0);
+    assert_eq!(kind, abi::EVENT_DEATH);
+    assert!(birth < 400, "a spawned parent's birth: {birth}");
+    assert_eq!(owner, 0);
+    assert_eq!(position, Vec3::ZERO, "the parents die where they spawned");
 }

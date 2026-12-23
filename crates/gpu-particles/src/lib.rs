@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=381) reason: "one kernel library: the shared record type, the spawn hash and the integration step the host reference mirrors"
+// qual:allow(srp, file_length=387) reason: "one kernel library: the shared record type, the spawn hash and the integration step the host reference mirrors"
 //! GPU particle system kernels for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One ping-pong list of self-contained particle records is advanced every
@@ -9,6 +9,12 @@
 //! for premultiplied-alpha blending, and the args kernel publishes the live
 //! count as a draw-indirect record. The billboard vertex/fragment pair draws
 //! that list and fades each sprite against the scene depth (soft particles).
+//!
+//! The simulate pass also appends a particle death or depth hit to a bounded
+//! event ring ([`events`]), and the sub-emitter pass consumes it in the same
+//! frame: a child emitter spawns at the event position with a seed mixed from
+//! its parent's. The ring counts what it cannot keep instead of losing it
+//! silently.
 //!
 //! The kernel crate is also the CPU reference: [`rng`], [`spawn_particle`] and
 //! [`integrate_particle`] are plain safe functions over scalar data, so the
@@ -48,6 +54,7 @@ use ornis_gpu_shader::mix;
 use ornis_gpu_shader::normalize_lane;
 
 pub mod draw;
+pub mod events;
 pub mod record;
 pub mod rng;
 pub mod simulate;
@@ -215,6 +222,9 @@ pub struct Particle {
     pub angular_speed: f32,
     /// Flipbook playback state of the sprite atlas.
     pub flipbook: Flipbook,
+    /// Owner id of the emitter that spawned the particle: the tag an event
+    /// carries so a sub-emitter consumes only its parent's events.
+    pub owner: u32,
 }
 
 impl Particle {
@@ -241,6 +251,7 @@ impl Particle {
         angle: 0.0,
         angular_speed: 0.0,
         flipbook: Flipbook::EMPTY,
+        owner: 0,
     };
 
     /// The record with the sentinel key the sort pads with.
@@ -399,6 +410,8 @@ pub struct SpawnDesc {
     pub camera: Vec3,
     /// Camera forward axis, for the initial sort key.
     pub forward: Vec3,
+    /// Owner id of the emitter, stamped into the record.
+    pub owner: u32,
 }
 
 /// One deterministic spawn: the particle of `birth`, hashed from the
@@ -463,6 +476,7 @@ pub fn spawn_particle(desc: SpawnDesc, birth: u32) -> Particle {
             columns: desc.atlas_columns,
             rows: desc.atlas_rows,
         },
+        owner: desc.owner,
     }
 }
 
@@ -553,6 +567,7 @@ pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
         angle: wrap_angle(particle.angle + particle.angular_speed * step.dt),
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook.at(age, particle.birth),
+        owner: particle.owner,
     }
 }
 

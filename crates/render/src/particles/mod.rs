@@ -60,10 +60,23 @@
 //! mirrors the response in [`reference::collide`] for a known surface depth and
 //! normal.
 //!
+//! # Events and sub-emitters
+//!
+//! The simulate kernel appends every particle death and depth hit to a
+//! bounded event ring (kind, birth id, emitter owner id, position); a frame
+//! without sub-emitters records no event at all. [`SubEmitter`] (an optional
+//! field of [`ParticleEmitter`]) consumes its parent's events in the same
+//! frame and spawns children at the event position with a seed mixed from the
+//! parent event. The ring counts the events it cannot keep in a drop counter
+//! instead of overwriting them silently; [`reference::EventRing`] mirrors the
+//! accounting on the CPU.
+//!
 //! # Off mode
 //!
 //! With no emitters (or all disabled) the pass records nothing: the frame is
 //! bit-identical to a build without the particle pass, which the tests pin.
+//! An emitter without a [`SubEmitter`] records no event either, so adding the
+//! feature leaves its frame unchanged.
 
 pub mod params;
 pub mod reference;
@@ -445,6 +458,69 @@ impl ParticleFlipbook {
     }
 }
 
+/// Largest number of children one event spawns, a bound on the per-event loop.
+pub const MAX_SUB_EMITTER_CHILDREN: u32 = 16;
+
+/// Parent event a [`SubEmitter`] reacts to.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SubEmitterEvent {
+    /// The parent particle died: its lifetime ran out.
+    #[default]
+    Death = 0,
+    /// The parent particle hit the scene depth (killed or bounced).
+    Collision = 1,
+}
+
+impl SubEmitterEvent {
+    /// Kind id the shader stores in the event entry.
+    pub fn kernel_id(self) -> u32 {
+        self as u32
+    }
+
+    /// Bit of the shader's event-kind mask that selects this event.
+    pub fn mask(self) -> u32 {
+        1 << self.kernel_id()
+    }
+}
+
+/// A child emitter driven by its parent's events.
+///
+/// When a particle of the parent emitter dies (or collides, per [`Self::on`])
+/// the GPU event ring records the event, and the sub-emitter spawn kernel
+/// spawns [`Self::count`] children of [`Self::emitter`] at the event position.
+/// The child emitter's seed is mixed with the parent event, so a child never
+/// reproduces its parent's randomness.
+///
+/// One level is expanded: the child emitter's own `sub_emitter` is sanitized
+/// but not run (its events carry an owner id outside every parent range).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubEmitter {
+    /// Parent event that spawns the children.
+    pub on: SubEmitterEvent,
+    /// Children spawned per event (`0` disables, capped at
+    /// [`MAX_SUB_EMITTER_CHILDREN`]).
+    pub count: u32,
+    /// The child emitter, placed at the event position.
+    pub emitter: Box<ParticleEmitter>,
+}
+
+impl SubEmitter {
+    /// A copy with the count capped and the child emitter sanitized.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            on: self.on,
+            count: self.count.min(MAX_SUB_EMITTER_CHILDREN),
+            emitter: Box::new(self.emitter.sanitized()),
+        }
+    }
+
+    /// The number of children one event spawns (0 disables the sub-emitter).
+    pub fn children(&self) -> u32 {
+        self.count.min(MAX_SUB_EMITTER_CHILDREN)
+    }
+}
+
 /// The ECS particle emitter.
 ///
 /// The entity transform places the emitter: its translation is the spawn
@@ -495,6 +571,10 @@ pub struct ParticleEmitter {
     /// Sprite-sheet animation of the particle texture.
     #[serde(default)]
     pub flipbook: ParticleFlipbook,
+    /// Child emitter spawned on this emitter's particle events; `None` (the
+    /// default) spawns nothing and leaves the frame unchanged.
+    #[serde(default)]
+    pub sub_emitter: Option<SubEmitter>,
     /// Hash seed of the spawns.
     pub seed: u32,
     /// Upper bound of live particles of this emitter.
@@ -521,6 +601,7 @@ impl Default for ParticleEmitter {
             blend: ParticleBlend::Additive,
             style: ParticleStyle::Billboard,
             flipbook: ParticleFlipbook::default(),
+            sub_emitter: None,
             seed: 0,
             max_particles: DEFAULT_MAX_PARTICLES,
             enabled: true,
@@ -548,6 +629,7 @@ impl ParticleEmitter {
         copy.color_start = finite_vec4(copy.color_start, Vec4::ONE);
         copy.color_end = finite_vec4(copy.color_end, Vec4::new(1.0, 1.0, 1.0, 0.0));
         copy.flipbook = copy.flipbook.sanitized();
+        copy.sub_emitter = copy.sub_emitter.as_ref().map(SubEmitter::sanitized);
         copy.max_particles = if copy.max_particles == 0 {
             DEFAULT_MAX_PARTICLES
         } else {
@@ -728,6 +810,8 @@ pub struct EmitterInstance {
     pub origin: Vec3,
     /// World-space emission direction (the entity rotation applied).
     pub direction: Vec3,
+    /// World rotation of the entity: a sub-emitter places its child with it.
+    pub rotation: Quat,
 }
 
 impl EmitterInstance {
@@ -741,6 +825,7 @@ impl EmitterInstance {
             emitter,
             origin,
             direction,
+            rotation,
         }
     }
 

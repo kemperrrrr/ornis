@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1102) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1221) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
 //! One recording of a frame records five kinds of compute work into the
@@ -16,7 +16,7 @@
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1102) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1221) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;
@@ -64,8 +64,13 @@ const ALPHA_BLOCK: usize = 1;
 /// upload ring's contract).
 const UPLOAD_SLOTS: usize = 4;
 
-/// Counter buffer bytes: the two ping-pong list counts.
+/// Counter buffer bytes: the two ping-pong list counts and the event ring's
+/// cursor and drop count.
 const COUNTER_BYTES: u64 = abi::COUNTER_WORDS as u64 * WORD_BYTES;
+
+/// Event ring bytes: [`EVENT_CAPACITY`](abi::EVENT_CAPACITY) entries of
+/// [`EVENT_WORDS`](abi::EVENT_WORDS) words.
+const EVENT_BYTES: u64 = abi::EVENT_CAPACITY as u64 * abi::EVENT_WORDS as u64 * WORD_BYTES;
 
 /// Indirect args bytes: the billboard record followed by the indexed mesh
 /// record (see [`ornis_gpu_abi::particles::ARGS_WORDS`]).
@@ -134,11 +139,19 @@ fn sort_shift_stages(capacity: u32) -> Vec<(u32, u32)> {
     stages
 }
 
-/// GPU list capacity: the sum of the emitters' limits, rounded up to a
+/// GPU list capacity: the sum of the emitters' limits (plus the limit of a
+/// sub-emitter's child, whose event spawns share the list), rounded up to a
 /// power of two (the sort needs one) and at least [`MIN_CAPACITY`].
 fn capacity_of(emitters: &[EmitterFrame]) -> u32 {
     let total = emitters.iter().fold(0u32, |sum, emitter| {
+        let child = emitter
+            .instance
+            .emitter
+            .sub_emitter
+            .as_ref()
+            .map_or(0, |sub| sub.emitter.max_particles);
         sum.saturating_add(emitter.instance.emitter.max_particles)
+            .saturating_add(child)
     });
     total.max(1).next_power_of_two().max(MIN_CAPACITY)
 }
@@ -149,6 +162,33 @@ struct EmitterFrame {
     instance: EmitterInstance,
     batch: SpawnBatch,
     params: ParticleParams,
+}
+
+/// One emitter frame: the instance and its reservation, parameters packed.
+fn emitter_frame(instance: EmitterInstance, batch: SpawnBatch) -> EmitterFrame {
+    let params = emitter_params(&instance);
+    EmitterFrame {
+        instance,
+        batch,
+        params,
+    }
+}
+
+/// One sub-emitter of the current generation: the parent's owner id, the
+/// event filter, the children per event and the child emitter's block.
+struct SubEmitterFrame {
+    /// Owner id of the parent emitter: its index in the frame's emitter list.
+    parent: u32,
+    /// Mask of the event kinds that spawn children.
+    kinds: u32,
+    /// Children spawned per event.
+    count: u32,
+    /// Owner id stamped on the children, outside the parent id range so a
+    /// child's events never re-trigger the parent.
+    child_owner: u32,
+    /// The child emitter as an emitter frame; its spawn batch is unused (the
+    /// children come from events, not from the frame reservation).
+    frame: EmitterFrame,
 }
 
 /// The camera values the particle kernels read, snapshotted from the camera
@@ -202,10 +242,12 @@ pub(crate) struct ParticleGpu {
     slot_blocks: usize,
     /// Ping-pong list buffers (`capacity` records each).
     lists: [wgpu::Buffer; 2],
-    /// Ping-pong list counts.
+    /// Ping-pong list counts and the event ring's cursor/drops.
     counters: wgpu::Buffer,
     /// Draw-indirect record.
     args: wgpu::Buffer,
+    /// Event ring: one bounded entry per particle death or depth hit.
+    events: wgpu::Buffer,
     /// Parameter blocks: the recording ring first, then the static sort stages.
     params: wgpu::Buffer,
     /// Bitonic stages of this capacity.
@@ -224,11 +266,12 @@ impl ParticleGpu {
         ((UPLOAD_SLOTS * self.slot_blocks) as u32 + stage) as u64 * PARAM_STRIDE
     }
 
-    /// Allocates the buffers and pipelines of `capacity` for at most
-    /// `emitters` emitters per recording and uploads the static sort blocks.
+    /// Allocates the buffers and pipelines of `capacity` for `blocks` parameter
+    /// blocks per recording (emitters and sub-emitters) and uploads the static
+    /// sort blocks.
     // qual:allow(dry, boilerplate) reason: "wgpu descriptors and buffer initializers are struct literals with one non-default field each"
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, capacity: u32, emitters: usize) -> Self {
-        let slot_blocks = emitters + FIXED_BLOCKS;
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, capacity: u32, blocks: usize) -> Self {
+        let slot_blocks = blocks + FIXED_BLOCKS;
         let state_bytes = capacity as u64 * abi::RECORD_WORDS as u64 * WORD_BYTES;
         let list = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -253,6 +296,13 @@ impl ParticleGpu {
             contents: &[0u8; ARGS_BYTES as usize],
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let events = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("particle events"),
+            contents: &[0u8; EVENT_BYTES as usize],
+            usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         });
@@ -283,6 +333,7 @@ impl ParticleGpu {
             lists,
             counters,
             args,
+            events,
             params,
             stages,
             pipelines,
@@ -319,12 +370,13 @@ struct ParticlePipelines {
     draw: [DrawSet; 2],
 }
 
-/// The compute layout and its six kernels of one depth sample count.
+/// The compute layout and its seven kernels of one depth sample count.
 struct ComputeSet {
     layout: wgpu::BindGroupLayout,
     clear: wgpu::ComputePipeline,
     simulate: wgpu::ComputePipeline,
     spawn: wgpu::ComputePipeline,
+    subevents: wgpu::ComputePipeline,
     pad: wgpu::ComputePipeline,
     sort: wgpu::ComputePipeline,
     args: wgpu::ComputePipeline,
@@ -369,6 +421,7 @@ impl ParticlePipelines {
                 clear: pipeline("particle clear", shader::CLEAR_ENTRY),
                 simulate: pipeline("particle simulate", shader::SIMULATE_ENTRY),
                 spawn: pipeline("particle spawn", shader::SPAWN_ENTRY),
+                subevents: pipeline("particle subevents", shader::SUBEVENTS_ENTRY),
                 pad: pipeline("particle pad", shader::PAD_ENTRY),
                 sort: pipeline("particle sort", shader::SORT_ENTRY),
                 args: pipeline("particle args", shader::ARGS_ENTRY),
@@ -424,7 +477,7 @@ impl ParticlePipelines {
 
 impl ComputeSet {
     /// The compute bind group of one list parity over the frame's depth.
-    // qual:allow(srp, max_parameters=7) reason: "one argument per binding of the compute group"
+    // qual:allow(srp, max_parameters=8) reason: "one argument per binding of the compute group"
     #[allow(clippy::too_many_arguments)]
     fn group(
         &self,
@@ -434,6 +487,7 @@ impl ComputeSet {
         dst: &wgpu::Buffer,
         counters: &wgpu::Buffer,
         args: &wgpu::Buffer,
+        events: &wgpu::Buffer,
         depth: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         let entries = shader::COMPUTE_RESOURCES
@@ -450,6 +504,7 @@ impl ComputeSet {
                     "dst" => dst.as_entire_binding(),
                     "counters" => counters.as_entire_binding(),
                     "args" => args.as_entire_binding(),
+                    "events" => events.as_entire_binding(),
                     _ => wgpu::BindingResource::TextureView(depth),
                 },
             })
@@ -636,6 +691,8 @@ pub(crate) struct ParticleState {
     settings: ParticleSettings,
     /// Emitters of that generation.
     emitters: Vec<EmitterFrame>,
+    /// Sub-emitters of that generation, after the emitter blocks.
+    subs: Vec<SubEmitterFrame>,
     /// Spawn accounting per entity, kept across frames.
     runtimes: EmitterRuntimes,
     /// GPU resources, created on the first draw and rebuilt on growth.
@@ -667,6 +724,7 @@ impl ParticleState {
         self.runtimes.retain_present(&present);
         let settings = settings.sanitized();
         self.emitters.clear();
+        self.subs.clear();
         for instance in emitters {
             if !instance.emitter.enabled {
                 continue;
@@ -675,10 +733,30 @@ impl ParticleState {
                 .runtimes
                 .entry(instance.entity, instance.slot)
                 .advance(&instance.emitter, settings.dt);
-            self.emitters.push(EmitterFrame {
-                instance: instance.clone(),
-                batch,
-                params: emitter_params(instance),
+            self.emitters.push(emitter_frame(instance.clone(), batch));
+        }
+        // A sub-emitter consumes its parent's events: the parent's owner id is
+        // its index in the frame list, and the child owner ids continue past
+        // the last parent so a child's own events attribute to nothing.
+        for (parent, frame) in self.emitters.iter().enumerate() {
+            let Some(sub) = &frame.instance.emitter.sub_emitter else {
+                continue;
+            };
+            if !sub.emitter.enabled || sub.children() == 0 {
+                continue;
+            }
+            let child = EmitterInstance::placed(
+                frame.instance.entity,
+                (*sub.emitter).clone(),
+                frame.instance.origin,
+                frame.instance.rotation,
+            );
+            self.subs.push(SubEmitterFrame {
+                parent: parent as u32,
+                kinds: sub.on.mask(),
+                count: sub.children(),
+                child_owner: (self.emitters.len() + self.subs.len()) as u32,
+                frame: emitter_frame(child, SpawnBatch::default()),
             });
         }
         if self.emitters.is_empty() {
@@ -691,6 +769,41 @@ impl ParticleState {
     /// Whether the current generation records any work.
     pub(crate) fn is_empty(&self) -> bool {
         self.emitters.is_empty()
+    }
+
+    /// Event ring capacity of the frame: zero without sub-emitters, so a frame
+    /// that cannot consume events records none.
+    fn event_capacity(&self) -> f32 {
+        if self.subs.is_empty() {
+            0.0
+        } else {
+            abi::EVENT_CAPACITY as f32
+        }
+    }
+
+    /// Rebuilds the GPU resources for the current capacity and block count.
+    ///
+    /// The flip of the caller points `parity` at the half the last recording
+    /// wrote: the live list and its count migrate into the rebuilt buffers
+    /// instead of restarting empty.
+    fn rebuild_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        parity: usize,
+    ) {
+        let capacity = capacity_of(&self.emitters);
+        let next = ParticleGpu::new(
+            device,
+            queue,
+            capacity,
+            self.emitters.len() + self.subs.len(),
+        );
+        if let Some(old) = self.gpu.take() {
+            next.migrate_live_list(encoder, &old, parity);
+        }
+        self.gpu = Some(next);
     }
 
     /// Sets the sprite base-colour texture and sampler; `None` unbinds them
@@ -751,7 +864,7 @@ impl ParticleState {
                 .emitters
                 .iter()
                 .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Mesh);
-        let slot_blocks = self.emitters.len() + FIXED_BLOCKS;
+        let slot_blocks = self.emitters.len() + self.subs.len() + FIXED_BLOCKS;
         let current = self.gpu.as_ref().map(|gpu| (gpu.capacity, gpu.slot_blocks));
         // The list ping-pong advances once per recorded generation, not per
         // `set_particles`: a frame that never records (4x plan, forward-only
@@ -764,14 +877,7 @@ impl ParticleState {
         }
         let parity = self.parity;
         if current != Some((capacity, slot_blocks)) {
-            let next = ParticleGpu::new(device, queue, capacity, self.emitters.len());
-            if let Some(old) = self.gpu.take() {
-                // The flip above points `parity` at the half the last
-                // recording wrote: migrate the live list and its count into
-                // the rebuilt buffers instead of restarting empty.
-                next.migrate_live_list(encoder, &old, parity);
-            }
-            self.gpu = Some(next);
+            self.rebuild_gpu(device, queue, encoder, parity);
         }
         let Some(gpu) = self.gpu.as_ref() else {
             return;
@@ -779,8 +885,15 @@ impl ParticleState {
         let slot = self.next_slot;
         self.next_slot = (slot + 1) % UPLOAD_SLOTS;
         let counter_write = if parity == 0 { 1.0 } else { 0.0 };
-        let frame = frame_params(&self.settings, capacity, counter_write, index_count, camera);
-        upload_blocks(queue, gpu, slot, &frame, &self.emitters);
+        let frame = frame_params(
+            &self.settings,
+            capacity,
+            counter_write,
+            index_count,
+            self.event_capacity(),
+            camera,
+        );
+        upload_blocks(queue, gpu, slot, &frame, &self.emitters, &self.subs);
         record_compute(
             self,
             gpu,
@@ -809,13 +922,16 @@ impl ParticleState {
 }
 
 /// Uploads the parameter blocks of one recording: the frame block, one merged
-/// spawn block per emitter and the four draw blocks.
+/// spawn block per emitter, one block per sub-emitter and the four draw
+/// blocks.
+// qual:allow(srp, max_parameters=6) reason: "one argument per upload input: queue, gpu state, ring slot, frame block, emitter blocks and sub-emitter blocks"
 fn upload_blocks(
     queue: &wgpu::Queue,
     gpu: &ParticleGpu,
     slot: usize,
     frame: &ParticleParams,
     emitters: &[EmitterFrame],
+    subs: &[SubEmitterFrame],
 ) {
     // The frame block carries the whole spawn reservation; each emitter block
     // carries its cumulative offset, so the spawn slots of a frame are a
@@ -830,8 +946,19 @@ fn upload_blocks(
     for (index, emitter) in emitters.iter().enumerate() {
         let mut block = merge_emitter(&frame_block, emitter);
         block.set_lane(abi::COL_SPAWN, 0, f32::from_bits(spawn_offset));
+        block.set_lane(abi::COL_SPAWN, 2, index as f32);
         upload_block(queue, gpu, slot, index + 1, &block);
         spawn_offset = spawn_offset.saturating_add(emitter.batch.count);
+    }
+    // The sub-emitter blocks follow the emitter blocks: their kernel reads the
+    // ring and spawns at the parent's owner id with the child's own fields.
+    for (index, sub) in subs.iter().enumerate() {
+        let mut block = merge_emitter(&frame_block, &sub.frame);
+        block.set_lane(abi::COL_EVENT, 0, sub.parent as f32);
+        block.set_lane(abi::COL_EVENT, 1, sub.kinds as f32);
+        block.set_lane(abi::COL_EVENT, 2, sub.count as f32);
+        block.set_lane(abi::COL_EVENT_CHILD, 0, sub.child_owner as f32);
+        upload_block(queue, gpu, slot, 1 + emitters.len() + index, &block);
     }
     // The four draw blocks sit at the end of the slot, so their indices do
     // not move with the emitter count. Each pipeline draws one style: the
@@ -913,19 +1040,22 @@ fn ensure_linear_sampler(slot: &mut Option<wgpu::Sampler>, device: &wgpu::Device
     sampler
 }
 
-/// Fill the frame-wide parameter block: timing, forces, camera and the
-/// destination counter word.
+/// Fill the frame-wide parameter block: timing, forces, camera, the
+/// destination counter word and the event ring capacity.
+// qual:allow(srp, max_parameters=6) reason: "one argument per uniform source: settings, list bounds, draw counts, event capacity and camera"
 fn frame_params(
     settings: &ParticleSettings,
     capacity: u32,
     counter_write: f32,
     index_count: u32,
+    event_capacity: f32,
     camera: &ParticleCamera,
 ) -> ParticleParams {
     let mut params = ParticleParams::new();
     params.set_lane(abi::COL_FRAME, 0, settings.dt);
     params.set_lane(abi::COL_LIST, 0, capacity as f32);
     params.set_lane(abi::COL_LIST, 1, counter_write);
+    params.set_lane(abi::COL_EVENT, abi::LANE_W, event_capacity);
     params.set_lane(abi::COL_STEP, 0, settings.drag);
     params.set_vec3(abi::COL_GRAVITY, 0, settings.gravity);
     params.set_lane(abi::COL_GRAVITY, abi::LANE_W, settings.soft_distance);
@@ -1088,6 +1218,7 @@ fn record_compute(
         &gpu.lists[1 - parity],
         &gpu.counters,
         &gpu.args,
+        &gpu.events,
         depth,
     );
     let groups = capacity_groups(gpu.capacity);
@@ -1122,6 +1253,20 @@ fn record_compute(
             emitter.batch.count.div_ceil(WORKGROUP),
         );
     }
+    // The sub-emitter pass runs after every regular spawn (their slots are a
+    // prefix) and before args (which counts the children it appended).
+    let event_groups = capacity_groups(abi::EVENT_CAPACITY);
+    for (index, _) in state.subs.iter().enumerate() {
+        let offset = gpu.ring_offset(slot, state.emitters.len() + 1 + index) as u32;
+        dispatch_once(
+            encoder,
+            "particle subevents",
+            &compute.subevents,
+            &group,
+            offset,
+            event_groups,
+        );
+    }
     dispatch_once(
         encoder,
         "particle args",
@@ -1135,26 +1280,38 @@ fn record_compute(
         .iter()
         .any(|emitter| emitter.instance.emitter.blend == ParticleBlend::Alpha);
     if alpha {
+        record_sort(encoder, gpu, compute, &group, frame_offset);
+    }
+}
+
+/// Records the sentinel padding and the bitonic stages of an alpha frame.
+fn record_sort(
+    encoder: &mut wgpu::CommandEncoder,
+    gpu: &ParticleGpu,
+    compute: &ComputeSet,
+    group: &wgpu::BindGroup,
+    frame_offset: u32,
+) {
+    let groups = capacity_groups(gpu.capacity);
+    dispatch_once(
+        encoder,
+        "particle pad",
+        &compute.pad,
+        group,
+        frame_offset,
+        groups,
+    );
+    let pairs = (gpu.capacity / 2).div_ceil(WORKGROUP);
+    for stage in 0..gpu.stages {
+        let offset = gpu.sort_offset(stage) as u32;
         dispatch_once(
             encoder,
-            "particle pad",
-            &compute.pad,
-            &group,
-            frame_offset,
-            groups,
+            "particle sort",
+            &compute.sort,
+            group,
+            offset,
+            pairs,
         );
-        let pairs = (gpu.capacity / 2).div_ceil(WORKGROUP);
-        for stage in 0..gpu.stages {
-            let offset = gpu.sort_offset(stage) as u32;
-            dispatch_once(
-                encoder,
-                "particle sort",
-                &compute.sort,
-                &group,
-                offset,
-                pairs,
-            );
-        }
     }
 }
 
@@ -1424,6 +1581,12 @@ impl ParticleGpu {
     // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
     pub(crate) fn args(&self) -> &wgpu::Buffer {
         &self.args
+    }
+
+    /// Event ring of the last recording.
+    // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
+    pub(crate) fn events(&self) -> &wgpu::Buffer {
+        &self.events
     }
 
     /// List capacity in records.
