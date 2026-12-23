@@ -496,20 +496,25 @@ mod tests {
     fn solver_and_colors(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
-        systems: &[GpuAvbdMultiSystem],
-        scene: &GpuContactScene,
-        colors: &[usize],
-        pair_ranges: Option<&[(u32, u32)]>,
+        fixture: &Fixture,
     ) -> (WgpuAvbdMultiSolver, Vec<StagedColor>) {
         let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
             device,
             queue,
-            systems.len().max(1),
+            fixture.systems.len().max(1),
             8,
-            scene.words.len(),
+            fixture.scene.words.len(),
         )
         .expect("multi solver");
-        (solver, staged_colors(systems, scene, colors, pair_ranges))
+        (
+            solver,
+            staged_colors(
+                &fixture.systems,
+                &fixture.scene,
+                &fixture.colors,
+                fixture.pair_ranges.as_deref(),
+            ),
+        )
     }
 
     /// Report a fixture's colour count (asserting at least `minimum`), build
@@ -531,14 +536,7 @@ mod tests {
             colour_count >= minimum,
             "{label} needs at least {minimum} colours, got {colour_count}"
         );
-        solver_and_colors(
-            device,
-            queue,
-            &fixture.systems,
-            &fixture.scene,
-            &fixture.colors,
-            fixture.pair_ranges.as_deref(),
-        )
+        solver_and_colors(device, queue, fixture)
     }
 
     /// One staged reference scene: vertex records, live poses, packed contacts
@@ -951,14 +949,7 @@ mod tests {
             Some(1),
             "edge chain uses two colours"
         );
-        let (solver, staged) = solver_and_colors(
-            device,
-            queue,
-            &fixture.systems,
-            &fixture.scene,
-            &fixture.colors,
-            fixture.pair_ranges.as_deref(),
-        );
+        let (solver, staged) = solver_and_colors(device, queue, &fixture);
         let inputs = color_inputs(&staged);
         let particles =
             assert_matches_reference(&solver, &inputs, &fixture, 1.0 / 60.0, &[1u32, 4]);
@@ -1011,14 +1002,7 @@ mod tests {
             2,
             "chain is 2-colourable"
         );
-        let (solver, staged) = solver_and_colors(
-            device,
-            queue,
-            &fixture.systems,
-            &fixture.scene,
-            &fixture.colors,
-            fixture.pair_ranges.as_deref(),
-        );
+        let (solver, staged) = solver_and_colors(device, queue, &fixture);
         let inputs = color_inputs(&staged);
         // Dual parity in isolation: the poses are inputs, identical on both
         // sides, so any difference is the update formula itself.
@@ -1145,7 +1129,7 @@ mod tests {
     fn mixed_pole_fixture() -> Fixture {
         let dt = 1.0 / 60.0;
         let mut engine = mixed_pole_engine();
-        engine.regenerate_soft_contacts_for_test();
+        engine.step_cpu(dt);
         stage_engine_fixture(&engine, dt)
     }
 
@@ -1162,6 +1146,13 @@ mod tests {
         }
         (flags, max)
     }
+
+    /// Relative band divisor on the active contact count of the mixed gate.
+    const MIXED_ACTIVE_BAND_DIVISOR: usize = 5;
+    /// Floor of the mixed active contact band.
+    const MIXED_ACTIVE_BAND_FLOOR: usize = 3;
+    /// Relative band on the mixed gate's peak contact multiplier.
+    const MIXED_PEAK_BAND: f32 = 0.05;
 
     /// The mixed pole gate (#350 M4): a static pole, folded cloth and a tet
     /// solid with self-collision and friction produce weighted
@@ -1243,14 +1234,16 @@ mod tests {
         let reference_active = reference_flags.iter().filter(|flag| **flag).count();
         // Quality band, not point-for-point identity: the mixed cloth/tet
         // contact system is f32-ill-conditioned (the isolated vertex-triangle
-        // gate and a contact-only mixed probe are within 1e-4). The active set
-        // and the peak multiplier must stay in the same band.
+        // gate and a contact-only mixed probe are within 1e-4). The active-set
+        // cardinality must stay within a fifth and the peak multiplier within
+        // five percent; the pose drift is reported above.
+        let band = (reference_active / MIXED_ACTIVE_BAND_DIVISOR).max(MIXED_ACTIVE_BAND_FLOOR);
         assert!(
-            device_active.abs_diff(reference_active) <= 3,
-            "active contact points: device {device_active} vs reference {reference_active}"
+            device_active.abs_diff(reference_active) <= band,
+            "active contact points: device {device_active} vs reference {reference_active} (band {band})"
         );
         assert!(
-            (device_lam - reference_lam).abs() <= 0.5 * reference_lam.max(1.0),
+            (device_lam - reference_lam).abs() <= MIXED_PEAK_BAND * reference_lam.max(1.0),
             "peak contact multiplier: device {device_lam} vs reference {reference_lam}"
         );
     }
@@ -1291,10 +1284,12 @@ mod tests {
         );
         // Contact counts and depths are reported, not equated: the device and
         // CPU trajectories part after a few steps on this stiff, chaotic scene.
-        // The hard claim is that contacts still hold (bounded penetration).
+        // The depth must not exceed the CPU's (plus one millimetre) and stays
+        // bounded: the earlier 15 mm device gap was the colour index-list
+        // mapping defect, fixed by the branchless sentinel-padded resolve.
         assert!(
-            gpu_deepest <= 0.02,
-            "device penetration {gpu_deepest} m exceeds the 2 cm bound (CPU {cpu_deepest} m)"
+            gpu_deepest <= cpu_deepest + 1e-3 && gpu_deepest <= 0.02,
+            "device penetration {gpu_deepest} m vs CPU {cpu_deepest} m"
         );
     }
 
@@ -1330,14 +1325,7 @@ mod tests {
             compacted_groups < identity_groups,
             "compaction must shrink the dispatch total"
         );
-        let (solver, staged) = solver_and_colors(
-            device,
-            queue,
-            &fixture.systems,
-            &fixture.scene,
-            &fixture.colors,
-            fixture.pair_ranges.as_deref(),
-        );
+        let (solver, staged) = solver_and_colors(device, queue, &fixture);
         let compacted: Vec<StagedColor> = staged
             .iter()
             .enumerate()

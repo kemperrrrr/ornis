@@ -1,6 +1,7 @@
 use super::AvbdEngine;
 use super::ParticleRoster;
 use crate::avbd::ANGULAR_OFFSET;
+use crate::avbd::deform::contact::SoftContact;
 use crate::gpu::{
     GpuAvbdPose, GpuContactPair, GpuContactPoint, GpuContactSceneError, GpuContactSide,
     GpuPairSides,
@@ -18,6 +19,17 @@ pub(crate) type GpuSoftSceneRecords = (
     Vec<GpuContactSide>,
 );
 
+/// Whether the contact needs the weighted side-list form: more than one
+/// participant on a side, or a non-unit weight (#350 M4).
+// qual:allow(test_quality, untested) reason: "small ABI predicate reached only through GPU staging, which rustqual does not count as a caller"
+pub(super) fn contact_is_weighted(contact: &SoftContact) -> bool {
+    contact.na > 1
+        || contact.nb > 1
+        || [&contact.a, &contact.b]
+            .into_iter()
+            .any(|side| side.iter().any(|entry| entry.w != 0.0 && entry.w != 1.0))
+}
+
 impl AvbdEngine {
     /// Packed pair and point records of the soft contacts, in contact order,
     /// plus the weighted participant ranges and list (#350 M4).
@@ -34,6 +46,7 @@ impl AvbdEngine {
     /// side stages its `[vertex, weight]` entries and stores the exact `c0` in
     /// `gap`; the kernel then rebuilds the weighted residual.
     #[cfg(feature = "gpu")]
+    // qual:allow(complexity, max_function_lines=88) reason: "one packing pass: legacy and weighted pair forms, side list and point anchors; the branches are the two staged forms"
     pub(crate) fn gpu_soft_scene_records(
         &self,
     ) -> Result<GpuSoftSceneRecords, GpuContactSceneError> {
@@ -60,7 +73,7 @@ impl AvbdEngine {
                 .iter()
                 .map(|entry| (roster.vertex(entry.p), entry.w))
                 .collect();
-            let weighted = c.is_weighted();
+            let weighted = contact_is_weighted(c);
             let (a_vertex, b_vertex, rb) = if weighted {
                 debug_assert!(
                     c.rigid.is_none(),
@@ -131,13 +144,13 @@ impl AvbdEngine {
     ///   the legacy two-copy form (four incidences) for the rest.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_soft_pair_records(&self) -> usize {
-        let weighted_scene = self.soft_contacts.iter().any(|c| c.is_weighted());
+        let weighted_scene = self.soft_contacts.iter().any(contact_is_weighted);
         self.soft_contacts
             .iter()
             .map(|c| {
                 if !weighted_scene {
                     2
-                } else if c.is_weighted() {
+                } else if contact_is_weighted(c) {
                     c.na as usize + c.nb as usize
                 } else {
                     4
@@ -154,7 +167,7 @@ impl AvbdEngine {
         self.soft_contacts
             .iter()
             .map(|c| {
-                if c.is_weighted() {
+                if contact_is_weighted(c) {
                     c.na as usize + c.nb as usize
                 } else {
                     0
@@ -267,147 +280,6 @@ impl AvbdEngine {
                 return Err(format!("particle {flat} has no registry slot"));
             };
             *slot = *position;
-        }
-        Ok(())
-    }
-
-    /// Refresh the diagnostic normal residual of every soft contact from the
-    /// post-sweep state.
-    ///
-    /// The CPU dual updates `gap` while it commits lambdas; the device dual
-    /// computes the same residual in the shader but only writes the packed
-    /// multipliers. This restores the host copy so sleep support and tests see
-    /// the solved state, not the generation-time one.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn gpu_refresh_soft_gaps(&mut self) {
-        for c in self.soft_contacts.iter_mut() {
-            let anchor = c.rigid.map(|r| r.anchor).unwrap_or(Vec3::ZERO);
-            let (cn, _, _) = c.residuals(
-                |p| self.deformables[p.body as usize].positions[p.particle as usize],
-                |p| self.deformables[p.body as usize].prev_positions[p.particle as usize],
-                |id| {
-                    let b = &self.bodies[id as usize];
-                    (
-                        b.position + b.orientation * anchor,
-                        self.pos0[id as usize] + self.rot0[id as usize] * anchor,
-                    )
-                },
-            );
-            c.gap = cn;
-        }
-    }
-
-    /// Validate the packed anchors of the soft-contact point tail against the
-    /// live contacts: a particle endpoint has no material anchor, a rigid
-    /// endpoint keeps its body-local anchor in the B slot.
-    ///
-    /// Also checks the weighted participant entries (#350 M4): every weighted
-    /// contact's pair range must name exactly its side vertices and weights in
-    /// order, so a kernel row can never read another contact's participants.
-    #[cfg(feature = "gpu")]
-    // qual:allow(iosp) reason: "one validated readback transaction over the soft tail; splitting anchors from sides would re-walk the same records"
-    pub(crate) fn gpu_validate_soft_dual_anchors(
-        &self,
-        scene: &crate::gpu::GpuContactScene,
-        point_base: usize,
-    ) -> Result<(), String> {
-        let point_words = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
-        let pair_words = ornis_gpu_avbd::SCENE_PAIR_WORDS as usize;
-        let side_words = ornis_gpu_avbd::SCENE_SIDE_WORDS as usize;
-        let mut side_cursor = 0usize;
-        let roster = ParticleRoster::new(self);
-        for (index, contact) in self.soft_contacts.iter().enumerate() {
-            let base = scene.points_off + (point_base + index) * point_words;
-            let expected_rb = contact
-                .rigid
-                .map(|r| r.anchor.to_array())
-                .unwrap_or([0.0; ANGULAR_OFFSET]);
-            for (axis, rb) in expected_rb.iter().copied().enumerate() {
-                for (label, offset, expected) in [
-                    ("ra", ornis_gpu_avbd::SCENE_POINT_RA, 0.0f32),
-                    ("rb", ornis_gpu_avbd::SCENE_POINT_RB, rb),
-                ] {
-                    let actual = scene.words[base + offset as usize + axis];
-                    if actual != expected {
-                        return Err(format!(
-                            "device soft dual scene anchor mismatch at contact {index}, {label}[{axis}]: {actual} != {expected}"
-                        ));
-                    }
-                }
-            }
-            let expected_point = point_base + index;
-            let mut pair_base = None;
-            for candidate in 0..scene.pairs {
-                let base = candidate * pair_words;
-                let point_start =
-                    scene.words[base + ornis_gpu_avbd::SCENE_PAIR_POINT_START as usize] as usize;
-                let has_sides = scene.words
-                    [base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize]
-                    + scene.words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize]
-                    > 0.0;
-                if point_start == expected_point && has_sides {
-                    pair_base = Some(base);
-                }
-            }
-            let Some(pair_base) = pair_base else {
-                continue;
-            };
-            let a_count = scene.words[pair_base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize];
-            let b_count = scene.words[pair_base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize];
-            let mut expected: Vec<(u32, f32)> = Vec::new();
-            for (entries, len) in [(&contact.a, contact.na), (&contact.b, contact.nb)] {
-                for entry in &entries[..len as usize] {
-                    expected.push((roster.vertex(entry.p) as u32, entry.w));
-                }
-            }
-            let mut entries: Vec<(u32, f32)> = Vec::new();
-            for (start_offset, count) in [
-                (ornis_gpu_avbd::SCENE_PAIR_SIDE_A, a_count),
-                (ornis_gpu_avbd::SCENE_PAIR_SIDE_B, b_count),
-            ] {
-                let count = count as usize;
-                let start = scene.words[pair_base + start_offset as usize] as usize;
-                for entry in 0..count {
-                    let word = scene.sides_off + (start + entry) * side_words;
-                    entries.push((
-                        scene.words[word + ornis_gpu_avbd::SCENE_SIDE_VERTEX as usize] as u32,
-                        scene.words[word + ornis_gpu_avbd::SCENE_SIDE_WEIGHT as usize],
-                    ));
-                }
-            }
-            if entries != expected {
-                return Err(format!(
-                    "device side list mismatch at contact {index}: {entries:?} != {expected:?}"
-                ));
-            }
-            side_cursor += entries.len();
-        }
-        if side_cursor != scene.sides {
-            return Err(format!(
-                "device side list has {} entries, {} weighted participants staged",
-                scene.sides, side_cursor
-            ));
-        }
-        Ok(())
-    }
-
-    /// Commit the device dual state (normal + tangential multipliers and
-    /// penalties) of the soft-contact point tail back into the registry.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn gpu_apply_soft_duals(
-        &mut self,
-        scene: &crate::gpu::GpuContactScene,
-        point_base: usize,
-    ) -> Result<(), String> {
-        let point_words = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
-        for (index, contact) in self.soft_contacts.iter_mut().enumerate() {
-            let base = scene.points_off + (point_base + index) * point_words;
-            for axis in 0..ANGULAR_OFFSET {
-                contact.lam[axis] =
-                    scene.words[base + ornis_gpu_avbd::SCENE_POINT_LAM as usize + axis];
-                contact.pen[axis] =
-                    scene.words[base + ornis_gpu_avbd::SCENE_POINT_PEN as usize + axis];
-            }
         }
         Ok(())
     }

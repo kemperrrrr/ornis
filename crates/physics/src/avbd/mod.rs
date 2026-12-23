@@ -650,11 +650,6 @@ pub struct AvbdEngine {
     /// through [`AvbdEngine::set_gpu_profile`]. Never a physics input.
     #[cfg(feature = "gpu")]
     gpu_profile: Option<crate::gpu::GpuStepProfile>,
-    /// Whether a colour dispatch is compacted to its own vertex list (#350
-    /// M4). Default on; the A/B measurement and M0-M3 regression tests toggle
-    /// it. Never a physics input: the index list covers exactly the colour.
-    #[cfg(feature = "gpu")]
-    gpu_colour_compaction: bool,
 }
 
 impl AvbdEngine {
@@ -983,22 +978,6 @@ impl AvbdEngine {
         self.asleep.iter().filter(|&&s| s).count()
     }
 
-    /// Test hook: regenerate step contacts at the current state without
-    /// running the solver (fresh penalties, current poses as the step start).
-    #[cfg(all(test, feature = "gpu"))]
-    pub(crate) fn regenerate_soft_contacts_for_test(&mut self) {
-        self.ensure_scratch();
-        for h in 0..self.bodies.len() {
-            self.pos0[h] = self.bodies[h].position;
-            self.rot0[h] = self.bodies[h].orientation;
-        }
-        for body in &mut self.deformables {
-            body.begin_step(DT_STEP, self.gravity);
-        }
-        self.soft_contact_warmstart();
-        self.generate_soft_contacts();
-    }
-
     /// Attach (`Some`) or detach (`None`) the legacy rung-1 GPU AVBD stub
     /// (`gpu` feature). Default off.
     ///
@@ -1233,17 +1212,12 @@ impl AvbdEngine {
             }
             attach_scene_ranges(&mut systems, pair_ranges, joint_ranges, Some(&in_color));
             // Compaction list: exactly the vertices of this colour, ascending.
-            // An empty list keeps the identity dispatch of M0-M3.
-            let indices: Vec<u32> = if self.gpu_colour_compaction {
-                in_color
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, member)| **member)
-                    .map(|(vertex, _)| vertex as u32)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let indices: Vec<u32> = in_color
+                .iter()
+                .enumerate()
+                .filter(|(_, member)| **member)
+                .map(|(vertex, _)| vertex as u32)
+                .collect();
             staged.push((systems, rows, indices));
         }
         if staged.is_empty() {
@@ -2101,8 +2075,6 @@ impl AvbdEngine {
             gpu_fallback_steps: 0,
             #[cfg(feature = "gpu")]
             gpu_profile: None,
-            #[cfg(feature = "gpu")]
-            gpu_colour_compaction: true,
         }
     }
 
@@ -2329,20 +2301,6 @@ impl AvbdEngine {
     #[cfg(feature = "gpu")]
     pub fn gpu_last_fallback_error(&self) -> Option<&str> {
         self.gpu_last_fallback_error.as_deref()
-    }
-
-    /// Enable or disable per-colour dispatch compaction (#350 M4).
-    ///
-    /// With compaction (the default) a colour dispatches only its own vertex
-    /// list; without it every colour dispatches the whole roster with the
-    /// solve gate masking the rest, the M0-M3 shape. Never a physics input:
-    /// both forms solve exactly the same colour, so trajectories are
-    /// identical and only the dispatch width differs. Exposed for the A/B
-    /// measurement.
-    #[doc(hidden)]
-    #[cfg(feature = "gpu")]
-    pub fn set_gpu_colour_compaction(&mut self, enabled: bool) {
-        self.gpu_colour_compaction = enabled;
     }
 
     /// Enable (or reset) the wall-clock profile of the device path.

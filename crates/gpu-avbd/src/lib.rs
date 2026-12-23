@@ -256,6 +256,8 @@ const DUAL_WORDS: u32 = 2;
 const FLAG_BIAS: f32 = 0.5;
 /// Words per pose record: `position.xyz`, pad, `orientation.xyzw`.
 const POSE_STRIDE: u32 = 8;
+/// Bind-group slot of the pose buffer in the unified kernel.
+const POSE_BINDING: u32 = 6;
 /// Word of `orientation.x` inside a pose record.
 const POSE_ROT_OFFSET: u32 = 4;
 /// Orientation lanes in a pose record.
@@ -297,6 +299,8 @@ pub const JOINT_DUAL_BETA_ANG: f32 = 100.0;
 pub const MULTI_WORKGROUP: u32 = 64;
 /// Uniform slot carrying the packed joint-region word offset.
 const DUAL_JOINTS_OFF_SLOT: usize = 3;
+/// Uniform slot carrying the packed contact side-list word offset.
+const DUAL_SIDES_OFF_SLOT: usize = 6;
 
 /// Words per packed joint record.
 ///
@@ -1641,9 +1645,11 @@ fn separated_damper(contact: SeparatedContact, cn: f32) -> (bool, f32, f32) {
 /// lever, zero spin). Weighted contacts are particle-only, so no rigid lever
 /// term enters here; the staging refuses a rigid endpoint on a weighted pair.
 #[inline(always)]
+// qual:allow(srp, max_parameters=7) reason: "three shader resources plus the side range and axis"
+// qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
 fn side_axis_delta<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
-    poses: &Storage<f32, 0, 6, ReadWrite>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
     scene: &Storage<f32, 0, 7, S>,
     sides_off: u32,
     start: u32,
@@ -1674,6 +1680,7 @@ fn side_axis_delta<A: StorageAccess, S: StorageAccess>(
 
 /// Weight of `vertex` on one weighted side, or `0` when it does not participate.
 #[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
 fn side_weight<S: StorageAccess>(
     scene: &Storage<f32, 0, 7, S>,
     sides_off: u32,
@@ -1695,6 +1702,7 @@ fn side_weight<S: StorageAccess>(
 
 /// Weighted inverse mass of one side: `Σ w² · inv_mass`.
 #[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
 fn side_inv_mass<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     scene: &Storage<f32, 0, 7, S>,
@@ -1716,6 +1724,7 @@ fn side_inv_mass<A: StorageAccess, S: StorageAccess>(
 
 /// Weighted velocity of one side: `Σ w · velocity`.
 #[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
 fn side_velocity<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     scene: &Storage<f32, 0, 7, S>,
@@ -1741,6 +1750,9 @@ fn side_velocity<A: StorageAccess, S: StorageAccess>(
 /// Stamp one weighted participant's row into its 3×3 block: the PSD term
 /// `pen (w·sign)² u uᵀ` plus the gradient `f w·sign u`.
 #[inline(always)]
+// qual:allow(srp, max_parameters=7) reason: "the row axis, its force/penalty and the participant weight/sign"
+// qual:allow(dry, fragment) reason: "the six lower-triangle entries are the symmetric outer product written out; a loop would obscure the lane mapping"
+// qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
 fn stamp_weighted_row(
     h: &mut [f32; MATRIX_ELEMS],
     b: &mut [f32; DOF],
@@ -1758,9 +1770,7 @@ fn stamp_weighted_row(
     h_add(h, 2, 0, pen * na[2] * na[0]);
     h_add(h, 2, 1, pen * na[2] * na[1]);
     h_add(h, 2, 2, pen * na[2] * na[2]);
-    b[0] += force * na[0];
-    b[1] += force * na[1];
-    b[2] += force * na[2];
+    add_force(b, force, na, [0.0; LINEAR]);
 }
 
 /// One weighted contact pair as the kernel reads it: participant ranges, the
@@ -1788,7 +1798,10 @@ struct WeightedPair {
 /// particle-only (the host refuses a rigid endpoint), so the angular block is
 /// never touched.
 #[inline(always)]
+// qual:allow(complexity, max_function_lines=113) reason: "one weighted contact stamp: weight lookup, residual, damper and three cone rows; splitting would duplicate the shared side sums"
+// qual:allow(srp, max_parameters=10) reason: "three shader resources, the assembled block/residual, the pair context and the timestep"
 #[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
 fn stamp_weighted_contact<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, 6, ReadWrite>,
@@ -2153,12 +2166,14 @@ impl ContactDual {
     /// projection and cone commit, with the weighted side sums as its
     /// residual. Weighted contacts carry no rolling/torsion rows.
     #[inline(always)]
+    // qual:allow(srp, max_parameters=6) reason: "the scene, systems, poses, side offset, pair context and point"
+    // qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole dual parity tests run it through cs_main_scene_dual"
     #[allow(clippy::too_many_arguments)]
     fn update_weighted_point<A: StorageAccess>(
         &self,
         scene: &Storage<f32, 0, 7, ReadWrite>,
         systems: &Storage<f32, 0, 0, A>,
-        poses: &Storage<f32, 0, 6, ReadWrite>,
+        poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
         sides_off: u32,
         pair: WeightedPair,
         point_base: u32,
@@ -2242,7 +2257,9 @@ impl ContactDual {
 /// flag, the normal ramp, and the elliptical-cone tangential ramp shared by the
 /// legacy and weighted contact forms.
 #[inline(always)]
+// qual:allow(srp, max_parameters=9) reason: "the scene, point, both dual lanes, the three residuals, friction and the touch gate"
 #[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader helper; the device contact-dual parity tests run it through cs_main_scene_dual"
 fn commit_linear_point(
     scene: &Storage<f32, 0, 7, ReadWrite>,
     point_base: u32,
@@ -2299,9 +2316,11 @@ fn commit_linear_point(
 /// `SCENE_PAIR_DUAL_OWNER` writes the shared point range. This prevents the two
 /// endpoint-adjacency records from accumulating the same dual state twice.
 // qual:allow(test_quality, untested) reason: "the lane is compared with the real CPU dual_update by the device contact-dual parity tests"
+// qual:allow(srp, max_parameters=6) reason: "systems, poses, scene, lane, point offset and side-list offset are the kernel's full input set"
+// qual:allow(dry, fragment) reason: "the pair record fields are loaded in ABI order; the three-word groups are the record layout, not repeated logic"
 fn contact_dual_lane<A: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
-    poses: &Storage<f32, 0, 6, ReadWrite>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
     scene: &Storage<f32, 0, 7, ReadWrite>,
     index: u32,
     points_off: u32,
@@ -2329,12 +2348,18 @@ fn contact_dual_lane<A: StorageAccess>(
         gap: scene.load(pair_base + SCENE_PAIR_GAP),
         basis: friction_basis(n, t1),
     };
-    let point_start = scene.load(pair_base + SCENE_PAIR_POINT_START) as u32;
-    let point_count = scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32;
-    let side_a_start = scene.load(pair_base + SCENE_PAIR_SIDE_A) as u32;
-    let side_a_count = scene.load(pair_base + SCENE_PAIR_SIDE_A_COUNT) as u32;
-    let side_b_start = scene.load(pair_base + SCENE_PAIR_SIDE_B) as u32;
-    let side_b_count = scene.load(pair_base + SCENE_PAIR_SIDE_B_COUNT) as u32;
+    let (point_start, point_count) = (
+        scene.load(pair_base + SCENE_PAIR_POINT_START) as u32,
+        scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32,
+    );
+    let (side_a_start, side_a_count) = (
+        scene.load(pair_base + SCENE_PAIR_SIDE_A) as u32,
+        scene.load(pair_base + SCENE_PAIR_SIDE_A_COUNT) as u32,
+    );
+    let (side_b_start, side_b_count) = (
+        scene.load(pair_base + SCENE_PAIR_SIDE_B) as u32,
+        scene.load(pair_base + SCENE_PAIR_SIDE_B_COUNT) as u32,
+    );
     let pair = WeightedPair {
         a_start: side_a_start,
         a_count: side_a_count,
@@ -2372,10 +2397,10 @@ struct PairSweep {
 }
 
 /// Stamp all contact rows for one body's CSR pair range from live poses.
-// qual:allow(complexity, max_cyclomatic=27) reason: "measured pair → point → separated/touching → friction/rolling row branching after extraction from cs_main_multi"
-// qual:allow(complexity, max_cognitive=86) reason: "measured pair → point → separated/touching → friction/rolling row branching after extraction from cs_main_multi"
+// qual:allow(complexity, max_cyclomatic=28) reason: "measured pair → point → separated/touching → friction/rolling row branching after extraction from cs_main_multi"
+// qual:allow(complexity, max_cognitive=88) reason: "measured pair → point → separated/touching → friction/rolling row branching after extraction from cs_main_multi"
 // qual:allow(complexity, max_nesting_depth=5) reason: "measured physical nesting is pair → point → branch → row gate"
-// qual:allow(complexity, max_function_lines=205) reason: "measured full contact-pair assembly (friction frame plus rolling/torsion couples), extracted verbatim from the shader entry"
+// qual:allow(complexity, max_function_lines=236) reason: "measured full contact-pair assembly (friction frame plus rolling/torsion couples), extracted verbatim from the shader entry"
 // qual:allow(srp, max_parameters=6) reason: "three shader resources, the assembled system/residual and the live body sweep context"
 // qual:allow(test_quality, untested) reason: "the extracted body is exercised end-to-end by device scene parity tests on Metal and lavapipe"
 #[inline(always)]
@@ -4288,7 +4313,7 @@ pub fn cs_main_scene_dual(
             &scene,
             lane,
             count.field_u32::<2>(),
-            count.field_u32::<6>(),
+            count.field_u32::<DUAL_SIDES_OFF_SLOT>(),
         );
     }
     if lane < count.field_u32::<1>() {

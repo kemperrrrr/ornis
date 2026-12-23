@@ -50,24 +50,27 @@ impl GpuContactScene {
         pair_sides: &[GpuPairSides],
         sides: &[GpuContactSide],
     ) -> Result<(), GpuContactSceneError> {
+        let malformed = |pair: usize, start: u32, count: u32, sides: usize| {
+            GpuContactSceneError::MalformedSideRegion {
+                pair,
+                start,
+                count,
+                sides,
+            }
+        };
         if pair_sides.len() != self.pairs || self.elements != 0 || self.sides != 0 {
-            return Err(GpuContactSceneError::MalformedSideRegion {
-                pair: 0,
-                start: 0,
-                count: 0,
-                sides: self.sides,
-            });
+            return Err(malformed(0, 0, 0, self.sides));
         }
         for (pair, range) in pair_sides.iter().enumerate() {
             let a_end = range.a_start as usize + range.a_count as usize;
             let b_end = range.b_start as usize + range.b_count as usize;
             if a_end > sides.len() || b_end > sides.len() {
-                return Err(GpuContactSceneError::MalformedSideRegion {
+                return Err(malformed(
                     pair,
-                    start: range.a_start.max(range.b_start),
-                    count: range.a_count + range.b_count,
-                    sides: sides.len(),
-                });
+                    range.a_start.max(range.b_start),
+                    range.a_count + range.b_count,
+                    sides.len(),
+                ));
             }
         }
         let base = self.words.len();

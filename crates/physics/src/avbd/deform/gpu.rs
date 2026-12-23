@@ -19,6 +19,7 @@ use crate::gpu::{GpuAvbdEdge, GpuAvbdMultiSystem, GpuAvbdPose};
 
 mod element;
 mod element_validate;
+mod readback;
 mod scene;
 
 /// Why the deformable roster cannot be projected onto the device kernel.
@@ -166,7 +167,7 @@ impl AvbdEngine {
         contact: usize,
         c: &SoftContact,
     ) -> Option<GpuDeformUnsupported> {
-        let weighted = c.is_weighted();
+        let weighted = scene::contact_is_weighted(c);
         if weighted && c.rigid.is_some() {
             return Some(GpuDeformUnsupported::WeightedRigid { contact });
         }

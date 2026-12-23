@@ -449,6 +449,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    // qual:allow(test_quality, no_sut) reason: "layout pin: the ABI constants themselves are the system under test"
     fn pair_record_keeps_the_legacy_prefix_and_appends_the_side_ranges() {
         // The M4 side-range words extend the M0 record: every legacy lane
         // keeps its offset, so a pre-M4 reader sees the same prefix.
