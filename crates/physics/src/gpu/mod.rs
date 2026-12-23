@@ -74,7 +74,8 @@ mod avbd_scene;
 mod si_batches;
 
 pub use aba::{
-    ABA_CHAIN_ENTRY, GpuAbaChain, GpuDriveBone, GpuDriveTick, WgpuAbaSolver, aba_chain_wgsl,
+    ABA_CHAIN_ENTRY, GpuAbaChain, GpuDriveBone, GpuDriveTick, GpuPoseBinding, GpuPoseInput,
+    WgpuAbaSolver, aba_chain_wgsl,
 };
 pub(crate) use avbd::GPU_BOOL_THRESHOLD;
 pub use avbd::{

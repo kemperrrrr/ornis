@@ -7,14 +7,18 @@
 //! the state every tick for comparison. Skip contract: no adapter means a note
 //! and a pass (`ORNIS_REQUIRE_GPU=1` fails instead), like the other GPU gates.
 
+// qual:allow(srp, file_length=750) reason: "one gate binary: the chain, the drive, the tether and the pose readback share one device harness; splitting it would duplicate the staging helpers"
 #![cfg(feature = "gpu")]
 
 use glam::{Quat, Vec3};
 use ornis_physics::articulated::{BaseJoint, FeatherstoneEngine};
 use ornis_physics::body::RigidBody;
 use ornis_physics::engine::PhysicsEngine;
-use ornis_physics::gpu::{GpuAbaChain, GpuDriveBone, GpuDriveTick, WgpuAbaSolver, aba_chain_wgsl};
-use ornis_physics::joint::{JointHandle, JointKind, JointMotor};
+use ornis_physics::gpu::{
+    GpuAbaChain, GpuDriveBone, GpuDriveTick, GpuPoseBinding, GpuPoseInput, WgpuAbaSolver,
+    aba_chain_wgsl,
+};
+use ornis_physics::joint::{JointHandle, JointKind, JointMotor, MotorKind, MotorModel};
 use std::sync::Arc;
 
 /// Fixed step of the parity ticks (s): the stiff follow servo is stable at
@@ -291,31 +295,48 @@ fn drive<'a>(anim: &'a [Quat], weights: &'a [f32], bones: &'a [GpuDriveBone]) ->
 }
 
 /// Runs `ticks` driven steps on the CPU engine and on the device chain of
-/// `base`, asserting parity after every tick. Skips (with `name` in the note)
-/// when the host has no adapter.
-fn run_driven(base: BaseJoint, ticks: usize, name: &str) {
+/// `base` with `weights`, asserting parity after every tick. `configure` is
+/// the CPU-side setup before the device capture (e.g. a tether motor). Skips
+/// (with `name` in the note) when the host has no adapter.
+fn run_chain(
+    base: BaseJoint,
+    weights: &[f32],
+    ticks: usize,
+    name: &str,
+    configure: impl FnOnce(&mut FeatherstoneEngine),
+) {
     let Some((device, queue)) = create_test_device() else {
         eprintln!("{name}: no wgpu adapter — skipped");
         return;
     };
     let (mut cpu, joints) = chain(base);
+    configure(&mut cpu);
     let mut device_engine = cpu.clone();
     let bones = bones();
-    let weights = weights();
     let first = anim(0);
-    let mut chain = GpuAbaChain::capture(&device_engine, &drive(&first, &weights, &bones));
+    let mut chain = GpuAbaChain::capture(&device_engine, &drive(&first, weights, &bones));
     let solver = WgpuAbaSolver::new(device, queue, chain.link_count);
     for tick in 0..ticks {
         let animated = anim(tick);
-        cpu_tick(&mut cpu, &joints, &bones, &animated, &weights);
-        chain.set_drive(&drive(&animated, &weights, &bones));
-        solver.upload(&chain);
-        solver.step(DT);
-        let words = solver.try_download(chain.link_count).expect("device state");
-        chain.set_state(&words);
-        chain.write_back(&mut device_engine);
+        tick_pair(
+            &mut cpu,
+            &mut device_engine,
+            &joints,
+            &mut chain,
+            &solver,
+            &bones,
+            &animated,
+            weights,
+        );
         expect_chain_parity(&cpu, &device_engine, tick);
     }
+}
+
+/// Runs `ticks` driven steps of the default drive on `base`, asserting
+/// parity after every tick. Skips (with `name` in the note) when the host
+/// has no adapter.
+fn run_driven(base: BaseJoint, ticks: usize, name: &str) {
+    run_chain(base, &weights(), ticks, name, |_| {});
 }
 
 /// Parity over driven ticks with a floating root: the 6×6 base solve, the
@@ -459,6 +480,62 @@ fn gpu_chain_tether_matches_the_cpu_engine() {
     }
 }
 
+/// Runs the tether parity of one motor over `ticks` driven steps, creating
+/// the device or skipping with `name`.
+fn run_tether(motor: JointMotor, ticks: usize, name: &str) {
+    run_chain(BaseJoint::Floating, &[1.0; 3], ticks, name, |engine| {
+        engine
+            .set_joint_motor(JointHandle::from(0usize), Some(motor))
+            .expect("floating root takes the tether");
+    });
+}
+
+/// Force-based tethers apply absolute gains (no articulated-inertia scaling)
+/// on both sides: same PD pull, same attitude error.
+#[test]
+fn gpu_chain_force_based_tether_matches_the_cpu_engine() {
+    let motor = JointMotor::try_new(
+        MotorKind::Position,
+        0.0,
+        0.0,
+        400.0,
+        20.0,
+        1.0e4,
+        MotorModel::ForceBased,
+    )
+    .expect("force-based tether");
+    run_tether(
+        motor,
+        4,
+        "gpu_chain_force_based_tether_matches_the_cpu_engine",
+    );
+}
+
+/// A small budget saturates the tether clamp on both torque and force: the
+/// kernel must clamp exactly like `clamp_vec`, not just when the budget is
+/// generous.
+#[test]
+fn gpu_chain_tether_budget_clamp_matches_the_cpu_engine() {
+    let motor = JointMotor::position(0.0, 400.0, 20.0, 0.05).expect("clamped tether");
+    run_tether(
+        motor,
+        4,
+        "gpu_chain_tether_budget_clamp_matches_the_cpu_engine",
+    );
+}
+
+/// A zero budget zeroes the tether wrench (CPU `clamp_vec` returns zero):
+/// the chain falls freely on both sides, no NaN from the division.
+#[test]
+fn gpu_chain_zero_tether_budget_matches_the_cpu_engine() {
+    let motor = JointMotor::position(0.0, 400.0, 20.0, 0.0).expect("zero-budget tether");
+    run_tether(
+        motor,
+        3,
+        "gpu_chain_zero_tether_budget_matches_the_cpu_engine",
+    );
+}
+
 /// Contact impulses reach the chain on both sides: `apply_impulse` stages the
 /// world impulse into the next step's bias force, exactly the CPU channel.
 #[test]
@@ -533,4 +610,270 @@ fn gpu_chain_resyncs_host_teleports_like_the_cpu() {
         );
         expect_chain_parity(&cpu, &device_engine, tick);
     }
+}
+
+/// The resync unwraps against the previous coordinate across the ±π cut and
+/// keeps counting over several turns: each tick teleports the child by more
+/// than half a turn, so a raw twist would sawtooth while `q` grows past
+/// `2π` on both sides.
+#[test]
+fn gpu_chain_resync_unwraps_multi_turn() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("gpu_chain_resync_unwraps_multi_turn: no wgpu adapter — skipped");
+        return;
+    };
+    let (mut cpu, joints) = chain(BaseJoint::Floating);
+    let mut device_engine = cpu.clone();
+    let bones = bones();
+    let weights = weights();
+    let first = anim(0);
+    let mut chain = GpuAbaChain::capture(&device_engine, &drive(&first, &weights, &bones));
+    let solver = WgpuAbaSolver::new(device, queue, chain.link_count);
+    let child = ornis_physics::BodyHandle::from(1usize);
+    for tick in 0..6 {
+        // 2.5 rad per tick crosses the half turn on every step: after three
+        // ticks the coordinate is beyond one full turn.
+        let step = Quat::from_rotation_z(2.5);
+        let body = cpu.get_body_mut(child).expect("child body");
+        body.orientation = step * body.orientation;
+        let (position, orientation) = (body.position, body.orientation);
+        assert!(chain.set_body_pose(child.index(), position, orientation));
+        let animated = anim(tick);
+        tick_pair(
+            &mut cpu,
+            &mut device_engine,
+            &joints,
+            &mut chain,
+            &solver,
+            &bones,
+            &animated,
+            &weights,
+        );
+        expect_chain_parity(&cpu, &device_engine, tick);
+    }
+    let angle = cpu.joint_angle(JointHandle::from(1usize)).expect("hinge");
+    assert!(
+        angle.abs() > core::f32::consts::TAU,
+        "coordinate must multi-turn: {angle}"
+    );
+}
+
+/// Words per pose record (mirrors the kernel's `POSE_WORDS` and the IK
+/// pass's `IK_RAGDOLL_JOINT_WORDS`): translation `vec4`, rotation `vec4`,
+/// weight `vec4`.
+const POSE_WORDS: usize = 12;
+
+/// CPU reference of the pose output: the §4.1 local sample
+/// (`sample_local_into`) packed in the record layout, every non-bone joint
+/// an identity record at weight zero.
+// qual:allow(srp, max_parameters=6) reason: "the chain, its bind frames, the output slots, the weights and the record count: one sample"
+fn cpu_pose_records(
+    engine: &FeatherstoneEngine,
+    bind_scale: &[Vec3],
+    parents: &[Option<usize>],
+    slots: &[u32],
+    weights: &[f32],
+    joints: usize,
+) -> Vec<u32> {
+    let mut out = vec![0u32; joints * POSE_WORDS];
+    for record in 0..joints {
+        out[record * POSE_WORDS + 7] = 1.0f32.to_bits();
+    }
+    for bone in 0..parents.len() {
+        let handle = ornis_physics::BodyHandle::from(bone);
+        let body = engine.get_body(handle).expect("chain body");
+        let (position, orientation) = (body.position, body.orientation);
+        let (translation, rotation) = match parents[bone] {
+            Some(parent) => {
+                let parent_handle = ornis_physics::BodyHandle::from(parent);
+                let parent_body = engine.get_body(parent_handle).expect("parent body");
+                let inverse = parent_body.orientation.inverse();
+                (
+                    inverse * (position - parent_body.position) / bind_scale[parent],
+                    inverse * orientation,
+                )
+            }
+            None => (position, orientation),
+        };
+        let at = slots[bone] as usize * POSE_WORDS;
+        for (lane, value) in [translation.x, translation.y, translation.z]
+            .into_iter()
+            .enumerate()
+        {
+            out[at + lane] = value.to_bits();
+        }
+        for (lane, value) in rotation.to_array().into_iter().enumerate() {
+            out[at + 4 + lane] = value.to_bits();
+        }
+        out[at + 8] = weights[bone].to_bits();
+    }
+    out
+}
+
+/// The pose output is the §4.1 local sample on the device: parent-relative
+/// pose divided by the parent bind scale, written at the skeleton slots,
+/// non-bone slots inert, weight lanes live.
+#[test]
+fn gpu_chain_pose_records_match_the_cpu_seam() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("gpu_chain_pose_records_match_the_cpu_seam: no wgpu adapter — skipped");
+        return;
+    };
+    let (mut cpu, joints) = chain(BaseJoint::Floating);
+    let mut device_engine = cpu.clone();
+    let bones = bones();
+    let weights = vec![1.0, 0.5, 0.25];
+    let slots = [0u32, 2, 4];
+    let bind_scale = [Vec3::ONE, Vec3::splat(0.5), Vec3::splat(2.0)];
+    let parents = [None, Some(0), Some(1)];
+    let bindings: Vec<GpuPoseBinding> = (0..parents.len())
+        .map(|bone| GpuPoseBinding {
+            joint: slots[bone],
+            parent: parents[bone],
+            parent_scale: parents[bone].map_or(Vec3::ONE, |parent| bind_scale[parent]),
+        })
+        .collect();
+    let first = anim(0);
+    let mut chain = GpuAbaChain::capture(&device_engine, &drive(&first, &weights, &bones));
+    chain.set_pose(&GpuPoseInput {
+        bindings: &bindings,
+        joints: 6,
+    });
+    let solver = WgpuAbaSolver::new_with_pose(device, queue, chain.link_count, 6);
+    for tick in 0..3 {
+        let animated = anim(tick);
+        tick_pair(
+            &mut cpu,
+            &mut device_engine,
+            &joints,
+            &mut chain,
+            &solver,
+            &bones,
+            &animated,
+            &weights,
+        );
+        let words = solver.try_download_pose(6).expect("device pose");
+        let want = cpu_pose_records(&cpu, &bind_scale, &parents, &slots, &weights, 6);
+        for (lane, (got, want)) in words.iter().zip(&want).enumerate() {
+            expect_close(
+                &format!("tick {tick} pose lane {lane}"),
+                f32::from_bits(*got),
+                f32::from_bits(*want),
+            );
+        }
+    }
+    // A degenerate parent scale makes that bone's record inert (weight
+    // zero, identity) instead of a non-finite pose; other bones still blend.
+    let mut broken = bindings.clone();
+    broken[2].parent_scale = Vec3::ZERO;
+    chain.set_pose(&GpuPoseInput {
+        bindings: &broken,
+        joints: 6,
+    });
+    solver.upload(&chain);
+    solver.step(DT);
+    let words = solver.try_download_pose(6).expect("device pose");
+    let at = slots[2] as usize * POSE_WORDS;
+    assert_eq!(f32::from_bits(words[at]), 0.0);
+    assert_eq!(f32::from_bits(words[at + 7]), 1.0);
+    assert_eq!(f32::from_bits(words[at + 8]), 0.0);
+    assert_eq!(f32::from_bits(words[8]), 1.0, "root record still blends");
+}
+
+/// The pose output is copied on the device into a destination buffer (the
+/// IK pass's side-data region shape): a prefix stays untouched and the
+/// copied records are the pose words, no readback in the copy itself.
+#[test]
+fn gpu_chain_pose_copy_lands_in_the_destination() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("gpu_chain_pose_copy_lands_in_the_destination: no wgpu adapter — skipped");
+        return;
+    };
+    let (engine, _) = chain(BaseJoint::Floating);
+    let bones = bones();
+    let weights = weights();
+    let first = anim(0);
+    let mut chain = GpuAbaChain::capture(&engine, &drive(&first, &weights, &bones));
+    let bindings: Vec<GpuPoseBinding> = (0..3)
+        .map(|bone| GpuPoseBinding {
+            joint: bone as u32,
+            parent: if bone == 0 { None } else { Some(bone - 1) },
+            parent_scale: Vec3::ONE,
+        })
+        .collect();
+    chain.set_pose(&GpuPoseInput {
+        bindings: &bindings,
+        joints: 3,
+    });
+    let solver = WgpuAbaSolver::new_with_pose(device.clone(), queue.clone(), chain.link_count, 3);
+    solver.upload(&chain);
+    solver.step(DT);
+    // Destination shaped like the IK side data: a 7-word prefix (palette
+    // slots) then the ragdoll records.
+    let prefix = 7u32;
+    let bytes = (prefix as usize + 3 * POSE_WORDS) * 4;
+    let buffer = |label: &str, usage: wgpu::BufferUsages, mapped: bool| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes as u64,
+            usage,
+            mapped_at_creation: mapped,
+        })
+    };
+    let destination = buffer(
+        "ik_side_data",
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        true,
+    );
+    let mut prefix_bytes = vec![0u8; prefix as usize * 4];
+    for (lane, word) in prefix_bytes.chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&(0xA000_0000 + lane as u32).to_le_bytes());
+    }
+    {
+        let mut view = destination
+            .slice(..)
+            .get_mapped_range_mut()
+            .expect("mapped destination");
+        view.slice(..prefix_bytes.len())
+            .copy_from_slice(&prefix_bytes);
+    }
+    destination.unmap();
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("pose_copy"),
+    });
+    solver.record_pose_copy(&mut encoder, &destination, u64::from(prefix) * 4, 3);
+    queue.submit([encoder.finish()]);
+    let pose = solver.try_download_pose(3).expect("device pose");
+    let readback = buffer(
+        "ik_side_data_readback",
+        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        false,
+    );
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("pose_copy_readback"),
+    });
+    encoder.copy_buffer_to_buffer(&destination, 0, &readback, 0, bytes as u64);
+    queue.submit([encoder.finish()]);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .ok();
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .ok();
+    let mapped = slice.get_mapped_range().expect("mapped range");
+    let words: &[u32] = bytemuck::cast_slice(&mapped);
+    for (lane, word) in words.iter().take(prefix as usize).enumerate() {
+        assert_eq!(*word, 0xA000_0000 + lane as u32, "prefix lane {lane}");
+    }
+    assert_eq!(&words[prefix as usize..], pose.as_slice());
+    drop(mapped);
+    readback.unmap();
 }
