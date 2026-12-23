@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1087) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1102) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
 //! One recording of a frame records five kinds of compute work into the
@@ -16,7 +16,7 @@
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1087) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1102) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;
@@ -990,6 +990,16 @@ fn emitter_params(instance: &EmitterInstance) -> ParticleParams {
     params.set_lane(abi::COL_SPEED, abi::LANE_W, emitter.size[1]);
     params.set_lane(abi::COL_ANGULAR, 0, emitter.angular_speed[0]);
     params.set_lane(abi::COL_ANGULAR, 1, emitter.angular_speed[1]);
+    let (rate, frames, columns, rows) = emitter.flipbook.lanes();
+    params.set_lane(abi::COL_FLIPBOOK, 0, rate);
+    params.set_lane(abi::COL_FLIPBOOK, 1, frames);
+    params.set_lane(abi::COL_FLIPBOOK, 2, columns);
+    params.set_lane(abi::COL_FLIPBOOK, abi::LANE_W, rows);
+    params.set_lane(
+        abi::COL_FLIPBOOK_MODE,
+        0,
+        emitter.flipbook.mode.kernel_id() as f32,
+    );
     params.set_column(abi::COL_COLOR_START, emitter.color_start.to_array());
     params.set_column(abi::COL_COLOR_END, emitter.color_end.to_array());
     params.set_lane(abi::COL_VIEW, 0, emitter.style.kernel_id() as f32);
@@ -1016,6 +1026,11 @@ fn merge_emitter(frame: &ParticleParams, emitter: &EmitterFrame) -> ParticlePara
     }
     params.set_column(abi::COL_SPEED, overlay.column(abi::COL_SPEED));
     params.set_column(abi::COL_ANGULAR, overlay.column(abi::COL_ANGULAR));
+    params.set_column(abi::COL_FLIPBOOK, overlay.column(abi::COL_FLIPBOOK));
+    params.set_column(
+        abi::COL_FLIPBOOK_MODE,
+        overlay.column(abi::COL_FLIPBOOK_MODE),
+    );
     params.set_column(abi::COL_COLOR_START, overlay.column(abi::COL_COLOR_START));
     params.set_column(abi::COL_COLOR_END, overlay.column(abi::COL_COLOR_END));
     params.set_lane(abi::COL_VIEW, 0, overlay.lane(abi::COL_VIEW, 0));

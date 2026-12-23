@@ -11,10 +11,16 @@
 use ornis_gpu_abi::particles::AGE;
 use ornis_gpu_abi::particles::ANGLE;
 use ornis_gpu_abi::particles::ANGULAR_SPEED;
+use ornis_gpu_abi::particles::ATLAS_COLUMNS;
+use ornis_gpu_abi::particles::ATLAS_ROWS;
 use ornis_gpu_abi::particles::BIRTH;
 use ornis_gpu_abi::particles::BLEND;
 use ornis_gpu_abi::particles::COLOR_END;
 use ornis_gpu_abi::particles::COLOR_START;
+use ornis_gpu_abi::particles::FLIPBOOK_COUNT;
+use ornis_gpu_abi::particles::FLIPBOOK_FRAME;
+use ornis_gpu_abi::particles::FLIPBOOK_MODE;
+use ornis_gpu_abi::particles::FLIPBOOK_RATE;
 use ornis_gpu_abi::particles::KEY;
 use ornis_gpu_abi::particles::LANE_W;
 
@@ -32,6 +38,7 @@ use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::Vec3;
 
+use crate::Flipbook;
 use crate::Particle;
 
 /// Source list of the simulate kernel (group 0, binding 1).
@@ -75,6 +82,14 @@ pub fn load_src(list: SrcList, base: u32) -> Particle {
         style: list.load(base + STYLE),
         angle: list.load(base + ANGLE),
         angular_speed: list.load(base + ANGULAR_SPEED),
+        flipbook: Flipbook {
+            frame: list.load(base + FLIPBOOK_FRAME),
+            rate: list.load(base + FLIPBOOK_RATE),
+            count: list.load(base + FLIPBOOK_COUNT),
+            mode: list.load(base + FLIPBOOK_MODE),
+            columns: list.load(base + ATLAS_COLUMNS),
+            rows: list.load(base + ATLAS_ROWS),
+        },
     }
 }
 
@@ -106,6 +121,12 @@ pub fn store_dst(list: DstList, base: u32, particle: Particle) {
     list.store(base + STYLE, particle.style);
     list.store(base + ANGLE, particle.angle);
     list.store(base + ANGULAR_SPEED, particle.angular_speed);
+    list.store(base + FLIPBOOK_FRAME, particle.flipbook.frame);
+    list.store(base + FLIPBOOK_RATE, particle.flipbook.rate);
+    list.store(base + FLIPBOOK_COUNT, particle.flipbook.count);
+    list.store(base + FLIPBOOK_MODE, particle.flipbook.mode);
+    list.store(base + ATLAS_COLUMNS, particle.flipbook.columns);
+    list.store(base + ATLAS_ROWS, particle.flipbook.rows);
 }
 
 /// Load the record at word `base` of the draw list.
@@ -141,6 +162,14 @@ pub fn load_draw(list: DrawList, base: u32) -> Particle {
         style: list.load(base + STYLE),
         angle: list.load(base + ANGLE),
         angular_speed: list.load(base + ANGULAR_SPEED),
+        flipbook: Flipbook {
+            frame: list.load(base + FLIPBOOK_FRAME),
+            rate: list.load(base + FLIPBOOK_RATE),
+            count: list.load(base + FLIPBOOK_COUNT),
+            mode: list.load(base + FLIPBOOK_MODE),
+            columns: list.load(base + ATLAS_COLUMNS),
+            rows: list.load(base + ATLAS_ROWS),
+        },
     }
 }
 
