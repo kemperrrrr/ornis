@@ -125,6 +125,9 @@ pub mod system;
 pub mod texture_upload;
 /// glTF texture image upload (`LoadedImage` → `wgpu` texture + sampler).
 pub mod textures;
+/// 2D tile maps: layered grids over one tile set with partial updates and
+/// streaming visible-window geometry.
+pub mod tilemap;
 /// Shared CPU texture representations used by import and rendering.
 pub use ornis_texture::{Ktx2Image, TextureEncoding, TextureImage};
 /// Transient pool — the dynamic half of the dissolved frame-plan shell
