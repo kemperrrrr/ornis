@@ -357,6 +357,10 @@ impl Renderer3D {
             *write_lock(&self.attach_model_history) =
                 Self::create_attach_history_buffer(device, slots);
             write_lock(&self.previous_attach_slots).clear();
+            // The per-object history was recreated empty too: the next
+            // history pass must not reproject from it.
+            self.history_reset
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             // A slot staged this frame may still carry `Valid` motion: with
             // the history reset there is no previous model to reproject
             // from, so the gate must read invalid for one frame.
@@ -525,6 +529,7 @@ impl Renderer3D {
             // The history buffer was just recreated empty: a remembered slot
             // would reproject from zeros, so the next frame starts historyless.
             write_lock(&self.previous_ik_slots).clear();
+            write_lock(&self.previous_attach_palette_slots).clear();
         }
     }
 

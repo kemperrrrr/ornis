@@ -511,13 +511,29 @@ pub struct Renderer3D {
     /// Palette slot each entity held last frame (GPU-IK history lookup).
     previous_ik_slots: std::sync::RwLock<HashMap<Entity, u32>>,
     /// GPU-side copy of the last presented frame's model matrix per
-    /// per-object slot: the motion-vector history of attach records the
-    /// GPU-IK pass patches in place. Slots reorder between frames, so
-    /// [`Self::previous_attach_slots`] keys the lookup by entity.
+    /// per-object slot: the motion-vector history of every record, including
+    /// the attach ones the GPU-IK pass patches in place. One compute pass
+    /// rotates it for all slots (see [`crate::ik`]); slots reorder between
+    /// frames, so the attach lookup is keyed by entity.
     attach_model_history: std::sync::RwLock<wgpu::Buffer>,
     /// Per-object slot each attached object held in the last presented
     /// frame (the attach history lookup).
     previous_attach_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// Palette slot of each attached object's target palette in the last
+    /// presented frame: the attach pass patches the palette on the GPU, so
+    /// the CPU previous palette cannot know its delta and the next frame
+    /// reprojects from the GPU history by entity instead.
+    previous_attach_palette_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// History source words the per-object model history pass reads: the
+    /// slot count and the order flag (see [`crate::ik`]). Written once per
+    /// frame by the record upload.
+    history_source: std::sync::RwLock<wgpu::Buffer>,
+    /// Per-object slots the history pass covers this frame (the record
+    /// count of the last upload).
+    history_slots: std::sync::atomic::AtomicU32,
+    /// Set when the per-object history was recreated empty (buffer growth):
+    /// the next history pass must not reproject from it.
+    history_reset: std::sync::atomic::AtomicBool,
     /// Per-object slot each attached object holds in the staged frame.
     staged_attach_slots: std::sync::RwLock<HashMap<Entity, u32>>,
     /// Motion-vector validity of the staged attached objects: valid only

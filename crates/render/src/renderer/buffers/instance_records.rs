@@ -32,6 +32,7 @@ use super::PerObjectGpu;
 use super::previous_instance_state;
 use super::staging_capacity_for_instances;
 use crate::gpu_culling::DirtyRange;
+use crate::ik::{HISTORY_SOURCE_COUNT, HISTORY_SOURCE_ORDER_KEPT, HISTORY_SOURCE_WORDS};
 use upload_runs::upload_ranges;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -135,7 +136,36 @@ impl Renderer3D {
         changed: Option<&ComponentChanges>,
     ) -> Vec<u32> {
         let mut cache = write_lock(&self.record_cache);
+        // The per-object history is slot-aligned: it may only be copied into
+        // the records when slot `i` still holds the entity it held when the
+        // history was published. A reordered frame keeps the CPU-staged
+        // previous model and re-aligns the history with its publish.
+        let count = frame
+            .instances
+            .len()
+            .min(self.max_objects.load(std::sync::atomic::Ordering::Relaxed) as usize);
+        let order_kept = frame.entities.len() >= count
+            && cache.records.len() == count
+            && cache.entities.len() == count
+            && cache.entities == frame.entities[..count];
         let dirty = self.stage_records(&mut cache, device, frame, changed);
+        // A history recreated empty by buffer growth must not reproject from
+        // zeros: the frame after the growth falls back to the CPU previous
+        // model and its publish re-fills the history.
+        let reset = self
+            .history_reset
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let slots = cache.records.len() as u32;
+        let mut source = [0u32; HISTORY_SOURCE_WORDS as usize];
+        source[HISTORY_SOURCE_COUNT as usize] = slots;
+        source[HISTORY_SOURCE_ORDER_KEPT as usize] = u32::from(!(order_kept && !reset));
+        queue.write_buffer(
+            &read_lock(&self.history_source),
+            0,
+            bytemuck::cast_slice(&source),
+        );
+        self.history_slots
+            .store(slots, std::sync::atomic::Ordering::Relaxed);
         // A production upload writes exactly the dirty runs; a test-util
         // build may owe the whole frame (reference switch, hook debt).
         #[cfg(any(test, feature = "test-util"))]

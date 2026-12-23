@@ -32,6 +32,23 @@ pub const SLOTS: u32 = 6;
 /// Binding 7: per-object records (read-write): the node stage patches the
 /// model/normal matrices of objects attached to solved nodes in place.
 pub const PER_OBJECTS: u32 = 7;
+/// Binding 0 of the history entries: the history source words
+/// ([`HISTORY_SOURCE_WORDS`]): slot count, then the order-kept flag.
+/// Shares the number with [`ROOTS`]; the history entries bind a different
+/// buffer there.
+pub const HISTORY_SOURCE: u32 = 0;
+/// Binding 4 of the history entries: one model matrix per per-object slot,
+/// the previous frame's models. Shares the number with [`SCRATCH`].
+pub const HISTORY_MODELS: u32 = 4;
+/// Word of the slot count in the history source buffer.
+pub const HISTORY_SOURCE_COUNT: u32 = 0;
+/// Word of the order flag in the history source buffer: `0` means the dense
+/// slot order did not change since the history was published, so history
+/// slot `i` belongs to the entity at slot `i`; any other value skips the
+/// previous-model copy for the frame.
+pub const HISTORY_SOURCE_ORDER_KEPT: u32 = 1;
+/// Words of the history source buffer.
+pub const HISTORY_SOURCE_WORDS: u32 = 2;
 
 // ── Per-root record (mirrors `IkRootMeta`) ───────────────────────────
 
@@ -203,6 +220,8 @@ pub const PER_OBJECT_WORDS: u32 = 52;
 pub const PER_OBJECT_MODEL: u32 = 0;
 /// Word of the normal matrix.
 pub const PER_OBJECT_NORMAL: u32 = 16;
+/// Word of the previous-model matrix (the history pass rotates it).
+pub const PER_OBJECT_PREVIOUS_MODEL: u32 = 32;
 
 /// Words per attachment record.
 pub const ATTACH_WORDS: u32 = 20;
