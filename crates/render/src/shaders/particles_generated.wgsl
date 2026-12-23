@@ -38,6 +38,7 @@ struct UniformStruct0_ {
     f36_: vec4<f32>,
     f37_: vec4<f32>,
     f38_: vec4<f32>,
+    f39_: vec4<f32>,
 }
 
 struct VertexOut {
@@ -69,6 +70,8 @@ var<storage> storage_0_5_: array<f32>;
 
 @compute @workgroup_size(1, 1, 1)
 fn cs_main_args(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
+    var window_u002e_sroa_u002e_0_u002e_055_: u32;
+
     let _e9 = uniform_struct_0_0_.f1_.y;
     let _e22 = atomicAdd((&atomic_storage_0_3_[u32(_e9)]), 0u);
     let _e26 = uniform_struct_0_0_.f1_.x;
@@ -78,16 +81,48 @@ fn cs_main_args(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) 
     let _e68 = uniform_struct_0_0_.f1_.y;
     let _e81 = atomicAdd((&atomic_storage_0_3_[u32(_e68)]), (_e60 - _e22));
     let _e89 = uniform_struct_0_0_.f7_.y;
+    let _e98 = bitcast<u32>(_e89);
     storage_0_4_[0u] = 4u;
     storage_0_4_[1u] = _e60;
     storage_0_4_[2u] = 0u;
     storage_0_4_[3u] = 0u;
-    storage_0_4_[4u] = bitcast<u32>(_e89);
+    storage_0_4_[4u] = _e98;
     storage_0_4_[5u] = _e60;
     storage_0_4_[6u] = 0u;
     storage_0_4_[7u] = 0u;
     storage_0_4_[8u] = 0u;
-    return;
+    let _e135 = uniform_struct_0_0_.f30_.x;
+    let _e148 = bitcast<u32>(_e135);
+    if (_e148 == 0u) {
+        return;
+    } else {
+        let _e151 = (_e60 / _e148);
+        let _e159 = (_e151 + select(0u, 1u, ((_e60 - (_e151 * _e148)) != 0u)));
+        window_u002e_sroa_u002e_0_u002e_055_ = 0u;
+        loop {
+            let _e163 = window_u002e_sroa_u002e_0_u002e_055_;
+            let _e164 = (_e163 * _e159);
+            let _e169 = select(0u, min((_e60 - _e164), _e159), (_e164 < _e60));
+            let _e171 = (_e163 * 9u);
+            storage_0_4_[_e171] = 4u;
+            storage_0_4_[(_e171 + 1u)] = _e169;
+            storage_0_4_[(_e171 + 2u)] = 0u;
+            storage_0_4_[(_e171 + 3u)] = _e164;
+            storage_0_4_[(_e171 + 4u)] = _e98;
+            storage_0_4_[(_e171 + 5u)] = _e169;
+            storage_0_4_[(_e171 + 6u)] = 0u;
+            storage_0_4_[(_e171 + 7u)] = 0u;
+            storage_0_4_[(_e171 + 8u)] = _e164;
+            let _e211 = (_e163 + 1u);
+            if (_e211 == _e148) {
+                break;
+            } else {
+                window_u002e_sroa_u002e_0_u002e_055_ = _e211;
+                continue;
+            }
+        }
+        return;
+    }
 }
 
 @compute @workgroup_size(1, 1, 1)
@@ -1732,31 +1767,31 @@ fn cs_main_spawn(@builtin(global_invocation_id) global_invocation_id_5: vec3<u32
         return;
     }
     let _e289 = (global_invocation_id_5.x + bitcast<u32>(_e15));
-    let _e294 = uniform_struct_0_0_.f30_.x;
-    let _e310 = uniform_struct_0_0_.f31_.x;
-    let _e314 = uniform_struct_0_0_.f31_.y;
-    let _e318 = uniform_struct_0_0_.f31_.z;
-    let _e322 = uniform_struct_0_0_.f31_.w;
-    let _e326 = uniform_struct_0_0_.f32_.x;
-    let _e330 = uniform_struct_0_0_.f32_.y;
-    let _e342 = uniform_struct_0_0_.f33_.x;
-    let _e346 = uniform_struct_0_0_.f33_.y;
-    let _e350 = uniform_struct_0_0_.f33_.z;
-    let _e354 = uniform_struct_0_0_.f33_.w;
-    let _e358 = uniform_struct_0_0_.f34_.x;
-    let _e362 = uniform_struct_0_0_.f34_.y;
-    let _e374 = uniform_struct_0_0_.f35_.x;
-    let _e378 = uniform_struct_0_0_.f35_.y;
-    let _e382 = uniform_struct_0_0_.f35_.z;
-    let _e386 = uniform_struct_0_0_.f35_.w;
-    let _e390 = uniform_struct_0_0_.f36_.x;
-    let _e394 = uniform_struct_0_0_.f36_.y;
-    let _e406 = uniform_struct_0_0_.f37_.x;
-    let _e410 = uniform_struct_0_0_.f37_.y;
-    let _e414 = uniform_struct_0_0_.f37_.z;
-    let _e418 = uniform_struct_0_0_.f37_.w;
-    let _e422 = uniform_struct_0_0_.f38_.x;
-    let _e426 = uniform_struct_0_0_.f38_.y;
+    let _e294 = uniform_struct_0_0_.f31_.x;
+    let _e310 = uniform_struct_0_0_.f32_.x;
+    let _e314 = uniform_struct_0_0_.f32_.y;
+    let _e318 = uniform_struct_0_0_.f32_.z;
+    let _e322 = uniform_struct_0_0_.f32_.w;
+    let _e326 = uniform_struct_0_0_.f33_.x;
+    let _e330 = uniform_struct_0_0_.f33_.y;
+    let _e342 = uniform_struct_0_0_.f34_.x;
+    let _e346 = uniform_struct_0_0_.f34_.y;
+    let _e350 = uniform_struct_0_0_.f34_.z;
+    let _e354 = uniform_struct_0_0_.f34_.w;
+    let _e358 = uniform_struct_0_0_.f35_.x;
+    let _e362 = uniform_struct_0_0_.f35_.y;
+    let _e374 = uniform_struct_0_0_.f36_.x;
+    let _e378 = uniform_struct_0_0_.f36_.y;
+    let _e382 = uniform_struct_0_0_.f36_.z;
+    let _e386 = uniform_struct_0_0_.f36_.w;
+    let _e390 = uniform_struct_0_0_.f37_.x;
+    let _e394 = uniform_struct_0_0_.f37_.y;
+    let _e406 = uniform_struct_0_0_.f38_.x;
+    let _e410 = uniform_struct_0_0_.f38_.y;
+    let _e414 = uniform_struct_0_0_.f38_.z;
+    let _e418 = uniform_struct_0_0_.f38_.w;
+    let _e422 = uniform_struct_0_0_.f39_.x;
+    let _e426 = uniform_struct_0_0_.f39_.y;
     desc[(0u + 8u)] = bitcast<u32>(_e19);
     desc[(0u + 9u)] = bitcast<u32>(_e39);
     desc[(0u + 10u)] = bitcast<u32>(_e43);

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1159) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
+// qual:allow(srp, file_length=1177) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
 //! Unit + GPU tests of the particle module.
 //!
 //! The pure tests run everywhere; the device tests skip (loudly, through
@@ -1240,16 +1240,35 @@ fn curve_sanitizes_orders_clamps_and_caps() {
     let times: Vec<f32> = emitter.curve.iter().map(|key| key.time).collect();
     assert_eq!(
         times,
-        vec![0.0, 0.2, 0.5, 0.9],
-        "the non-finite time is zero, the list is ordered, deduplicated and capped"
+        vec![0.2, 0.5, 0.9],
+        "the non-finite time (0) and the clamped endpoint (1) are dropped, the list is ordered, deduplicated and capped"
     );
-    assert_eq!(emitter.curve[0].size, 1.0);
-    assert_eq!(emitter.curve[1].size, 2.0, "the first key at a time wins");
-    assert_eq!(emitter.curve[3].size, 0.0, "a negative size clamps");
+    assert_eq!(emitter.curve[0].size, 2.0, "the first key at a time wins");
+    assert_eq!(emitter.curve[2].size, 0.0, "a negative size clamps");
     assert_eq!(
-        emitter.curve[3].color,
+        emitter.curve[2].color,
         Vec4::new(0.0, 0.0, 2.0, 1.0),
         "negative lanes clamp, HDR is kept, NaN degrades"
     );
-    assert_eq!(LookCurve::from_keys(&emitter.curve).count, 4);
+    assert_eq!(LookCurve::from_keys(&emitter.curve).count, 3);
+}
+
+#[test]
+fn curve_caps_at_the_record_capacity() {
+    use ornis_gpu_abi::particles::MAX_CURVE_KEYS;
+    let keys: Vec<ParticleCurveKey> = (1..=6)
+        .map(|index| ParticleCurveKey {
+            time: index as f32 * 0.1,
+            size: index as f32,
+            color: Vec4::ONE,
+        })
+        .collect();
+    let curve = LookCurve::from_keys(&keys);
+    assert_eq!(curve.count, MAX_CURVE_KEYS, "the record has a fixed region");
+    let times: Vec<f32> = curve.keys().iter().map(|key| key.time).collect();
+    assert_eq!(
+        times,
+        vec![0.1, 0.2, 0.3, 0.4],
+        "the earliest keys by time survive the cap"
+    );
 }

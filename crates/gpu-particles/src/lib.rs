@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=470) reason: "one kernel library: the shared record type, the spawn hash and the integration step the host reference mirrors"
+// qual:allow(srp, file_length=489) reason: "one kernel library: the shared record type, the spawn hash and the integration step the host reference mirrors"
 //! GPU particle system kernels for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One ping-pong list of self-contained particle records is advanced every
@@ -23,6 +23,7 @@
 
 use ornis_gpu_abi::particles::FLIPBOOK_LOOP;
 use ornis_gpu_abi::particles::FLIPBOOK_ONCE;
+use ornis_gpu_abi::particles::MAX_CURVE_KEYS;
 use ornis_gpu_abi::particles::MIN_JITTER_LEN2;
 use ornis_gpu_abi::particles::PARAM_COLUMNS;
 use ornis_gpu_abi::particles::STREAM_ANGLE;
@@ -226,6 +227,30 @@ impl Curve {
         key3: CurveKey::EMPTY,
     };
 
+    /// The key field at `index`, or `None` past the last field.
+    ///
+    /// One arm per field of the struct: the assertion below walks this to tie
+    /// [`MAX_CURVE_KEYS`] to the fields the record and the uniform carry.
+    const fn field(index: u32) -> Option<CurveKey> {
+        let curve = Self::EMPTY;
+        match index {
+            0 => Some(curve.key0),
+            1 => Some(curve.key1),
+            2 => Some(curve.key2),
+            3 => Some(curve.key3),
+            _ => None,
+        }
+    }
+
+    /// Number of concrete key fields of the struct.
+    const KEY_FIELDS: u32 = {
+        let mut count = 0;
+        while Self::field(count).is_some() {
+            count += 1;
+        }
+        count
+    };
+
     /// The key at `index` (`0..count`).
     ///
     /// The shader has no arrays, so the four keys are selected with an
@@ -244,6 +269,10 @@ impl Curve {
         }
     }
 }
+
+// The record stores and the uniform packs one slot per key field of `Curve`:
+// raising MAX_CURVE_KEYS without adding a field would drop keys silently.
+const _: () = assert!(MAX_CURVE_KEYS == Curve::KEY_FIELDS);
 
 /// One particle, as the record stores it (see [`ornis_gpu_abi::particles`]).
 ///

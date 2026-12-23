@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1673) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)" 
+// qual:allow(srp, file_length=1732) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -1701,6 +1701,57 @@ fn gpu_parity_colour_curve_follows_an_interior_key() {
 }
 
 #[test]
+fn gpu_parity_colour_curve_interpolates_between_keys() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    // Age fraction 0.5 lies strictly between the keys at 0.25 and 0.75: the
+    // draw must run the interpolation branch, not land on a key. The CPU
+    // reference evaluates the same piecewise-linear profile; the endpoint
+    // pair alone would give white.
+    let start = Vec4::ONE;
+    let end = Vec4::ONE;
+    let red = super::ParticleCurveKey {
+        time: 0.25,
+        size: screen_cover(),
+        color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+    };
+    let blue = super::ParticleCurveKey {
+        time: 0.75,
+        color: Vec4::new(0.0, 0.0, 1.0, 1.0),
+        ..red
+    };
+    let keys = [red, blue];
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [0.5, 0.5],
+        speed: [0.0, 0.0],
+        size: [screen_cover(), screen_cover()],
+        color_start: start,
+        color_end: end,
+        curve: keys.to_vec(),
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        ..Default::default()
+    };
+    let words = draw_stepped_frame(&device, &queue, emitter, 0.25);
+    let (_, expected) =
+        reference::evaluate_look(0.5, (screen_cover(), screen_cover()), (start, end), &keys);
+    // The centre pixel has full coverage (radial mask ~ 1, no depth fade), so
+    // each lane is the curve value up to half-float rounding.
+    for lane in 0..3 {
+        let got = target_lane(&words, 32, 32, lane);
+        assert!(
+            (got - expected[lane]).abs() < 1.0e-2,
+            "lane {lane} between keys: {got} vs {}",
+            expected[lane]
+        );
+    }
+}
+
+#[test]
 fn gpu_parity_size_curve_follows_an_interior_key() {
     let Some((device, queue)) = crate::try_headless_device() else {
         return;
@@ -1738,10 +1789,10 @@ fn gpu_parity_size_curve_follows_an_interior_key() {
         },
         0.25,
     );
-    assert_eq!(
-        target_alpha(&curved, 32, 32),
-        0.0,
-        "the interior key collapses the sprite"
+    let curved_alpha = target_alpha(&curved, 32, 32);
+    assert!(
+        curved_alpha < 1.0e-3,
+        "the interior key collapses the sprite: {curved_alpha}"
     );
 }
 

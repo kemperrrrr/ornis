@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it" 
+// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
 //! One recording of a frame records five kinds of compute work into the
@@ -16,7 +16,7 @@
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it" 
+// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;
@@ -47,6 +47,15 @@ use crate::shaders::particles_generated as shader;
 /// parameter block (`PARAM_COLUMNS` `vec4`s; the look curve is the widest
 /// part).
 const PARAM_STRIDE: u64 = 768;
+
+/// Uniform offset alignment wgpu guarantees (`min_uniform_buffer_offset_alignment`
+/// limit, 256 on every backend the engine runs).
+const UNIFORM_ALIGN: u64 = 256;
+
+// One parameter block must fit inside a stride (the dynamic offset indexes
+// whole blocks), and a stride must be a multiple of the offset alignment.
+const _: () = assert!(ParticleParams::BYTE_SIZE as u64 <= PARAM_STRIDE);
+const _: () = assert!(PARAM_STRIDE.is_multiple_of(UNIFORM_ALIGN));
 
 /// Parameter blocks one recording needs on top of its emitters: the frame
 /// block (index 0), the deferred billboard block, the mesh block and the
