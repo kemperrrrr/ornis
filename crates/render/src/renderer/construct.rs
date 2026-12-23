@@ -211,6 +211,10 @@ impl Renderer3D {
             previous_ik_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
             attach_model_history: std::sync::RwLock::new(attach_model_history),
             previous_attach_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
+            previous_attach_palette_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
+            history_source: std::sync::RwLock::new(Self::create_history_source_buffer(device)),
+            history_slots: std::sync::atomic::AtomicU32::new(0),
+            history_reset: std::sync::atomic::AtomicBool::new(false),
             staged_attach_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
             attach_motion: std::sync::RwLock::new(std::collections::HashMap::new()),
             previous_skin_palettes: std::sync::RwLock::new(std::collections::HashMap::new()),
@@ -573,12 +577,29 @@ impl Renderer3D {
     /// One model matrix per per-object slot: the GPU attach history the
     /// motion-vector copies rotate (see `Renderer3D::attach_model_history`).
     /// `COPY_SRC` feeds the record's previous model, `COPY_DST` the next
-    /// frame's history.
+    /// frame's history, and `STORAGE` lets the history pass rotate every slot
+    /// in one dispatch.
     pub(super) fn create_attach_history_buffer(device: &wgpu::Device, slots: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("attach model history buffer"),
             size: crate::ik::MATRIX_BYTES * u64::from(slots.max(1)),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// The two history source words (slot count, order flag) the per-object
+    /// history pass reads; [`Renderer3D::upload_records`] rewrites them per
+    /// frame. `COPY_SRC` lets a gate read them back.
+    pub(super) fn create_history_source_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("per-object history source"),
+            size: u64::from(crate::ik::HISTORY_SOURCE_WORDS) * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
     }
