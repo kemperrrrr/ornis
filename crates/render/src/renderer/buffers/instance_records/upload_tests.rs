@@ -170,6 +170,15 @@ impl Rig {
         self.upload_reference();
     }
 
+    /// The history source words (slot count, order flag) of the last upload.
+    fn history_source(&self) -> [u32; 2] {
+        let buffer = read_lock(&self.renderer.history_source);
+        let bytes =
+            crate::read_bytes_back(&self.device, &self.queue, &buffer, 8).expect("history source");
+        let words: &[u32] = bytemuck::cast_slice(&bytes);
+        [words[0], words[1]]
+    }
+
     /// The per-object buffer's first `len` records, as bytes.
     fn resident(&self) -> Vec<u8> {
         let bytes = (self.instances.len() * RECORD_BYTES) as u64;
@@ -219,6 +228,34 @@ impl Rig {
 /// frame, a sparse move (runs), close movers (one merged run), a feed
 /// naming most of the frame, a reordered entity list of the same length
 /// (both rebuild), growth (new buffer, full write), and a shrunk list.
+/// The history source follows the entity order: the first upload has no
+/// history, an unchanged order keeps it, a reordered list invalidates it.
+#[test]
+fn history_source_tracks_the_dense_order() {
+    let Some(mut rig) = Rig::new(4) else {
+        return;
+    };
+    rig.upload_moved(&[0], true);
+    assert_eq!(
+        rig.history_source(),
+        [4, 1],
+        "no history on the first upload"
+    );
+    rig.upload_moved(&[1], false);
+    assert_eq!(
+        rig.history_source(),
+        [4, 0],
+        "the same dense order keeps the history"
+    );
+    rig.entities.swap(0, 1);
+    rig.upload_moved(&[0], false);
+    assert_eq!(
+        rig.history_source(),
+        [4, 1],
+        "a reordered entity list invalidates the history"
+    );
+}
+
 #[test]
 fn dirty_uploads_match_the_cache_and_a_full_rebuild() {
     let Some(mut rig) = Rig::new(4096) else {
