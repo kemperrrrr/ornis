@@ -170,13 +170,29 @@ impl Rig {
         self.upload_reference();
     }
 
-    /// The history source words (slot count, order flag) of the last upload.
-    fn history_source(&self) -> [u32; 2] {
+    /// The history source header (slot count, order flag, publication
+    /// generation) of the last upload.
+    fn history_source(&self) -> [u32; 3] {
         let buffer = read_lock(&self.renderer.history_source);
         let bytes =
-            crate::read_bytes_back(&self.device, &self.queue, &buffer, 8).expect("history source");
+            crate::read_bytes_back(&self.device, &self.queue, &buffer, 12).expect("history source");
         let words: &[u32] = bytemuck::cast_slice(&bytes);
-        [words[0], words[1]]
+        [words[0], words[1], words[2]]
+    }
+
+    /// The slot mapping words of the last upload (empty when the order was
+    /// kept and the upload wrote the header alone).
+    fn history_mapping(&self) -> Vec<u32> {
+        let [count, flag, _] = self.history_source();
+        if flag == 0 || count == 0 {
+            return Vec::new();
+        }
+        let buffer = read_lock(&self.renderer.history_source);
+        let bytes =
+            crate::read_bytes_back(&self.device, &self.queue, &buffer, u64::from(3 + count) * 4)
+                .expect("history source");
+        let words: &[u32] = bytemuck::cast_slice(&bytes);
+        words[3..].iter().take(count as usize).copied().collect()
     }
 
     /// The per-object buffer's first `len` records, as bytes.
@@ -228,34 +244,6 @@ impl Rig {
 /// frame, a sparse move (runs), close movers (one merged run), a feed
 /// naming most of the frame, a reordered entity list of the same length
 /// (both rebuild), growth (new buffer, full write), and a shrunk list.
-/// The history source follows the entity order: the first upload has no
-/// history, an unchanged order keeps it, a reordered list invalidates it.
-#[test]
-fn history_source_tracks_the_dense_order() {
-    let Some(mut rig) = Rig::new(4) else {
-        return;
-    };
-    rig.upload_moved(&[0], true);
-    assert_eq!(
-        rig.history_source(),
-        [4, 1],
-        "no history on the first upload"
-    );
-    rig.upload_moved(&[1], false);
-    assert_eq!(
-        rig.history_source(),
-        [4, 0],
-        "the same dense order keeps the history"
-    );
-    rig.entities.swap(0, 1);
-    rig.upload_moved(&[0], false);
-    assert_eq!(
-        rig.history_source(),
-        [4, 1],
-        "a reordered entity list invalidates the history"
-    );
-}
-
 #[test]
 fn dirty_uploads_match_the_cache_and_a_full_rebuild() {
     let Some(mut rig) = Rig::new(4096) else {
@@ -290,6 +278,134 @@ fn dirty_uploads_match_the_cache_and_a_full_rebuild() {
     rig.resize(1000);
     let _ = rig.upload_moved(&[5], false);
     rig.assert_resident("shrunk list");
+}
+
+/// The history source follows the publication, not the previous build: an
+/// upload only claims the dense order when the history was published for it
+/// (the generation matches), and a reorder maps entities instead of
+/// dropping the history.
+#[test]
+fn history_source_tracks_the_published_order() {
+    let Some(mut rig) = Rig::new(4) else {
+        return;
+    };
+    rig.upload_moved(&[0], true);
+    assert_eq!(
+        rig.history_source()[..2],
+        [4, 1],
+        "no history on the first upload"
+    );
+    // Two uploads before a render: the second cannot claim the first's
+    // order, because no publish happened in between.
+    rig.upload_moved(&[1], false);
+    assert_eq!(
+        rig.history_source()[..2],
+        [4, 1],
+        "no publish between the uploads"
+    );
+    rig.renderer.publish_history_for_test();
+    rig.upload_moved(&[1], false);
+    let published = rig.history_source();
+    assert_eq!(
+        published[..2],
+        [4, 0],
+        "the same dense order keeps the history"
+    );
+    assert_ne!(
+        published[2], 0,
+        "the source carries the publication generation"
+    );
+    // A reorder keeps the history through the entity mapping.
+    rig.entities.swap(0, 1);
+    rig.upload_moved(&[0], false);
+    assert_eq!(
+        rig.history_source()[..2],
+        [4, 1],
+        "a reorder reads the mapping"
+    );
+    assert_eq!(
+        rig.history_mapping(),
+        vec![1, 0, 2, 3],
+        "slot i maps to the entity's slot at publication"
+    );
+    // Two uploads before the next publish: both map against the published
+    // order, not against the first upload's order.
+    rig.entities = vec![
+        rig.entities[2],
+        rig.entities[0],
+        rig.entities[1],
+        rig.entities[3],
+    ];
+    rig.upload_moved(&[0], false);
+    assert_eq!(rig.history_mapping(), vec![2, 1, 0, 3]);
+    rig.upload_moved(&[0], false);
+    assert_eq!(
+        rig.history_mapping(),
+        vec![2, 1, 0, 3],
+        "the second upload maps against the publication, not the first upload"
+    );
+    // After the publish the new order is the identity.
+    rig.renderer.publish_history_for_test();
+    rig.upload_moved(&[1], false);
+    assert_eq!(
+        rig.history_source()[..2],
+        [4, 0],
+        "the published order is kept"
+    );
+}
+
+/// A frame whose entity list is shorter than the instance list maps the
+/// tail slots to the sentinel: no history is borrowed for an identity the
+/// frame does not name.
+#[test]
+fn history_mapping_never_borrows_for_unnamed_tail_slots() {
+    let Some(mut rig) = Rig::new(4) else {
+        return;
+    };
+    rig.upload_moved(&[], true);
+    rig.renderer.publish_history_for_test();
+    rig.entities.truncate(2);
+    rig.renderer.upload_instances_with_motion_flags(
+        &rig.device,
+        &rig.queue,
+        &rig.instances,
+        &rig.motion_valid,
+        &rig.entities,
+    );
+    assert_eq!(
+        rig.history_mapping(),
+        vec![0, 1, u32::MAX, u32::MAX],
+        "named slots map, unnamed ones keep the staged previous model"
+    );
+}
+
+/// A buffer growth recreates the history empty: every upload before the next
+/// publish falls back to the CPU previous model, not only the one that
+/// consumed the reset flag.
+#[test]
+fn history_growth_keeps_the_fallback_for_every_upload_before_a_publish() {
+    let Some(mut rig) = Rig::new(4) else {
+        return;
+    };
+    rig.upload_moved(&[], true);
+    rig.renderer.publish_history_for_test();
+    rig.resize(9000);
+    rig.upload_moved(&[], false);
+    assert_eq!(
+        rig.history_source()[..2],
+        [9000, 1],
+        "the growth invalidates the history"
+    );
+    assert!(
+        rig.history_mapping().iter().all(|slot| *slot == u32::MAX),
+        "no slot maps into a recreated empty history"
+    );
+    rig.upload_moved(&[], false);
+    assert_eq!(
+        rig.history_source()[..2],
+        [9000, 1],
+        "a second upload before a publish still cannot claim it"
+    );
 }
 
 /// A motion-validity flip without a pose change (a custom mesh turning

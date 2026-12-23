@@ -212,7 +212,12 @@ impl Renderer3D {
             attach_model_history: std::sync::RwLock::new(attach_model_history),
             previous_attach_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
             previous_attach_palette_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
-            history_source: std::sync::RwLock::new(Self::create_history_source_buffer(device)),
+            history_source: std::sync::RwLock::new(Self::create_history_source_buffer(
+                device,
+                max_objects,
+            )),
+            published_history: std::sync::RwLock::new(crate::ik::HistoryAlignment::default()),
+            history_generation: std::sync::atomic::AtomicU32::new(1),
             history_slots: std::sync::atomic::AtomicU32::new(0),
             history_reset: std::sync::atomic::AtomicBool::new(false),
             staged_attach_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
@@ -590,13 +595,15 @@ impl Renderer3D {
         })
     }
 
-    /// The two history source words (slot count, order flag) the per-object
-    /// history pass reads; [`Renderer3D::upload_records`] rewrites them per
-    /// frame. `COPY_SRC` lets a gate read them back.
-    pub(super) fn create_history_source_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    /// The per-object history source block the history pass reads: the header
+    /// (slot count, order flag, publication generation) and one mapping word
+    /// per slot; [`Renderer3D::upload_records`] rewrites it per frame.
+    /// `COPY_SRC` lets a gate read it back.
+    pub(super) fn create_history_source_buffer(device: &wgpu::Device, slots: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("per-object history source"),
-            size: u64::from(crate::ik::HISTORY_SOURCE_WORDS) * 4,
+            size: (u64::from(crate::ik::HISTORY_SOURCE_WORDS) + u64::from(slots))
+                * crate::ik::WORD_BYTES,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,

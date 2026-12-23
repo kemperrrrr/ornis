@@ -358,9 +358,14 @@ impl Renderer3D {
                 Self::create_attach_history_buffer(device, slots);
             write_lock(&self.previous_attach_slots).clear();
             // The per-object history was recreated empty too: the next
-            // history pass must not reproject from it.
+            // history pass must not reproject from it. The generation bump
+            // invalidates every alignment snapshot an upload could still
+            // claim from before the growth.
             self.history_reset
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.history_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *write_lock(&self.published_history) = crate::ik::HistoryAlignment::default();
             // A slot staged this frame may still carry `Valid` motion: with
             // the history reset there is no previous model to reproject
             // from, so the gate must read invalid for one frame.

@@ -91,6 +91,10 @@ fn render_cameras(
     let frame_state = resources.get::<Mutex<GpuFrameState>>().unwrap();
     let mut fs = frame_state.lock().unwrap();
     let buffers = resources.get::<FrameCommandBuffers>().unwrap();
+    // A window frame published these entries; a camera pass draws a filtered
+    // subset of the frame and must not replace them with its own.
+    let sentinel = ornis_core::Entity::new(0xDEAD);
+    fs.renderer.seed_attach_history_for_test(sentinel, 3, 5);
     let orders: Vec<&str> = state
         .camera_passes
         .iter()
@@ -98,6 +102,11 @@ fn render_cameras(
         .collect();
     assert_eq!(orders, ["included", "excluded"], "lower order draws first");
     render_camera_passes(device, queue, &mut fs, &mesh, &customs, &mut state, buffers);
+    assert_eq!(
+        fs.renderer.attach_history_for_test(sentinel),
+        (Some(3), Some(5)),
+        "camera passes keep the window frame's attach history"
+    );
     let read = |name: &str| {
         let handle = state
             .cameras

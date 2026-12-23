@@ -7,11 +7,14 @@
 //! it copies last frame's model into every record's `previous_model`, after
 //! the attach pass it publishes the solved model as next frame's history.
 //!
-//! The source buffer carries the slot count and an order flag. When the
-//! dense slot order changed between frames, history slot `i` may belong to
-//! another entity, so the previous-model copy is skipped for that frame (the
-//! CPU-staged previous model stays in place) and the publish re-aligns the
-//! history to the new order.
+//! The source buffer carries the slot count, an order flag and a mapping of
+//! current dense slot → dense slot at publication. When the dense slot order
+//! did not change, history slot `i` belongs to the entity at slot `i` and the
+//! previous-model copy is the identity. When it changed, the mapping restores
+//! the per-entity correspondence: slot `i`'s previous model is the history of
+//! the slot its entity occupied last frame, or the copy is skipped when the
+//! entity has no published history (the CPU-staged previous model stays).
+//! The publish then re-aligns the history to the new order.
 //!
 //! Both entries are part of the `ornis-gpu-ik` artifact (`--entry all`).
 
@@ -22,8 +25,8 @@ use ornis_gpu_shader::StorageAccess;
 use ornis_gpu_shader::gpu_entry;
 
 use crate::layout::{
-    HISTORY_SOURCE_COUNT, HISTORY_SOURCE_ORDER_KEPT, PER_OBJECT_MODEL, PER_OBJECT_PREVIOUS_MODEL,
-    PER_OBJECT_WORDS,
+    HISTORY_SLOT_NONE, HISTORY_SOURCE_COUNT, HISTORY_SOURCE_MAPPING, HISTORY_SOURCE_ORDER_KEPT,
+    PER_OBJECT_MODEL, PER_OBJECT_PREVIOUS_MODEL, PER_OBJECT_WORDS,
 };
 
 /// Words of one model matrix (four `vec4` columns).
@@ -45,8 +48,9 @@ fn copy_matrix<const S: u32, const D: u32, A: StorageAccess>(
     }
 }
 
-/// Rotates the history of slot `id`: history → previous model, or
-/// model → history when `publish` is set.
+/// Rotates the history of slot `id`: history → previous model (identity or
+/// through the mapping when the dense order changed), or model → history when
+/// `publish` is set.
 // qual:allow(test_quality, untested) reason: "shader helper; the render history gate runs the generated WGSL on a device against the CPU copies"
 fn rotate<const S: u32, const H: u32, const P: u32>(
     id: u32,
@@ -72,11 +76,25 @@ fn rotate<const S: u32, const H: u32, const P: u32>(
             per_objects,
             id * PER_OBJECT_WORDS + PER_OBJECT_PREVIOUS_MODEL,
         );
+    } else {
+        // The dense order changed: the mapping names the slot this slot's
+        // entity occupied at publication, or the sentinel when the entity has
+        // no history (a new one, or one past the published block).
+        let from = source.load(HISTORY_SOURCE_MAPPING + id);
+        if from != HISTORY_SLOT_NONE {
+            copy_matrix(
+                history,
+                from * MATRIX_WORDS,
+                per_objects,
+                id * PER_OBJECT_WORDS + PER_OBJECT_PREVIOUS_MODEL,
+            );
+        }
     }
 }
 
-/// Copies the per-object history into `previous_model` for every slot of an
-/// unchanged dense order (the source's order flag decides).
+/// Copies the per-object history into `previous_model` for every slot: the
+/// identity when the dense order is unchanged, the source's slot mapping
+/// when it changed (the source's order flag decides).
 #[gpu_entry(compute(threads(64)))]
 pub fn cs_main_history_previous(
     id: u32,
