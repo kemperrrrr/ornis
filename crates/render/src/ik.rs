@@ -34,6 +34,7 @@
 mod attach;
 mod entry;
 mod history;
+mod pose;
 
 use attach::patch_attach_palettes;
 pub use attach::{
@@ -48,6 +49,7 @@ pub use history::{
     HISTORY_SOURCE_GENERATION, HISTORY_SOURCE_MAPPING, HISTORY_SOURCE_ORDER_KEPT,
     HISTORY_SOURCE_WORDS,
 };
+pub use pose::RagdollPoseSource;
 
 /// Entry point of the translated IK kernel (`ornis-gpu-ik`).
 pub const IK_ENTRY: &str = "cs_main";
@@ -346,6 +348,7 @@ impl IkBufferCache {
             root_count: entry.root_count,
             palette_slots: slots.to_vec(),
             ragdoll_words: entry.ragdoll.len() as u64,
+            ragdoll_pose: entry.ragdoll_pose.clone(),
             history,
             attach_targets: attach_targets.iter().map(|target| target.entity).collect(),
             attach_palette_slots: attach_targets
@@ -387,6 +390,10 @@ pub struct IkDraw {
     /// (`IkEntry::ragdoll.len()`): the region [`Self::record_ragdoll_pose`]
     /// can fill from the device.
     pub ragdoll_words: u64,
+    /// Device pose of the root's GPU ragdoll chain, when its owner staged one
+    /// ([`RagdollPoseSource`]): [`Self::record_ragdoll_pose`] overwrites the
+    /// CPU-packed region with it before the solve.
+    pub ragdoll_pose: Option<RagdollPoseSource>,
     /// Motion-vector history copies `(previous, current)` per slot: the
     /// palette lives only on the GPU, so the previous bytes come from the
     /// history buffer instead of a host rebuild. A first-seen slot has no
@@ -411,45 +418,6 @@ impl IkDraw {
     /// ([`Self::record_ragdoll_pose`]) address the region here.
     pub fn ragdoll_offset(&self) -> u64 {
         self.palette_slots.len() as u64 * WORD_BYTES
-    }
-
-    /// Records a GPU→GPU copy of `joints` ragdoll pose records from `source`
-    /// into the side-data region of this draw: the hand-off point for a
-    /// device-resident ragdoll chain. The chain's owner records this after
-    /// its own dispatch and before [`IkCompute::record`] consumes the pass,
-    /// so the pose never comes back to the CPU; `source` stays the
-    /// producer's buffer.
-    ///
-    /// `source_offset` and the destination offset are 4-byte aligned;
-    /// `source` needs `COPY_SRC` (the side-data buffer has `COPY_DST`).
-    /// Returns `false` (recording nothing) when no ragdoll region was
-    /// staged, `joints` does not fit it, or the source range is out of
-    /// bounds.
-    // qual:api — render-side hand-off point for a device-resident ragdoll;
-    // its first in-tree reader is the GPU gate.
-    pub fn record_ragdoll_pose(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        source: &wgpu::Buffer,
-        source_offset: u64,
-        joints: u32,
-    ) -> bool {
-        let size =
-            u64::from(joints) * u64::from(ornis_animation::IK_RAGDOLL_JOINT_WORDS) * WORD_BYTES;
-        if size == 0 || size > self.ragdoll_words * WORD_BYTES {
-            return false;
-        }
-        if !source_offset.is_multiple_of(WORD_BYTES) || source_offset + size > source.size() {
-            return false;
-        }
-        encoder.copy_buffer_to_buffer(
-            source,
-            source_offset,
-            &self.buffers.slots,
-            self.ragdoll_offset(),
-            size,
-        );
-        true
     }
 }
 

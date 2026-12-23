@@ -7,6 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Unified gameplay runtime hosting a single World/Engine/Schedule"
 
+[features]
+default = []
+# Native-only GPU ragdoll chain owner (`docs/ragdoll-design.md` §8.7): steps
+# an ABA chain on the render context's device next to the CPU chain. Off by
+# default; the CPU chain stays the reference and the fallback.
+gpu = ["ornis-physics/gpu"]
+
 [dependencies]
 editor-backend = { path = "../editor-backend", version = "0.1.0" }
 # The wire contract itself (foundation layer): the engine speaks the
@@ -26,6 +33,11 @@ glam = "0.34"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2.0"
+
+[dev-dependencies]
+# The GPU ragdoll tests create a headless device through the render test
+# bootstrap; the feature unifies with the normal `ornis-render` dependency.
+ornis-render = { path = "../render", version = "0.1.0", features = ["test-util"] }
 
 [lints]
 workspace = true
