@@ -232,6 +232,24 @@ pub struct IkBufferCache(
     std::collections::HashMap<ornis_core::Entity, crate::ik::Shared<IkBuffers>>,
 );
 
+/// Copies root words and patches their staged palette-slot metadata.
+fn stage_roots(entry: &IkEntry, slots: &[u32]) -> Vec<u32> {
+    let mut roots = entry.roots.clone();
+    if let Some(first) = slots.first() {
+        // The slot list lives in its own binding, so its offset is zero.
+        if let Some(count) = roots.get_mut(META_SLOT_COUNT as usize) {
+            *count = slots.len() as u32;
+        }
+        if let Some(offset) = roots.get_mut(META_SLOT_LIST_OFFSET as usize) {
+            *offset = 0;
+        }
+        if let Some(slot) = roots.get_mut(META_PALETTE_SLOT as usize) {
+            *slot = *first;
+        }
+    }
+    roots
+}
+
 impl IkBufferCache {
     /// Stages one root group: patches the record's slot list, uploads the
     /// words into the root's cached buffers (recreating them on growth) and
@@ -290,19 +308,7 @@ impl IkBufferCache {
             history,
             attach_targets,
         } = stage;
-        let mut roots = entry.roots.clone();
-        if let Some(first) = slots.first() {
-            // The slot list lives in its own binding, so its offset is zero.
-            if let Some(count) = roots.get_mut(META_SLOT_COUNT as usize) {
-                *count = slots.len() as u32;
-            }
-            if let Some(offset) = roots.get_mut(META_SLOT_LIST_OFFSET as usize) {
-                *offset = 0;
-            }
-            if let Some(slot) = roots.get_mut(META_PALETTE_SLOT as usize) {
-                *slot = *first;
-            }
-        }
+        let roots = stage_roots(entry, slots);
         // The attach records follow the node block in record order, and the
         // stage list is filtered the same way `nodes_with_slots` dropped
         // unresolved targets, so entry `i` of the list is record `i` of the
