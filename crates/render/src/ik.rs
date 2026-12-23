@@ -41,6 +41,12 @@ pub use attach::{
     publish_attach_models, publish_attach_palettes,
 };
 pub use entry::IkEntry;
+pub(crate) use history::HistoryAlignment;
+pub use history::{
+    HISTORY_MODELS_BINDING, HISTORY_SLOT_NONE, HISTORY_SOURCE_BINDING, HISTORY_SOURCE_COUNT,
+    HISTORY_SOURCE_GENERATION, HISTORY_SOURCE_MAPPING, HISTORY_SOURCE_ORDER_KEPT,
+    HISTORY_SOURCE_WORDS,
+};
 
 /// Entry point of the translated IK kernel (`ornis-gpu-ik`).
 pub const IK_ENTRY: &str = "cs_main";
@@ -65,7 +71,7 @@ pub const SCRATCH_AIM_WORDS: u32 = 16;
 const WORKGROUP: u32 = 64;
 
 /// Bytes per storage word.
-const WORD_BYTES: u64 = 4;
+pub(crate) const WORD_BYTES: u64 = 4;
 
 /// Word of the palette slot inside a root record (`IkRootMeta::palette_slot`).
 pub const META_PALETTE_SLOT: u32 = 22;
@@ -106,10 +112,12 @@ pub const META_JOINT_COUNT: u32 = 21;
 
 /// Words per per-object record (mirrors `PerObjectGpu`: model, normal,
 /// previous model, material id, motion flag, padding).
+// qual:api reason: the record geometry is the contract shared with the kernel
 pub const PER_OBJECT_WORDS: u32 = 52;
 /// Word of the model matrix inside a per-object record.
 pub const PER_OBJECT_MODEL: u32 = 0;
 /// Word of the normal matrix inside a per-object record.
+// qual:api reason: the field offset is the contract shared with the kernel
 pub const PER_OBJECT_NORMAL: u32 = 16;
 /// Word of the previous-model matrix inside a per-object record.
 pub const PER_OBJECT_PREVIOUS_MODEL: u32 = 32;
@@ -455,15 +463,6 @@ impl IkDraw {
         true
     }
 }
-
-/// Words of the per-object history source buffer: the slot count, then the
-/// order flag (mirrors `ornis_gpu_ik::layout`).
-pub const HISTORY_SOURCE_WORDS: u32 = 2;
-/// Word of the slot count in the history source buffer.
-pub const HISTORY_SOURCE_COUNT: u32 = 0;
-/// Word of the order flag in the history source buffer: `0` means the dense
-/// slot order did not change since the history was published.
-pub const HISTORY_SOURCE_ORDER_KEPT: u32 = 1;
 
 /// Storage-buffer binding type of the pass.
 fn storage(read_only: bool) -> wgpu::BindingType {

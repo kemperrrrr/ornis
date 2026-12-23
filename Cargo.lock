@@ -4456,6 +4456,7 @@ dependencies = [
  "ornis-gpu-cluster",
  "ornis-gpu-cluster-lod",
  "ornis-gpu-gbuffer",
+ "ornis-gpu-ik",
  "ornis-gpu-meshlet-cull",
  "ornis-gpu-openpbr",
  "ornis-gpu-pbr",

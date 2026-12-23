@@ -32,7 +32,10 @@ use super::PerObjectGpu;
 use super::previous_instance_state;
 use super::staging_capacity_for_instances;
 use crate::gpu_culling::DirtyRange;
-use crate::ik::{HISTORY_SOURCE_COUNT, HISTORY_SOURCE_ORDER_KEPT, HISTORY_SOURCE_WORDS};
+use crate::ik::{
+    HISTORY_SLOT_NONE, HISTORY_SOURCE_COUNT, HISTORY_SOURCE_GENERATION, HISTORY_SOURCE_MAPPING,
+    HISTORY_SOURCE_ORDER_KEPT, HISTORY_SOURCE_WORDS,
+};
 use upload_runs::upload_ranges;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -112,6 +115,14 @@ pub(crate) struct RecordCache {
     pub(super) test_writes: test_hooks::TestWrites,
 }
 
+impl RecordCache {
+    /// The entity identities of the cached records, in record order (the
+    /// history alignment reads them at publication).
+    pub(crate) fn entities(&self) -> &[Entity] {
+        &self.entities
+    }
+}
+
 impl Renderer3D {
     /// One frame's instance upload: build the records into the cache
     /// (patching only what `changed` names when the cache can be trusted,
@@ -136,36 +147,13 @@ impl Renderer3D {
         changed: Option<&ComponentChanges>,
     ) -> Vec<u32> {
         let mut cache = write_lock(&self.record_cache);
-        // The per-object history is slot-aligned: it may only be copied into
-        // the records when slot `i` still holds the entity it held when the
-        // history was published. A reordered frame keeps the CPU-staged
-        // previous model and re-aligns the history with its publish.
-        let count = frame
-            .instances
-            .len()
-            .min(self.max_objects.load(std::sync::atomic::Ordering::Relaxed) as usize);
-        let order_kept = frame.entities.len() >= count
-            && cache.records.len() == count
-            && cache.entities.len() == count
-            && cache.entities == frame.entities[..count];
+        // The build first: buffer growth inside it recreates the per-object
+        // history and invalidates the alignment, which the source below must
+        // observe.
         let dirty = self.stage_records(&mut cache, device, frame, changed);
-        // A history recreated empty by buffer growth must not reproject from
-        // zeros: the frame after the growth falls back to the CPU previous
-        // model and its publish re-fills the history.
-        let reset = self
-            .history_reset
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
-        let slots = cache.records.len() as u32;
-        let mut source = [0u32; HISTORY_SOURCE_WORDS as usize];
-        source[HISTORY_SOURCE_COUNT as usize] = slots;
-        source[HISTORY_SOURCE_ORDER_KEPT as usize] = u32::from(!(order_kept && !reset));
-        queue.write_buffer(
-            &read_lock(&self.history_source),
-            0,
-            bytemuck::cast_slice(&source),
-        );
-        self.history_slots
-            .store(slots, std::sync::atomic::Ordering::Relaxed);
+        let slots = record_slots(&cache);
+        self.ensure_history_source_capacity(device, slots);
+        self.write_history_source(queue, &frame, slots);
         // A production upload writes exactly the dirty runs; a test-util
         // build may owe the whole frame (reference switch, hook debt).
         #[cfg(any(test, feature = "test-util"))]
@@ -179,6 +167,47 @@ impl Renderer3D {
         self.sync_frame_cull(queue, &cache.records, changed.map(|_| dirty.as_slice()));
         self.rewind_triangle_cull();
         dirty
+    }
+
+    /// Writes this upload's history source block: the mapping of the frame's
+    /// dense order against the last publication (the header alone when the
+    /// order is unchanged) and the slot count the history passes cover.
+    ///
+    /// The mapping is only meaningful against the order the history was
+    /// actually published for: a build that did not follow that publication
+    /// (another upload in between, a growth) cannot claim it and writes the
+    /// sentinel instead. A history recreated empty by buffer growth must not
+    /// reproject from zeros: the frame after the growth falls back to the CPU
+    /// previous model and its publish re-fills the history.
+    fn write_history_source(&self, queue: &wgpu::Queue, frame: &InstanceFrame<'_>, slots: u32) {
+        let reset = self
+            .history_reset
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let generation = self
+            .history_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let alignment = read_lock(&self.published_history);
+        let source = history_source_words(&alignment, generation, frame.entities, slots, reset);
+        drop(alignment);
+        queue.write_buffer(
+            &read_lock(&self.history_source),
+            0,
+            bytemuck::cast_slice(&source),
+        );
+        self.history_slots
+            .store(slots, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Ensure the history source buffer fits the header plus `slots` mapping
+    /// words, recreating it (the history pass builds its bind groups per
+    /// dispatch, so a replacement is safe) when it does not.
+    // qual:allow(iosp) reason: "buffer sizing: one size comparison, then at most one replacement; the branch is the decision itself"
+    fn ensure_history_source_capacity(&self, device: &wgpu::Device, slots: u32) {
+        let needed = history_source_bytes(slots);
+        let current = read_lock(&self.history_source).size();
+        if history_source_too_small(current, needed) {
+            *write_lock(&self.history_source) = Self::create_history_source_buffer(device, slots);
+        }
     }
 
     /// A copy of the first `count` records of the last build (clipped to
@@ -392,6 +421,62 @@ impl Renderer3D {
 /// feed is a sort of a million `u32`s, a rebuild is one linear pass).
 fn names_most_of_the_frame(changed: &ComponentChanges, count: usize) -> bool {
     changed.ids.len().saturating_mul(2) >= count
+}
+
+/// Per-object slots one build covers.
+fn record_slots(cache: &RecordCache) -> u32 {
+    cache.records.len() as u32
+}
+
+/// Bytes of the history source block for `slots` mapping words.
+fn history_source_bytes(slots: u32) -> u64 {
+    (u64::from(HISTORY_SOURCE_WORDS) + u64::from(slots)) * crate::ik::WORD_BYTES
+}
+
+/// Whether `current` bytes cannot hold the history source block.
+fn history_source_too_small(current: u64, needed: u64) -> bool {
+    current < needed
+}
+
+/// The history source words of one upload: the header, then the mapping of
+/// current dense slot → dense slot at publication when the order changed
+/// (the sentinel for a slot whose entity has no published history).
+fn history_source_words(
+    alignment: &crate::ik::HistoryAlignment,
+    generation: u32,
+    entities: &[Entity],
+    slots: u32,
+    reset: bool,
+) -> Vec<u32> {
+    let aligned = !reset && alignment.generation == generation;
+    let count = slots as usize;
+    let identity = aligned
+        && entities.len() >= count
+        && alignment.entities.len() == count
+        && alignment.entities == entities[..count];
+    // The mapping is only read when the order flag is set, so an unchanged
+    // order writes the header alone. Every mapping word starts at the
+    // sentinel: a slot whose entity is missing from the frame list keeps the
+    // CPU-staged previous model instead of borrowing slot 0's history.
+    let mut source =
+        vec![HISTORY_SLOT_NONE; HISTORY_SOURCE_WORDS as usize + if identity { 0 } else { count }];
+    source[HISTORY_SOURCE_COUNT as usize] = slots;
+    source[HISTORY_SOURCE_ORDER_KEPT as usize] = u32::from(!identity);
+    source[HISTORY_SOURCE_GENERATION as usize] = if aligned { alignment.generation } else { 0 };
+    if !identity {
+        for (index, entity) in entities.iter().take(count).enumerate() {
+            source[HISTORY_SOURCE_MAPPING as usize + index] = if aligned {
+                alignment
+                    .index
+                    .get(entity)
+                    .copied()
+                    .unwrap_or(HISTORY_SLOT_NONE)
+            } else {
+                HISTORY_SLOT_NONE
+            };
+        }
+    }
+    source
 }
 
 /// The record indices whose requested motion validity (`frame`) differs
