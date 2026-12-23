@@ -450,26 +450,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    // qual:allow(test_quality, no_sut) reason: "layout pin: the ABI constants themselves are the system under test"
     fn pair_record_keeps_the_legacy_prefix_and_appends_the_side_ranges() {
         // The M4 side-range words extend the M0 record: every legacy lane
         // keeps its offset, so a pre-M4 reader sees the same prefix.
-        assert_eq!(PAIR_A, 0);
-        assert_eq!(PAIR_B, 1);
-        assert_eq!(PAIR_N, 2);
-        assert_eq!(PAIR_MU, 5);
-        assert_eq!(PAIR_GAP, 7);
-        assert_eq!(PAIR_POINT_START, 8);
-        assert_eq!(PAIR_POINT_COUNT, 9);
-        assert_eq!(PAIR_DUAL_OWNER, 10);
-        assert_eq!(PAIR_T1, 11);
-        assert_eq!(PAIR_MU_ROLL, 14);
-        assert_eq!(PAIR_MU_SPIN, 15);
-        assert_eq!(ornis_gpu_avbd::SCENE_PAIR_SIDE_A, 16);
-        assert_eq!(ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT, 17);
-        assert_eq!(ornis_gpu_avbd::SCENE_PAIR_SIDE_B, 18);
-        assert_eq!(ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT, 19);
-        assert_eq!(PAIR_WORDS, 20);
+        let legacy = [
+            ("a", PAIR_A, 0),
+            ("b", PAIR_B, 1),
+            ("n", PAIR_N, 2),
+            ("mu", PAIR_MU, 5),
+            ("gap", PAIR_GAP, 7),
+            ("point_start", PAIR_POINT_START, 8),
+            ("point_count", PAIR_POINT_COUNT, 9),
+            ("dual_owner", PAIR_DUAL_OWNER, 10),
+            ("t1", PAIR_T1, 11),
+            ("mu_roll", PAIR_MU_ROLL, 14),
+            ("mu_spin", PAIR_MU_SPIN, 15),
+        ];
+        for (name, actual, expected) in legacy {
+            assert_eq!(actual, expected, "legacy pair word {name}");
+        }
+        let m4 = [
+            ("side_a", ornis_gpu_avbd::SCENE_PAIR_SIDE_A, 16),
+            ("side_a_count", ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT, 17),
+            ("side_b", ornis_gpu_avbd::SCENE_PAIR_SIDE_B, 18),
+            ("side_b_count", ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT, 19),
+            ("pair_words", PAIR_WORDS as u32, 20),
+        ];
+        for (name, actual, expected) in m4 {
+            assert_eq!(actual, expected, "M4 pair word {name}");
+        }
+        // The side ranges land in those words and the participant list follows
+        // the pair/point region.
+        let mut scene =
+            GpuContactScene::pack(&[pair(0, 1, 0, 1)], &[point()]).expect("packed scene");
+        scene
+            .attach_sides(
+                &[GpuPairSides {
+                    a_start: 0,
+                    a_count: 1,
+                    b_start: 1,
+                    b_count: 1,
+                }],
+                &[
+                    GpuContactSide {
+                        vertex: 0,
+                        weight: 1.0,
+                    },
+                    GpuContactSide {
+                        vertex: 1,
+                        weight: 1.0,
+                    },
+                ],
+            )
+            .expect("side list");
+        assert_eq!(scene.sides, 2);
+        assert_eq!(scene.sides_off, scene.points_off + POINT_WORDS);
+        assert_eq!(scene.words[super::side::PAIR_SIDE_A], 0.0);
+        assert_eq!(scene.words[super::side::PAIR_SIDE_A_COUNT], 1.0);
+        assert_eq!(scene.words[super::side::PAIR_SIDE_B], 1.0);
+        assert_eq!(scene.words[super::side::PAIR_SIDE_B_COUNT], 1.0);
+        assert_eq!(scene.words[scene.sides_off], 0.0);
+        assert_eq!(scene.words[scene.sides_off + 1], 1.0);
     }
 
     #[test]

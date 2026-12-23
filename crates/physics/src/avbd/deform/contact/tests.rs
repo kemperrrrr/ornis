@@ -7,6 +7,7 @@ use glam::Vec3;
 
 use super::super::builder::{ClothDesc, TetDesc};
 use super::super::{DeformHandle, DeformableBody};
+#[cfg(feature = "gpu")]
 use super::SoftContact;
 use super::geometry::closest_point_triangle;
 use crate::avbd::AvbdEngine;
@@ -460,7 +461,7 @@ fn packed_pair_csr_covers_each_participant_once() {
                 .any(|side| side.iter().any(|entry| entry.w != 0.0 && entry.w != 1.0))
     };
     assert!(
-        engine.soft_contacts.iter().any(|c| weighted(c)),
+        engine.soft_contacts.iter().any(weighted),
         "the mixed scene must carry a weighted contact"
     );
     let (_scene, ranges, _) = engine.gpu_contact_scene().expect("mixed scene");

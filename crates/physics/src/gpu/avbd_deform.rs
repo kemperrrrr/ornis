@@ -267,9 +267,6 @@ fn derived_pair_ranges(
     // identical, so assigning them round-robin to the sorted participants
     // reproduces the engine's one-copy-per-participant incidence.
     let mut copies: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-    // Legacy records are duplicated in the ordered pair array; alternate the
-    // two occurrences between the endpoints exactly like the engine CSR.
-    let mut legacy_copies: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for pair in 0..scene.pairs {
         let base = pair * SCENE_PAIR_WORDS as usize;
         let exact = |offset: usize| {
@@ -329,10 +326,8 @@ fn derived_pair_ranges(
             ranges[owner as usize].push(pair);
             continue;
         }
-        let seen = legacy_copies.entry(pair as u32).or_insert(0);
-        let owner = if *seen % 2 == 0 { a } else { b };
-        *seen += 1;
-        ranges[owner].push(pair);
+        ranges[a].push(pair);
+        ranges[b].push(pair);
     }
     Some(ranges)
 }
