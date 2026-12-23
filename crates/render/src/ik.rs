@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=420) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass and the attach motion history are the whole contract"
+// qual:allow(srp, file_length=450) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass, the ragdoll hand-off and the attach motion history are the whole contract"
 //! GPU IK → FK → joint palette on the render path (issue #381).
 //!
 //! The CPU reference is [`ornis_animation`]'s `apply_ik_stack` →
@@ -187,10 +187,12 @@ impl IkBuffers {
                 input | wgpu::BufferUsages::COPY_SRC,
             ),
             // Palette slot list, then the ragdoll records (side data).
+            // `COPY_SRC` lets a gate read the device-side ragdoll hand-off
+            // back (`IkDraw::record_ragdoll_pose`).
             slots: buffer(
                 "ik palette slots and ragdoll",
                 bytes[5].max(Self::MIN_BYTES),
-                input,
+                input | wgpu::BufferUsages::COPY_SRC,
             ),
         }
     }
@@ -346,6 +348,7 @@ impl IkBufferCache {
             buffers,
             root_count: entry.root_count,
             palette_slots: slots.to_vec(),
+            ragdoll_words: entry.ragdoll.len() as u64,
             history,
             attach_targets: attach_targets.iter().map(|target| target.entity).collect(),
             attach_palette_slots: attach_targets
@@ -383,6 +386,10 @@ pub struct IkDraw {
     pub root_count: u32,
     /// Palette slots the solve writes, in slot order.
     pub palette_slots: Vec<u32>,
+    /// Ragdoll pose words staged in the side-data buffer
+    /// (`IkEntry::ragdoll.len()`): the region [`Self::record_ragdoll_pose`]
+    /// can fill from the device.
+    pub ragdoll_words: u64,
     /// Motion-vector history copies `(previous, current)` per slot: the
     /// palette lives only on the GPU, so the previous bytes come from the
     /// history buffer instead of a host rebuild. A first-seen slot has no
@@ -399,6 +406,54 @@ pub struct IkDraw {
     /// Whether any attachment of the group targets a palette: the attach
     /// pass is dispatched only then.
     pub palette_attaches: bool,
+}
+
+impl IkDraw {
+    /// Byte offset of the ragdoll records inside the side-data buffer: the
+    /// palette slot list comes first. Consumers of the GPU→GPU hand-off
+    /// ([`Self::record_ragdoll_pose`]) address the region here.
+    pub fn ragdoll_offset(&self) -> u64 {
+        self.palette_slots.len() as u64 * WORD_BYTES
+    }
+
+    /// Records a GPU→GPU copy of `joints` ragdoll pose records from `source`
+    /// into the side-data region of this draw: the hand-off point for a
+    /// device-resident ragdoll chain. The chain's owner records this after
+    /// its own dispatch and before [`IkCompute::record`] consumes the pass,
+    /// so the pose never comes back to the CPU; `source` stays the
+    /// producer's buffer.
+    ///
+    /// `source_offset` and the destination offset are 4-byte aligned;
+    /// `source` needs `COPY_SRC` (the side-data buffer has `COPY_DST`).
+    /// Returns `false` (recording nothing) when no ragdoll region was
+    /// staged, `joints` does not fit it, or the source range is out of
+    /// bounds.
+    // qual:api — render-side hand-off point for a device-resident ragdoll;
+    // its first in-tree reader is the GPU gate.
+    pub fn record_ragdoll_pose(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        source_offset: u64,
+        joints: u32,
+    ) -> bool {
+        let size =
+            u64::from(joints) * u64::from(ornis_animation::IK_RAGDOLL_JOINT_WORDS) * WORD_BYTES;
+        if size == 0 || size > self.ragdoll_words * WORD_BYTES {
+            return false;
+        }
+        if !source_offset.is_multiple_of(WORD_BYTES) || source_offset + size > source.size() {
+            return false;
+        }
+        encoder.copy_buffer_to_buffer(
+            source,
+            source_offset,
+            &self.buffers.slots,
+            self.ragdoll_offset(),
+            size,
+        );
+        true
+    }
 }
 
 /// Words of the per-object history source buffer: the slot count, then the

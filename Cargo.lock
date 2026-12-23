@@ -4421,6 +4421,7 @@ dependencies = [
  "dashmap",
  "glam",
  "naga",
+ "ornis-animation",
  "ornis-assets",
  "ornis-core",
  "ornis-gpu-abi",
