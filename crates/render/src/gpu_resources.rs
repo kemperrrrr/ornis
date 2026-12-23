@@ -135,7 +135,7 @@ pub struct FramePresentTarget(pub Mutex<Option<wgpu::SurfaceTexture>>);
 
 /// Window camera passes of the frame and the per-object batch they filter.
 ///
-/// [`RenderSubmit`] fills it and [`RenderPresent`] draws the passes in order.
+/// `RenderSubmit` fills it and `RenderPresent` draws the passes in order.
 /// Installed by [`install_gpu_resources`] for every host, textured or not:
 /// several window cameras per frame (#490) are not a textured-material
 /// feature.

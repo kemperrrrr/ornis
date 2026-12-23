@@ -4446,7 +4446,7 @@ Scene(
     }
 
     #[test]
-    fn camera_viewport_round_trips_and_resolves_to_pixels() {
+    fn camera_viewport_round_trips_and_stays_absent_by_default() {
         let split = CameraDesc {
             viewport: Some(CameraViewport::relative(0.0, 0.0, 0.5, 1.0).expect("valid")),
             active: true,
@@ -4465,6 +4465,34 @@ Scene(
             assert_eq!(back, split, "{text}");
         }
 
+        // Invalid wire forms are rejected at deserialize time; a relative
+        // viewport is the snake_case enum form in both RON and JSON.
+        assert!(
+            ron::de::from_str::<CameraViewport>(
+                r#"relative(x: 0.0, y: 0.0, width: 0.5, height: 1.0)"#
+            )
+            .is_ok()
+        );
+        for bad in [
+            r#"{"relative":{"x":0.0,"y":0.0,"width":0.0,"height":1.0}}"#,
+            r#"{"relative":{"x":-0.5,"y":0.0,"width":0.5,"height":1.0}}"#,
+            r#"{"pixels":{"x":0,"y":0,"width":10,"height":0}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CameraViewport>(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(CameraViewport::relative(f32::NAN, 0.0, 0.5, 1.0).is_none());
+        assert_eq!(CameraViewport::pixels(0, 0, 0, 10), None, "zero extent");
+
+        // The default camera keeps its pre-viewport wire shape.
+        let plain = ron::ser::to_string(&CameraDesc::default()).expect("ron");
+        assert!(!plain.contains("viewport"), "viewport leaked into {plain}");
+    }
+
+    #[test]
+    fn camera_viewport_resolves_halves_and_corners() {
         // Halves of a 1280x720 window tile it exactly.
         let left = CameraViewport::relative(0.0, 0.0, 0.5, 1.0)
             .expect("valid")
@@ -4517,7 +4545,10 @@ Scene(
                 height: 150
             }
         );
+    }
 
+    #[test]
+    fn camera_viewport_clamps_pixel_regions_to_the_surface() {
         // Pixel regions clamp into the surface; a region fully outside is gone.
         let px = CameraViewport::pixels(10, 20, 100, 50)
             .expect("valid")
@@ -4555,31 +4586,6 @@ Scene(
             None,
             "a zero surface has no region"
         );
-        assert_eq!(CameraViewport::pixels(0, 0, 0, 10), None, "zero extent");
-
-        // Invalid wire forms are rejected at deserialize time; a relative
-        // viewport is the snake_case enum form in both RON and JSON.
-        assert!(
-            ron::de::from_str::<CameraViewport>(
-                r#"relative(x: 0.0, y: 0.0, width: 0.5, height: 1.0)"#
-            )
-            .is_ok()
-        );
-        for bad in [
-            r#"{"relative":{"x":0.0,"y":0.0,"width":0.0,"height":1.0}}"#,
-            r#"{"relative":{"x":-0.5,"y":0.0,"width":0.5,"height":1.0}}"#,
-            r#"{"pixels":{"x":0,"y":0,"width":10,"height":0}}"#,
-        ] {
-            assert!(
-                serde_json::from_str::<CameraViewport>(bad).is_err(),
-                "{bad} must be rejected"
-            );
-        }
-        assert!(CameraViewport::relative(f32::NAN, 0.0, 0.5, 1.0).is_none());
-
-        // The default camera keeps its pre-viewport wire shape.
-        let plain = ron::ser::to_string(&CameraDesc::default()).expect("ron");
-        assert!(!plain.contains("viewport"), "viewport leaked into {plain}");
     }
 
     /// Several active cameras (each with its own region and order) survive a
