@@ -235,6 +235,51 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
+      - name: Diagnose inherited quality regression
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p target/quality-clean
+          git archive 3f2119ad | tar -x -C target/quality-clean
+          (cd target/quality-clean && "$GITHUB_WORKSPACE/third_party/rustqual/target/release/rustqual" --format json > "$GITHUB_WORKSPACE/target/rq-clean.json") || true
+          ./third_party/rustqual/target/release/rustqual --format json > target/rq-current.json || true
+          python3 - <<'PYDIAG'
+          import collections, json
+          old = json.load(open('target/rq-clean.json'))
+          new = json.load(open('target/rq-current.json'))
+          def stable(obj):
+              if isinstance(obj, dict):
+                  return {k: stable(v) for k, v in obj.items() if k not in ('line', 'start_line', 'end_line')}
+              if isinstance(obj, list):
+                  return [stable(v) for v in obj]
+              return obj
+          def show(section, before, after):
+              seen = collections.Counter(json.dumps(stable(x), sort_keys=True) for x in before)
+              additions = []
+              for item in after:
+                  key = json.dumps(stable(item), sort_keys=True)
+                  if seen[key]:
+                      seen[key] -= 1
+                  else:
+                      additions.append(item)
+              if additions:
+                  text = json.dumps(additions, separators=(',', ':'))[:3500].replace('%', '%25').replace('\n', '%0A')
+                  print(f'::notice title=Inherited {section}::{text}')
+          for name in ('boilerplate', 'dead_types', 'structural_warnings'):
+              show(name, old.get(name, []), new.get(name, []))
+          for name in ('struct_warnings', 'module_warnings', 'param_warnings'):
+              show('srp_' + name, (old.get('srp') or {}).get(name, []), (new.get('srp') or {}).get(name, []))
+          previous = {(x['file'], x['name']): x for x in old['functions']}
+          long = []
+          for f in new['functions']:
+              c = f.get('complexity') or {}
+              before = (previous.get((f['file'], f['name'])) or {}).get('complexity') or {}
+              if c.get('function_lines', 0) > 80 and before.get('function_lines', 0) <= 80:
+                  long.append({k: f.get(k) for k in ('file', 'name', 'line', 'complexity')})
+          if long:
+              print('::notice title=Inherited long_functions::' + json.dumps(long, separators=(',', ':'))[:3500])
+          PYDIAG
+
       - name: Diagnose mannequin fragments
         if: failure()
         shell: bash
