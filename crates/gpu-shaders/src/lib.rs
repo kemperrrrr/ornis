@@ -211,9 +211,9 @@ fn column_length<const G: u32, const B: u32>(src: &Storage<f32, G, B>, at: u32) 
 /// [`instance_sphere`]).
 ///
 /// The first column seeds the maximum and each next one replaces it with the
-/// same strict `>` select the host uses, so a NaN axis propagates exactly like
-/// `Vec4::length().max(...)` does and the kernel's NaN radius still fails
-/// open.
+/// same strict `>` select the host uses. A NaN column therefore propagates
+/// through the select (where `f32::max` would ignore it), which still leaves
+/// the kernel's NaN radius fail-open.
 #[inline(always)]
 // qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
 fn longest_column<const G: u32, const B: u32>(src: &Storage<f32, G, B>, at: u32) -> f32 {

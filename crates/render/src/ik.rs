@@ -544,6 +544,9 @@ fn patch_attach_palettes(nodes: &mut [u32], node_count: usize, targets: &[Attach
             continue;
         };
         let at = base + index * attach_words;
+        // Targets are the kept records in node order (the caller stages them
+        // that way): a mismatch is a staging bug, not a frame to skip.
+        debug_assert!(at + attach_words <= nodes.len());
         if at + attach_words > nodes.len() {
             return;
         }
