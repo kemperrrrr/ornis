@@ -1,6 +1,8 @@
 //! One root's packed GPU-IK inputs and their staging-time slot resolution.
 
-use super::{META_NODE_COUNT, META_NODE_OFFSET};
+use super::{
+    META_NODE_COUNT, META_NODE_OFFSET, META_PALETTE_SLOT, META_SLOT_COUNT, META_SLOT_LIST_OFFSET,
+};
 use ornis_animation::{
     IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_RAGDOLL_JOINT_WORDS,
     IK_ROOT_META_WORDS, IK_SKELETON_JOINT_WORDS,
@@ -155,3 +157,21 @@ const _: () = {
     assert!(ornis_animation::IK_NODE_WORDS == 36);
     assert!(ornis_animation::IK_ATTACH_WORDS == 20);
 };
+
+/// Copies root words and patches their staged palette-slot metadata.
+pub(super) fn stage_roots(entry: &IkEntry, slots: &[u32]) -> Vec<u32> {
+    let mut roots = entry.roots.clone();
+    if let Some(first) = slots.first() {
+        // The slot list lives in its own binding, so its offset is zero.
+        if let Some(count) = roots.get_mut(META_SLOT_COUNT as usize) {
+            *count = slots.len() as u32;
+        }
+        if let Some(offset) = roots.get_mut(META_SLOT_LIST_OFFSET as usize) {
+            *offset = 0;
+        }
+        if let Some(slot) = roots.get_mut(META_PALETTE_SLOT as usize) {
+            *slot = *first;
+        }
+    }
+    roots
+}

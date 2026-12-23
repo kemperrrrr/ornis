@@ -41,6 +41,7 @@ pub use attach::{
     publish_attach_models, publish_attach_palettes,
 };
 pub use entry::IkEntry;
+use entry::stage_roots;
 pub(crate) use history::HistoryAlignment;
 pub use history::{
     HISTORY_MODELS_BINDING, HISTORY_SLOT_NONE, HISTORY_SOURCE_BINDING, HISTORY_SOURCE_COUNT,
@@ -290,19 +291,7 @@ impl IkBufferCache {
             history,
             attach_targets,
         } = stage;
-        let mut roots = entry.roots.clone();
-        if let Some(first) = slots.first() {
-            // The slot list lives in its own binding, so its offset is zero.
-            if let Some(count) = roots.get_mut(META_SLOT_COUNT as usize) {
-                *count = slots.len() as u32;
-            }
-            if let Some(offset) = roots.get_mut(META_SLOT_LIST_OFFSET as usize) {
-                *offset = 0;
-            }
-            if let Some(slot) = roots.get_mut(META_PALETTE_SLOT as usize) {
-                *slot = *first;
-            }
-        }
+        let roots = stage_roots(entry, slots);
         // The attach records follow the node block in record order, and the
         // stage list is filtered the same way `nodes_with_slots` dropped
         // unresolved targets, so entry `i` of the list is record `i` of the

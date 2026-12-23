@@ -34,7 +34,6 @@ pub const MATRIX_WORDS: u32 = 16;
 
 /// Copies one matrix from `source` into `dest`: both are word-addressed
 /// storage and the matrix occupies [`MATRIX_WORDS`] words.
-// qual:allow(test_quality, untested) reason: "shader helper; the render history gate runs the generated WGSL on a device against the CPU copies"
 fn copy_matrix<const S: u32, const D: u32, A: StorageAccess>(
     source: &Storage<u32, 0, S, A>,
     source_at: u32,
@@ -51,7 +50,6 @@ fn copy_matrix<const S: u32, const D: u32, A: StorageAccess>(
 /// Rotates the history of slot `id`: history → previous model (identity or
 /// through the mapping when the dense order changed), or model → history when
 /// `publish` is set.
-// qual:allow(test_quality, untested) reason: "shader helper; the render history gate runs the generated WGSL on a device against the CPU copies"
 fn rotate<const S: u32, const H: u32, const P: u32>(
     id: u32,
     source: &Storage<u32, 0, S>,
