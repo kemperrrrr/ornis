@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=381) reason: "one kernel library: the shared record type, the spawn hash and the integration step the host reference mirrors"
+// qual:allow(srp, file_length=412) reason: "one kernel library: the shared record type, the spawn hash and the integration step the host reference mirrors"
 //! GPU particle system kernels for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One ping-pong list of self-contained particle records is advanced every
@@ -47,6 +47,7 @@ use ornis_gpu_shader::fract;
 use ornis_gpu_shader::mix;
 use ornis_gpu_shader::normalize_lane;
 
+pub mod collide;
 pub mod draw;
 pub mod record;
 pub mod rng;
@@ -258,6 +259,37 @@ impl Particle {
             clamp(self.age / self.lifetime, 0.0, 1.0)
         } else {
             1.0
+        }
+    }
+
+    /// The record with a replaced motion state (`position`, `velocity`, the
+    /// sort key and the lifetime); the curves, the rotation and the id are
+    /// kept. The collision paths use it after resolving a contact.
+    #[must_use]
+    // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+    pub fn with_motion(self, position: Vec3, velocity: Vec3, lifetime: f32, key: f32) -> Self {
+        Self {
+            position,
+            velocity,
+            age: self.age,
+            lifetime,
+            size_start: self.size_start,
+            size_end: self.size_end,
+            start_red: self.start_red,
+            start_green: self.start_green,
+            start_blue: self.start_blue,
+            start_alpha: self.start_alpha,
+            end_red: self.end_red,
+            end_green: self.end_green,
+            end_blue: self.end_blue,
+            end_alpha: self.end_alpha,
+            birth: self.birth,
+            key,
+            blend: self.blend,
+            style: self.style,
+            angle: self.angle,
+            angular_speed: self.angular_speed,
+            flipbook: self.flipbook,
         }
     }
 

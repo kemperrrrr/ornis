@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=490) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
+// qual:allow(srp, file_length=494) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
 // qual:allow(srp, max_independent_clusters=8) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers are separate small formulas"
 //! Spawn and simulate kernels.
 //!
@@ -14,7 +14,8 @@
 //! birth) order. The args kernel publishes the clamped live count.
 //!
 //! The simulate kernel also resolves the frame's depth collision (kill or
-//! bounce) against the scene depth buffer, after the integration step.
+//! bounce) against the scene depth buffer, then the bounded analytic physics
+//! colliders, after the integration step.
 //!
 //! The per-particle math lives in [`spawn_particle`]
 //! and [`integrate_particle`], which the host
@@ -22,6 +23,7 @@
 
 use ornis_gpu_abi::particles::COL_ANGULAR;
 use ornis_gpu_abi::particles::COL_CAMERA;
+use ornis_gpu_abi::particles::COL_COLLIDERS;
 use ornis_gpu_abi::particles::COL_COLLISION;
 use ornis_gpu_abi::particles::COL_COLOR_END;
 use ornis_gpu_abi::particles::COL_COLOR_START;
@@ -51,6 +53,7 @@ use ornis_gpu_abi::particles::FIELD_TURBULENCE;
 use ornis_gpu_abi::particles::MAX_BOUNCE_CORRECTION;
 use ornis_gpu_abi::particles::MIN_FIELD_DISTANCE2;
 use ornis_gpu_abi::particles::MIN_NORMAL_LEN2;
+use ornis_gpu_abi::particles::QUERY_COUNTER;
 use ornis_gpu_abi::particles::RECORD_WORDS;
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::DepthTexture2d;
@@ -69,6 +72,9 @@ use crate::ParticleParams;
 use crate::SpawnDesc;
 use crate::StepDesc;
 use crate::ZERO;
+use crate::collide::CollisionDesc;
+use crate::collide::ViewDesc;
+use crate::collide::collide_bodies;
 use crate::column;
 use crate::integrate_particle;
 use crate::record::load_src;
@@ -412,40 +418,6 @@ fn surface_under(params: Params, depth: DepthTexture2d<0, 6>, position: Vec3) ->
     )
 }
 
-/// The record with a replaced motion state; the curves and the id are kept.
-#[inline(always)]
-fn with_motion(
-    particle: Particle,
-    position: Vec3,
-    velocity: Vec3,
-    lifetime: f32,
-    key: f32,
-) -> Particle {
-    Particle {
-        position,
-        velocity,
-        age: particle.age,
-        lifetime,
-        size_start: particle.size_start,
-        size_end: particle.size_end,
-        start_red: particle.start_red,
-        start_green: particle.start_green,
-        start_blue: particle.start_blue,
-        start_alpha: particle.start_alpha,
-        end_red: particle.end_red,
-        end_green: particle.end_green,
-        end_blue: particle.end_blue,
-        end_alpha: particle.end_alpha,
-        birth: particle.birth,
-        key,
-        blend: particle.blend,
-        style: particle.style,
-        angle: particle.angle,
-        angular_speed: particle.angular_speed,
-        flipbook: particle.flipbook,
-    }
-}
-
 /// Applies the frame's collision mode to `particle` against the scene depth:
 /// kills it behind a surface, or bounces it back off the surface normal with
 /// the restitution and friction factors.
@@ -475,8 +447,7 @@ fn collide_particle(particle: Particle, params: Params, depth: DepthTexture2d<0,
     }
     if mode == COLLISION_KILL as f32 {
         // Kill: the survivor check (`age < lifetime`) drops the particle.
-        return with_motion(
-            particle,
+        return particle.with_motion(
             particle.position,
             particle.velocity,
             particle.age,
@@ -510,8 +481,7 @@ fn collide_particle(particle: Particle, params: Params, depth: DepthTexture2d<0,
         vec_scale(tangent, 1.0 - friction),
         vec_scale(normal, push * restitution),
     );
-    with_motion(
-        particle,
+    particle.with_motion(
         position,
         velocity,
         particle.lifetime,
@@ -522,7 +492,7 @@ fn collide_particle(particle: Particle, params: Params, depth: DepthTexture2d<0,
 /// Reads one live record, integrates it, resolves the depth collision and
 /// appends it while it is alive.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
-// qual:allow(srp, max_parameters=6) reason: "one parameter per binding the simulate entry declares; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_simulate(i32)`"
+// qual:allow(srp, max_parameters=7) reason: "one parameter per binding the simulate entry declares; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_simulate(i32)`"
 #[gpu_entry(compute(threads(64)))]
 pub fn cs_main_simulate(
     id: u32,
@@ -530,6 +500,7 @@ pub fn cs_main_simulate(
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] src: Storage<f32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 2)] dst: Storage<f32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 3)] counters: Storage<AtomicU32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 9, read_only)] colliders: Storage<f32, ReadOnly>,
     #[gpu(depth_texture_2d, group = 0, binding = 6)] depth: DepthTexture2d,
 ) {
     let (dt, _, _, _) = column::<{ COL_FRAME }>(params);
@@ -539,6 +510,15 @@ pub fn cs_main_simulate(
     let (field_kind, field_x, field_y, field_z) = column::<{ COL_FIELD }>(params);
     let (field_strength, field_radius, field_frequency, field_phase) =
         column::<{ COL_FIELD_PARAMS }>(params);
+    let (collision_mode, restitution, friction, _) = column::<{ COL_COLLISION }>(params);
+    let (collider_count_lane, max_colliders_lane, _, _) = column::<{ COL_COLLIDERS }>(params);
+    let declared = collider_count_lane as u32;
+    let max_colliders = max_colliders_lane as u32;
+    let collider_count = if declared < max_colliders {
+        declared
+    } else {
+        max_colliders
+    };
     let (camera, forward) = camera_axes(params);
     let count = counters.atomic_add(read_word(params), 0);
     let limit = capacity(params);
@@ -566,10 +546,32 @@ pub fn cs_main_simulate(
         };
         let next = integrate_particle(previous, step);
         let collided = collide_particle(next, params, depth);
-        if collided.age < collided.lifetime {
+        let bounced = collide_bodies(
+            collided,
+            colliders,
+            collider_count,
+            CollisionDesc {
+                mode: collision_mode as u32,
+                restitution,
+                friction,
+            },
+            ViewDesc { camera, forward },
+        );
+        // One atomic per particle: the number of collider tests it ran. The
+        // clear dispatch zeroed the word, so the frame total is exact. No
+        // tests run without a response mode (the collider walk is skipped).
+        let queries = if collision_mode != COLLISION_NONE as f32 {
+            collider_count
+        } else {
+            0
+        };
+        if queries > 0 {
+            counters.atomic_add(QUERY_COUNTER, queries);
+        }
+        if bounced.age < bounced.lifetime {
             let slot = counters.atomic_add(write_word(params), 1);
             if slot < limit {
-                store_dst(dst, slot * RECORD_WORDS, collided);
+                store_dst(dst, slot * RECORD_WORDS, bounced);
             }
         }
     }

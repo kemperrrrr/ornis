@@ -66,11 +66,30 @@
 //! mirrors the response in [`reference::collide`] for a known surface depth and
 //! normal.
 //!
+//! # Physics colliders
+//!
+//! The same step also tests a bounded set of analytic colliders
+//! ([`ParticleColliders`]: sphere, oriented box and half-space) uploaded from
+//! the physics world into a storage buffer. The test is world-space, so bodies
+//! outside the camera frustum or hidden behind others still contact particles
+//! (unlike the depth path, which only sees what the camera sees). The budget is
+//! [`MAX_COLLIDERS`](ornis_gpu_abi::particles::MAX_COLLIDERS): the kernel walks
+//! at most that many per particle, the host uploads at most
+//! `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per frame, and the frame's query
+//! count lands in the GPU counter word
+//! ([`QUERY_COUNTER`](ornis_gpu_abi::particles::QUERY_COUNTER)). The CPU
+//! reference mirrors the narrowphase and response in
+//! [`reference::collider_contact`] and [`reference::collide_bodies`], and
+//! [`reference::simulate_with_colliders`] runs the whole loop. The test is per
+//! step (no continuous collision), so a particle traveling farther than a
+//! collider's thickness in one step can tunnel, like the depth path.
+//!
 //! # Off mode
 //!
 //! With no emitters (or all disabled) the pass records nothing: the frame is
 //! bit-identical to a build without the particle pass, which the tests pin.
 
+pub mod colliders;
 pub mod params;
 pub mod reference;
 
@@ -83,11 +102,18 @@ mod tests;
 pub(crate) use gpu::ParticleLayer;
 pub(crate) use gpu::ParticleState;
 
+pub use colliders::ParticleCollider;
+pub use colliders::ParticleColliderShape;
+pub use colliders::ParticleColliderStats;
+pub use colliders::ParticleColliders;
 pub use params::ParticleParams;
 pub use reference::SimParticle;
 pub use reference::collide;
+pub use reference::collide_bodies;
+pub use reference::collider_contact;
 pub use reference::integrate;
 pub use reference::simulate;
+pub use reference::simulate_with_colliders;
 pub use reference::soft_fade;
 
 use std::collections::HashMap;

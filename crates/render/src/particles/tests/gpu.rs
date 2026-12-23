@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1673) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
+// qual:allow(srp, file_length=1732) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -14,6 +14,8 @@ use ornis_gpu_abi::particles as abi;
 
 use super::EmitterInstance;
 use super::FlipbookMode;
+use super::ParticleCollider;
+use super::ParticleColliders;
 use super::ParticleCollision;
 use super::ParticleEmitter;
 use super::ParticleField;
@@ -25,6 +27,7 @@ use crate::particles::ParticleLayer;
 use crate::particles::gpu::ParticleCamera;
 use crate::particles::reference;
 use crate::particles::reference::simulate;
+use crate::particles::reference::simulate_with_colliders;
 use crate::renderer::CameraUniform;
 
 /// A 60° DirectX perspective camera at `(0, 0, 2)` looking at the origin.
@@ -1831,4 +1834,196 @@ fn gpu_parity_mixed_styles_publish_depth_windows() {
         }
         assert_eq!(covered, live, "the windows cover the live list");
     }
+
+/// The whole counter buffer: ping-pong list counts and the collider query word.
+fn read_counters(device: &wgpu::Device, queue: &wgpu::Queue, state: &ParticleState) -> Vec<u32> {
+    let gpu = state.gpu().expect("particle gpu resources");
+    let bytes =
+        crate::read_bytes_back(device, queue, gpu.counters(), abi::COUNTER_WORDS as u64 * 4)
+            .expect("counter readback");
+    bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().expect("one word")))
+        .collect()
+}
+
+#[test]
+fn gpu_parity_particles_bounce_off_a_body_collider() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    // The depth buffer is empty: anything that happens comes from the body
+    // collider, not the screen path.
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(Vec3::ZERO, Vec3::Y));
+    let emitter = ParticleEmitter {
+        spawn_rate: 60.0,
+        lifetime: [10.0, 10.0],
+        speed: [4.0, 4.0],
+        direction: Vec3::NEG_Y,
+        spread_degrees: 0.0,
+        size: [0.1, 0.1],
+        max_particles: 16,
+        seed: 9,
+        ..Default::default()
+    };
+    let placed = EmitterInstance::placed(
+        Entity::new(1),
+        emitter.clone(),
+        Vec3::new(0.0, 2.0, 0.0),
+        Quat::IDENTITY,
+    );
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        collision: ParticleCollision::Bounce {
+            restitution: 0.5,
+            friction: 0.2,
+        },
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    state.set_colliders(colliders.clone());
+    state.update(std::slice::from_ref(&placed), settings);
+    submit_frame(
+        &device,
+        &queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+    );
+    // One second of the same emitter: every frame adds one particle and the
+    // older ones fall, bounce and fall again.
+    let frames = 60;
+    run_frames(
+        &device,
+        &queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+        &placed,
+        settings,
+        frames,
+    );
+    let capacity = state.gpu().expect("particle gpu resources").capacity();
+    let (words, count) = read_list(&device, &queue, &state);
+    assert!(count > 0, "the emitter spawned");
+    // (birth, position, velocity) of the live records.
+    let mut records: Vec<(u32, Vec3, Vec3)> = (0..count as usize)
+        .map(|index| {
+            let base = index * abi::RECORD_WORDS as usize;
+            (
+                words[base + abi::BIRTH as usize].to_bits(),
+                Vec3::new(words[base], words[base + 1], words[base + 2]),
+                Vec3::new(
+                    words[base + abi::VELOCITY as usize],
+                    words[base + abi::VELOCITY as usize + 1],
+                    words[base + abi::VELOCITY as usize + 2],
+                ),
+            )
+        })
+        .collect();
+    records.sort_by_key(|record| record.0);
+    let mut expected = simulate_with_colliders(
+        &placed.emitter,
+        placed.origin,
+        placed.direction,
+        settings,
+        camera.position,
+        camera.forward,
+        capacity,
+        frames + 1,
+        &colliders,
+    );
+    expected.sort_by_key(|particle| particle.birth);
+    assert_eq!(records.len(), expected.len(), "live count matches");
+    for (record, particle) in records.iter().zip(expected.iter()) {
+        assert_eq!(record.0, particle.birth, "same birth ids after sorting");
+        let drift = (record.1 - particle.position).length();
+        assert!(
+            drift < 2.0e-3,
+            "position of birth {} drifted by {drift}: {:?} vs {:?}",
+            record.0,
+            record.1,
+            particle.position
+        );
+        let velocity_drift = (record.2 - particle.velocity).length();
+        assert!(
+            velocity_drift < 2.0e-2,
+            "velocity of birth {} drifted by {velocity_drift}: {:?} vs {:?}",
+            record.0,
+            record.2,
+            particle.velocity
+        );
+    }
+    assert!(
+        records.iter().all(|record| record.1.y > -0.01),
+        "the analytic floor held every particle (free fall would be far below): {records:?}"
+    );
+}
+
+#[test]
+fn gpu_parity_collider_queries_stay_in_the_budget() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(Vec3::ZERO, Vec3::Y));
+    colliders.push(ParticleCollider::sphere(Vec3::new(0.0, 0.5, 0.0), 0.25));
+    let placed = instance(ParticleEmitter {
+        spawn_rate: 600.0,
+        lifetime: [10.0, 10.0],
+        speed: [1.0, 1.0],
+        max_particles: 64,
+        seed: 3,
+        ..Default::default()
+    });
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        collision: ParticleCollision::Bounce {
+            restitution: 0.5,
+            friction: 0.0,
+        },
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    state.set_colliders(colliders.clone());
+    // Two frames: the first fills the list, the second tests every particle.
+    for _ in 0..2 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+    }
+    let capacity = state.gpu().expect("particle gpu resources").capacity();
+    let counters = read_counters(&device, &queue, &state);
+    let queries = u64::from(counters[abi::QUERY_COUNTER as usize]);
+    assert!(queries > 0, "the collider loop ran and counted");
+    assert!(
+        queries <= colliders.query_budget(capacity),
+        "queries {queries} within {} for {capacity} particles and {} colliders",
+        colliders.query_budget(capacity),
+        colliders.len()
+    );
+    let stats = state.collider_stats();
+    assert_eq!(stats.colliders, 2);
+    assert_eq!(stats.dropped, 0);
+    assert_eq!(stats.upload_bytes, 2 * u64::from(abi::COLLIDER_WORDS) * 4);
+    assert_eq!(stats.query_budget, colliders.query_budget(capacity));
 }

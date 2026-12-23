@@ -27,6 +27,8 @@ use super::EmitterInstance;
 use super::EmitterRuntimes;
 use super::MIN_CAPACITY;
 use super::ParticleBlend;
+use super::ParticleColliderStats;
+use super::ParticleColliders;
 use super::ParticleField;
 use super::ParticleForces;
 use super::ParticleParams;
@@ -70,6 +72,9 @@ const COUNTER_BYTES: u64 = abi::COUNTER_WORDS as u64 * WORD_BYTES;
 /// Indirect args bytes: the draw window pairs of the billboard and indexed
 /// mesh records (see [`ornis_gpu_abi::particles::ARGS_WORDS`]).
 const ARGS_BYTES: u64 = abi::ARGS_WORDS as u64 * WORD_BYTES;
+
+/// Collider buffer bytes: one frame's analytic collider budget.
+const COLLIDER_BYTES: u64 = abi::MAX_COLLIDERS as u64 * abi::COLLIDER_WORDS as u64 * WORD_BYTES;
 
 /// Bytes of one `f32` word.
 const WORD_BYTES: u64 = 4;
@@ -206,6 +211,9 @@ pub(crate) struct ParticleGpu {
     counters: wgpu::Buffer,
     /// Draw-indirect record.
     args: wgpu::Buffer,
+    /// Analytic colliders the simulate kernel walks (bounded by
+    /// [`ornis_gpu_abi::particles::MAX_COLLIDERS`]).
+    colliders: wgpu::Buffer,
     /// Parameter blocks: the recording ring first, then the static sort stages.
     params: wgpu::Buffer,
     /// Bitonic stages of this capacity.
@@ -256,6 +264,12 @@ impl ParticleGpu {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         });
+        let colliders = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle colliders"),
+            size: COLLIDER_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let stages = sort_stages(capacity);
         let params_bytes = ((UPLOAD_SLOTS * slot_blocks) as u64 + stages as u64) * PARAM_STRIDE;
         let params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -283,6 +297,7 @@ impl ParticleGpu {
             lists,
             counters,
             args,
+            colliders,
             params,
             stages,
             pipelines,
@@ -424,7 +439,7 @@ impl ParticlePipelines {
 
 impl ComputeSet {
     /// The compute bind group of one list parity over the frame's depth.
-    // qual:allow(srp, max_parameters=7) reason: "one argument per binding of the compute group"
+    // qual:allow(srp, max_parameters=8) reason: "one argument per binding of the compute group"
     #[allow(clippy::too_many_arguments)]
     fn group(
         &self,
@@ -434,6 +449,7 @@ impl ComputeSet {
         dst: &wgpu::Buffer,
         counters: &wgpu::Buffer,
         args: &wgpu::Buffer,
+        colliders: &wgpu::Buffer,
         depth: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         let entries = shader::COMPUTE_RESOURCES
@@ -450,6 +466,7 @@ impl ComputeSet {
                     "dst" => dst.as_entire_binding(),
                     "counters" => counters.as_entire_binding(),
                     "args" => args.as_entire_binding(),
+                    "colliders" => colliders.as_entire_binding(),
                     _ => wgpu::BindingResource::TextureView(depth),
                 },
             })
@@ -636,6 +653,10 @@ pub(crate) struct ParticleState {
     settings: ParticleSettings,
     /// Emitters of that generation.
     emitters: Vec<EmitterFrame>,
+    /// Analytic physics colliders the simulate kernel tests this generation.
+    colliders: ParticleColliders,
+    /// Bounded collider work of the last recording.
+    collider_stats: ParticleColliderStats,
     /// Spawn accounting per entity, kept across frames.
     runtimes: EmitterRuntimes,
     /// GPU resources, created on the first draw and rebuilt on growth.
@@ -702,6 +723,17 @@ impl ParticleState {
     ) {
         self.texture = texture;
         self.sampler = sampler;
+    }
+
+    /// Replaces the analytic collider set the simulate kernel tests.
+    pub(crate) fn set_colliders(&mut self, colliders: ParticleColliders) {
+        self.colliders = colliders;
+    }
+
+    /// Bounded collider work of the last recording: colliders uploaded, the
+    /// drops of the budget, the uploaded bytes and the worst-case query count.
+    pub(crate) fn collider_stats(&self) -> ParticleColliderStats {
+        self.collider_stats
     }
 
     /// This frame's sprite view and sampler: the host texture or the lazily
@@ -788,9 +820,18 @@ impl ParticleState {
         let slot = self.next_slot;
         self.next_slot = (slot + 1) % UPLOAD_SLOTS;
         let counter_write = if parity == 0 { 1.0 } else { 0.0 };
-        let mut frame = frame_params(&self.settings, capacity, counter_write, index_count, camera);
+        let mut frame = frame_params(
+            &self.settings,
+            capacity,
+            counter_write,
+            index_count,
+            camera,
+            &self.colliders,
+        );
         frame.set_lane(abi::COL_DRAW, 0, f32::from_bits(plan.windows));
         upload_blocks(queue, gpu, slot, &frame, &self.emitters);
+        upload_colliders(queue, gpu, &self.colliders);
+        self.collider_stats = self.colliders.stats(capacity);
         record_compute(
             self,
             gpu,
@@ -816,6 +857,15 @@ impl ParticleState {
             mesh,
             plan,
         );
+    }
+}
+
+/// Uploads one recording's collider words: one bounded write of at most
+/// `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes.
+fn upload_colliders(queue: &wgpu::Queue, gpu: &ParticleGpu, colliders: &ParticleColliders) {
+    let words = colliders.words();
+    if !words.is_empty() {
+        queue.write_buffer(&gpu.colliders, 0, bytemuck::cast_slice(&words));
     }
 }
 
@@ -924,14 +974,16 @@ fn ensure_linear_sampler(slot: &mut Option<wgpu::Sampler>, device: &wgpu::Device
     sampler
 }
 
-/// Fill the frame-wide parameter block: timing, forces, camera and the
-/// destination counter word.
+/// Fill the frame-wide parameter block: timing, forces, camera, the analytic
+/// collider bound and the destination counter word.
+// qual:allow(srp, max_parameters=6) reason: "one argument per frame input: settings, capacity, counter word, mesh index count, camera and the collider set"
 fn frame_params(
     settings: &ParticleSettings,
     capacity: u32,
     counter_write: f32,
     index_count: u32,
     camera: &ParticleCamera,
+    colliders: &ParticleColliders,
 ) -> ParticleParams {
     let mut params = ParticleParams::new();
     params.set_lane(abi::COL_FRAME, 0, settings.dt);
@@ -946,6 +998,8 @@ fn frame_params(
     params.set_lane(abi::COL_COLLISION, 0, mode);
     params.set_lane(abi::COL_COLLISION, 1, restitution);
     params.set_lane(abi::COL_COLLISION, 2, friction);
+    params.set_lane(abi::COL_COLLIDERS, 0, colliders.len() as f32);
+    params.set_lane(abi::COL_COLLIDERS, 1, abi::MAX_COLLIDERS as f32);
     pack_field(&mut params, settings.field);
     // Draw mode of the frame block: `-1` draws every particle (the draw
     // blocks narrow it per style and blend mode); lane 1 is the index count
@@ -1100,6 +1154,7 @@ fn record_compute(
         &gpu.lists[1 - parity],
         &gpu.counters,
         &gpu.args,
+        &gpu.colliders,
         depth,
     );
     let groups = capacity_groups(gpu.capacity);
@@ -1394,6 +1449,27 @@ impl Renderer3D {
         let settings = forces.settings(self.frame_dt_seconds());
         let mut state = write_lock(&self.particle_state);
         state.update(emitters, settings);
+    }
+
+    /// Replaces the analytic physics colliders the particle simulation tests.
+    ///
+    /// The set is bounded ([`MAX_COLLIDERS`](ornis_gpu_abi::particles::MAX_COLLIDERS)):
+    /// the kernel walks at most that many per particle and the host uploads at
+    /// most `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per frame. An empty set
+    /// (the default) disables the physics collision path without touching the
+    /// depth collision. Unlike the depth path, the test is world-space: a
+    /// collider outside the camera still counts.
+    pub fn set_particle_colliders(&self, colliders: &ParticleColliders) {
+        write_lock(&self.particle_state).set_colliders(colliders.clone());
+    }
+
+    /// Bounded collider work of the last recorded particle frame: colliders
+    /// uploaded, budget drops, uploaded bytes and the worst-case query count
+    /// (`list capacity · colliders`). The exact GPU query count is the
+    /// [`QUERY_COUNTER`](ornis_gpu_abi::particles::QUERY_COUNTER) word of the
+    /// counter buffer.
+    pub fn particle_collider_stats(&self) -> ParticleColliderStats {
+        read_lock(&self.particle_state).collider_stats()
     }
 
     /// Sets the base-colour texture the particle sprites sample.

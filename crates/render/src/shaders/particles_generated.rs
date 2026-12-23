@@ -35,7 +35,7 @@ pub const FS_ENTRY: &str = "fs_main";
 pub const PARAM_BYTES: u64 = ParticleParams::BYTE_SIZE as u64;
 
 /// Bindings of the simulation kernels.
-pub const COMPUTE_RESOURCES: [Resource; 6] = [
+pub const COMPUTE_RESOURCES: [Resource; 7] = [
     Resource {
         group: 0,
         binding: 0,
@@ -82,6 +82,14 @@ pub const COMPUTE_RESOURCES: [Resource; 6] = [
         visibility: wgpu::ShaderStages::COMPUTE,
         name: "depth",
         kind: ResourceKind::TextureDepth,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 9,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        name: "colliders",
+        kind: ResourceKind::StorageReadArray("f32"),
         min_size: None,
     },
 ];

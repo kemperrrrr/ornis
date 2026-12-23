@@ -1,5 +1,5 @@
-// qual:allow(srp, file_length=506) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
-// qual:allow(srp, max_independent_clusters=3) reason: "the field math, the bounce and the facing normal are independent helpers of one reference"
+// qual:allow(srp, file_length=674) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
+// qual:allow(srp, max_independent_clusters=4) reason: "the field math, the bounce and the facing normal are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
 //! A plain Rust mirror of the shader arithmetic with the same shared constants
@@ -9,10 +9,15 @@
 //! so a divergence in either implementation fails the gate.
 //!
 //! Depth collision is GPU-only (the reference has no depth buffer); [`collide`]
-//! mirrors its response math for a known surface depth and normal.
+//! mirrors its response math for a known surface depth and normal. Analytic
+//! physics colliders are mirrored fully ([`collider_contact`],
+//! [`collide_bodies`]) because their world-space test needs no depth buffer.
 
 use glam::Vec3;
 use glam::Vec4;
+use ornis_gpu_abi::particles::COLLISION_BOUNCE;
+use ornis_gpu_abi::particles::COLLISION_KILL;
+use ornis_gpu_abi::particles::COLLISION_NONE;
 use ornis_gpu_abi::particles::FLIPBOOK_ONCE;
 use ornis_gpu_abi::particles::HASH_MANTISSA_SHIFT;
 use ornis_gpu_abi::particles::HASH_MUL_A;
@@ -39,7 +44,13 @@ use ornis_gpu_abi::particles::TAU;
 use ornis_gpu_abi::particles::UNIT_SCALE;
 
 use crate::particles::EmitterRuntime;
+use crate::particles::ParticleCollider;
+use crate::particles::ParticleColliderShape;
+use crate::particles::ParticleColliders;
 use crate::particles::ParticleCollision;
+
+/// Half of a full extent: a billboard size is a diameter.
+const HALF: f32 = 0.5;
 use crate::particles::ParticleEmitter;
 use crate::particles::ParticleField;
 use crate::particles::ParticleSettings;
@@ -593,6 +604,167 @@ fn bounce(
     particle.key -= cos * correction;
 }
 
+/// One contact of the particle sphere against an analytic collider (the host
+/// mirror of the kernel's `Contact`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColliderContact {
+    /// Whether the particle touches the collider.
+    pub hit: bool,
+    /// Outward unit normal of the contact.
+    pub normal: Vec3,
+    /// Overlap along the normal.
+    pub penetration: f32,
+}
+
+/// A miss.
+const NO_COLLIDER_CONTACT: ColliderContact = ColliderContact {
+    hit: false,
+    normal: Vec3::ZERO,
+    penetration: 0.0,
+};
+
+impl ColliderContact {
+    /// A contact of `normal` with `penetration`.
+    fn hit(normal: Vec3, penetration: f32) -> Self {
+        Self {
+            hit: true,
+            normal,
+            penetration,
+        }
+    }
+}
+
+/// Contact of the sphere `(position, radius)` against `collider`: the host
+/// mirror of the kernel's narrowphase (sphere, oriented box, half-space).
+pub fn collider_contact(
+    collider: &ParticleCollider,
+    position: Vec3,
+    radius: f32,
+) -> ColliderContact {
+    match collider.shape {
+        ParticleColliderShape::Sphere { radius: sphere } => {
+            let offset = position - collider.position;
+            let distance2 = dot(offset, offset);
+            let sum = sphere + radius;
+            if distance2 < sum * sum {
+                let distance = distance2.sqrt();
+                // The kernel's `unit_or` guard: a degenerate offset falls
+                // back to +Y instead of normalizing a tiny vector.
+                let normal = if offset.length_squared() > MIN_JITTER_LEN2 {
+                    offset / distance
+                } else {
+                    Vec3::Y
+                };
+                ColliderContact::hit(normal, sum - distance)
+            } else {
+                NO_COLLIDER_CONTACT
+            }
+        }
+        ParticleColliderShape::Box { half_extents } => {
+            box_contact(collider, half_extents, position, radius)
+        }
+        ParticleColliderShape::Plane { normal } => {
+            let signed = dot(position - collider.position, normal);
+            if signed < radius {
+                ColliderContact::hit(normal, radius - signed)
+            } else {
+                NO_COLLIDER_CONTACT
+            }
+        }
+    }
+}
+
+/// Box narrowphase of [`collider_contact`]: outside the closest point gives
+/// the normal and separation; inside, the nearest face is the exit.
+fn box_contact(
+    collider: &ParticleCollider,
+    half_extents: Vec3,
+    position: Vec3,
+    radius: f32,
+) -> ColliderContact {
+    let local = collider.rotation.inverse() * (position - collider.position);
+    let closest = local.clamp(-half_extents, half_extents);
+    let delta = local - closest;
+    let distance2 = delta.length_squared();
+    if distance2 > 0.0 {
+        let distance = distance2.sqrt();
+        if distance < radius {
+            return ColliderContact::hit(collider.rotation * (delta / distance), radius - distance);
+        }
+        return NO_COLLIDER_CONTACT;
+    }
+    let gaps = half_extents - local.abs();
+    let (depth, axis) = if gaps.x <= gaps.y && gaps.x <= gaps.z {
+        (gaps.x, 0)
+    } else if gaps.y <= gaps.z {
+        (gaps.y, 1)
+    } else {
+        (gaps.z, 2)
+    };
+    let sign = if axis == 0 {
+        face_sign(local.x)
+    } else if axis == 1 {
+        face_sign(local.y)
+    } else {
+        face_sign(local.z)
+    };
+    let mut normal_local = Vec3::ZERO;
+    match axis {
+        0 => normal_local.x = sign,
+        1 => normal_local.y = sign,
+        _ => normal_local.z = sign,
+    }
+    ColliderContact::hit(collider.rotation * normal_local, depth + radius)
+}
+
+/// Outward sign of a face at `value`: `+1` on the positive side and on zero
+/// (the kernel's `if value < 0.0`, which keeps `-0.0` positive).
+fn face_sign(value: f32) -> f32 {
+    if value < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// Applies the frame's collision response against every active collider and
+/// returns the number of collider tests run (the CPU query counter).
+///
+/// Mirrors the kernel's `collide_bodies`: one pass in set order, the particle
+/// sphere is half its interpolated size, a bounce pushes it out along the
+/// contact normal and reflects the incoming normal speed. [`ParticleCollision`]
+/// [`Kill`](ParticleCollision::Kill) makes the survivor check drop it.
+pub fn collide_bodies(
+    particle: &mut SimParticle,
+    colliders: &ParticleColliders,
+    collision: ParticleCollision,
+) -> u32 {
+    let (mode, restitution, friction) = collision.lanes();
+    if mode == COLLISION_NONE as f32 || colliders.is_empty() {
+        return 0;
+    }
+    let radius = particle.size() * HALF;
+    let mut tests = 0;
+    for collider in colliders {
+        tests += 1;
+        let contact = collider_contact(collider, particle.position, radius);
+        if !contact.hit {
+            continue;
+        }
+        if mode == COLLISION_KILL as f32 {
+            particle.lifetime = particle.age;
+        }
+        if mode == COLLISION_BOUNCE as f32 {
+            let correction = contact.penetration.min(MAX_BOUNCE_CORRECTION);
+            particle.position += contact.normal * correction;
+            let along = dot(particle.velocity, contact.normal);
+            let push = if along < 0.0 { along } else { 0.0 };
+            let tangent = particle.velocity - contact.normal * along;
+            particle.velocity = tangent * (1.0 - friction) - contact.normal * (push * restitution);
+            // The kernel recomputes the key from the pushed position; the
+            // analytic delta is the same value up to rounding.
+            particle.key -= dot(contact.normal, particle.forward) * correction;
+        }
+    }
+    tests
+}
+
 /// Runs `frames` frames of one emitter on the CPU and returns the live list.
 ///
 /// The list is capped at `capacity` (the GPU list size) by slot, exactly like
@@ -615,6 +787,34 @@ pub fn simulate(
     capacity: u32,
     frames: u32,
 ) -> Vec<SimParticle> {
+    simulate_with_colliders(
+        emitter,
+        origin,
+        direction,
+        settings,
+        camera,
+        forward,
+        capacity,
+        frames,
+        &ParticleColliders::new(),
+    )
+}
+
+/// [`simulate`] with the frame's analytic colliders applied to every step
+/// (the kernel's body collision; the reference has no depth buffer).
+// qual:allow(srp, max_parameters=9) reason: "the reference takes the emitter and its placement, the frame settings and the view, the list bounds and the collider set"
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_with_colliders(
+    emitter: &ParticleEmitter,
+    origin: Vec3,
+    direction: Vec3,
+    settings: ParticleSettings,
+    camera: Vec3,
+    forward: Vec3,
+    capacity: u32,
+    frames: u32,
+    colliders: &ParticleColliders,
+) -> Vec<SimParticle> {
     let emitter = emitter.sanitized();
     let settings = settings.sanitized();
     let spawn_input = SpawnInput::new(&emitter, origin, direction, camera, forward);
@@ -626,6 +826,7 @@ pub fn simulate(
         for particle in &list {
             let mut stepped = *particle;
             integrate(&mut stepped, &env);
+            collide_bodies(&mut stepped, colliders, settings.collision);
             if stepped.age < stepped.lifetime {
                 next.push(stepped);
             }
