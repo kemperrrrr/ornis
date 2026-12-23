@@ -50,8 +50,10 @@
 //! `KHR_texture_transform` and WebP stay out of scope (the import rejects
 //! WebP before decode).
 
+mod dynamic;
 mod volume;
 
+pub use dynamic::{DynamicTexture, DynamicTextureError};
 pub use volume::GpuTexture3d;
 pub use volume::VolumeSize;
 pub use volume::upload_texture_3d;
