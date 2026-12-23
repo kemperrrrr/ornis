@@ -169,16 +169,10 @@ fn coincident_vertices_can_separate_and_negative_weights_break_convexity() {
     assert!(positive_influences([0; 4], [0.0; 4], 2).is_none());
 }
 
-#[test]
-fn mannequin_sampled_poses_probe_skinning_and_bounds() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
-    let model = ornis_gltf::load_path(&path).expect("load mannequin");
-    assert_eq!(model.primitives.len(), 2);
-    assert_eq!(model.primitives[0].node, model.primitives[1].node);
-    let node = &model.nodes[model.primitives[0].node.index()];
-    let skeleton = skeleton_from_loaded(&model.skins[node.skin.expect("skin")]);
-    let mut poses = vec![("rest".to_owned(), palette(&skeleton, None))];
+type Pose = (String, Vec<Mat4>);
+
+fn sampled_poses(model: &ornis_gltf::Model, skeleton: &Skeleton) -> Vec<Pose> {
+    let mut poses = vec![("rest".to_owned(), palette(skeleton, None))];
     for name in ["Idle_Loop", "Dance_Loop", "Sprint_Loop"] {
         let source = model
             .skel_clips
@@ -189,28 +183,19 @@ fn mannequin_sampled_poses_probe_skinning_and_bounds() {
         for fraction in [0.0, 0.37, 0.73] {
             poses.push((
                 format!("{name}@{fraction}"),
-                palette(&skeleton, Some((&clip, clip.duration * fraction))),
+                palette(skeleton, Some((&clip, clip.duration * fraction))),
             ));
         }
     }
-    let mut all_skinned = Vec::new();
-    for (primitive, data) in model.primitives.iter().enumerate() {
-        let mesh = &data.mesh;
-        assert!(mesh.morph_targets.is_empty(), "experiment excludes morphs");
-        assert_eq!(mesh.positions.len(), mesh.joints.as_ref().unwrap().len());
-        assert_eq!(mesh.positions.len(), mesh.weights.as_ref().unwrap().len());
-        let dag = ClusterDag::build_with_attributes(
-            &mesh.positions,
-            &mesh.indices,
-            &DagAttributes {
-                normals: mesh.normals.as_deref(),
-                uvs: mesh.uvs.as_deref(),
-            },
-        );
-        let clusters = dag.clusters();
-        assert!(clusters.levels.len() > 1, "fixture must simplify");
-        let mut boxes = Vec::new();
-        for cluster in &clusters.meshlets {
+    poses
+}
+
+fn build_boxes(mesh: &LoadedMesh, dag: &ClusterDag, count: usize) -> Vec<Vec<Bounds>> {
+    let clusters = dag.clusters();
+    clusters
+        .meshlets
+        .iter()
+        .map(|cluster| {
             let start = cluster.vertex_offset as usize;
             let end = start + cluster.vertex_count as usize;
             let vertices = &clusters.vertices[start..end];
@@ -219,95 +204,120 @@ fn mannequin_sampled_poses_probe_skinning_and_bounds() {
                     .iter()
                     .all(|&index| (index as usize) < mesh.positions.len())
             );
-            boxes.push(joint_boxes(mesh, vertices, skeleton.parents.len()));
-        }
-        let finest = clusters
-            .level(0)
+            joint_boxes(mesh, vertices, count)
+        })
+        .collect()
+}
+
+fn removed_vertices(dag: &ClusterDag) -> usize {
+    let clusters = dag.clusters();
+    assert!(clusters.levels.len() > 1, "fixture must simplify");
+    let indices = |level| {
+        clusters
+            .level(level)
             .unwrap()
             .iter()
             .flat_map(|c| clusters.corners(c))
             .flatten()
-            .collect::<std::collections::BTreeSet<_>>();
-        let last = clusters
-            .level(clusters.levels.len() - 1)
-            .unwrap()
-            .iter()
-            .flat_map(|c| clusters.corners(c))
-            .flatten()
-            .collect::<std::collections::BTreeSet<_>>();
-        let removed = finest.difference(&last).count();
-        assert!(removed > 0, "simplification must remove vertices");
-        let mut skinned_poses = Vec::new();
-        for (name, palette) in &poses {
-            let skinned = skin(mesh, palette);
-            let mut dynamic = Vec::new();
-            let mut static_misses = 0usize;
-            for (index, cluster) in clusters.meshlets.iter().enumerate() {
-                let bounds = posed_bounds(&boxes[index], palette);
-                for triangle in clusters.corners(cluster) {
-                    for vertex in triangle {
-                        let point = skinned[vertex as usize];
-                        assert!(
-                            bounds.contains(point, 1e-4),
-                            "primitive={primitive} pose={name} cluster={index} vertex={vertex}"
-                        );
-                        if point.distance(Vec3::from_array(cluster.center)) > cluster.radius + 1e-4
-                        {
-                            static_misses += 1;
-                        }
-                    }
-                }
-                dynamic.push(bounds);
-            }
-            let bvh = dag.bvh();
-            let mut nodes = vec![Bounds::empty(); bvh.nodes.len()];
-            for index in (0..bvh.nodes.len()).rev() {
-                match &bvh.nodes[index].children {
-                    BvhChildren::Nodes(range) => {
-                        for child in range.clone() {
-                            let b = nodes[child as usize];
-                            nodes[index].union(b);
-                        }
-                    }
-                    BvhChildren::Clusters(range) => {
-                        for member in range.clone() {
-                            nodes[index].union(dynamic[bvh.clusters[member as usize] as usize]);
-                        }
-                    }
-                }
-            }
-            for (index, node) in bvh.nodes.iter().enumerate() {
-                match &node.children {
-                    BvhChildren::Nodes(range) => {
-                        for child in range.clone() {
-                            let b = nodes[child as usize];
-                            assert!(
-                                nodes[index].contains(b.min, 1e-4)
-                                    && nodes[index].contains(b.max, 1e-4)
-                            );
-                        }
-                    }
-                    BvhChildren::Clusters(range) => {
-                        for member in range.clone() {
-                            let b = dynamic[bvh.clusters[member as usize] as usize];
-                            assert!(
-                                nodes[index].contains(b.min, 1e-4)
-                                    && nodes[index].contains(b.max, 1e-4)
-                            );
-                        }
-                    }
-                }
-            }
-            writeln!(
-                std::io::stderr(),
-                "skin primitive={primitive} pose={name} clusters={} removed_vertices={removed} static_sphere_corner_misses={static_misses}",
-                clusters.meshlets.len()
-            ).expect("write diagnostics");
-            skinned_poses.push(skinned);
-        }
-        all_skinned.push(skinned_poses);
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let finest = indices(0);
+    let last = indices(clusters.levels.len() - 1);
+    let removed = finest.difference(&last).count();
+    assert!(removed > 0, "simplification must remove vertices");
+    removed
+}
+
+fn child_bounds(
+    dag: &ClusterDag,
+    index: usize,
+    nodes: &[Bounds],
+    clusters: &[Bounds],
+) -> Vec<Bounds> {
+    let bvh = dag.bvh();
+    match &bvh.nodes[index].children {
+        BvhChildren::Nodes(range) => range.clone().map(|child| nodes[child as usize]).collect(),
+        BvhChildren::Clusters(range) => range
+            .clone()
+            .map(|member| clusters[bvh.clusters[member as usize] as usize])
+            .collect(),
     }
-    let meshes: Vec<_> = model.primitives.iter().map(|p| &p.mesh).collect();
+}
+
+fn check_refit(dag: &ClusterDag, clusters: &[Bounds]) {
+    let mut nodes = vec![Bounds::empty(); dag.bvh().nodes.len()];
+    for index in (0..nodes.len()).rev() {
+        for child in child_bounds(dag, index, &nodes, clusters) {
+            nodes[index].union(child);
+        }
+    }
+    for index in 0..nodes.len() {
+        for child in child_bounds(dag, index, &nodes, clusters) {
+            assert!(
+                nodes[index].contains(child.min, 1e-4) && nodes[index].contains(child.max, 1e-4)
+            );
+        }
+    }
+}
+
+fn check_pose(
+    mesh: &LoadedMesh,
+    dag: &ClusterDag,
+    boxes: &[Vec<Bounds>],
+    pose: &Pose,
+    primitive: usize,
+    removed: usize,
+) -> Vec<Vec3> {
+    let (name, palette) = pose;
+    let skinned = skin(mesh, palette);
+    let clusters = dag.clusters();
+    let mut dynamic = Vec::new();
+    let mut static_misses = 0usize;
+    for (index, cluster) in clusters.meshlets.iter().enumerate() {
+        let bounds = posed_bounds(&boxes[index], palette);
+        for vertex in clusters.corners(cluster).flatten() {
+            let point = skinned[vertex as usize];
+            assert!(
+                bounds.contains(point, 1e-4),
+                "primitive={primitive} pose={name} cluster={index} vertex={vertex}"
+            );
+            if point.distance(Vec3::from_array(cluster.center)) > cluster.radius + 1e-4 {
+                static_misses += 1;
+            }
+        }
+        dynamic.push(bounds);
+    }
+    check_refit(dag, &dynamic);
+    writeln!(std::io::stderr(), "::notice title=Cluster DAG skinning::skin primitive={primitive} pose={name} clusters={} removed_vertices={removed} static_sphere_corner_misses={static_misses}", clusters.meshlets.len()).expect("write diagnostics");
+    skinned
+}
+
+fn check_primitive(
+    mesh: &LoadedMesh,
+    skeleton: &Skeleton,
+    poses: &[Pose],
+    primitive: usize,
+) -> Vec<Vec<Vec3>> {
+    assert!(mesh.morph_targets.is_empty(), "experiment excludes morphs");
+    assert_eq!(mesh.positions.len(), mesh.joints.as_ref().unwrap().len());
+    assert_eq!(mesh.positions.len(), mesh.weights.as_ref().unwrap().len());
+    let dag = ClusterDag::build_with_attributes(
+        &mesh.positions,
+        &mesh.indices,
+        &DagAttributes {
+            normals: mesh.normals.as_deref(),
+            uvs: mesh.uvs.as_deref(),
+        },
+    );
+    let boxes = build_boxes(mesh, &dag, skeleton.parents.len());
+    let removed = removed_vertices(&dag);
+    poses
+        .iter()
+        .map(|pose| check_pose(mesh, &dag, &boxes, pose, primitive, removed))
+        .collect()
+}
+
+fn report_shared_positions(meshes: &[&LoadedMesh], poses: &[Pose], skinned: &[Vec<Vec<Vec3>>]) {
     let mut points = BTreeMap::<[u32; 3], Vec<usize>>::new();
     for (i, &p) in meshes[0].positions.iter().enumerate() {
         points.entry(position_key(p)).or_default().push(i);
@@ -315,22 +325,43 @@ fn mannequin_sampled_poses_probe_skinning_and_bounds() {
     let mut pairs = Vec::new();
     for (j, &p) in meshes[1].positions.iter().enumerate() {
         if let Some(indices) = points.get(&position_key(p)) {
-            for &i in indices {
-                pairs.push((i, j));
-            }
+            pairs.extend(indices.iter().map(|&i| (i, j)));
         }
     }
     assert!(!pairs.is_empty(), "fixture should have shared positions");
     for (pose, (name, _)) in poses.iter().enumerate() {
         let max_gap = pairs
             .iter()
-            .map(|&(a, b)| all_skinned[0][pose][a].distance(all_skinned[1][pose][b]))
+            .map(|&(a, b)| skinned[0][pose][a].distance(skinned[1][pose][b]))
             .fold(0.0_f32, f32::max);
         writeln!(
             std::io::stderr(),
-            "skin cross_primitive pose={name} coincident_pairs={} max_gap={max_gap:.8}",
+            "::notice title=Cluster DAG skinning::skin cross_primitive pose={name} coincident_pairs={} max_gap={max_gap:.8}",
             pairs.len()
         )
         .expect("write diagnostics");
     }
+}
+
+#[test]
+fn mannequin_sampled_poses_probe_skinning_and_bounds() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
+    let model = ornis_gltf::load_path(&path).expect("load mannequin");
+    assert_eq!(model.primitives.len(), 2);
+    assert_eq!(model.primitives[0].node, model.primitives[1].node);
+    let node = &model.nodes[model.primitives[0].node.index()];
+    let skeleton = skeleton_from_loaded(&model.skins[node.skin.expect("skin")]);
+    let poses = sampled_poses(&model, &skeleton);
+    let meshes: Vec<_> = model
+        .primitives
+        .iter()
+        .map(|primitive| &primitive.mesh)
+        .collect();
+    let skinned: Vec<_> = meshes
+        .iter()
+        .enumerate()
+        .map(|(i, mesh)| check_primitive(mesh, &skeleton, &poses, i))
+        .collect();
+    report_shared_positions(&meshes, &poses, &skinned);
 }
