@@ -232,3 +232,29 @@ jobs:
             grep -E '^- (write cost|frame ab)' target/frame-ab.md
           } >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"
+
+      # The oracle is diagnostic, not the frame-cull gate. Run it on the
+      # same Apple runner when one is available; the adapter info must say
+      # what hardware actually ran (macos-latest is not a fixed model).
+      - name: Static mannequin LOD oracle (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          ORNIS_MANNEQUIN_CAPTURE_DIR: ${{ github.workspace }}/target/mannequin-apple
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p ornis-render --features test-util --lib \
+            gpu_parity_mannequin_per_view_lod_oracle_and_timestamps -- --nocapture --test-threads=1
+          test -s target/mannequin-apple/lod-oracle-info.txt
+          test -s target/mannequin-apple/lod-oracle-summary.csv
+          printf '::notice title=Mannequin Apple adapter::%s\n' "$(cat target/mannequin-apple/lod-oracle-info.txt)"
+          printf '::notice title=Mannequin Apple timings::%s\n' "$(paste -sd ';' target/mannequin-apple/lod-oracle-summary.csv)"
+
+      - name: Upload static mannequin Apple results
+        if: always() && runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mannequin-apple-results
+          path: target/mannequin-apple/
+          retention-days: 7
+          if-no-files-found: warn
