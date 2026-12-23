@@ -160,16 +160,16 @@ fn raw_welded_seam_can_open_under_different_skinning() {
     let posed_b = [Vec3::Z * 0.25, Vec3::X + Vec3::Z * 0.25, Vec3::Y, -Vec3::Y];
     let a = [[0, 1, 2]];
     let b = [[1, 0, 3]];
+    let first = MeshView {
+        raw: &raw,
+        posed: &posed_a,
+        triangles: &a,
+    };
     let source = [
+        first,
         MeshView {
-            raw: &raw,
-            posed: &posed_a,
-            triangles: &a,
-        },
-        MeshView {
-            raw: &raw,
-            posed: &posed_a,
             triangles: &b,
+            ..first
         },
     ];
     let cut = [
