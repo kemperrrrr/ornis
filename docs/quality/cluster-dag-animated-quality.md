@@ -58,3 +58,29 @@ individual DAG cluster ownership. Interior overlap, self-intersection,
 skinning differences between samples, mixed poses, runtime LOD transitions,
 blends, IK and morphs are outside the experiment. A zero measured gap or raw
 delta cannot prove that a cut is watertight or visually acceptable.
+
+## Observed CPU run
+
+In [Quality run 51341334720, test job](https://github.com/kemperrrrr/ornis/actions/runs/51341334720/job/158613312061),
+the research tests passed. The two source primitives selected 794 and 964
+triangles in the far cut; their cluster levels were respectively `{2,3,4,5}`
+and `{0,1,2,3,4}`. Each direction below sampled 256 points. Values are
+**sampled maximum distances in object units**, source → cut / cut → source:
+
+| Pose | Far, primitive 0 | Far, primitive 1 |
+| --- | ---: | ---: |
+| Rest | 0.059466 / 0.044484 | 0.054896 / 0.057025 |
+| Idle 0.37 | 0.041251 / 0.029483 | 0.054646 / 0.056226 |
+| Dance 0.37 | 0.040932 / 0.028287 | 0.053053 / 0.054334 |
+| Sprint 0.37 | 0.055548 / 0.033800 | 0.052936 / 0.050779 |
+
+For comparison, in Sprint at the near cut the maxima were
+0.000380 / 0.000339 (primitive 0) and 0.003925 / 0.002237 (primitive 1).
+For all four poses and four cut combinations, the raw boundary deltas were
+zero and no paired edges exceeded the `1e-4` gap threshold. The far cut
+paired 1,599 within-material and 336 cross-material edge occurrences; the
+mixed-material case paired 8,880 and 336 respectively. This is a result for
+this fixture and the exact edge-pairing method, **not** proof that arbitrary
+seams or unseen poses are safe. Full per-scene results are emitted as CI
+annotations. The overall run was not green: dependency freshness and
+structural quality checks failed separately from this successful test job.
