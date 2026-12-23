@@ -53,3 +53,25 @@ errors or BVH LOD spheres valid under deformation, preserve shared group
 selection, repair cracks, or validate backface cones, occlusion/Hi-Z and
 morph targets. Correctness requires pose-aware conservative error/selection
 and seam handling (or a safe fallback), as well as renderer/GPU validation.
+
+## Observed CI result
+
+On Linux in [Quality run 51325828346](https://github.com/kemperrrrr/ornis/actions/runs/51325828346),
+the two research tests passed for both primitives at all ten sampled poses.
+The joint-box and BVH checks use the tolerance described above. For example,
+primitive 0 had 325 clusters and 3,305 finest-level vertex indices absent
+from its coarsest level. Its static raw-geometry meshlet spheres missed the
+following numbers of **triangle-corner occurrences** after skinning:
+
+| Pose | Static-sphere misses |
+| --- | ---: |
+| Rest | 0 |
+| Idle, 0.37 duration | 24,456 |
+| Dance, 0.37 duration | 21,996 |
+| Sprint, 0.37 duration | 28,332 |
+
+These are not counts of invisible triangles or culling failures: they show
+that the old spheres cannot be assumed to enclose sampled skinned geometry.
+The test emits the other pose and cross-primitive diagnostics in its run log;
+GitHub annotations expose only a subset. Neither the successful samples nor
+these counts establish a bound for untested poses or animated LOD quality.
