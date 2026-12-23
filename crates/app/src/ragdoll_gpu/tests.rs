@@ -3,8 +3,11 @@
 
 use super::*;
 use glam::Quat;
-use ornis_animation::{JointId, JointTrs, RagdollBase, RagdollBone, RagdollMotor, RagdollShape};
+use ornis_animation::{
+    JointId, JointTrs, RagdollBase, RagdollBone, RagdollMode, RagdollMotor, RagdollShape,
+};
 use ornis_core::SmartStore;
+use ornis_core::units::Clamped01;
 use ornis_physics::gpu::{POSE_R, POSE_W};
 use ornis_render::ik::{IkBufferCache, IkEntry};
 
@@ -149,6 +152,146 @@ fn gpu_chain_steps_and_publishes_a_pose_source() {
         .get::<Mutex<GpuRagdollChains>>()
         .expect("chain resource");
     assert!(chains.lock().expect("chain lock").chains.is_empty());
+}
+
+#[test]
+fn pose_source_follows_the_fading_weight_and_drops_at_zero() {
+    let Some((device, queue)) = ornis_render::try_headless_device() else {
+        eprintln!(
+            "SKIPPED (pose_source_follows_the_fading_weight_and_drops_at_zero): no wgpu adapter"
+        );
+        return;
+    };
+    let mut engine = Engine::new();
+    let root = gpu_root(engine.world_mut().store_mut().expect("store"));
+    engine.world_mut().insert(GpuDevice(device));
+    engine.world_mut().insert(GpuQueue(queue));
+    fixed_tick(&mut engine);
+
+    // A fade to Animated keeps decaying weights live: the chain steps with
+    // them, so the hand-off carries the faded weight instead of the frozen
+    // full-physics pose of the last dispatch.
+    crate::ragdoll_wiring::set_ragdoll_mode(
+        engine.world_mut().store_mut().expect("store"),
+        root,
+        RagdollMode::Animated,
+    )
+    .expect("animated mode");
+    {
+        let mut blends = engine
+            .world_mut()
+            .store_mut()
+            .expect("store")
+            .write_lane::<RagdollBlend>()
+            .expect("blend lane");
+        for weight in &mut blends.get_mut(root).expect("blend entry").weights {
+            *weight = Clamped01::new(0.5);
+        }
+    }
+    engine.run_fixed_step();
+    let store = engine.world().store().expect("store");
+    let source = store
+        .read_lane::<RagdollPoseSource>()
+        .and_then(|lane| lane.get(root).cloned())
+        .expect("a fading weight keeps the hand-off");
+    {
+        let chains = engine
+            .world()
+            .resources()
+            .get::<Mutex<GpuRagdollChains>>()
+            .expect("chain resource");
+        let chains = chains.lock().expect("chain lock");
+        let chain = chains.chains.get(&root).expect("chain of the root");
+        let words = chain
+            .solver
+            .try_download_pose(source.joints as usize)
+            .expect("pose readback");
+        for joint in 0..source.joints as usize {
+            let at = joint * ornis_animation::IK_RAGDOLL_JOINT_WORDS as usize;
+            let weight = f32::from_bits(words[at + POSE_W as usize]);
+            assert!(
+                (weight - 0.5).abs() < 1e-6,
+                "joint {joint} follows the fade: {weight}"
+            );
+        }
+    }
+    // Weights reach zero: no dispatch, and the stale pose is dropped so the
+    // IK pass cannot blend the frozen chain.
+    {
+        let mut blends = engine
+            .world_mut()
+            .store_mut()
+            .expect("store")
+            .write_lane::<RagdollBlend>()
+            .expect("blend lane");
+        for weight in &mut blends.get_mut(root).expect("blend entry").weights {
+            *weight = Clamped01::ZERO;
+        }
+    }
+    engine.run_fixed_step();
+    let store = engine.world().store().expect("store");
+    assert!(
+        store
+            .read_lane::<RagdollPoseSource>()
+            .is_none_or(|lane| lane.get(root).is_none()),
+        "no hand-off without a live weight"
+    );
+}
+
+#[test]
+fn a_reinstall_rebuilds_the_device_chain() {
+    let Some((device, queue)) = ornis_render::try_headless_device() else {
+        eprintln!("SKIPPED (a_reinstall_rebuilds_the_device_chain): no wgpu adapter");
+        return;
+    };
+    let mut engine = Engine::new();
+    let root = gpu_root(engine.world_mut().store_mut().expect("store"));
+    engine.world_mut().insert(GpuDevice(device));
+    engine.world_mut().insert(GpuQueue(queue));
+    fixed_tick(&mut engine);
+    let before = {
+        let chains = engine
+            .world()
+            .resources()
+            .get::<Mutex<GpuRagdollChains>>()
+            .expect("chain resource");
+        chains
+            .lock()
+            .expect("chain lock")
+            .chains
+            .get(&root)
+            .expect("chain of the root")
+            .identity
+    };
+    // Reinstalling swaps the CPU chain (a new `Arc`) behind the same root: the
+    // staged device records are stale and must not be stepped.
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        crate::ragdoll_wiring::set_ragdoll(store, root, desc(), Vec3::new(0.0, -9.8, 0.0))
+            .expect("reinstall");
+        assert!(crate::ragdoll_wiring::set_ragdoll_compute(
+            store,
+            root,
+            RagdollCompute::Gpu
+        ));
+        let mut blends = store.write_lane::<RagdollBlend>().expect("blend lane");
+        for weight in &mut blends.get_mut(root).expect("blend entry").weights {
+            *weight = Clamped01::ONE;
+        }
+    }
+    engine.run_fixed_step();
+    let chains = engine
+        .world()
+        .resources()
+        .get::<Mutex<GpuRagdollChains>>()
+        .expect("chain resource");
+    let chains = chains.lock().expect("chain lock");
+    let after = chains
+        .chains
+        .get(&root)
+        .expect("the chain is rebuilt, not dropped")
+        .identity;
+    assert_ne!(before, after, "a reinstall rebuilds the device chain");
 }
 
 #[test]

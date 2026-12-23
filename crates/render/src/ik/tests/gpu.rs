@@ -473,6 +473,11 @@ fn ragdoll_pose_hands_off_on_the_gpu() {
     assert!(!source_entry.fits(records + 1), "a joint-count mismatch");
     source_entry.source_offset = WORD_BYTES + 1;
     assert!(!source_entry.fits(records), "an unaligned offset");
+    source_entry.source_offset = source.size();
+    assert!(
+        !source_entry.fits(records),
+        "a source range past the buffer is not admitted"
+    );
     let mut cache = IkBufferCache::default();
     let draw = cache.stage(&device, &queue, &entry, &[slot], Vec::new());
     assert_eq!(

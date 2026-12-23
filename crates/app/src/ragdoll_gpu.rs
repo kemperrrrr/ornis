@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=320) reason: "one GPU chain owner: staging, the fixed-plan step and the pose hand-off share one runtime record; the device tests live in ragdoll_gpu/tests.rs"
 //! GPU ABA chain owner on the fixed plan (`docs/ragdoll-design.md` §8.7):
 //! one device-resident chain per ragdoll root that opted into
 //! [`RagdollCompute::Gpu`], stepped next to the CPU chain, and its pose
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use glam::{Quat, Vec3};
-use ornis_animation::{RagdollBlend, RagdollCompute, RagdollDesc, RagdollMode, Skeleton};
+use ornis_animation::{RagdollBlend, RagdollCompute, RagdollDesc, Skeleton};
 use ornis_core::{
     ComponentStore, Engine, Entity, FixedTime, Resources, SmartStore, System, SystemAccess,
 };
@@ -33,10 +34,42 @@ use ornis_render::ik::RagdollPoseSource;
 use crate::ragdoll_runtime::RagdollRuntime;
 use crate::ragdoll_sync::DRIVE_STIFFNESS;
 
+/// Identity of the CPU chain and skeleton a device chain was built from:
+/// a reinstall (new chain `Arc`) or a skeleton swap makes the staged records
+/// stale, so the owner drops and rebuilds instead of stepping another
+/// runtime's topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChainIdentity {
+    engine: usize,
+    parents: usize,
+    rest: usize,
+    joints: u32,
+}
+
+impl ChainIdentity {
+    /// Identity of `runtime`'s chain under `skeleton`; `None` on the G5 path
+    /// (no chain engine) or a skeleton past `u32` joints.
+    fn of(runtime: &RagdollRuntime, skeleton: &Skeleton) -> Option<Self> {
+        let crate::ragdoll_runtime::RagdollChain::Aba(engine) = &runtime.chain else {
+            return None;
+        };
+        Some(Self {
+            engine: std::sync::Arc::as_ptr(engine) as usize,
+            // The slice data pointers identify a skeleton allocation: a swap
+            // replaces the `Arc`s, a clone keeps them.
+            parents: skeleton.parents.as_ptr() as usize,
+            rest: skeleton.rest.as_ptr() as usize,
+            joints: u32::try_from(skeleton.parents.len()).ok()?,
+        })
+    }
+}
+
 /// Device chain of one ragdoll root plus the host records it stages.
 struct GpuRagdollChain {
     solver: WgpuAbaSolver,
     staged: GpuAbaChain,
+    /// The CPU chain and skeleton the staged records were built from.
+    identity: ChainIdentity,
     /// Drive input per link, refilled in place every tick (no per-tick
     /// allocation once warm).
     anim: Vec<Quat>,
@@ -60,44 +93,23 @@ impl GpuRagdollChain {
         desc: &RagdollDesc,
         skeleton: &Skeleton,
     ) -> Option<Self> {
-        if runtime.is_g5()
-            || device.0.limits().max_storage_buffers_per_shader_stage
-                < ornis_physics::gpu::REQUIRED_STORAGE_BUFFERS
+        let identity = ChainIdentity::of(runtime, skeleton)?;
+        if device.0.limits().max_storage_buffers_per_shader_stage
+            < ornis_physics::gpu::REQUIRED_STORAGE_BUFFERS
         {
             return None;
         }
-        let joints = u32::try_from(skeleton.parents.len()).ok()?;
-        let bind = runtime.bind_frames();
-        let parents = runtime.parents();
-        let mut bindings = Vec::with_capacity(desc.bones.len());
-        let mut bones = Vec::with_capacity(desc.bones.len());
-        let mut joint_of = Vec::with_capacity(desc.bones.len());
-        for (index, bone) in desc.bones.iter().enumerate() {
-            let joint = usize::from(bone.joint);
-            let parent = parents.get(index).copied().flatten();
-            bindings.push(GpuPoseBinding {
-                joint: u32::from(bone.joint),
-                parent,
-                // The inverse seam divides the parent's accumulated bind
-                // scale out; the kernel gets the same factor here.
-                parent_scale: parent
-                    .and_then(|parent| bind.get(parent))
-                    .map(|frame| frame.2)
-                    .unwrap_or(Vec3::ONE),
-            });
-            bones.push(GpuDriveBone {
-                rest_rotation: skeleton
-                    .rest
-                    .get(joint)
-                    .map(|rest| rest.rotation)
-                    .unwrap_or(Quat::IDENTITY),
-                axis: bone.axis,
-                stiffness: DRIVE_STIFFNESS,
-                damping: bone.motor.damping,
-                max_torque: bone.motor.max_torque,
-            });
-            joint_of.push(joint);
+        // A bone whose joint left the skeleton (a swapped skeleton with fewer
+        // joints) cannot be staged: `set_pose` would panic on the slot.
+        if desc
+            .bones
+            .iter()
+            .any(|bone| usize::from(bone.joint) >= skeleton.parents.len())
+        {
+            return None;
         }
+        let joints = identity.joints;
+        let (bindings, bones, joint_of) = stage_bindings(desc, skeleton, runtime);
         let anim = vec![Quat::IDENTITY; desc.bones.len()];
         let weights = vec![0.0; desc.bones.len()];
         let staged = runtime.with_engine(|engine| {
@@ -125,6 +137,7 @@ impl GpuRagdollChain {
         Some(Self {
             solver,
             staged,
+            identity,
             anim,
             weights,
             bones,
@@ -166,6 +179,47 @@ impl GpuRagdollChain {
     }
 }
 
+/// Host records of one chain, per bone in description order: the pose binding
+/// (skeleton joint slot, parent bone, the parent's accumulated bind scale the
+/// inverse seam divides out), the drive binding, and the joint slot of every
+/// link.
+fn stage_bindings(
+    desc: &RagdollDesc,
+    skeleton: &Skeleton,
+    runtime: &RagdollRuntime,
+) -> (Vec<GpuPoseBinding>, Vec<GpuDriveBone>, Vec<usize>) {
+    let bind = runtime.bind_frames();
+    let parents = runtime.parents();
+    let mut bindings = Vec::with_capacity(desc.bones.len());
+    let mut bones = Vec::with_capacity(desc.bones.len());
+    let mut joint_of = Vec::with_capacity(desc.bones.len());
+    for (index, bone) in desc.bones.iter().enumerate() {
+        let joint = usize::from(bone.joint);
+        let parent = parents.get(index).copied().flatten();
+        bindings.push(GpuPoseBinding {
+            joint: u32::from(bone.joint),
+            parent,
+            parent_scale: parent
+                .and_then(|parent| bind.get(parent))
+                .map(|frame| frame.2)
+                .unwrap_or(Vec3::ONE),
+        });
+        bones.push(GpuDriveBone {
+            rest_rotation: skeleton
+                .rest
+                .get(joint)
+                .map(|rest| rest.rotation)
+                .unwrap_or(Quat::IDENTITY),
+            axis: bone.axis,
+            stiffness: DRIVE_STIFFNESS,
+            damping: bone.motor.damping,
+            max_torque: bone.motor.max_torque,
+        });
+        joint_of.push(joint);
+    }
+    (bindings, bones, joint_of)
+}
+
 /// Device chains of the GPU ragdoll roots, keyed by skeleton root: a hot
 /// resource behind a [`Mutex`] (systems run against `&Resources`), like the
 /// render context's GPU resources.
@@ -205,6 +259,27 @@ fn prune(
         for root in stale.drain(..) {
             poses.remove(root);
         }
+    }
+}
+
+/// Drops the device chain of `root` and its published pose when the live
+/// runtime or skeleton no longer matches the records it was built from.
+fn retire_stale(
+    chains: &mut HashMap<Entity, GpuRagdollChain>,
+    poses: Option<&mut ComponentStore<RagdollPoseSource>>,
+    root: Entity,
+    runtime: &RagdollRuntime,
+    skeleton: &Skeleton,
+) {
+    let stale = chains
+        .get(&root)
+        .is_some_and(|chain| ChainIdentity::of(runtime, skeleton) != Some(chain.identity));
+    if !stale {
+        return;
+    }
+    chains.remove(&root);
+    if let Some(poses) = poses {
+        poses.remove(root);
     }
 }
 
@@ -255,7 +330,6 @@ impl System for GpuRagdollSync {
             .reads::<GpuQueue>()
             .reads_lane::<RagdollBlend>()
             .reads_lane::<RagdollCompute>()
-            .reads_lane::<RagdollMode>()
             .reads_lane::<RagdollRuntime>()
             .reads_lane::<Skeleton>()
             .writes_lane::<RagdollPoseSource>()
@@ -279,7 +353,6 @@ impl System for GpuRagdollSync {
             return;
         };
         let computes = store.read_lane::<RagdollCompute>();
-        let modes = store.read_lane::<RagdollMode>();
         let blends = store.read_lane::<RagdollBlend>();
         let skeletons = store.read_lane::<Skeleton>();
         let descs = store.read_cold_lane::<RagdollDesc>();
@@ -301,18 +374,27 @@ impl System for GpuRagdollSync {
             let Some(skeleton) = skeletons.as_ref().and_then(|lane| lane.get(root)) else {
                 continue;
             };
-            let mode = modes
-                .as_ref()
-                .and_then(|lane| lane.get(root).copied())
-                .unwrap_or(RagdollMode::Animated);
+            // A reinstall or a skeleton swap replaces the records the device
+            // chain was built from: drop it (and its pose) and rebuild below.
+            retire_stale(
+                &mut chains.chains,
+                poses.as_deref_mut(),
+                root,
+                runtime,
+                skeleton,
+            );
             let Some(blend) = blends.as_ref().and_then(|lane| lane.get(root)) else {
                 continue;
             };
-            // Animated sleeps (weights zero, the pose would be stale) and an
-            // all-zero blend has nothing to blend: no dispatch, no hand-off.
-            if matches!(mode, RagdollMode::Animated)
-                || !blend.weights.iter().any(|weight| weight.get() > 0.0)
-            {
+            // Only a live weight dispatches. Without one (Animated settled,
+            // or every pin at zero) the last pose is stale: drop the hand-off
+            // instead of letting the IK pass blend it. A fade or a pin keeps
+            // its decaying weight live, so the blend follows it down instead
+            // of snapping at the end.
+            if !blend.weights.iter().any(|weight| weight.get() > 0.0) {
+                if let Some(poses) = poses.as_deref_mut() {
+                    poses.remove(root);
+                }
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(slot) = chains.chains.entry(root) {

@@ -461,7 +461,8 @@ ragdoll совместимы: дерево считает позу, ragdoll см
 `ornis-physics` под feature `gpu`.
 
 Follow-up (этот срез): владелец цепи на фикс-плане и pose-буфер в
-рендер-проходе. `ornis-app` под opt-in feature `gpu` (нативные цели;
+рендер-проходе. `ornis-app` под opt-in feature `gpu` (только нативные цели: на wasm32
+`ornis-physics/gpu` не собирается — wgpu-хэндлы там `!Send`; feature
 включает `ornis-physics/gpu`) держит `GpuRagdollChains` — по одной
 device-цепи на корень с `RagdollCompute::Gpu`. Фикс-система
 `gpu_ragdoll_sync` идёт после `ragdoll_sync` (drive-входы тика уже
@@ -476,7 +477,10 @@ device-цепи на корень с `RagdollCompute::Gpu`. Фикс-систе�
 (`gpu_ik_entry` → `IkEntry::ragdoll_pose`) и до solve копирует позу
 GPU→GPU в ragdoll-регион side-data (`IkDraw::record_ragdoll_source`,
 приёмник `record_ragdoll_pose`); поза на CPU в кадре не возвращается.
-Дефолт не меняется: без feature `gpu` и без `RagdollCompute::Gpu`
+Живой вес (фейд, пин) продолжает шагать цепь с затухающим весом; при
+нулевых весах dispatch'а нет и опубликованный источник снимается, чтобы
+IK-проход не смешал замороженную позу последнего dispatch'а. Дефолт не
+меняется: без feature `gpu` и без `RagdollCompute::Gpu`
 работает только CPU-цепь, лейна не публикуется. Ограничения среза:
 GPU-цепь — зеркало, посеянное из CPU-цепи при создании (обе цепи
 степают, пока включён GPU-режим); контактные импульсы §8.5 в неё пока не

@@ -27,9 +27,17 @@ pub struct RagdollPoseSource {
 impl RagdollPoseSource {
     /// Whether this source overwrites exactly the `joints` pose records of an
     /// IK entry, at an offset the GPU copy accepts: the extraction's admission
-    /// check before attaching it to a root.
+    /// check before attaching it to a root. The range is checked here too, so
+    /// a source that shrank after staging is never attached.
     pub fn fits(&self, joints: u32) -> bool {
-        self.joints == joints && self.source_offset.is_multiple_of(WORD_BYTES)
+        if self.joints != joints || joints == 0 || !self.source_offset.is_multiple_of(WORD_BYTES) {
+            return false;
+        }
+        let size =
+            u64::from(joints) * u64::from(ornis_animation::IK_RAGDOLL_JOINT_WORDS) * WORD_BYTES;
+        self.source_offset
+            .checked_add(size)
+            .is_some_and(|end| end <= self.source.size())
     }
 }
 

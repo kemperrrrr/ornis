@@ -11,7 +11,9 @@ description = "Unified gameplay runtime hosting a single World/Engine/Schedule"
 default = []
 # Native-only GPU ragdoll chain owner (`docs/ragdoll-design.md` §8.7): steps
 # an ABA chain on the render context's device next to the CPU chain. Off by
-# default; the CPU chain stays the reference and the fallback.
+# default; the CPU chain stays the reference and the fallback. Do not enable
+# on wasm32: it turns on `ornis-physics/gpu`, whose wgpu handles are `!Send`
+# there and break the wasm build.
 gpu = ["ornis-physics/gpu"]
 
 [dependencies]
