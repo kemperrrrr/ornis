@@ -103,7 +103,8 @@ pub use avbd_joint::{GpuJoint, GpuJointKind};
 pub(crate) use avbd_joint::{JOINT_A, JOINT_B, JOINT_WORDS};
 pub(crate) use avbd_scene::{ELEMENT_WORDS, PAIR_A, PAIR_B, PAIR_WORDS};
 pub use avbd_scene::{
-    GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError, GpuElement,
+    GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError, GpuContactSide,
+    GpuElement, GpuPairSides,
 };
 pub use ornis_gpu_avbd::aba::{POSE_R, POSE_T, POSE_W, POSE_WORDS};
 pub use si_batches::{

@@ -4,7 +4,7 @@
 //! damper with the imminence gate, or normal plus friction rows with the
 //! shared force projection ([`contact_force`]).
 
-use super::{DOF, Sweep, VEC_EPS};
+use super::{DOF, SIDE_VERTEX, SIDE_WEIGHT, SIDE_WORDS, Sweep, VEC_EPS};
 use crate::gpu::GpuAvbdPose;
 use ornis_gpu_avbd::{
     ALPHA, C_EPS, MARGIN, PENALTY_MAX, SCENE_PAIR_A, SCENE_PAIR_B, SCENE_PAIR_POINT_COUNT,
@@ -25,6 +25,8 @@ pub(super) struct PairSide {
     pub(super) inv_mass_sum: f32,
     pub(super) a_vel: [f32; 3],
     pub(super) b_vel: [f32; 3],
+    /// Weighted-side pair (#350 M4): `gap` is the exact Taylor `c0`.
+    pub(super) weighted: bool,
 }
 
 impl Sweep<'_> {
@@ -42,6 +44,11 @@ impl Sweep<'_> {
         let is_a = a == vertex;
         if !is_a && other != vertex {
             return None;
+        }
+        let a_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize] as u32;
+        let b_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
+        if a_count + b_count > 0 {
+            return self.weighted_pair_side(words, poses, pair, vertex);
         }
         let (a_pos, b_pos, a_pos0, b_pos0, a_vel, b_vel) = if is_a {
             (
@@ -75,7 +82,118 @@ impl Sweep<'_> {
             inv_mass_sum: self.systems[a].mass.inv_mass + self.systems[other].mass.inv_mass,
             a_vel,
             b_vel,
+            weighted: false,
         })
+    }
+
+    /// Weighted-side form of [`Self::pair_side`] (#350 M4): the participant's
+    /// effective sign folds its weight, and the residual is the weighted side
+    /// sum exactly like the CPU `SoftContact::residuals`.
+    fn weighted_pair_side(
+        &self,
+        words: &[f32],
+        poses: &[GpuAvbdPose],
+        pair: usize,
+        vertex: usize,
+    ) -> Option<PairSide> {
+        let base = pair * SCENE_PAIR_WORDS as usize;
+        let a_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A as usize] as u32;
+        let a_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize] as u32;
+        let b_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B as usize] as u32;
+        let b_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
+        let mut weight = self.side_weight(words, a_start, a_count, vertex as u32);
+        let mut sign = 1.0;
+        if weight == 0.0 {
+            weight = self.side_weight(words, b_start, b_count, vertex as u32);
+            sign = -1.0;
+        }
+        if weight == 0.0 {
+            return None;
+        }
+        let frame = ContactFrame::load(words, base);
+        let axis = |u: [f32; 3]| {
+            self.axis_delta(words, poses, a_start, a_count, u)
+                - self.axis_delta(words, poses, b_start, b_count, u)
+        };
+        Some(PairSide {
+            sign: sign * weight,
+            frame,
+            point_start: words[base + SCENE_PAIR_POINT_START as usize] as u32 as usize,
+            point_count: words[base + SCENE_PAIR_POINT_COUNT as usize] as u32 as usize,
+            // For a weighted pair the three slots are the axis residuals
+            // (normal, t1, t2), not a world-space delta.
+            delta: [axis(frame.n), axis(frame.t1), axis(frame.t2)],
+            inv_mass_sum: self.side_inv_mass(words, a_start, a_count)
+                + self.side_inv_mass(words, b_start, b_count),
+            a_vel: self.side_velocity(words, a_start, a_count),
+            b_vel: self.side_velocity(words, b_start, b_count),
+            weighted: true,
+        })
+    }
+
+    /// Weight of `vertex` on one weighted side.
+    pub(super) fn side_weight(&self, words: &[f32], start: u32, count: u32, vertex: u32) -> f32 {
+        let mut weight = 0.0;
+        for entry in 0..count {
+            let base = self.sides_off + (start + entry) as usize * SIDE_WORDS;
+            if words[base + SIDE_VERTEX] as u32 == vertex {
+                weight = words[base + SIDE_WEIGHT];
+            }
+        }
+        weight
+    }
+
+    /// Weighted displacement of one side along `u`: `Σ w · u·(pos - pos0)`.
+    ///
+    /// The exact scalar accumulation order of the device kernel, so the
+    /// weighted residual cannot drift by f32 association.
+    pub(super) fn axis_delta(
+        &self,
+        words: &[f32],
+        poses: &[GpuAvbdPose],
+        start: u32,
+        count: u32,
+        u: [f32; 3],
+    ) -> f32 {
+        let mut delta = 0.0;
+        for entry in 0..count {
+            let base = self.sides_off + (start + entry) as usize * SIDE_WORDS;
+            let vertex = words[base + SIDE_VERTEX] as u32 as usize;
+            let weight = words[base + SIDE_WEIGHT];
+            let pos = poses[vertex].position;
+            let pos0 = pos0_of(&self.systems[vertex]);
+            delta += weight
+                * (u[0] * (pos[0] - pos0[0])
+                    + u[1] * (pos[1] - pos0[1])
+                    + u[2] * (pos[2] - pos0[2]));
+        }
+        delta
+    }
+
+    /// Weighted inverse mass `Σ w² inv_mass` of one side.
+    pub(super) fn side_inv_mass(&self, words: &[f32], start: u32, count: u32) -> f32 {
+        let mut inv = 0.0;
+        for entry in 0..count {
+            let base = self.sides_off + (start + entry) as usize * SIDE_WORDS;
+            let vertex = words[base + SIDE_VERTEX] as u32 as usize;
+            let weight = words[base + SIDE_WEIGHT];
+            inv += weight * weight * self.systems[vertex].mass.inv_mass;
+        }
+        inv
+    }
+
+    /// Weighted velocity `Σ w velocity` of one side.
+    pub(super) fn side_velocity(&self, words: &[f32], start: u32, count: u32) -> [f32; 3] {
+        let mut velocity = [0.0f32; 3];
+        for entry in 0..count {
+            let base = self.sides_off + (start + entry) as usize * SIDE_WORDS;
+            let vertex = words[base + SIDE_VERTEX] as u32 as usize;
+            let weight = words[base + SIDE_WEIGHT];
+            for (lane, slot) in velocity.iter_mut().enumerate() {
+                *slot += weight * self.systems[vertex].state.velocity[lane];
+            }
+        }
+        velocity
     }
 
     /// Stamp one point's rows into the 3×3 block of the sweeping vertex.
@@ -92,8 +210,24 @@ impl Sweep<'_> {
         let lam = vec3_at(words, point_base + SCENE_POINT_LAM as usize);
         let pen = vec3_at(words, point_base + SCENE_POINT_PEN as usize);
         let touching = frame.gap <= 0.0;
-        let c0 = if touching { frame.gap + MARGIN } else { 0.0 };
-        let cn = c0 * (1.0 - ALPHA) + dot3(frame.n, side.delta);
+        let c0 = if !touching {
+            0.0
+        } else if side.weighted {
+            // Weighted pairs store the exact Taylor point.
+            frame.gap
+        } else {
+            frame.gap + MARGIN
+        };
+        let (dn, dt1, dt2) = if side.weighted {
+            (side.delta[0], side.delta[1], side.delta[2])
+        } else {
+            (
+                dot3(frame.n, side.delta),
+                dot3(frame.t1, side.delta),
+                dot3(frame.t2, side.delta),
+            )
+        };
+        let cn = c0 * (1.0 - ALPHA) + dn;
         let base_row = LinearRow {
             axis: frame.n,
             sign: side.sign,
@@ -132,8 +266,8 @@ impl Sweep<'_> {
             }
             return;
         }
-        let ct1 = dot3(frame.t1, side.delta);
-        let ct2 = dot3(frame.t2, side.delta);
+        let ct1 = dt1;
+        let ct2 = dt2;
         let f = contact_force(cn, pen, lam, [ct1, ct2], frame.mu);
         for (axis, live, pen, force) in [
             (frame.n, row_live(cn, f[0]), pen[0], f[0]),

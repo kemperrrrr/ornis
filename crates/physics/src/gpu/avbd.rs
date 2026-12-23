@@ -715,13 +715,35 @@ pub struct GpuAvbdColorInput<'a> {
     pub systems: &'a [GpuAvbdMultiSystem],
     /// Scalar rows for this colour.
     pub rows: &'a [GpuAvbdRow],
+    /// Compacted vertex list of this colour: the primal dispatch covers
+    /// exactly these vertices (#350 M4). Empty keeps the identity dispatch
+    /// over the whole roster.
+    pub indices: &'a [u32],
 }
 
 impl<'a> GpuAvbdColorInput<'a> {
-    /// Bundle one colour's systems and rows.
+    /// Bundle one colour's systems and rows with an identity dispatch.
     #[must_use]
     pub fn new(systems: &'a [GpuAvbdMultiSystem], rows: &'a [GpuAvbdRow]) -> Self {
-        Self { systems, rows }
+        Self {
+            systems,
+            rows,
+            indices: &[],
+        }
+    }
+
+    /// Bundle one colour's systems, rows and compacted vertex list.
+    #[must_use]
+    pub fn with_indices(
+        systems: &'a [GpuAvbdMultiSystem],
+        rows: &'a [GpuAvbdRow],
+        indices: &'a [u32],
+    ) -> Self {
+        Self {
+            systems,
+            rows,
+            indices,
+        }
     }
 }
 
@@ -1371,8 +1393,14 @@ const MULTI_BINDING_DT: u32 = 5;
 const MULTI_BINDING_POSES: u32 = 6;
 /// Bind-group slot for the packed contact scene (pairs then points).
 const MULTI_BINDING_SCENE: u32 = 7;
+/// Bind-group slot for the per-colour vertex index list (#350 M4).
+const MULTI_BINDING_INDICES: u32 = 8;
+/// Out-of-roster vertex the index list pads its dispatch tail with: the kernel
+/// rejects it with the ordinary bounds check, so no lane branches on the list
+/// length. Exact in `f32` and above any real roster index.
+const INDEX_LIST_SENTINEL: u32 = (super::avbd_scene::F32_EXACT_MAX - 1) as u32;
 /// Storage buffers the multi-row shader requires in one shader stage.
-pub const MULTI_REQUIRED_STORAGE_BUFFERS: u32 = 6;
+pub const MULTI_REQUIRED_STORAGE_BUFFERS: u32 = 7;
 /// Maximum colour slots in one fused iteration before a typed capacity fallback.
 ///
 /// Accepted limit: a graph needing more than 64 colours is declined with
@@ -1406,6 +1434,10 @@ pub(super) struct SceneMetadata {
     joints_off: u32,
     elements_off: u32,
     elements: u32,
+    /// Word offset of the weighted contact side list (#350 M4).
+    sides_off: u32,
+    /// Weighted participant entries in the side list.
+    sides: u32,
     words: usize,
 }
 
@@ -1430,6 +1462,9 @@ struct StagedScene {
     elements_off: u32,
     /// Element records in the uploaded scene.
     elements: u32,
+    /// Weighted contact side entries (`[vertex, weight]` words), from the side
+    /// region offset to the element region.
+    side_words: Vec<f32>,
     /// Per element, the vertex indices its record references (validated).
     element_vertices: Vec<Vec<u32>>,
     /// The CSR vertex→element incidence entries themselves, for range
@@ -1437,6 +1472,10 @@ struct StagedScene {
     element_incidence_words: Vec<f32>,
     /// Length of the CSR vertex→element incidence list.
     element_incidence: usize,
+    /// Word offset of the weighted contact side list.
+    sides_off: u32,
+    /// Weighted participant entries.
+    sides: u32,
     words: usize,
 }
 
@@ -1607,9 +1646,26 @@ impl StagedScene {
                 .to_vec(),
             elements_off,
             elements,
+            side_words: scene
+                .words
+                .get(scene.sides_off..scene.elements_off)
+                .unwrap_or_default()
+                .to_vec(),
             element_vertices: tail.element_vertices,
             element_incidence_words: tail.element_incidence_words,
             element_incidence: tail.element_incidence,
+            sides_off: u32::try_from(scene.sides_off).map_err(|_| {
+                crate::gpu::GpuContactSceneError::IndexOverflow {
+                    field: "sides_off",
+                    value: scene.sides_off,
+                }
+            })?,
+            sides: u32::try_from(scene.sides).map_err(|_| {
+                crate::gpu::GpuContactSceneError::IndexOverflow {
+                    field: "sides",
+                    value: scene.sides,
+                }
+            })?,
             words: scene.words.len(),
         })
     }
@@ -1813,10 +1869,13 @@ const INITIAL_COLOR_SLOTS: usize = 1;
 /// here too: growth recreates the buffers, so cached bind groups from the
 /// previous generation must be dropped with them.
 struct ColorSlots {
-    /// Number of colour slots `sys_buf`, `row_buf` and `readback_ok` hold.
+    /// Number of colour slots `sys_buf`, `row_buf`, `index_buf` and `readback_ok` hold.
     capacity: usize,
     sys_buf: wgpu::Buffer,
     row_buf: wgpu::Buffer,
+    /// Per-colour vertex index lists: one `u32` word per roster slot plus the
+    /// length header (#350 M4 compaction).
+    index_buf: wgpu::Buffer,
     readback_ok: wgpu::Buffer,
     /// One lazily built bind group per slot; created on first use and kept for
     /// the lifetime of the buffers.
@@ -1854,11 +1913,17 @@ impl ColorSlots {
         let systems_per_slot = max_bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE;
         let rows_per_slot = max_rows as u64 * GPU_AVBD_ROW_STRIDE;
         let oks_per_slot = max_bodies as u64 * F32_BYTES;
+        // Index list: a length header plus one word per roster slot, padded so
+        // the next slot's binding offset stays aligned.
+        let alignment = limits.min_storage_buffer_offset_alignment as u64;
+        let index_words = (max_bodies as u64 + 1) * F32_BYTES;
+        let indices_per_slot = index_words.div_ceil(alignment).max(1) * alignment;
         // Each slot is bound as its own buffer range, so the per-slot size is
         // what `max_storage_buffer_binding_size` limits.
         for (resource, per_slot) in [
             ("systems binding size", systems_per_slot),
             ("rows binding size", rows_per_slot),
+            ("indices binding size", indices_per_slot),
         ] {
             if per_slot > binding_limit {
                 return Err(GpuDispatchError::CapacityExceeded {
@@ -1903,6 +1968,11 @@ impl ColorSlots {
             slot_bytes(rows_per_slot, capacity, buffer_limit, "colour rows")?,
             storage_usage,
         );
+        let index_buf = allocate(
+            "physics_avbd_multi_indices",
+            slot_bytes(indices_per_slot, capacity, buffer_limit, "colour indices")?,
+            storage_usage,
+        );
         let readback_ok = allocate(
             "physics_avbd_multi_ok_readback",
             slot_bytes(oks_per_slot, capacity, buffer_limit, "colour ok flags")?,
@@ -1912,6 +1982,7 @@ impl ColorSlots {
             capacity,
             sys_buf,
             row_buf,
+            index_buf,
             readback_ok,
             bind_groups: (0..capacity).map(|_| std::sync::OnceLock::new()).collect(),
             scene_dual_bind_group: std::sync::OnceLock::new(),
@@ -1996,6 +2067,8 @@ pub struct WgpuAvbdMultiSolver {
     systems_binding: std::num::NonZeroU64,
     /// Per-slot rows binding size (`max_rows × stride`).
     rows_binding: std::num::NonZeroU64,
+    /// Bytes per colour slot of the vertex index list buffer.
+    indices_slot_stride: u64,
     delta_buf: wgpu::Buffer,
     ok_buf: wgpu::Buffer,
     pose_buf: wgpu::Buffer,
@@ -2270,6 +2343,7 @@ fn element_range_check(
 }
 
 /// Validate one body's CSR pair range against the pair incidence list.
+// qual:allow(complexity, max_nesting_depth=5) reason: "pair -> side range -> participant -> ownership is the physical nesting of one validation"
 fn validate_pair_range(
     body: usize,
     system: &StagedSystem,
@@ -2295,7 +2369,39 @@ fn validate_pair_range(
     };
     for pair in start as usize..end {
         let (a, b) = scene.endpoints[pair];
-        if a as usize != body && b as usize != body {
+        let mut owns = a as usize == body || b as usize == body;
+        if !owns {
+            // A weighted contact lists every participant on its sides; the
+            // pair's two endpoint words are only the first of each.
+            let pair_base = pair * crate::gpu::PAIR_WORDS;
+            for (start_offset, count_offset) in [
+                (
+                    ornis_gpu_avbd::SCENE_PAIR_SIDE_A as usize,
+                    ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize,
+                ),
+                (
+                    ornis_gpu_avbd::SCENE_PAIR_SIDE_B as usize,
+                    ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize,
+                ),
+            ] {
+                let Some(&count) = scene.pair_words.get(pair_base + count_offset) else {
+                    continue;
+                };
+                let count = count as u32 as usize;
+                let side_start = scene.pair_words[pair_base + start_offset] as u32 as usize;
+                for entry in 0..count {
+                    let word = (side_start + entry) * ornis_gpu_avbd::SCENE_SIDE_WORDS as usize;
+                    if scene
+                        .side_words
+                        .get(word)
+                        .is_some_and(|vertex| *vertex as u32 as usize == body)
+                    {
+                        owns = true;
+                    }
+                }
+            }
+        }
+        if !owns {
             return Err(
                 crate::gpu::GpuContactSceneError::PairBodyMismatch { body, pair, a, b }.into(),
             );
@@ -2451,6 +2557,7 @@ impl WgpuAvbdMultiSolver {
             storage(MULTI_BINDING_SCENE, true),
             uniform(MULTI_BINDING_COUNT),
             uniform(MULTI_BINDING_DT),
+            storage(MULTI_BINDING_INDICES, true),
         ];
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("physics_avbd_multi_bgl"),
@@ -2499,6 +2606,13 @@ impl WgpuAvbdMultiSolver {
         // capacity check and then panics in `upload`.
         let max_bodies = checked_pow2(max_bodies, "max_bodies")?.max(MIN_BUFFER_CAP);
         let max_rows = checked_pow2(max_rows, "max_rows")?.max(MIN_BUFFER_CAP);
+        let indices_slot_stride = {
+            let alignment = limits.min_storage_buffer_offset_alignment as u64;
+            ((max_bodies as u64 + 1) * F32_BYTES)
+                .div_ceil(alignment)
+                .max(1)
+                * alignment
+        };
         let cap = max_bodies as u64;
         let systems_binding = std::num::NonZeroU64::new(
             max_bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE,
@@ -2574,6 +2688,7 @@ impl WgpuAvbdMultiSolver {
             color_slots: std::sync::Mutex::new(color_slots),
             systems_binding,
             rows_binding,
+            indices_slot_stride,
             delta_buf,
             ok_buf,
             pose_buf,
@@ -2654,13 +2769,13 @@ impl WgpuAvbdMultiSolver {
     /// Both kernels read `systems`/`rows` by body index (slot 0), the same
     /// poses and the same scene; only the count-uniform offset and the layout's
     /// access qualifiers differ.
-    // qual:allow(dry, boilerplate) reason: "the eight-entry wgpu binding table is the GPU ABI; one helper keeps primal and dual layouts from drifting apart"
+    // qual:allow(dry, boilerplate) reason: "the nine-entry wgpu binding table is the GPU ABI; one helper keeps primal and dual layouts from drifting apart"
     fn colour_bind_group_entries<'a>(
         &'a self,
         slots: &'a ColorSlots,
         slot: usize,
         count_offset: u64,
-    ) -> [wgpu::BindGroupEntry<'a>; 8] {
+    ) -> [wgpu::BindGroupEntry<'a>; 9] {
         [
             wgpu::BindGroupEntry {
                 binding: 0,
@@ -2705,6 +2820,14 @@ impl WgpuAvbdMultiSolver {
             wgpu::BindGroupEntry {
                 binding: MULTI_BINDING_DT,
                 resource: self.dt_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: MULTI_BINDING_INDICES,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &slots.index_buf,
+                    offset: slot as u64 * self.indices_slot_stride,
+                    size: std::num::NonZeroU64::new((self.max_bodies as u64 + 1) * F32_BYTES),
+                }),
             },
         ]
     }
@@ -2787,16 +2910,19 @@ impl WgpuAvbdMultiSolver {
         Ok(())
     }
 
-    /// Upload one colour's systems and rows into its slot.
+    /// Upload one colour's systems, rows and vertex index list into its slot.
     ///
     /// The caller holds the [`ColorSlots`] guard and has ensured the slot
-    /// exists; metadata is staged separately for the whole colour list.
+    /// exists; metadata is staged separately for the whole colour list. The
+    /// index list is written as `[len, vertex...]` (`len = 0` = identity), so a
+    /// colour dispatch can cover only its own vertices.
     fn write_color_systems(
         &self,
         slots: &ColorSlots,
         slot: usize,
         systems: &[GpuAvbdMultiSystem],
         rows: &[GpuAvbdRow],
+        indices: &[u32],
     ) {
         self.queue.write_buffer(
             &slots.sys_buf,
@@ -2807,6 +2933,24 @@ impl WgpuAvbdMultiSolver {
             &slots.row_buf,
             slot as u64 * self.max_rows as u64 * GPU_AVBD_ROW_STRIDE,
             bytemuck::cast_slice(rows),
+        );
+        let mut words = Vec::with_capacity(indices.len() + 1);
+        words.push(indices.len() as f32);
+        words.extend(indices.iter().map(|&index| index as f32));
+        if !indices.is_empty() {
+            // Pad to the dispatch width: the kernel maps every lane through the
+            // list and rejects the out-of-roster sentinel, so no lane needs a
+            // branch on the list length.
+            let padded = indices
+                .len()
+                .div_ceil(ornis_gpu_avbd::MULTI_WORKGROUP as usize)
+                * ornis_gpu_avbd::MULTI_WORKGROUP as usize;
+            words.resize(1 + padded, INDEX_LIST_SENTINEL as f32);
+        }
+        self.queue.write_buffer(
+            &slots.index_buf,
+            slot as u64 * self.indices_slot_stride,
+            bytemuck::cast_slice(&words),
         );
     }
 
@@ -2828,7 +2972,7 @@ impl WgpuAvbdMultiSolver {
             .color_slots
             .lock()
             .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
-        self.write_color_systems(&slots, 0, systems, rows);
+        self.write_color_systems(&slots, 0, systems, rows, &[]);
         Ok(())
     }
 
@@ -2998,6 +3142,8 @@ impl WgpuAvbdMultiSolver {
             joints_off: scene.joints_off,
             elements_off: scene.elements_off,
             elements: scene.elements,
+            sides_off: scene.sides_off,
+            sides: scene.sides,
             words: scene.words,
         })
     }
@@ -3118,8 +3264,8 @@ impl WgpuAvbdMultiSolver {
             metadata.joints_off,
             metadata.elements_off,
             metadata.elements,
-            0,
-            0,
+            metadata.sides_off,
+            metadata.sides,
         ]);
         self.write_dt_uniform(dt);
         Ok(())

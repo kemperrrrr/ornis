@@ -21,16 +21,29 @@ impl Sweep<'_> {
         let frame = ContactFrame::load(words, base);
         let point_start = words[base + SCENE_PAIR_POINT_START as usize] as u32 as usize;
         let point_count = words[base + SCENE_PAIR_POINT_COUNT as usize] as u32 as usize;
-        let delta = [
-            (poses[a].position[0] - self.systems[a].pos0[0])
-                - (poses[b].position[0] - self.systems[b].pos0[0]),
-            (poses[a].position[1] - self.systems[a].pos0[1])
-                - (poses[b].position[1] - self.systems[b].pos0[1]),
-            (poses[a].position[2] - self.systems[a].pos0[2])
-                - (poses[b].position[2] - self.systems[b].pos0[2]),
-        ];
+        let a_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize] as u32;
+        let b_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
+        let weighted = a_count + b_count > 0;
+        let delta = if weighted {
+            let a_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A as usize] as u32;
+            let b_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B as usize] as u32;
+            let axis = |u: [f32; 3]| {
+                self.axis_delta(words, poses, a_start, a_count, u)
+                    - self.axis_delta(words, poses, b_start, b_count, u)
+            };
+            [axis(frame.n), axis(frame.t1), axis(frame.t2)]
+        } else {
+            [
+                (poses[a].position[0] - self.systems[a].pos0[0])
+                    - (poses[b].position[0] - self.systems[b].pos0[0]),
+                (poses[a].position[1] - self.systems[a].pos0[1])
+                    - (poses[b].position[1] - self.systems[b].pos0[1]),
+                (poses[a].position[2] - self.systems[a].pos0[2])
+                    - (poses[b].position[2] - self.systems[b].pos0[2]),
+            ]
+        };
         for point in 0..point_count {
-            self.dual_point(words, point_start, point, frame, delta);
+            self.dual_point(words, point_start, point, frame, delta, weighted);
         }
     }
 
@@ -43,18 +56,34 @@ impl Sweep<'_> {
         point: usize,
         frame: ContactFrame,
         delta: [f32; 3],
+        weighted: bool,
     ) {
         let base = self.points_off + (point_start + point) * SCENE_POINT_WORDS as usize;
         let mut lam = vec3_at(words, base + SCENE_POINT_LAM as usize);
         let mut pen = vec3_at(words, base + SCENE_POINT_PEN as usize);
         let c0 = if frame.gap > 0.0 {
             0.0
+        } else if weighted {
+            frame.gap
         } else {
             frame.gap + MARGIN
         };
-        let cn = c0 * (1.0 - ALPHA) + dot3(frame.n, delta);
-        let ct1 = dot3(frame.t1, delta);
-        let ct2 = dot3(frame.t2, delta);
+        let cn = c0 * (1.0 - ALPHA)
+            + if weighted {
+                delta[0]
+            } else {
+                dot3(frame.n, delta)
+            };
+        let ct1 = if weighted {
+            delta[1]
+        } else {
+            dot3(frame.t1, delta)
+        };
+        let ct2 = if weighted {
+            delta[2]
+        } else {
+            dot3(frame.t2, delta)
+        };
         let ft = [pen[1] * ct1 + lam[1], pen[2] * ct2 + lam[2]];
         let f = contact_force(cn, pen, lam, [ct1, ct2], frame.mu);
         let mu_max = frame.mu[0].max(frame.mu[1]);

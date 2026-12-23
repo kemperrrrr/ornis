@@ -597,7 +597,11 @@ pub const ELEMENT_EDGE_DAMPING: u32 = 2;
 
 // Contact scene layout: the host reuses these constants for packing.
 /// Words per packed contact pair.
-pub const SCENE_PAIR_WORDS: u32 = 16;
+///
+/// Words 0..15 are the M0 layout; words 16..19 are the M4 weighted-side
+/// reference (#350). Keeping the legacy fields first means every pre-M4 lane
+/// reads the same offset.
+pub const SCENE_PAIR_WORDS: u32 = 20;
 /// Word of body A's index inside a packed pair.
 pub const SCENE_PAIR_A: u32 = 0;
 /// Word of body B's index inside a packed pair.
@@ -630,6 +634,23 @@ pub const SCENE_PAIR_T1: u32 = 11;
 pub const SCENE_PAIR_MU_ROLL: u32 = 14;
 /// Torsional-resistance coefficient of the pair (`max` over both bodies).
 pub const SCENE_PAIR_MU_SPIN: u32 = 15;
+/// First word of the side-A weighted participant range (#350 M4): a start
+/// index into the scene's side list. Both counts zero means the legacy
+/// two-endpoint form (`a`/`b` plus anchors) is authoritative.
+pub const SCENE_PAIR_SIDE_A: u32 = 16;
+/// Word of the side-A participant count.
+pub const SCENE_PAIR_SIDE_A_COUNT: u32 = 17;
+/// First word of the side-B weighted participant range.
+pub const SCENE_PAIR_SIDE_B: u32 = 18;
+/// Word of the side-B participant count.
+pub const SCENE_PAIR_SIDE_B_COUNT: u32 = 19;
+/// Words per weighted participant entry: `[vertex, weight]`.
+pub const SCENE_SIDE_WORDS: u32 = 2;
+/// Word of the participant's unified vertex index.
+pub const SCENE_SIDE_VERTEX: u32 = 0;
+/// Word of the participant's row weight (barycentric coordinate, edge
+/// parameter or 1).
+pub const SCENE_SIDE_WEIGHT: u32 = 1;
 /// Words per packed contact point.
 pub const SCENE_POINT_WORDS: u32 = 16;
 /// First word of body A's material anchor.
@@ -1613,6 +1634,286 @@ fn separated_damper(contact: SeparatedContact, cn: f32) -> (bool, f32, f32) {
     (true, pen, force)
 }
 
+/// Axis displacement of one weighted contact side: `Σ w · u·(pos - pos0)` over
+/// its participant vertices (#350 M4).
+///
+/// Mirrors the CPU `SoftContact::residuals` side sum for particles (zero
+/// lever, zero spin). Weighted contacts are particle-only, so no rigid lever
+/// term enters here; the staging refuses a rigid endpoint on a weighted pair.
+#[inline(always)]
+fn side_axis_delta<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    sides_off: u32,
+    start: u32,
+    count: u32,
+    u: [f32; LINEAR],
+) -> f32 {
+    let mut delta = 0.0;
+    let mut entry = 0u32;
+    while entry < count {
+        let base = sides_off + (start + entry) * SCENE_SIDE_WORDS;
+        let vertex = scene.load(base + SCENE_SIDE_VERTEX) as u32;
+        let weight = scene.load(base + SCENE_SIDE_WEIGHT);
+        let pos = load_vec3(poses, vertex * POSE_STRIDE);
+        let pos0 = load_vec3(systems, vertex * MULTI_SYSTEM_WORDS + SYS_POS0_WORD);
+        delta += weight
+            * dot3(
+                u[0],
+                u[1],
+                u[2],
+                pos[0] - pos0[0],
+                pos[1] - pos0[1],
+                pos[2] - pos0[2],
+            );
+        entry += 1;
+    }
+    delta
+}
+
+/// Weight of `vertex` on one weighted side, or `0` when it does not participate.
+#[inline(always)]
+fn side_weight<S: StorageAccess>(
+    scene: &Storage<f32, 0, 7, S>,
+    sides_off: u32,
+    start: u32,
+    count: u32,
+    vertex: u32,
+) -> f32 {
+    let mut weight = 0.0;
+    let mut entry = 0u32;
+    while entry < count {
+        let base = sides_off + (start + entry) * SCENE_SIDE_WORDS;
+        if scene.load(base + SCENE_SIDE_VERTEX) as u32 == vertex {
+            weight = scene.load(base + SCENE_SIDE_WEIGHT);
+        }
+        entry += 1;
+    }
+    weight
+}
+
+/// Weighted inverse mass of one side: `Σ w² · inv_mass`.
+#[inline(always)]
+fn side_inv_mass<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    scene: &Storage<f32, 0, 7, S>,
+    sides_off: u32,
+    start: u32,
+    count: u32,
+) -> f32 {
+    let mut inv = 0.0;
+    let mut entry = 0u32;
+    while entry < count {
+        let base = sides_off + (start + entry) * SCENE_SIDE_WORDS;
+        let vertex = scene.load(base + SCENE_SIDE_VERTEX) as u32;
+        let weight = scene.load(base + SCENE_SIDE_WEIGHT);
+        inv += weight * weight * systems.load(vertex * MULTI_SYSTEM_WORDS + INV_MASS_WORD);
+        entry += 1;
+    }
+    inv
+}
+
+/// Weighted velocity of one side: `Σ w · velocity`.
+#[inline(always)]
+fn side_velocity<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    scene: &Storage<f32, 0, 7, S>,
+    sides_off: u32,
+    start: u32,
+    count: u32,
+) -> [f32; LINEAR] {
+    let mut velocity = [0.0f32; LINEAR];
+    let mut entry = 0u32;
+    while entry < count {
+        let base = sides_off + (start + entry) * SCENE_SIDE_WORDS;
+        let vertex = scene.load(base + SCENE_SIDE_VERTEX) as u32;
+        let weight = scene.load(base + SCENE_SIDE_WEIGHT);
+        let word = vertex * MULTI_SYSTEM_WORDS + STATE_WORD;
+        velocity[0] += weight * systems.load(word);
+        velocity[1] += weight * systems.load(word + 1);
+        velocity[2] += weight * systems.load(word + 2);
+        entry += 1;
+    }
+    velocity
+}
+
+/// Stamp one weighted participant's row into its 3×3 block: the PSD term
+/// `pen (w·sign)² u uᵀ` plus the gradient `f w·sign u`.
+#[inline(always)]
+fn stamp_weighted_row(
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    u: [f32; LINEAR],
+    pen: f32,
+    force: f32,
+    weight: f32,
+    sign: f32,
+) {
+    let scale = weight * sign;
+    let na = [u[0] * scale, u[1] * scale, u[2] * scale];
+    h_add(h, 0, 0, pen * na[0] * na[0]);
+    h_add(h, 1, 0, pen * na[1] * na[0]);
+    h_add(h, 1, 1, pen * na[1] * na[1]);
+    h_add(h, 2, 0, pen * na[2] * na[0]);
+    h_add(h, 2, 1, pen * na[2] * na[1]);
+    h_add(h, 2, 2, pen * na[2] * na[2]);
+    b[0] += force * na[0];
+    b[1] += force * na[1];
+    b[2] += force * na[2];
+}
+
+/// One weighted contact pair as the kernel reads it: participant ranges, the
+/// single point it owns and the frozen normal frame (#350 M4).
+#[derive(Clone, Copy)]
+struct WeightedPair {
+    a_start: u32,
+    a_count: u32,
+    b_start: u32,
+    b_count: u32,
+    point_start: u32,
+    point_count: u32,
+    n: [f32; LINEAR],
+    t1: [f32; LINEAR],
+    mu: [f32; 2],
+    /// Exact step-start residual `c0` (positive when separated).
+    gap: f32,
+}
+
+/// Stamp the weighted contact rows of one participant (#350 M4).
+///
+/// The residual is the weighted side sum exactly like the CPU
+/// `SoftContact::residuals`; the participant's block gets
+/// `pen·(w·sign)² u uᵀ` and `f·w·sign·u` per live axis. Weighted contacts are
+/// particle-only (the host refuses a rigid endpoint), so the angular block is
+/// never touched.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn stamp_weighted_contact<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    pair: WeightedPair,
+    sides_off: u32,
+    index: u32,
+    dt: f32,
+    points_off: u32,
+) {
+    let mut weight = side_weight(scene, sides_off, pair.a_start, pair.a_count, index);
+    let mut sign = 1.0;
+    if weight == 0.0 {
+        weight = side_weight(scene, sides_off, pair.b_start, pair.b_count, index);
+        sign = -1.0;
+    }
+    if weight == 0.0 {
+        return;
+    }
+    let point_base = points_off + pair.point_start * SCENE_POINT_WORDS;
+    let lam = load_vec3(scene, point_base + SCENE_POINT_LAM);
+    let pen = load_vec3(scene, point_base + SCENE_POINT_PEN);
+    let n = pair.n;
+    let delta_n = side_axis_delta(
+        systems,
+        poses,
+        scene,
+        sides_off,
+        pair.a_start,
+        pair.a_count,
+        n,
+    ) - side_axis_delta(
+        systems,
+        poses,
+        scene,
+        sides_off,
+        pair.b_start,
+        pair.b_count,
+        n,
+    );
+    let touching = pair.gap <= 0.0;
+    let cn = if touching {
+        pair.gap * (1.0 - ALPHA) + delta_n
+    } else {
+        delta_n
+    };
+    if !touching {
+        let inv_mass_sum = side_inv_mass(systems, scene, sides_off, pair.a_start, pair.a_count)
+            + side_inv_mass(systems, scene, sides_off, pair.b_start, pair.b_count);
+        let va = side_velocity(systems, scene, sides_off, pair.a_start, pair.a_count);
+        let vb = side_velocity(systems, scene, sides_off, pair.b_start, pair.b_count);
+        let approach = dot3(
+            vb[0] - va[0],
+            vb[1] - va[1],
+            vb[2] - va[2],
+            n[0],
+            n[1],
+            n[2],
+        )
+        .max(0.0);
+        if pair.gap - approach * dt <= 0.0 && abs(cn) >= C_EPS && inv_mass_sum > VEC_EPS {
+            let mut npts = pair.point_count as f32;
+            if npts < 1.0 {
+                npts = 1.0;
+            }
+            let mut pen_d = 2.0 * (1.0 / inv_mass_sum) / (dt * dt) / npts;
+            if pen_d > PENALTY_MAX {
+                pen_d = PENALTY_MAX;
+            }
+            let f_d = (pen_d * cn).min(0.0);
+            stamp_weighted_row(h, b, n, pen_d, f_d, weight, sign);
+        }
+        return;
+    }
+    let basis = friction_basis(n, pair.t1);
+    let t1 = basis[0];
+    let t2 = basis[1];
+    let ct1 = side_axis_delta(
+        systems,
+        poses,
+        scene,
+        sides_off,
+        pair.a_start,
+        pair.a_count,
+        t1,
+    ) - side_axis_delta(
+        systems,
+        poses,
+        scene,
+        sides_off,
+        pair.b_start,
+        pair.b_count,
+        t1,
+    );
+    let ct2 = side_axis_delta(
+        systems,
+        poses,
+        scene,
+        sides_off,
+        pair.a_start,
+        pair.a_count,
+        t2,
+    ) - side_axis_delta(
+        systems,
+        poses,
+        scene,
+        sides_off,
+        pair.b_start,
+        pair.b_count,
+        t2,
+    );
+    let f = contact_force(cn, pen, lam, [ct1, ct2], pair.mu);
+    if row_live(cn, f[0]) {
+        stamp_weighted_row(h, b, n, pen[0], f[0], weight, sign);
+    }
+    if row_live(ct1, f[1]) {
+        stamp_weighted_row(h, b, t1, pen[1], f[1], weight, sign);
+    }
+    if row_live(ct2, f[2]) {
+        stamp_weighted_row(h, b, t2, pen[2], f[2], weight, sign);
+    }
+}
+
 /// Stamp one contact row: `nn = sign·axis`, `t = r × nn`, outer-product
 /// Hessian plus the force term. Same ops the CPU `stamp_row` performs.
 #[inline(always)]
@@ -1812,49 +2113,21 @@ impl ContactDual {
         let fl = friction_levers(ra_w, rb_w, self.a.side.pos, self.b.side.pos, self.n);
         let ct1 = row_c(self.a.side, self.b.side, self.basis[0], fl[0], fl[1], 0.0);
         let ct2 = row_c(self.a.side, self.b.side, self.basis[1], fl[0], fl[1], 0.0);
-        let f = contact_force(cn, pen, lam, [ct1, ct2], self.mu);
-        let ft_u = [pen[1] * ct1 + lam[1], pen[2] * ct2 + lam[2]];
-        let mu_max = self.mu[0].max(self.mu[1]);
-        let stuck = sqrt(length2_squared(ft_u[0], ft_u[1])) <= abs(f[0]) * mu_max
-            && sqrt(length2_squared(ct1, ct2)) < STICK_THRESH;
-        scene.store(
-            point_base + SCENE_POINT_STUCK,
-            if stuck { 1.0 } else { 0.0 },
+        commit_linear_point(
+            scene,
+            point_base,
+            &mut lam,
+            &mut pen,
+            cn,
+            ct1,
+            ct2,
+            self.mu,
+            self.gap <= 0.0,
         );
-
-        let touching = self.gap <= 0.0;
-        if touching && abs(cn) >= C_EPS {
-            lam[0] = f[0];
-            if f[0] < 0.0 {
-                pen[0] = (pen[0] + DUAL_BETA * abs(cn)).min(PENALTY_MAX);
-            }
-        }
-        let b1 = abs(f[0]) * self.mu[0];
-        let b2 = abs(f[0]) * self.mu[1];
-        let within_cone =
-            b1 > 0.0 && b2 > 0.0 && length2_squared(ft_u[0] / b1, ft_u[1] / b2) <= 1.0;
-        if touching {
-            lam[1] = f[1];
-            lam[2] = f[2];
-            if within_cone {
-                if abs(ct1) >= C_EPS {
-                    pen[1] = (pen[1] + DUAL_BETA * abs(ct1)).min(PENALTY_MAX);
-                }
-                if abs(ct2) >= C_EPS {
-                    pen[2] = (pen[2] + DUAL_BETA * abs(ct2)).min(PENALTY_MAX);
-                }
-            }
-        }
-        let mut lane = 0u32;
-        while lane < LINEAR_DOFS {
-            scene.store(point_base + SCENE_POINT_LAM + lane, lam[lane as usize]);
-            scene.store(point_base + SCENE_POINT_PEN + lane, pen[lane as usize]);
-            lane += 1;
-        }
         // Rolling/torsion dual: same rows, torque cap from the fresh normal
         // multiplier. No ramp, no deadband (slow rolling needs small-C
         // response). Mirrors the CPU roll dual exactly.
-        if touching && (self.mu_roll > 0.0 || self.mu_spin > 0.0) {
+        if self.gap <= 0.0 && (self.mu_roll > 0.0 || self.mu_spin > 0.0) {
             let mut roll = load_vec3(scene, point_base + SCENE_POINT_ROLL_LAM);
             let wrel = [
                 self.a.side.spin[0] - self.b.side.spin[0],
@@ -1875,6 +2148,148 @@ impl ContactDual {
             }
         }
     }
+
+    /// Dual update of one weighted contact point (#350 M4): the same force
+    /// projection and cone commit, with the weighted side sums as its
+    /// residual. Weighted contacts carry no rolling/torsion rows.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn update_weighted_point<A: StorageAccess>(
+        &self,
+        scene: &Storage<f32, 0, 7, ReadWrite>,
+        systems: &Storage<f32, 0, 0, A>,
+        poses: &Storage<f32, 0, 6, ReadWrite>,
+        sides_off: u32,
+        pair: WeightedPair,
+        point_base: u32,
+    ) {
+        let mut lam = load_vec3(scene, point_base + SCENE_POINT_LAM);
+        let mut pen = load_vec3(scene, point_base + SCENE_POINT_PEN);
+        let n = pair.n;
+        let delta_n = side_axis_delta(
+            systems,
+            poses,
+            scene,
+            sides_off,
+            pair.a_start,
+            pair.a_count,
+            n,
+        ) - side_axis_delta(
+            systems,
+            poses,
+            scene,
+            sides_off,
+            pair.b_start,
+            pair.b_count,
+            n,
+        );
+        let cn = if pair.gap <= 0.0 {
+            pair.gap * (1.0 - ALPHA) + delta_n
+        } else {
+            delta_n
+        };
+        let t1 = self.basis[0];
+        let t2 = self.basis[1];
+        let ct1 = side_axis_delta(
+            systems,
+            poses,
+            scene,
+            sides_off,
+            pair.a_start,
+            pair.a_count,
+            t1,
+        ) - side_axis_delta(
+            systems,
+            poses,
+            scene,
+            sides_off,
+            pair.b_start,
+            pair.b_count,
+            t1,
+        );
+        let ct2 = side_axis_delta(
+            systems,
+            poses,
+            scene,
+            sides_off,
+            pair.a_start,
+            pair.a_count,
+            t2,
+        ) - side_axis_delta(
+            systems,
+            poses,
+            scene,
+            sides_off,
+            pair.b_start,
+            pair.b_count,
+            t2,
+        );
+        commit_linear_point(
+            scene,
+            point_base,
+            &mut lam,
+            &mut pen,
+            cn,
+            ct1,
+            ct2,
+            self.mu,
+            pair.gap <= 0.0,
+        );
+    }
+}
+
+/// Commit one linear contact point's multipliers and penalties: the static-grip
+/// flag, the normal ramp, and the elliptical-cone tangential ramp shared by the
+/// legacy and weighted contact forms.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn commit_linear_point(
+    scene: &Storage<f32, 0, 7, ReadWrite>,
+    point_base: u32,
+    lam: &mut [f32; LINEAR],
+    pen: &mut [f32; LINEAR],
+    cn: f32,
+    ct1: f32,
+    ct2: f32,
+    mu: [f32; 2],
+    touching: bool,
+) {
+    let f = contact_force(cn, *pen, *lam, [ct1, ct2], mu);
+    let ft_u = [pen[1] * ct1 + lam[1], pen[2] * ct2 + lam[2]];
+    let mu_max = mu[0].max(mu[1]);
+    let stuck = sqrt(length2_squared(ft_u[0], ft_u[1])) <= abs(f[0]) * mu_max
+        && sqrt(length2_squared(ct1, ct2)) < STICK_THRESH;
+    scene.store(
+        point_base + SCENE_POINT_STUCK,
+        if stuck { 1.0 } else { 0.0 },
+    );
+    if touching && abs(cn) >= C_EPS {
+        lam[0] = f[0];
+        if f[0] < 0.0 {
+            pen[0] = (pen[0] + DUAL_BETA * abs(cn)).min(PENALTY_MAX);
+        }
+    }
+    let b1 = abs(f[0]) * mu[0];
+    let b2 = abs(f[0]) * mu[1];
+    let within_cone = b1 > 0.0 && b2 > 0.0 && length2_squared(ft_u[0] / b1, ft_u[1] / b2) <= 1.0;
+    if touching {
+        lam[1] = f[1];
+        lam[2] = f[2];
+        if within_cone {
+            if abs(ct1) >= C_EPS {
+                pen[1] = (pen[1] + DUAL_BETA * abs(ct1)).min(PENALTY_MAX);
+            }
+            if abs(ct2) >= C_EPS {
+                pen[2] = (pen[2] + DUAL_BETA * abs(ct2)).min(PENALTY_MAX);
+            }
+        }
+    }
+    let mut lane = 0u32;
+    while lane < LINEAR_DOFS {
+        scene.store(point_base + SCENE_POINT_LAM + lane, lam[lane as usize]);
+        scene.store(point_base + SCENE_POINT_PEN + lane, pen[lane as usize]);
+        lane += 1;
+    }
 }
 
 /// Device contact dual update for touching and separated contacts: isotropic
@@ -1890,6 +2305,7 @@ fn contact_dual_lane<A: StorageAccess>(
     scene: &Storage<f32, 0, 7, ReadWrite>,
     index: u32,
     points_off: u32,
+    sides_off: u32,
 ) {
     let pair_base = index * SCENE_PAIR_WORDS;
     if scene.load(pair_base + SCENE_PAIR_DUAL_OWNER) <= FLAG_BIAS {
@@ -1899,14 +2315,15 @@ fn contact_dual_lane<A: StorageAccess>(
     let b_body = scene.load(pair_base + SCENE_PAIR_B) as u32;
     let n = load_vec3(scene, pair_base + SCENE_PAIR_N);
     let t1 = load_vec3(scene, pair_base + SCENE_PAIR_T1);
+    let mu = [
+        scene.load(pair_base + SCENE_PAIR_MU),
+        scene.load(pair_base + SCENE_PAIR_MU + 1),
+    ];
     let dual = ContactDual {
         a: ContactDualBody::load(systems, poses, a_body),
         b: ContactDualBody::load(systems, poses, b_body),
         n,
-        mu: [
-            scene.load(pair_base + SCENE_PAIR_MU),
-            scene.load(pair_base + SCENE_PAIR_MU + 1),
-        ],
+        mu,
         mu_roll: scene.load(pair_base + SCENE_PAIR_MU_ROLL),
         mu_spin: scene.load(pair_base + SCENE_PAIR_MU_SPIN),
         gap: scene.load(pair_base + SCENE_PAIR_GAP),
@@ -1914,10 +2331,30 @@ fn contact_dual_lane<A: StorageAccess>(
     };
     let point_start = scene.load(pair_base + SCENE_PAIR_POINT_START) as u32;
     let point_count = scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32;
+    let side_a_start = scene.load(pair_base + SCENE_PAIR_SIDE_A) as u32;
+    let side_a_count = scene.load(pair_base + SCENE_PAIR_SIDE_A_COUNT) as u32;
+    let side_b_start = scene.load(pair_base + SCENE_PAIR_SIDE_B) as u32;
+    let side_b_count = scene.load(pair_base + SCENE_PAIR_SIDE_B_COUNT) as u32;
+    let pair = WeightedPair {
+        a_start: side_a_start,
+        a_count: side_a_count,
+        b_start: side_b_start,
+        b_count: side_b_count,
+        point_start,
+        point_count,
+        n,
+        t1,
+        mu,
+        gap: dual.gap,
+    };
     let mut point_index = 0u32;
     while point_index < point_count {
         let point_base = points_off + (point_start + point_index) * SCENE_POINT_WORDS;
-        dual.update_point(scene, point_base);
+        if side_a_count + side_b_count > 0 {
+            dual.update_weighted_point(scene, systems, poses, sides_off, pair, point_base);
+        } else {
+            dual.update_point(scene, point_base);
+        }
         point_index += 1;
     }
 }
@@ -1930,6 +2367,8 @@ struct PairSweep {
     q: [f32; ROT_LANES as usize],
     dt: f32,
     points_off: u32,
+    /// Word offset of the weighted participant side list (#350 M4).
+    sides_off: u32,
 }
 
 /// Stamp all contact rows for one body's CSR pair range from live poses.
@@ -1955,6 +2394,7 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
         q,
         dt,
         points_off: scene_points_off,
+        sides_off,
     } = sweep;
     let pair_start = systems.load(base + PAIR_START_WORD) as u32;
     let pair_count = systems.load(base + PAIR_COUNT_WORD) as u32;
@@ -1967,6 +2407,44 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
     let mut pair_index = 0u32;
     while pair_index < pair_count {
         let pair_base = (pair_start + pair_index) * SCENE_PAIR_WORDS;
+        let side_a_start = scene.load(pair_base + SCENE_PAIR_SIDE_A) as u32;
+        let side_a_count = scene.load(pair_base + SCENE_PAIR_SIDE_A_COUNT) as u32;
+        let side_b_start = scene.load(pair_base + SCENE_PAIR_SIDE_B) as u32;
+        let side_b_count = scene.load(pair_base + SCENE_PAIR_SIDE_B_COUNT) as u32;
+        if side_a_count + side_b_count > 0 {
+            // Weighted contact (#350 M4): the CPU soft-contact form with
+            // barycentric/edge weights, staged as one pair plus its side list.
+            // Each participant owns its own record copy, so the visit stamps
+            // exactly one side of the row.
+            stamp_weighted_contact(
+                systems,
+                poses,
+                scene,
+                h,
+                b,
+                WeightedPair {
+                    a_start: side_a_start,
+                    a_count: side_a_count,
+                    b_start: side_b_start,
+                    b_count: side_b_count,
+                    point_start: scene.load(pair_base + SCENE_PAIR_POINT_START) as u32,
+                    point_count: scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32,
+                    n: load_vec3(scene, pair_base + SCENE_PAIR_N),
+                    t1: load_vec3(scene, pair_base + SCENE_PAIR_T1),
+                    mu: [
+                        scene.load(pair_base + SCENE_PAIR_MU),
+                        scene.load(pair_base + SCENE_PAIR_MU + 1),
+                    ],
+                    gap: scene.load(pair_base + SCENE_PAIR_GAP),
+                },
+                sides_off,
+                index,
+                dt,
+                scene_points_off,
+            );
+            pair_index += 1;
+            continue;
+        }
         let a_body = scene.load(pair_base + SCENE_PAIR_A) as u32;
         let b_body = scene.load(pair_base + SCENE_PAIR_B) as u32;
         let is_a = a_body == index;
@@ -3804,7 +4282,14 @@ pub fn cs_main_scene_dual(
 ) {
     let lane = global_invocation_lane::<0>();
     if lane < count.field_u32::<0>() {
-        contact_dual_lane(&systems, &poses, &scene, lane, count.field_u32::<2>());
+        contact_dual_lane(
+            &systems,
+            &poses,
+            &scene,
+            lane,
+            count.field_u32::<2>(),
+            count.field_u32::<6>(),
+        );
     }
     if lane < count.field_u32::<1>() {
         joint_dual_lane(
@@ -4121,8 +4606,15 @@ pub fn cs_main_multi(
     // Contact scene: pairs then points, CSR-indexed per body. Host-row-only
     // dispatches leave every `pair_count` at zero, so this binding stays unread.
     #[gpu(storage_buffer, group = 0, binding = 7)] scene: Storage<f32>,
+    // Colour index list (#350 M4): word 0 is the list length, words 1.. the
+    // vertex index of each lane. A zero length means identity: lane `i` is
+    // vertex `i` and the dispatch covers the whole roster.
+    #[gpu(storage_buffer, group = 0, binding = 8)] indices: Storage<f32>,
 ) {
-    let index = global_invocation_lane::<0>();
+    let lane = global_invocation_lane::<0>();
+    let index_count = indices.load(0) as u32;
+    let listed = indices.load(1 + lane) as u32;
+    let index = if index_count > 0 { listed } else { lane };
     if index >= count.field_u32::<0>() {
         return;
     }
@@ -4219,6 +4711,7 @@ pub fn cs_main_multi(
             q,
             dt,
             points_off: count.field_u32::<2>(),
+            sides_off: count.field_u32::<6>(),
         },
     );
     copy_lower(&mut h, &contact_h);

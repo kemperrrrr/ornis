@@ -233,6 +233,17 @@ impl SoftContact {
         self.c0
     }
 
+    /// Whether the contact needs the weighted side-list form: more than one
+    /// participant on a side, or a non-unit weight (#350 M4).
+    #[cfg(feature = "gpu")]
+    pub(super) fn is_weighted(&self) -> bool {
+        self.na > 1
+            || self.nb > 1
+            || [&self.a, &self.b]
+                .into_iter()
+                .any(|side| side.iter().any(|entry| entry.w != 0.0 && entry.w != 1.0))
+    }
+
     /// Copy up to [`MAX_SIDE`] weighted entries into a side array.
     fn fill(
         slots: &mut [WeightedParticle; MAX_SIDE],
@@ -328,6 +339,27 @@ impl SoftContact {
         (cn, t1.dot(d), t2.dot(d))
     }
 }
+
+impl AvbdEngine {
+    /// Diagnostic penetration summary of the current soft contacts: how many
+    /// have a negative normal gap and the deepest `|gap|` (m).
+    ///
+    /// Read after a completed step: the CPU dual writes `gap` as it commits,
+    /// the device path refreshes it from the solved poses.
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn soft_penetration_stats(&self) -> (usize, f32) {
+        self.soft_contacts
+            .iter()
+            .filter(|contact| contact.gap < -PENETRATION_TOL)
+            .fold((0, 0.0), |(count, deepest), contact| {
+                (count + 1, deepest.max(-contact.gap))
+            })
+    }
+}
+
+/// Normal gap below which a soft contact counts as penetrating (m).
+#[cfg(all(test, feature = "gpu"))]
+const PENETRATION_TOL: f32 = 1e-4;
 
 /// Orthonormal tangent frame of a contact normal.
 fn contact_tangents(n: Vec3) -> (Vec3, Vec3) {

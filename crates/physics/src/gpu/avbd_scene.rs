@@ -35,12 +35,12 @@
 //!
 //! # Element region (#350)
 //!
-//! Elastic elements are appended after the joint incidence list:
-//! `[pairs][points][joints][joint incidence][elements][element incidence]`.
-//! A particle reads its elements through a per-particle CSR range carried in
-//! the system record's `row_start`/`row_count` words, exactly like a rigid
-//! body reads host rows. Every element kind is staged since M3; the region is
-//! empty when a body has no elements.
+//! Elastic elements are appended after the weighted contact side list:
+//! `[pairs][points][joints][joint incidence][sides][elements][element
+//! incidence]`. A particle reads its elements through a per-particle CSR
+//! range carried in the system record's `row_start`/`row_count` words,
+//! exactly like a rigid body reads host rows. Every element kind is staged
+//! since M3; the region is empty when a body has no elements.
 
 /// Largest integer exactly representable in an `f32` index lane.
 pub(crate) const F32_EXACT_MAX: usize = 1 << 24;
@@ -93,6 +93,7 @@ use super::avbd_joint::{GpuJoint, JOINT_WORDS};
 
 mod element;
 mod error;
+mod side;
 
 pub use element::GpuElement;
 pub(crate) use element::{ELEMENT_KIND, ELEMENT_V0, ELEMENT_VERTEX_COUNT, ELEMENT_WORDS};
@@ -154,6 +155,31 @@ pub struct GpuContactPair {
     pub mu_spin: f32,
 }
 
+/// One weighted contact participant ready for the kernel (#350 M4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuContactSide {
+    /// Unified vertex index.
+    pub vertex: u32,
+    /// Row weight (barycentric coordinate, edge parameter or 1).
+    pub weight: f32,
+}
+
+/// Weighted participant ranges of one packed contact pair (#350 M4).
+///
+/// All-zero counts mean the pair keeps the legacy two-endpoint form
+/// (`a`/`b` plus material anchors).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuPairSides {
+    /// First side-A entry in the side list.
+    pub a_start: u32,
+    /// Side-A entries.
+    pub a_count: u32,
+    /// First side-B entry.
+    pub b_start: u32,
+    /// Side-B entries.
+    pub b_count: u32,
+}
+
 /// Packed contact scene: pairs, points and supported joint records.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuContactScene {
@@ -185,6 +211,11 @@ pub struct GpuContactScene {
     pub element_incidence_off: usize,
     /// Entries in the vertex→element incidence list.
     pub element_incidence: usize,
+    /// Word offset of the weighted contact side list, between the joint
+    /// incidence list and the element region (#350 M4).
+    pub sides_off: usize,
+    /// Weighted participant entries in the side list.
+    pub sides: usize,
 }
 
 fn validate_scene_inputs(
@@ -274,6 +305,8 @@ impl GpuContactScene {
             elements: 0,
             element_incidence_off: total_words,
             element_incidence: 0,
+            sides_off: total_words,
+            sides: 0,
         })
     }
 
@@ -416,6 +449,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pair_record_keeps_the_legacy_prefix_and_appends_the_side_ranges() {
+        // The M4 side-range words extend the M0 record: every legacy lane
+        // keeps its offset, so a pre-M4 reader sees the same prefix.
+        assert_eq!(PAIR_A, 0);
+        assert_eq!(PAIR_B, 1);
+        assert_eq!(PAIR_N, 2);
+        assert_eq!(PAIR_MU, 5);
+        assert_eq!(PAIR_GAP, 7);
+        assert_eq!(PAIR_POINT_START, 8);
+        assert_eq!(PAIR_POINT_COUNT, 9);
+        assert_eq!(PAIR_DUAL_OWNER, 10);
+        assert_eq!(PAIR_T1, 11);
+        assert_eq!(PAIR_MU_ROLL, 14);
+        assert_eq!(PAIR_MU_SPIN, 15);
+        assert_eq!(ornis_gpu_avbd::SCENE_PAIR_SIDE_A, 16);
+        assert_eq!(ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT, 17);
+        assert_eq!(ornis_gpu_avbd::SCENE_PAIR_SIDE_B, 18);
+        assert_eq!(ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT, 19);
+        assert_eq!(PAIR_WORDS, 20);
+    }
+
+    #[test]
     fn pack_lays_pairs_then_points() {
         let scene = GpuContactScene::pack(
             &[pair(0, 1, 0, 2), pair(1, 2, 2, 1)],
@@ -456,7 +511,8 @@ pub(crate) mod tests {
         assert_eq!(
             scene.words[..PAIR_WORDS],
             [
-                0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0.5, -0.01, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.25, 0.5
+                0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0.5, -0.01, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.25, 0.5,
+                0.0, 0.0, 0.0, 0.0
             ],
             "no two pair fields may share a word"
         );
