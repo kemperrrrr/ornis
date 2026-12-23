@@ -1393,6 +1393,14 @@ mod mannequin_joint_gpu;
 mod mannequin_lod_gpu;
 
 #[cfg(test)]
+#[path = "../mannequin_calibrate_gpu.rs"]
+mod mannequin_calibrate_gpu;
+
+#[cfg(test)]
+#[path = "../mannequin_timer_gpu.rs"]
+mod mannequin_timer_gpu;
+
+#[cfg(test)]
 #[path = "../meshlet_draw_gpu.rs"]
 mod meshlet_draw_gpu;
 
