@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Vec3};
-use ornis_assets::AssetServer;
+use ornis_assets::{AssetServer, Model, cluster_dag::ClusterDag};
 
 use super::indirect_draw_gpu::offscreen_frame;
 use super::mannequin_dag_gpu::{normalization, primitive_gpu};
@@ -28,6 +28,18 @@ pub(super) fn materials() -> [ornis_core::OpenPBRMaterial; 2] {
         material.specular.roughness(0.8);
         material
     })
+}
+
+/// Normalize and upload the two fixture parts once for both joint probes.
+pub(super) fn joint_geometry(
+    device: &wgpu::Device,
+    model: &Model,
+) -> ((Vec3, f32), [Mesh; 2], [ClusterDag; 2]) {
+    assert_eq!(model.primitives.len(), 2);
+    let norm = normalization(model);
+    let [(mesh0, dag0), (mesh1, dag1)] =
+        std::array::from_fn(|i| primitive_gpu(device, &model.primitives[i], norm));
+    (norm, [mesh0, mesh1], [dag0, dag1])
 }
 
 /// Which path submits both parts of the test-only joint frame.
@@ -203,12 +215,8 @@ fn gpu_parity_mannequin_joint_dag_seam() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
     let id = assets.load_gltf_file(&path).expect("mannequin");
     let model = assets.model(id).expect("model");
-    assert_eq!(model.primitives.len(), 2);
     assert_eq!(model.primitives[0].node, model.primitives[1].node);
-    let norm = normalization(model);
-    let [(mesh0, dag0), (mesh1, dag1)] =
-        std::array::from_fn(|i| primitive_gpu(&device, &model.primitives[i], norm));
-    let meshes = [mesh0, mesh1];
+    let (_, meshes, dags) = joint_geometry(&device, model);
     let renderers = std::array::from_fn(|_| {
         let renderer = lit_renderer(&device, &queue);
         renderer.upload_materials(&device, &queue, &materials());
@@ -217,7 +225,7 @@ fn gpu_parity_mannequin_joint_dag_seam() {
         renderer.set_meshlet_pixel_culling(false);
         renderer
     });
-    for (renderer, (mesh, dag)) in renderers.iter().zip(meshes.iter().zip([&dag0, &dag1])) {
+    for (renderer, (mesh, dag)) in renderers.iter().zip(meshes.iter().zip(&dags)) {
         assert!(renderer.set_shared_cluster_dag(&device, mesh, dag));
     }
     let projection =

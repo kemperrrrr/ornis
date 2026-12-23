@@ -11,8 +11,9 @@ use ornis_assets::{AssetServer, ModelPrimitive, mesh_lod::generate_lod_chain};
 use wgpu::util::DeviceExt;
 
 use super::indirect_draw_gpu::offscreen_frame;
-use super::mannequin_dag_gpu::{normalization, primitive_gpu};
-use super::mannequin_joint_gpu::{JointMode, capture, class, joint_frame, materials};
+use super::mannequin_joint_gpu::{
+    JointMode, capture, class, joint_frame, joint_geometry, materials,
+};
 use super::meshlet_draw_gpu::lit_renderer;
 use super::{Renderer3D, read_lock, test_util};
 use crate::gpu_culling::lod::{LEVEL_ARGS_BYTES, level_args_bytes};
@@ -188,17 +189,13 @@ fn gpu_parity_mannequin_source_dag_and_lod_views() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
     let id = assets.load_gltf_file(&path).expect("mannequin");
     let model = assets.model(id).expect("model");
-    assert_eq!(model.primitives.len(), 2);
-    let norm = normalization(model);
-    let [(mesh0, dag0), (mesh1, dag1)] =
-        std::array::from_fn(|i| primitive_gpu(&device, &model.primitives[i], norm));
-    let meshes = [mesh0, mesh1];
+    let (norm, meshes, dags) = joint_geometry(&device, model);
     let lods: [Mesh; 2] =
         std::array::from_fn(|i| lod_mesh(&device, &meshes[i], &model.primitives[i], norm));
     assert!(lods.iter().all(|mesh| mesh.lods.len() > 1));
     let dag_renderers = renderers(&device, &queue, false);
     let lod_renderers = renderers(&device, &queue, true);
-    for (renderer, (mesh, dag)) in dag_renderers.iter().zip(meshes.iter().zip([&dag0, &dag1])) {
+    for (renderer, (mesh, dag)) in dag_renderers.iter().zip(meshes.iter().zip(&dags)) {
         assert!(renderer.set_shared_cluster_dag(&device, mesh, dag));
     }
     let mut csv = String::from(
