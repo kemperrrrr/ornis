@@ -348,8 +348,8 @@ fn push_ik_triangle(engine: &mut Engine, mode: ornis_animation::IkMode) {
         let mesh = store.create_entity();
         store.insert(mesh, TransformDesc::IDENTITY);
         // A skinned mesh under the node: its palette carries the CPU world
-        // pose, so the node patch composes the GPU-vs-CPU node delta into the
-        // per-object model the vertex stage multiplies after skinning.
+        // pose, so the attach pass composes the GPU-vs-CPU node delta into
+        // the palette before the vertex stage blends it.
         store.insert(mesh, ornis_core::ChildOf(node));
         store.insert(mesh, ornis_core::GlobalTransform::default());
         store.insert(

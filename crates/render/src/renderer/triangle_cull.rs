@@ -439,8 +439,9 @@ impl Renderer3D {
 
     /// Records every entry's IK compute pre-pass into `encoder` (issue
     /// #381): the pass writes each GPU-IK entry's palette slot and patches
-    /// the per-object records of attached objects, so it must be ordered
-    /// before the shadow and g-buffer passes that bind them.
+    /// the attached objects' per-object records (or their target palettes),
+    /// so it must be ordered before the shadow and g-buffer passes that bind
+    /// them.
     ///
     /// Entries without an [`IkDraw`](crate::ik::IkDraw) record nothing. The
     /// motion history rotates here (palette and attach previous models in,
