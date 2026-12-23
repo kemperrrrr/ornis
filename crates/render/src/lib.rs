@@ -119,6 +119,9 @@ pub mod shaders;
 /// Phase D GPU skinning: joint-palette layout, skinned vertex stage and
 /// palette upload bytes (CPU-skinned extraction stays the fallback).
 pub mod skinning;
+/// 2D sprite rendering: atlas frames, layer-sorted batching, pixel-art
+/// filtering and alpha/additive blending.
+pub mod sprite2d;
 /// Typed plan systems + single declaration registry (d3).
 pub mod system;
 /// Compressed-format selection and material mip-chain upload.
