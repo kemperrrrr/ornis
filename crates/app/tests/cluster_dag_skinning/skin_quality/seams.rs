@@ -7,6 +7,7 @@ use super::super::position_key;
 
 type EdgeKey = ([u32; 3], [u32; 3]);
 
+#[derive(Clone, Copy)]
 pub(super) struct MeshView<'a> {
     pub raw: &'a [[f32; 3]],
     pub posed: &'a [Vec3],
@@ -172,15 +173,10 @@ fn raw_welded_seam_can_open_under_different_skinning() {
         },
     ];
     let cut = [
+        source[0],
         MeshView {
-            raw: &raw,
-            posed: &posed_a,
-            triangles: &a,
-        },
-        MeshView {
-            raw: &raw,
             posed: &posed_b,
-            triangles: &b,
+            ..source[1]
         },
     ];
     let baseline = measure(&source, &source);

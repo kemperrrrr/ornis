@@ -235,33 +235,6 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
-      - name: Diagnose skinning research findings
-        if: failure()
-        shell: bash
-        run: |
-          ./third_party/rustqual/target/release/rustqual --format json > target/research-rustqual.json || true
-          python3 - <<'PYDIAG'
-          import json
-          data = json.load(open('target/research-rustqual.json'))
-          path = 'cluster_dag_skinning'
-          for section, entries in data.items():
-              if not isinstance(entries, list):
-                  continue
-              results = []
-              for entry in entries:
-                  if path not in json.dumps(entry):
-                      continue
-                  if section == 'functions':
-                      c = entry.get('complexity') or {}
-                      if c.get('function_lines', 0) <= 80 and c.get('max_nesting', 0) <= 4:
-                          continue
-                      entry = {k: entry.get(k) for k in ('name', 'file', 'line', 'complexity')}
-                  results.append(json.dumps(entry, separators=(",", ":")))
-              if results:
-                  text = '\n'.join(results).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-                  print(f'::notice title=Research {section}::{text}')
-          PYDIAG
-
       - name: Diagnose mannequin fragments
         if: failure()
         shell: bash
