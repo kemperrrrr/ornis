@@ -290,7 +290,7 @@ fn atlas_uv(particle: Particle, u: f32, v: f32) -> (f32, f32) {
 /// vertex stage collapses the instances it must not draw because the indirect
 /// record counts every live particle. A negative gate draws every value.
 #[inline(always)]
-fn gated_size(particle: Particle, style: f32, mode: f32) -> f32 {
+fn gated_size(particle: Particle, size: f32, style: f32, mode: f32) -> f32 {
     let style_scale = if style == STYLE_ALL {
         1.0
     } else {
@@ -301,7 +301,7 @@ fn gated_size(particle: Particle, style: f32, mode: f32) -> f32 {
     } else {
         matched(particle.blend, mode)
     };
-    particle.size() * style_scale * mode_scale
+    size * style_scale * mode_scale
 }
 
 /// Billboard vertex stage: one camera-facing quad per particle record.
@@ -321,7 +321,9 @@ pub fn vs_main(
     // Draw gates: lane 0 is the style of this pipeline (billboard), lane 2 the
     // blend mode of the forward layer. Negative draws every particle.
     let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
-    let scale = gated_size(particle, style, mode);
+    // One curve evaluation per vertex feeds both the quad size and the colour.
+    let (size, red, green, blue, alpha) = particle.look();
+    let scale = gated_size(particle, size, style, mode);
     // The corner turns with the particle angle around the quad centre, so a
     // textured sprite rotates; the UV stays the unrotated corner, which ties
     // the texel to the geometry that carries it.
@@ -337,12 +339,7 @@ pub fn vs_main(
     );
     let (u, v) = atlas_uv(particle, sx * UV_HALF + UV_HALF, UV_HALF - sy * UV_HALF);
     vertex_store_2::<{ UV_LOCATION }>(u, v);
-    vertex_store_4::<{ COLOR_LOCATION }>(
-        particle.color_lane::<0>(),
-        particle.color_lane::<1>(),
-        particle.color_lane::<2>(),
-        particle.color_lane::<{ ALPHA_LANE as usize }>(),
-    );
+    vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
     // Third and fourth lanes: the quad's linear corner coordinates, so the
     // fragment can build the disc mask after interpolation (interpolating
     // the mask itself would average zeros). Mesh particles write the centre.
@@ -366,7 +363,8 @@ pub fn vs_main_mesh(
     let particle = load_draw(particles, instance_index() * RECORD_WORDS);
     let (right, up, forward) = view_basis(params);
     let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
-    let scale = gated_size(particle, style, mode);
+    let (size, red, green, blue, alpha) = particle.look();
+    let scale = gated_size(particle, size, style, mode);
     let x = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 0>();
     let y = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 1>();
     let z = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 2>();
@@ -387,12 +385,7 @@ pub fn vs_main_mesh(
     let input_v = vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 1>();
     let (u, v) = atlas_uv(particle, input_u, input_v);
     vertex_store_2::<{ UV_LOCATION }>(u, v);
-    vertex_store_4::<{ COLOR_LOCATION }>(
-        particle.color_lane::<0>(),
-        particle.color_lane::<1>(),
-        particle.color_lane::<2>(),
-        particle.color_lane::<{ ALPHA_LANE as usize }>(),
-    );
+    vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
     vertex_store_4::<{ DEPTH_LOCATION }>(-particle.key, particle.blend, 0.0, 0.0);
 }
 

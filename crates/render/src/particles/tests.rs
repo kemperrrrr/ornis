@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1039) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
+// qual:allow(srp, file_length=1159) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
 //! Unit + GPU tests of the particle module.
 //!
 //! The pure tests run everywhere; the device tests skip (loudly, through
@@ -28,7 +28,7 @@ fn record_layout_is_one_power_of_two_record() {
         AGE, ANGLE, BIRTH, BLEND, COLOR_END, COLOR_START, KEY, LIFETIME, POSITION, RECORD_WORDS,
         SIZE_END, SIZE_START, STYLE, VELOCITY,
     };
-    assert_eq!(RECORD_WORDS, 30);
+    assert_eq!(RECORD_WORDS, 55);
     assert_eq!(POSITION, 0);
     assert_eq!(VELOCITY, 3);
     assert_eq!(AGE, 6);
@@ -48,8 +48,8 @@ fn record_layout_is_one_power_of_two_record() {
 // qual:allow(test_quality, no_sut) reason: "a layout pin: the subject is the shared ABI constants, not a function"
 fn rotation_and_flipbook_words_close_the_record() {
     use ornis_gpu_abi::particles::{
-        ANGLE, ANGULAR_SPEED, ATLAS_COLUMNS, ATLAS_ROWS, FLIPBOOK_COUNT, FLIPBOOK_FRAME,
-        FLIPBOOK_MODE, FLIPBOOK_RATE, RECORD_WORDS,
+        ANGLE, ANGULAR_SPEED, ATLAS_COLUMNS, ATLAS_ROWS, CURVE_COUNT, CURVE_KEY_WORDS, CURVE_KEYS,
+        FLIPBOOK_COUNT, FLIPBOOK_FRAME, FLIPBOOK_MODE, FLIPBOOK_RATE, MAX_CURVE_KEYS, RECORD_WORDS,
     };
     assert_eq!(ANGLE, 22);
     assert_eq!(ANGULAR_SPEED, ANGLE + 1);
@@ -59,7 +59,9 @@ fn rotation_and_flipbook_words_close_the_record() {
     assert_eq!(FLIPBOOK_MODE, FLIPBOOK_COUNT + 1);
     assert_eq!(ATLAS_COLUMNS, FLIPBOOK_MODE + 1);
     assert_eq!(ATLAS_ROWS, ATLAS_COLUMNS + 1);
-    assert_eq!(ATLAS_ROWS + 1, RECORD_WORDS);
+    assert_eq!(CURVE_COUNT, ATLAS_ROWS + 1);
+    assert_eq!(CURVE_KEYS, CURVE_COUNT + 1);
+    assert_eq!(CURVE_KEYS + MAX_CURVE_KEYS * CURVE_KEY_WORDS, RECORD_WORDS);
 }
 
 #[test]
@@ -445,6 +447,7 @@ fn integration_matches_one_explicit_step() {
         angle: 0.0,
         angular_speed: 0.0,
         flipbook: reference::Flipbook::NONE,
+        curve: LookCurve::NONE,
         forward: Vec3::NEG_Z,
     };
     reference::integrate(&mut particle, &env);
@@ -1019,6 +1022,11 @@ fn particle_effect_round_trips_through_ron() {
                 emitter: ParticleEmitter {
                     spawn_rate: 120.0,
                     lifetime: [0.4, 1.2],
+                    curve: vec![ParticleCurveKey {
+                        time: 0.5,
+                        size: 0.1,
+                        color: Vec4::new(1.0, 0.5, 0.0, 1.0),
+                    }],
                     seed: 7,
                     ..Default::default()
                 },
@@ -1121,4 +1129,127 @@ fn an_effect_places_its_emitters_under_slots_after_the_component() {
     assert_eq!(out[1].slot, 1);
     assert_eq!(out[2].slot, 2);
     assert_eq!(out[2].origin, Vec3::new(1.0, 2.0, 0.0));
+}
+
+/// A reference particle with a non-trivial look and `age`/`lifetime`.
+fn curve_particle(age: f32, lifetime: f32) -> reference::SimParticle {
+    reference::SimParticle {
+        age,
+        lifetime,
+        size_start: 1.0,
+        size_end: 3.0,
+        color_start: Vec4::new(1.0, 0.0, 0.0, 1.0),
+        color_end: Vec4::new(0.0, 0.0, 1.0, 0.0),
+        ..reference::SimParticle::sentinel()
+    }
+}
+
+#[test]
+fn two_key_default_is_the_linear_endpoint_pair() {
+    // Acceptance pin: no interior keys keeps the old endpoint mix, bit for
+    // bit, on every route (size and each colour lane).
+    let base = curve_particle(0.0, 4.0);
+    for step in 0..=20 {
+        let mut probe = base;
+        probe.age = step as f32 * 0.2;
+        let fraction = probe.age_fraction();
+        let old_size = probe.size_start + (probe.size_end - probe.size_start) * fraction;
+        assert_eq!(
+            probe.size().to_bits(),
+            old_size.to_bits(),
+            "size at {fraction}"
+        );
+        let old_color = Vec4::new(
+            probe.color_start.x + (probe.color_end.x - probe.color_start.x) * fraction,
+            probe.color_start.y + (probe.color_end.y - probe.color_start.y) * fraction,
+            probe.color_start.z + (probe.color_end.z - probe.color_start.z) * fraction,
+            probe.color_start.w + (probe.color_end.w - probe.color_start.w) * fraction,
+        );
+        assert_eq!(
+            probe.color().to_array().map(f32::to_bits),
+            old_color.to_array().map(f32::to_bits),
+            "colour at {fraction}"
+        );
+    }
+}
+
+#[test]
+fn multi_key_curve_bends_the_profile_between_its_keys() {
+    let mut particle = curve_particle(0.0, 1.0);
+    particle.curve = LookCurve::from_keys(&[ParticleCurveKey {
+        time: 0.5,
+        size: 0.0,
+        color: Vec4::new(0.0, 1.0, 0.0, 1.0),
+    }]);
+    // At the interior key the profile is exactly the key.
+    particle.age = 0.5;
+    assert_eq!(particle.size(), 0.0);
+    assert_eq!(particle.color(), Vec4::new(0.0, 1.0, 0.0, 1.0));
+    // Halfway from the start endpoint to the key: not the linear endpoint
+    // value (which would be 2.0 at t = 0.25).
+    particle.age = 0.25;
+    assert_eq!(particle.size(), 0.5);
+    assert_eq!(particle.color(), Vec4::new(0.5, 0.5, 0.0, 1.0));
+    assert_ne!(
+        particle.size(),
+        particle.size_start + (particle.size_end - particle.size_start) * 0.25
+    );
+    // Past the key the profile heads to the end endpoint.
+    particle.age = 0.75;
+    assert_eq!(particle.size(), 1.5);
+}
+
+#[test]
+fn curve_sanitizes_orders_clamps_and_caps() {
+    let emitter = ParticleEmitter {
+        curve: vec![
+            ParticleCurveKey {
+                time: 0.9,
+                size: -1.0,
+                color: Vec4::new(-1.0, f32::NAN, 2.0, 1.0),
+            },
+            ParticleCurveKey {
+                time: f32::NAN,
+                size: 1.0,
+                color: Vec4::ONE,
+            },
+            ParticleCurveKey {
+                time: 0.2,
+                size: 2.0,
+                color: Vec4::ONE,
+            },
+            ParticleCurveKey {
+                time: 0.2,
+                size: 3.0,
+                color: Vec4::ONE,
+            },
+            ParticleCurveKey {
+                time: 1.5,
+                size: 4.0,
+                color: Vec4::ONE,
+            },
+            ParticleCurveKey {
+                time: 0.5,
+                size: 5.0,
+                color: Vec4::ONE,
+            },
+        ],
+        ..Default::default()
+    }
+    .sanitized();
+    let times: Vec<f32> = emitter.curve.iter().map(|key| key.time).collect();
+    assert_eq!(
+        times,
+        vec![0.0, 0.2, 0.5, 0.9],
+        "the non-finite time is zero, the list is ordered, deduplicated and capped"
+    );
+    assert_eq!(emitter.curve[0].size, 1.0);
+    assert_eq!(emitter.curve[1].size, 2.0, "the first key at a time wins");
+    assert_eq!(emitter.curve[3].size, 0.0, "a negative size clamps");
+    assert_eq!(
+        emitter.curve[3].color,
+        Vec4::new(0.0, 0.0, 2.0, 1.0),
+        "negative lanes clamp, HDR is kept, NaN degrades"
+    );
+    assert_eq!(LookCurve::from_keys(&emitter.curve).count, 4);
 }
