@@ -42,6 +42,15 @@ pub(super) fn joint_geometry(
     (norm, [mesh0, mesh1], [dag0, dag1])
 }
 
+/// View matrix and projected unit-sphere size for the forced LOD thresholds.
+pub(super) fn joint_camera(direction: Vec3, distance: f32, fov: f32) -> (Vec3, Mat4, f32) {
+    let eye = direction * distance;
+    let projection =
+        glam::camera::rh::proj::directx::perspective(fov.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+    let vp = projection * glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+    (eye, vp, projection.y_axis.y / distance)
+}
+
 /// Which path submits both parts of the test-only joint frame.
 #[derive(Clone, Copy)]
 pub(super) enum JointMode {

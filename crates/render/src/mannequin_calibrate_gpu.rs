@@ -12,8 +12,8 @@ use glam::{Mat4, Vec3};
 
 use super::Renderer3D;
 use super::indirect_draw_gpu::offscreen_frame;
-use super::mannequin_joint_gpu::{JointMode, capture, joint_frame};
-use super::mannequin_lod_gpu::{dag_triangles, lod_draw, lod_fixture, pixel_metrics};
+use super::mannequin_joint_gpu::{JointMode, capture, joint_camera, joint_frame};
+use super::mannequin_lod_gpu::{LodFixture, dag_triangles, lod_draw, lod_fixture, pixel_metrics};
 use super::mannequin_timer_gpu::Timer;
 use crate::lod::LodSelection;
 use crate::mesh::Mesh;
@@ -166,8 +166,12 @@ fn gpu_parity_mannequin_per_view_lod_oracle_and_timestamps() {
         queue.get_timestamp_period()
     );
     eprintln!("mannequin calibration {adapter_info}");
-    let (meshes, lods, dag_renderers, lod_renderers) =
-        lod_fixture(&device, &queue).expect("mannequin fixture");
+    let LodFixture {
+        meshes,
+        lods,
+        dag_renderers,
+        lod_renderers,
+    } = lod_fixture(&device, &queue).expect("mannequin fixture");
     let mut summary = String::from(
         "view,distance,foreground,dag_triangles,lod0,lod1,lod_triangles,dag_missing,dag_added,dag_interior,dag_seam_missing,lod_missing,lod_added,lod_interior,lod_seam_missing,score,dag_median_us,dag_p90_us,lod_median_us,lod_p90_us\n",
     );
@@ -181,15 +185,7 @@ fn gpu_parity_mannequin_per_view_lod_oracle_and_timestamps() {
     ];
     for (view, direction) in directions {
         for distance in [4.0_f32, 8.0] {
-            let eye = direction * distance;
-            let projection = glam::camera::rh::proj::directx::perspective(
-                55.0_f32.to_radians(),
-                16.0 / 9.0,
-                0.1,
-                100.0,
-            );
-            let vp = projection * glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
-            let size = projection.y_axis.y / distance;
+            let (eye, vp, size) = joint_camera(direction, distance, 55.0);
             for renderer in dag_renderers.iter().chain(&lod_renderers) {
                 renderer.set_camera(&queue, &vp.to_cols_array_2d(), eye.to_array());
             }

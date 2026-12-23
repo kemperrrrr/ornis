@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 
 use super::indirect_draw_gpu::offscreen_frame;
 use super::mannequin_joint_gpu::{
-    JointMode, capture, class, joint_frame, joint_geometry, materials,
+    JointMode, capture, class, joint_camera, joint_frame, joint_geometry, materials,
 };
 use super::meshlet_draw_gpu::lit_renderer;
 use super::{Renderer3D, read_lock, test_util};
@@ -183,11 +183,16 @@ pub(super) fn renderers(device: &wgpu::Device, queue: &wgpu::Queue, lod: bool) -
     })
 }
 
+/// Geometry and renderer state shared by the two static mannequin probes.
+pub(super) struct LodFixture {
+    pub(super) meshes: [Mesh; 2],
+    pub(super) lods: [Mesh; 2],
+    pub(super) dag_renderers: [Renderer3D; 2],
+    pub(super) lod_renderers: [Renderer3D; 2],
+}
+
 /// The same two meshes, LOD chains and independent renderers for both probes.
-pub(super) fn lod_fixture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> Option<([Mesh; 2], [Mesh; 2], [Renderer3D; 2], [Renderer3D; 2])> {
+pub(super) fn lod_fixture(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<LodFixture> {
     let mut assets = AssetServer::new();
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
@@ -202,7 +207,12 @@ pub(super) fn lod_fixture(
     for (renderer, (mesh, dag)) in dag_renderers.iter().zip(meshes.iter().zip(&dags)) {
         assert!(renderer.set_shared_cluster_dag(device, mesh, dag));
     }
-    Some((meshes, lods, dag_renderers, lod_renderers))
+    Some(LodFixture {
+        meshes,
+        lods,
+        dag_renderers,
+        lod_renderers,
+    })
 }
 
 #[test]
@@ -210,8 +220,12 @@ fn gpu_parity_mannequin_source_dag_and_lod_views() {
     let Some((device, queue)) = test_util::try_device() else {
         return;
     };
-    let (meshes, lods, dag_renderers, lod_renderers) =
-        lod_fixture(&device, &queue).expect("mannequin fixture");
+    let LodFixture {
+        meshes,
+        lods,
+        dag_renderers,
+        lod_renderers,
+    } = lod_fixture(&device, &queue).expect("mannequin fixture");
     let mut csv = String::from(
         "view,distance,mode,triangles_part0,triangles_part1,lod_part0,lod_part1,source_pixels,missing_pixels,added_pixels,interior_missing,source_seam_pixels,seam_background_pixels,changed_rgb_pixels\n",
     );
@@ -231,10 +245,7 @@ fn gpu_parity_mannequin_source_dag_and_lod_views() {
     // not a nearest-neighbour enlargement of the original PNG.
     cameras.push(("front-detail", Vec3::Z, 2.0, 25.0));
     for (view, direction, distance, fov) in cameras {
-        let eye = direction * distance;
-        let projection =
-            glam::camera::rh::proj::directx::perspective(fov.to_radians(), 16.0 / 9.0, 0.1, 100.0);
-        let vp = projection * glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let (eye, vp, _) = joint_camera(direction, distance, fov);
         for renderer in dag_renderers.iter().chain(&lod_renderers) {
             renderer.set_camera(&queue, &vp.to_cols_array_2d(), eye.to_array());
         }
