@@ -2,6 +2,7 @@
 //! Run: cargo test --release -p ornis-app --test cluster_dag_skinning -- --nocapture
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::PathBuf;
 
 use glam::{Mat4, Vec3};
@@ -297,10 +298,11 @@ fn mannequin_sampled_poses_probe_skinning_and_bounds() {
                     }
                 }
             }
-            eprintln!(
+            writeln!(
+                std::io::stderr(),
                 "skin primitive={primitive} pose={name} clusters={} removed_vertices={removed} static_sphere_corner_misses={static_misses}",
                 clusters.meshlets.len()
-            );
+            ).expect("write diagnostics");
             skinned_poses.push(skinned);
         }
         all_skinned.push(skinned_poses);
@@ -324,9 +326,11 @@ fn mannequin_sampled_poses_probe_skinning_and_bounds() {
             .iter()
             .map(|&(a, b)| all_skinned[0][pose][a].distance(all_skinned[1][pose][b]))
             .fold(0.0_f32, f32::max);
-        eprintln!(
+        writeln!(
+            std::io::stderr(),
             "skin cross_primitive pose={name} coincident_pairs={} max_gap={max_gap:.8}",
             pairs.len()
-        );
+        )
+        .expect("write diagnostics");
     }
 }
