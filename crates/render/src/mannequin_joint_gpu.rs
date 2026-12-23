@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use glam::{Mat4, Vec3};
-use ornis_assets::AssetServer;
+use ornis_assets::{AssetServer, Model, cluster_dag::ClusterDag};
 
 use super::indirect_draw_gpu::offscreen_frame;
 use super::mannequin_dag_gpu::{normalization, primitive_gpu};
@@ -21,7 +21,7 @@ const WIDTH: usize = 320;
 const HEIGHT: usize = 180;
 
 /// Two high-contrast diagnostic materials, not the source glTF materials.
-fn materials() -> [ornis_core::OpenPBRMaterial; 2] {
+pub(super) fn materials() -> [ornis_core::OpenPBRMaterial; 2] {
     [[0.9, 0.04, 0.04], [0.04, 0.04, 0.9]].map(|color| {
         let mut material = ornis_core::OpenPBRMaterial::dielectric();
         material.base.color_rgb(color);
@@ -30,14 +30,34 @@ fn materials() -> [ornis_core::OpenPBRMaterial; 2] {
     })
 }
 
+/// Normalize and upload the two fixture parts once for both joint probes.
+pub(super) fn joint_geometry(
+    device: &wgpu::Device,
+    model: &Model,
+) -> ((Vec3, f32), [Mesh; 2], [ClusterDag; 2]) {
+    assert_eq!(model.primitives.len(), 2);
+    let norm = normalization(model);
+    let [(mesh0, dag0), (mesh1, dag1)] =
+        std::array::from_fn(|i| primitive_gpu(device, &model.primitives[i], norm));
+    (norm, [mesh0, mesh1], [dag0, dag1])
+}
+
+/// Which path submits both parts of the test-only joint frame.
+#[derive(Clone, Copy)]
+pub(super) enum JointMode {
+    Source,
+    Dag(DagWalkMode),
+    Lod,
+}
+
 /// A source or DAG frame. Both parts depth-test against the same target;
 /// each has its own renderer/culler so GPU state is not overwritten.
-fn joint_frame(
+pub(super) fn joint_frame(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderers: &[Renderer3D; 2],
     meshes: &[Mesh; 2],
     vp: Mat4,
-    mode: Option<DagWalkMode>,
+    mode: JointMode,
 ) -> Vec<u8> {
     for (index, renderer) in renderers.iter().enumerate() {
         let instance = InstanceData {
@@ -46,8 +66,10 @@ fn joint_frame(
             material_index: MaterialIdx::from_raw(index as u32),
         };
         renderer.upload_instances(device, queue, &[instance]);
-        if let Some(mode) = mode {
-            renderer.set_meshlet_dag_walk(mode);
+        if let JointMode::Dag(walk) = mode {
+            renderer.set_meshlet_dag_walk(walk);
+        }
+        if !matches!(mode, JointMode::Source) {
             renderer.stage_batch_inputs(vp, 1);
             renderer.prepare_indirect_batch(device, queue, LevelRanges::of(&meshes[index]));
             assert!(
@@ -57,17 +79,24 @@ fn joint_frame(
         }
     }
     let pixels = offscreen_frame(device, queue, &renderers[0], |encoder, targets| {
-        if mode.is_some() {
+        if !matches!(mode, JointMode::Source) {
             renderers[0].render_gbuffer_with_custom(device, encoder, targets, &meshes[0], 1, &[]);
         } else {
             renderers[0].render_gbuffer(device, encoder, targets, &meshes[0], 1);
         }
         assert!(
-            renderers[1].append_test_batch(device, encoder, targets, &meshes[1], mode.is_some()),
+            renderers[1].append_test_batch(
+                device,
+                encoder,
+                targets,
+                &meshes[1],
+                !matches!(mode, JointMode::Source),
+                matches!(mode, JointMode::Dag(_)),
+            ),
             "part 1: appended draw failed"
         );
     });
-    if let Some(mode) = mode {
+    if let JointMode::Dag(walk) = mode {
         for (index, renderer) in renderers.iter().enumerate() {
             assert_eq!(
                 renderer.meshlet_draw_status(),
@@ -76,7 +105,7 @@ fn joint_frame(
             );
             assert_eq!(
                 renderer.meshlet_dag_walked(),
-                mode == DagWalkMode::Walk,
+                walk == DagWalkMode::Walk,
                 "part {index}"
             );
         }
@@ -85,7 +114,7 @@ fn joint_frame(
 }
 
 /// Classifies a reference pixel against a truly empty frame, not its alpha.
-fn class(pixel: &[u8], empty: &[u8]) -> u8 {
+pub(super) fn class(pixel: &[u8], empty: &[u8]) -> u8 {
     if pixel[..3] == empty[..3] {
         0
     } else if pixel[0] > pixel[2].saturating_add(8) {
@@ -162,7 +191,11 @@ fn compare(source: &[u8], dag: &[u8], empty: &[u8], distance: f32) {
 }
 
 /// Optional local captures; CI does not write files by default.
-fn capture(directory: &Path, name: &str, pixels: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) fn capture(
+    directory: &Path,
+    name: &str,
+    pixels: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(directory)?;
     let file = std::fs::File::create(directory.join(format!("{name}.png")))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), WIDTH as u32, HEIGHT as u32);
@@ -182,12 +215,8 @@ fn gpu_parity_mannequin_joint_dag_seam() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
     let id = assets.load_gltf_file(&path).expect("mannequin");
     let model = assets.model(id).expect("model");
-    assert_eq!(model.primitives.len(), 2);
     assert_eq!(model.primitives[0].node, model.primitives[1].node);
-    let norm = normalization(model);
-    let [(mesh0, dag0), (mesh1, dag1)] =
-        std::array::from_fn(|i| primitive_gpu(&device, &model.primitives[i], norm));
-    let meshes = [mesh0, mesh1];
+    let (_, meshes, dags) = joint_geometry(&device, model);
     let renderers = std::array::from_fn(|_| {
         let renderer = lit_renderer(&device, &queue);
         renderer.upload_materials(&device, &queue, &materials());
@@ -196,7 +225,7 @@ fn gpu_parity_mannequin_joint_dag_seam() {
         renderer.set_meshlet_pixel_culling(false);
         renderer
     });
-    for (renderer, (mesh, dag)) in renderers.iter().zip(meshes.iter().zip([&dag0, &dag1])) {
+    for (renderer, (mesh, dag)) in renderers.iter().zip(meshes.iter().zip(&dags)) {
         assert!(renderer.set_shared_cluster_dag(&device, mesh, dag));
     }
     let projection =
@@ -207,20 +236,26 @@ fn gpu_parity_mannequin_joint_dag_seam() {
         for renderer in &renderers {
             renderer.set_camera(&queue, &vp.to_cols_array_2d(), eye.to_array());
         }
-        let source = joint_frame((&device, &queue), &renderers, &meshes, vp, None);
+        let source = joint_frame(
+            (&device, &queue),
+            &renderers,
+            &meshes,
+            vp,
+            JointMode::Source,
+        );
         let flat = joint_frame(
             (&device, &queue),
             &renderers,
             &meshes,
             vp,
-            Some(DagWalkMode::Flat),
+            JointMode::Dag(DagWalkMode::Flat),
         );
         let walk = joint_frame(
             (&device, &queue),
             &renderers,
             &meshes,
             vp,
-            Some(DagWalkMode::Walk),
+            JointMode::Dag(DagWalkMode::Walk),
         );
         if let Some(dir) = std::env::var_os("ORNIS_MANNEQUIN_CAPTURE_DIR") {
             let dir = PathBuf::from(dir);

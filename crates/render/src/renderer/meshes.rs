@@ -1,5 +1,8 @@
 // qual:allow(srp, file_length=900) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant and the attach motion staging are the renderer's mesh seam"
 //! Custom and skinned mesh upload, staging, and draw recording (color and shadow entries) for `Renderer3D`.
+mod validation;
+pub(crate) use validation::validate_rows;
+
 use super::gbuffer::GbufferResolveSlot;
 use super::shadows::CUBE_FACE_COUNT;
 use super::*;
@@ -54,36 +57,6 @@ pub fn upload_custom_mesh(
         bounding_radius: f32::INFINITY,
         lods: Vec::new(),
     })
-}
-
-/// Shared validation of pre-converted vertex rows + a triangle index list.
-///
-/// # Errors
-///
-/// [`crate::mesh_upload::UploadError::EmptyMesh`] for an empty side,
-/// [`crate::mesh_upload::UploadError::InvalidMesh`] for a non-triangle
-/// count or an index past `vertex_count`.
-pub(crate) fn validate_rows(
-    vertex_count: usize,
-    indices: &[u32],
-) -> Result<(), crate::mesh_upload::UploadError> {
-    use crate::mesh_upload::UploadError;
-    use ornis_mesh_editor::MeshError;
-    if vertex_count == 0 || indices.is_empty() {
-        return Err(UploadError::EmptyMesh);
-    }
-    if !indices.len().is_multiple_of(TRIANGLE_VERTS) {
-        return Err(UploadError::InvalidMesh(
-            MeshError::IndexCountNotMultipleOfThree,
-        ));
-    }
-    if indices
-        .iter()
-        .any(|index| (*index as usize) >= vertex_count)
-    {
-        return Err(UploadError::InvalidMesh(MeshError::IndexOutOfBounds));
-    }
-    Ok(())
 }
 
 /// Upload interleaved [`SkinnedVertex`] rows as their own [`Mesh`].
