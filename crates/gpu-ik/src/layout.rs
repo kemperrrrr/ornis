@@ -208,7 +208,11 @@ pub const PER_OBJECT_NORMAL: u32 = 16;
 pub const ATTACH_WORDS: u32 = 20;
 /// Word of the per-object instance slot.
 pub const ATTACH_SLOT: u32 = 0;
-/// Word of the local matrix.
+/// Word of the palette slot a skinned target draws through.
+pub const ATTACH_PALETTE: u32 = 1;
+/// Word of the palette joint count (`0`: per-object patch only).
+pub const ATTACH_JOINTS: u32 = 2;
+/// Word of the local matrix (the attach pass stores the delta back here).
 pub const ATTACH_LOCAL: u32 = 4;
 
 // ── Palette storage ─────────────────────────────────────────────────

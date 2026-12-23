@@ -2503,7 +2503,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
     check_shader_artifact(
         stages,
         Some("ornis-gpu-ik"),
-        Some("cs_main"),
+        Some("all"),
         "crates/render/src/shaders/ik_generated.wgsl",
         "cargo xtask build-shaders --check (IK pre-pass WGSL drift)",
     );

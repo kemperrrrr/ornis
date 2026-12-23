@@ -143,6 +143,5 @@ impl Renderer3D {
         };
         cache.test_writes.tally.add(&ranges);
         self.write_record_ranges(queue, &cache.records, &ranges);
-        self.write_cull_spheres(queue, &cache.records, &ranges);
     }
 }

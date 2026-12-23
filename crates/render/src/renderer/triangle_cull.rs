@@ -340,6 +340,46 @@ pub(crate) fn bind_custom_indices(
     range
 }
 
+/// Attach motion history of one frame: the `(previous, current)` model pairs
+/// to rotate, the slots to publish, and the entity map the next frame
+/// resolves against.
+#[derive(Debug, Default)]
+struct AttachHistory {
+    /// Per attached object, its slot last frame and this frame.
+    pairs: Vec<(u32, u32)>,
+    /// Slots whose solved model becomes next frame's history.
+    slots: Vec<u32>,
+    /// Entity → slot of every attached object published this frame.
+    published: std::collections::HashMap<ornis_core::Entity, u32>,
+}
+
+/// Collects the attach motion history of `draws` against the slots the frame
+/// staged and the ones it published last frame.
+///
+/// A target that did not stage has no record this frame and stays out; a
+/// first-seen one publishes without a pair (its motion is invalid, see
+/// [`crate::ik::AttachStage`]).
+fn collect_attach_history(
+    draws: &[&crate::ik::IkDraw],
+    staged: &std::collections::HashMap<ornis_core::Entity, u32>,
+    previous: &std::collections::HashMap<ornis_core::Entity, u32>,
+) -> AttachHistory {
+    let mut history = AttachHistory::default();
+    for ik in draws {
+        for target in &ik.attach_targets {
+            let Some(&to) = staged.get(target) else {
+                continue;
+            };
+            history.slots.push(to);
+            history.published.insert(*target, to);
+            if let Some(&from) = previous.get(target) {
+                history.pairs.push((from, to));
+            }
+        }
+    }
+    history
+}
+
 impl Renderer3D {
     /// Opt-in triangle culling of custom meshes in the camera passes (see
     /// the module docs); default [`TriangleCulling::Off`]. Switching drops
@@ -399,15 +439,15 @@ impl Renderer3D {
 
     /// Records every entry's IK compute pre-pass into `encoder` (issue
     /// #381): the pass writes each GPU-IK entry's palette slot and patches
-    /// the per-object records of attached objects, so it must be ordered
-    /// before the shadow and g-buffer passes that bind them.
+    /// the attached objects' per-object records (or their target palettes),
+    /// so it must be ordered before the shadow and g-buffer passes that bind
+    /// them.
     ///
     /// Entries without an [`IkDraw`](crate::ik::IkDraw) record nothing. The
     /// motion history rotates here (palette and attach previous models in,
     /// solved models out), so it assumes one call per frame — the shipped
     /// schedule's single `RenderFrame3D::render`; a second call in the same
     /// frame would rotate the history one frame early.
-    // qual:allow(complexity, max_function_lines=90) reason: "one pre-pass: the history reads, the solve loop and the history publishes are one ordered sequence; splitting them would spread the frame's ordering contract"
     fn render_ik_prepass(
         &self,
         device: &wgpu::Device,
@@ -435,22 +475,7 @@ impl Renderer3D {
         // rotates (previous, current) and the slots to publish. Slots are
         // unique per entity, so one pass each keeps the copies independent of
         // the draw order.
-        let mut attach_pairs: Vec<(u32, u32)> = Vec::new();
-        let mut attach_slots: Vec<u32> = Vec::new();
-        let mut published_attach: std::collections::HashMap<ornis_core::Entity, u32> =
-            std::collections::HashMap::new();
-        for ik in &draws {
-            for target in &ik.attach_targets {
-                let Some(&to) = staged_attach.get(target) else {
-                    continue;
-                };
-                attach_slots.push(to);
-                published_attach.insert(*target, to);
-                if let Some(&from) = previous_attach.get(target) {
-                    attach_pairs.push((from, to));
-                }
-            }
-        }
+        let attach = collect_attach_history(&draws, &staged_attach, &previous_attach);
         // Pass 1: every history read, before any write (a later root's
         // previous slot may be an earlier root's current slot when the dense
         // order changes; interleaving would hand it a fresh palette).
@@ -472,15 +497,24 @@ impl Renderer3D {
             encoder,
             &per_object,
             &attach_history,
-            &attach_pairs,
+            &attach.pairs,
         );
-        // Pass 2: solve, then publish this frame's results for the next
-        // frame's history copy. The pass also patches the per-object records
-        // of objects attached to solved nodes, in place, before any pass
-        // draws them.
+        // Pass 2: solve every root. The pass also writes the node globals and
+        // the attach records of objects attached to solved nodes.
         for ik in &draws {
             self.ik_compute
                 .record(device, encoder, ik, &palette, &per_object);
+        }
+        // Pass 3: the skinned attached objects' node deltas into their
+        // palettes, after every solve (the target palette's root may be any
+        // record of the dispatch). The normal matrix follows the patched skin.
+        for ik in &draws {
+            self.ik_compute
+                .record_attach(device, encoder, ik, &palette, &per_object);
+        }
+        // Pass 4: publish this frame's final palettes (attachment deltas
+        // included) as the next frame's motion history.
+        for ik in &draws {
             for slot in &ik.palette_slots {
                 encoder.copy_buffer_to_buffer(
                     &palette,
@@ -491,13 +525,13 @@ impl Renderer3D {
                 );
             }
         }
-        crate::ik::publish_attach_models(encoder, &per_object, &attach_history, &attach_slots);
+        crate::ik::publish_attach_models(encoder, &per_object, &attach_history, &attach.slots);
         drop(previous_attach);
         drop(staged_attach);
         // Only the slots this frame published are next frame's history: an
         // attached object that did not draw must not reproject from a matrix
         // that was never written.
-        *write_lock(&self.previous_attach_slots) = published_attach;
+        *write_lock(&self.previous_attach_slots) = attach.published;
     }
 
     /// Plans and records this frame's culling dispatches and keeps the
