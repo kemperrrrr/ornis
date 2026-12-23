@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=494) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
+// qual:allow(srp, file_length=499) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
 // qual:allow(srp, max_independent_clusters=8) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers are separate small formulas"
 //! Spawn and simulate kernels.
 //!
@@ -15,7 +15,8 @@
 //!
 //! The simulate kernel also resolves the frame's depth collision (kill or
 //! bounce) against the scene depth buffer, then the bounded analytic physics
-//! colliders, after the integration step.
+//! colliders, after the integration step. When both paths see the same body,
+//! the analytic pass keeps the outward velocity the depth bounce produced.
 //!
 //! The per-particle math lives in [`spawn_particle`]
 //! and [`integrate_particle`], which the host
@@ -51,10 +52,12 @@ use ornis_gpu_abi::particles::DEPTH_CLEAR;
 use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
 use ornis_gpu_abi::particles::FIELD_TURBULENCE;
 use ornis_gpu_abi::particles::MAX_BOUNCE_CORRECTION;
+use ornis_gpu_abi::particles::MAX_COLLIDERS;
 use ornis_gpu_abi::particles::MIN_FIELD_DISTANCE2;
 use ornis_gpu_abi::particles::MIN_NORMAL_LEN2;
 use ornis_gpu_abi::particles::QUERY_COUNTER;
 use ornis_gpu_abi::particles::RECORD_WORDS;
+use ornis_gpu_abi::particles::WORKGROUP_SIZE;
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::DepthTexture2d;
 use ornis_gpu_shader::ReadOnly;
@@ -191,6 +194,25 @@ fn read_word(params: Params) -> u32 {
 fn capacity(params: Params) -> u32 {
     let (capacity, _, _, _) = column::<{ COL_LIST }>(params);
     capacity as u32
+}
+
+/// Active collider count of the recording, clamped to the buffer budget.
+///
+/// The uniform is host data: the declared count is clamped by the buffer's
+/// advertised capacity and by [`MAX_COLLIDERS`], so a corrupt lane can never
+/// walk past the uploaded storage.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn collider_budget(params: Params) -> u32 {
+    let (declared_lane, max_lane, _, _) = column::<{ COL_COLLIDERS }>(params);
+    let declared = declared_lane as u32;
+    let max_colliders = max_lane as u32;
+    let capped = if max_colliders < MAX_COLLIDERS {
+        max_colliders
+    } else {
+        MAX_COLLIDERS
+    };
+    if declared < capped { declared } else { capped }
 }
 
 /// Camera eye and forward axis, the pair the sort key needs.
@@ -511,14 +533,7 @@ pub fn cs_main_simulate(
     let (field_strength, field_radius, field_frequency, field_phase) =
         column::<{ COL_FIELD_PARAMS }>(params);
     let (collision_mode, restitution, friction, _) = column::<{ COL_COLLISION }>(params);
-    let (collider_count_lane, max_colliders_lane, _, _) = column::<{ COL_COLLIDERS }>(params);
-    let declared = collider_count_lane as u32;
-    let max_colliders = max_colliders_lane as u32;
-    let collider_count = if declared < max_colliders {
-        declared
-    } else {
-        max_colliders
-    };
+    let collider_count = collider_budget(params);
     let (camera, forward) = camera_axes(params);
     let count = counters.atomic_add(read_word(params), 0);
     let limit = capacity(params);
@@ -557,16 +572,21 @@ pub fn cs_main_simulate(
             },
             ViewDesc { camera, forward },
         );
-        // One atomic per particle: the number of collider tests it ran. The
-        // clear dispatch zeroed the word, so the frame total is exact. No
-        // tests run without a response mode (the collider walk is skipped).
-        let queries = if collision_mode != COLLISION_NONE as f32 {
-            collider_count
-        } else {
-            0
-        };
-        if queries > 0 {
-            counters.atomic_add(QUERY_COUNTER, queries);
+        // One atomic per workgroup instead of per particle: lane 0 adds the
+        // collider tests of the whole group, the number of walking threads
+        // (`walked`, capped by the live count) times the collider count. The
+        // clear dispatch zeroed the word, so the frame total stays exact.
+        // No tests run without a response mode (the collider walk is
+        // skipped); the mask needs the workgroup size to be a power of two.
+        let lane = id & (WORKGROUP_SIZE - 1);
+        if lane == 0 && collision_mode != COLLISION_NONE as f32 && collider_count > 0 {
+            let remaining = live - (id - lane);
+            let walked = if remaining < WORKGROUP_SIZE {
+                remaining
+            } else {
+                WORKGROUP_SIZE
+            };
+            counters.atomic_add(QUERY_COUNTER, walked * collider_count);
         }
         if bounced.age < bounced.lifetime {
             let slot = counters.atomic_add(write_word(params), 1);

@@ -21,6 +21,7 @@ use ornis_gpu_abi::particles::COLLISION_BOUNCE;
 use ornis_gpu_abi::particles::COLLISION_KILL;
 use ornis_gpu_abi::particles::COLLISION_NONE;
 use ornis_gpu_abi::particles::MAX_BOUNCE_CORRECTION;
+use ornis_gpu_abi::particles::MAX_COLLIDERS;
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::Vec3;
@@ -40,8 +41,6 @@ use crate::view_key;
 
 /// Fourth lane of a packed `vec4` group of words.
 const LANE_W: u32 = 3;
-/// Half of a full extent: a billboard size is a diameter.
-const HALF: f32 = 0.5;
 
 /// Collider buffer of the simulate kernel (group 0, binding 9).
 pub type ColliderList = Storage<f32, 0, 9, ReadOnly>;
@@ -283,10 +282,14 @@ fn box_contact(collider: ColliderDesc, position: Vec3, radius: f32) -> Contact {
 /// bounded list.
 ///
 /// One pass per collider in buffer order (no early exit, so the shader loop
-/// has one exit): the sphere of the particle (half its interpolated size)
-/// contacts the collider, and a bounce pushes it out along the contact normal
-/// and reflects its velocity. [`COLLISION_KILL`] lets the survivor check drop
-/// it; `COLLISION_NONE` only leaves the particle at its integrated state.
+/// has one exit). The particle is the sphere of its billboard half extent
+/// ([`Particle::size`] is the quad's half extent, so the sphere matches the
+/// visible disc); a bounce pushes it out along the contact normal and
+/// reflects the velocity only when it moves into the contact. An outward
+/// normal velocity is left untouched: the depth path may already have
+/// reflected it off the same body, and damping it again would cancel the
+/// bounce. [`COLLISION_KILL`] lets the survivor check drop it;
+/// `COLLISION_NONE` only leaves the particle at its integrated state.
 #[inline(always)]
 pub fn collide_bodies(
     particle: Particle,
@@ -299,12 +302,18 @@ pub fn collide_bodies(
     if collision.mode == COLLISION_NONE {
         return particle;
     }
+    // The uniform count is host data: never walk past the uploaded budget.
+    let bounded = if count < MAX_COLLIDERS {
+        count
+    } else {
+        MAX_COLLIDERS
+    };
     let mut position = particle.position;
     let mut velocity = particle.velocity;
     let mut lifetime = particle.lifetime;
-    let radius = particle.size() * HALF;
+    let radius = particle.size();
     let mut index = 0u32;
-    while index < count {
+    while index < bounded {
         let collider = load_collider(colliders, index);
         let contact = collider_contact(collider, position, radius);
         if contact.hit > 0.0 {
@@ -315,12 +324,15 @@ pub fn collide_bodies(
                 let correction = f32::min(contact.penetration, MAX_BOUNCE_CORRECTION);
                 position = vec_add(position, vec_scale(contact.normal, correction));
                 let along = vec_dot(velocity, contact.normal);
-                let push = if along < 0.0 { along } else { 0.0 };
-                let tangent = vec_sub(velocity, vec_scale(contact.normal, along));
-                velocity = vec_sub(
-                    vec_scale(tangent, 1.0 - collision.friction),
-                    vec_scale(contact.normal, push * collision.restitution),
-                );
+                // Only a velocity into the surface responds; an outward one
+                // (already reflected by the depth path) keeps its speed.
+                if along < 0.0 {
+                    let tangent = vec_sub(velocity, vec_scale(contact.normal, along));
+                    velocity = vec_sub(
+                        vec_scale(tangent, 1.0 - collision.friction),
+                        vec_scale(contact.normal, along * collision.restitution),
+                    );
+                }
             }
         }
         index += 1;

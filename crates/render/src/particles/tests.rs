@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1272) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
+// qual:allow(srp, file_length=1315) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
 //! Unit + GPU tests of the particle module.
 //!
 //! The pure tests run everywhere; the device tests skip (loudly, through
@@ -832,6 +832,7 @@ fn particle_bounces_off_a_floor_collider() {
     };
     let env = reference::StepEnv::new(settings, Vec3::ZERO, Vec3::NEG_Z);
     let mut particle = free_particle(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -2.0, 0.0));
+    // qual:allow(dry, fragment) reason: "the three collider bounce tests walk the same loop with a different shape; the shape is the variable"
     let mut bounced = false;
     for _ in 0..120 {
         reference::integrate(&mut particle, &env);
@@ -850,6 +851,7 @@ fn particle_bounces_off_a_floor_collider() {
 
 #[test]
 fn particle_bounces_off_a_sphere_collider() {
+    // qual:allow(dry, fragment) reason: "the sphere and box cases are one bounce walk with a different collider; the pair is the point of the test"
     let mut colliders = ParticleColliders::new();
     colliders.push(ParticleCollider::sphere(Vec3::ZERO, 1.0));
     let mut particle = free_particle(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, -6.0));
@@ -943,6 +945,73 @@ fn colliders_apply_behind_the_camera_and_count_queries() {
         particle.velocity
     );
     assert_eq!(colliders.query_budget(1000), 2000);
+}
+
+#[test]
+fn a_body_visible_in_the_depth_buffer_does_not_cancel_the_depth_bounce() {
+    // The same floor is a depth surface at view depth 2 and an analytic
+    // plane. The depth path reflects the incoming -Z velocity to +Z; the
+    // analytic pass then finds the particle on the contact and must keep the
+    // outward speed instead of zeroing it and damping the tangent.
+    let bounce = ParticleCollision::Bounce {
+        restitution: 1.0,
+        friction: 0.5,
+    };
+    let mut particle = view_particle(3.0, Vec3::new(0.0, 0.0, -2.0));
+    particle.size_start = 0.2;
+    particle.size_end = 0.2;
+    reference::collide(&mut particle, 2.0, Vec3::Z, bounce);
+    let after_depth = particle.velocity;
+    assert!(
+        after_depth.z > 0.0,
+        "the depth path reflected it: {after_depth:?}"
+    );
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(Vec3::new(0.0, 0.0, -2.0), Vec3::Z));
+    reference::collide_bodies(&mut particle, &colliders, bounce);
+    assert_eq!(
+        particle.velocity, after_depth,
+        "the analytic pass keeps an outward normal velocity"
+    );
+}
+
+#[test]
+fn collider_narrowphase_guards_extreme_inputs() {
+    // A NaN local coordinate: both sides walk the faces in the same order, so
+    // the host picks the kernel's first axis and carries the NaN through.
+    let boxed = ParticleCollider::boxed(Vec3::ZERO, Vec3::ONE, glam::Quat::IDENTITY);
+    let contact = reference::collider_contact(&boxed, Vec3::new(f32::NAN, 0.0, 0.0), 0.1);
+    assert!(contact.hit, "the kernel forms a contact for a NaN point");
+    assert_eq!(contact.normal, Vec3::X, "the first axis survives NaN gaps");
+    assert!(contact.penetration.is_nan());
+    // A half-space normal is coerced to a unit vector when the set packs it.
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(
+        Vec3::ZERO,
+        Vec3::new(0.0, 2.0, 0.0),
+    ));
+    let words = colliders.words();
+    let normal_y = words[ornis_gpu_abi::particles::COLLIDER_EXTENT as usize + 1];
+    assert!(
+        (normal_y - 1.0).abs() < 1.0e-6,
+        "the packed half-space normal is unit: {normal_y}"
+    );
+    // The contact coerces a directly built non-unit normal too, like the
+    // kernel's defensive renormalization of the stored extent.
+    let tilted = ParticleCollider::plane(Vec3::ZERO, Vec3::new(0.0, 3.0, 0.0));
+    let contact = reference::collider_contact(&tilted, Vec3::new(0.0, -1.0, 0.0), 0.1);
+    assert!(contact.hit);
+    assert!((contact.normal - Vec3::Y).length() < 1.0e-6);
+    // An overflowed normal normalizes to zero and falls back to +Y.
+    let huge = ParticleCollider::plane(Vec3::ZERO, Vec3::new(3.0e38, 0.0, 0.0));
+    let contact = reference::collider_contact(&huge, Vec3::new(0.0, -1.0, 0.0), 0.1);
+    assert!(contact.hit);
+    assert_eq!(contact.normal, Vec3::Y);
+    // A sphere offset below MIN_JITTER_LEN2 falls back to +Y like the kernel.
+    let sphere = ParticleCollider::sphere(Vec3::ZERO, 1.0);
+    let contact = reference::collider_contact(&sphere, Vec3::new(1.0e-8, 0.0, 0.0), 0.1);
+    assert!(contact.hit);
+    assert_eq!(contact.normal, Vec3::Y);
 }
 
 #[test]

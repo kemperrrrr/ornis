@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=674) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
+// qual:allow(srp, file_length=678) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
 // qual:allow(srp, max_independent_clusters=4) reason: "the field math, the bounce and the facing normal are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
@@ -49,8 +49,6 @@ use crate::particles::ParticleColliderShape;
 use crate::particles::ParticleColliders;
 use crate::particles::ParticleCollision;
 
-/// Half of a full extent: a billboard size is a diameter.
-const HALF: f32 = 0.5;
 use crate::particles::ParticleEmitter;
 use crate::particles::ParticleField;
 use crate::particles::ParticleSettings;
@@ -244,6 +242,21 @@ fn normalize(value: Vec3) -> Vec3 {
 /// Dot product in the shader's lane order.
 fn dot(a: Vec3, b: Vec3) -> f32 {
     a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// Unit vector of `value`, or `fallback` when it is degenerate, mirroring the
+/// kernel's `unit_or`: the squared length must clear [`MIN_JITTER_LEN2`], and a
+/// normalization that comes out zero (an overflowed squared length) falls
+/// back too.
+fn unit_or(value: Vec3, fallback: Vec3) -> Vec3 {
+    let length2 = dot(value, value);
+    if length2 > MIN_JITTER_LEN2 {
+        let unit = value / length2.sqrt();
+        if dot(unit, unit) > 0.0 {
+            return unit;
+        }
+    }
+    fallback
 }
 
 /// The values a spawn reads, resolved from one emitter.
@@ -648,14 +661,7 @@ pub fn collider_contact(
             let sum = sphere + radius;
             if distance2 < sum * sum {
                 let distance = distance2.sqrt();
-                // The kernel's `unit_or` guard: a degenerate offset falls
-                // back to +Y instead of normalizing a tiny vector.
-                let normal = if offset.length_squared() > MIN_JITTER_LEN2 {
-                    offset / distance
-                } else {
-                    Vec3::Y
-                };
-                ColliderContact::hit(normal, sum - distance)
+                ColliderContact::hit(unit_or(offset, Vec3::Y), sum - distance)
             } else {
                 NO_COLLIDER_CONTACT
             }
@@ -664,6 +670,9 @@ pub fn collider_contact(
             box_contact(collider, half_extents, position, radius)
         }
         ParticleColliderShape::Plane { normal } => {
+            // The kernel coerces the stored normal to a unit vector at the
+            // contact (a defensive renormalization of host-sanitized data).
+            let normal = unit_or(normal, Vec3::Y);
             let signed = dot(position - collider.position, normal);
             if signed < radius {
                 ColliderContact::hit(normal, radius - signed)
@@ -694,13 +703,19 @@ fn box_contact(
         return NO_COLLIDER_CONTACT;
     }
     let gaps = half_extents - local.abs();
-    let (depth, axis) = if gaps.x <= gaps.y && gaps.x <= gaps.z {
-        (gaps.x, 0)
-    } else if gaps.y <= gaps.z {
-        (gaps.y, 1)
-    } else {
-        (gaps.z, 2)
-    };
+    // The kernel's sequential nearest-face walk, in the same order: a NaN gap
+    // fails every strict comparison and keeps the starting axis 0 on both
+    // sides (the contact then carries the NaN through, exactly like the GPU).
+    let mut depth = gaps.x;
+    let mut axis = 0;
+    if gaps.y < depth {
+        depth = gaps.y;
+        axis = 1;
+    }
+    if gaps.z < depth {
+        depth = gaps.z;
+        axis = 2;
+    }
     let sign = if axis == 0 {
         face_sign(local.x)
     } else if axis == 1 {
@@ -724,12 +739,20 @@ fn face_sign(value: f32) -> f32 {
 }
 
 /// Applies the frame's collision response against every active collider and
-/// returns the number of collider tests run (the CPU query counter).
+/// returns the number of collider tests run (the CPU query counter of this
+/// call).
 ///
 /// Mirrors the kernel's `collide_bodies`: one pass in set order, the particle
-/// sphere is half its interpolated size, a bounce pushes it out along the
-/// contact normal and reflects the incoming normal speed. [`ParticleCollision`]
+/// sphere is the billboard half extent ([`SimParticle::size`], the quad's half
+/// size, so it matches the visible disc), and a bounce pushes it out along the
+/// contact normal but reflects the velocity only when it moves into the
+/// contact. An outward normal velocity is left untouched, so a depth bounce
+/// off the same body is not cancelled. [`ParticleCollision`]
 /// [`Kill`](ParticleCollision::Kill) makes the survivor check drop it.
+///
+/// The query count is per call: the GPU counter word accumulates one recording
+/// and is zeroed by its clear dispatch, so a frame that records more than once
+/// ends with the last recording's total.
 pub fn collide_bodies(
     particle: &mut SimParticle,
     colliders: &ParticleColliders,
@@ -739,7 +762,7 @@ pub fn collide_bodies(
     if mode == COLLISION_NONE as f32 || colliders.is_empty() {
         return 0;
     }
-    let radius = particle.size() * HALF;
+    let radius = particle.size();
     let mut tests = 0;
     for collider in colliders {
         tests += 1;
@@ -754,11 +777,14 @@ pub fn collide_bodies(
             let correction = contact.penetration.min(MAX_BOUNCE_CORRECTION);
             particle.position += contact.normal * correction;
             let along = dot(particle.velocity, contact.normal);
-            let push = if along < 0.0 { along } else { 0.0 };
-            let tangent = particle.velocity - contact.normal * along;
-            particle.velocity = tangent * (1.0 - friction) - contact.normal * (push * restitution);
-            // The kernel recomputes the key from the pushed position; the
-            // analytic delta is the same value up to rounding.
+            if along < 0.0 {
+                let tangent = particle.velocity - contact.normal * along;
+                particle.velocity =
+                    tangent * (1.0 - friction) - contact.normal * (along * restitution);
+            }
+            // The kernel recomputes the key exactly from the pushed position
+            // (it has the camera); this reference tracks the same delta with
+            // the forward axis only, which is the same value up to rounding.
             particle.key -= dot(contact.normal, particle.forward) * correction;
         }
     }

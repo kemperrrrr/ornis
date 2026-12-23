@@ -1359,6 +1359,7 @@ mod tests {
         particle.size_start = 0.1;
         particle.size_end = 0.1;
         particle.forward = Vec3::NEG_Z;
+        // qual:allow(dry, fragment) reason: "the bridge test repeats the reference bounce loop of the particle module; it checks the published physics floor end to end"
         let mut bounced = false;
         for _ in 0..180 {
             reference::integrate(&mut particle, &env);

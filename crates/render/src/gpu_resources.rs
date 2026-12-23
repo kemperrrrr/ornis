@@ -1169,12 +1169,13 @@ fn submit_particles(
         physics_gravity,
     );
     renderer.set_particles(emitters, forces);
+    // Always publish: without the resource (or a physics domain) the empty set
+    // clears the previous frame's colliders instead of keeping them stale.
     let colliders = resources
         .get::<Mutex<crate::particles::ParticleColliders>>()
-        .map(|colliders| colliders.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    if let Some(colliders) = colliders {
-        renderer.set_particle_colliders(&colliders);
-    }
+        .map(|colliders| colliders.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default();
+    renderer.set_particle_colliders(&colliders);
 }
 
 impl System for RenderSubmit {

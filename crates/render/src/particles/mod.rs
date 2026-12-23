@@ -75,10 +75,13 @@
 //! (unlike the depth path, which only sees what the camera sees). The budget is
 //! [`MAX_COLLIDERS`](ornis_gpu_abi::particles::MAX_COLLIDERS): the kernel walks
 //! at most that many per particle, the host uploads at most
-//! `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per frame, and the frame's query
-//! count lands in the GPU counter word
-//! ([`QUERY_COUNTER`](ornis_gpu_abi::particles::QUERY_COUNTER)). The CPU
-//! reference mirrors the narrowphase and response in
+//! `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per recording (into a per-slot
+//! ring like the parameter blocks), and the recording's query count lands in
+//! the GPU counter word
+//! ([`QUERY_COUNTER`](ornis_gpu_abi::particles::QUERY_COUNTER), one atomic per
+//! workgroup). The response only acts on a velocity moving into the contact:
+//! an outward velocity, already reflected by the depth path off the same body,
+//! keeps its speed. The CPU reference mirrors the narrowphase and response in
 //! [`reference::collider_contact`] and [`reference::collide_bodies`], and
 //! [`reference::simulate_with_colliders`] runs the whole loop. The test is per
 //! step (no continuous collision), so a particle traveling farther than a

@@ -181,9 +181,10 @@ pub const COL_DRAW: usize = 30;
 /// `(collider_count, max_colliders, reserved, reserved)` of the analytic
 /// physics colliders the simulate kernel tests.
 ///
-/// `collider_count` bounds the collider-buffer walk (at most
-/// [`MAX_COLLIDERS`]); `max_colliders` is the buffer's capacity so the kernel
-/// can clamp a corrupt count. Lanes 2 and 3 are reserved and zero.
+/// `collider_count` bounds the collider-buffer walk; `max_colliders` is the
+/// buffer's capacity. The kernel clamps the declared count by both lanes and
+/// by [`MAX_COLLIDERS`], so a corrupt uniform can never walk past the
+/// uploaded storage. Lanes 2 and 3 are reserved and zero.
 pub const COL_COLLIDERS: usize = 31;
 
 /// Field kind that adds no acceleration.
@@ -257,10 +258,10 @@ pub const COLLIDER_PLANE: u32 = 3;
 /// Budget of analytic colliders the particle simulation tests per step.
 ///
 /// The simulate kernel walks one bounded loop per particle over this many
-/// colliders; the host uploads at most `MAX_COLLIDERS · COLLIDER_WORDS ·
-/// 4` bytes per frame. Bodies past the budget are dropped (and counted), so
-/// the per-frame cost stays bounded no matter how large the physics world
-/// grows.
+/// colliders (it clamps the uniform count to it); the host uploads at most
+/// `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per recording. Bodies past the
+/// budget are dropped (and counted), so the per-frame cost stays bounded no
+/// matter how large the physics world grows.
 pub const MAX_COLLIDERS: u32 = 64;
 
 /// Hardware depth the frame plans clear the scene depth to.
@@ -333,16 +334,18 @@ pub const ARGS_FIRST_INDEX_INSTANCE: u32 = ARGS_MESH + 4;
 /// Words `0` and `1` alternate as the source and destination list counts:
 /// a frame reads one and clears/writes the other, so two lists can live in
 /// the same buffer pair without a CPU-side reset racing the recorded
-/// dispatches. Word [`QUERY_COUNTER`] accumulates the collider queries of the
-/// frame (one per particle-collider test) and is cleared by the same
-/// dispatch.
+/// dispatches. Word [`QUERY_COUNTER`] accumulates the collider queries of one
+/// recording and is cleared by that recording's clear dispatch.
 pub const COUNTER_WORDS: u32 = 3;
-/// Counter word of the frame's collider query count.
+/// Counter word of a recording's collider query count.
 ///
-/// The simulate kernel adds the active collider count once per particle that
-/// walks the collider loop, so the word is exactly the number of analytic
-/// particle-collider tests of the frame. Tests and the bench read it back to
-/// check the budget.
+/// The clear dispatch zeroes it, then the simulate kernel adds the active
+/// collider count once per workgroup of walking particles (lane 0 adds the
+/// tests of its whole group), so the word is exactly the number of analytic
+/// particle-collider tests of that recording. It is one word of the shared
+/// counter buffer, not one per ping-pong half: a frame that records more
+/// than once ends with the total of its last recording. Tests and the bench
+/// read it back to check the budget.
 pub const QUERY_COUNTER: u32 = 2;
 
 /// Threads per compute workgroup of the particle kernels.

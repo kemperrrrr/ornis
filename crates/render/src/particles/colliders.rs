@@ -16,10 +16,14 @@
 use glam::Quat;
 use glam::Vec3;
 use ornis_gpu_abi::particles::COLLIDER_BOX;
+use ornis_gpu_abi::particles::COLLIDER_CENTER;
+use ornis_gpu_abi::particles::COLLIDER_EXTENT;
 use ornis_gpu_abi::particles::COLLIDER_PLANE;
+use ornis_gpu_abi::particles::COLLIDER_ROTATION;
 use ornis_gpu_abi::particles::COLLIDER_SPHERE;
 use ornis_gpu_abi::particles::COLLIDER_WORDS;
 use ornis_gpu_abi::particles::MAX_COLLIDERS;
+use ornis_gpu_abi::particles::MIN_JITTER_LEN2;
 
 use super::finite_vec3;
 
@@ -119,7 +123,9 @@ impl ParticleCollider {
         }
     }
 
-    /// Appends this collider's [`COLLIDER_WORDS`] words to `out`.
+    /// Appends this collider's [`COLLIDER_WORDS`] words to `out`, at the
+    /// [`COLLIDER_CENTER`], [`COLLIDER_EXTENT`] and [`COLLIDER_ROTATION`]
+    /// offsets the kernel reads.
     fn pack(self, out: &mut Vec<f32>) {
         let collider = self.sanitized();
         let (radius, extent) = match collider.shape {
@@ -127,20 +133,20 @@ impl ParticleCollider {
             ParticleColliderShape::Box { half_extents } => (0.0, half_extents),
             ParticleColliderShape::Plane { normal } => (0.0, normal),
         };
-        out.extend_from_slice(&[
-            collider.position.x,
-            collider.position.y,
-            collider.position.z,
-            radius,
-            extent.x,
-            extent.y,
-            extent.z,
-            collider.kind() as f32,
-            collider.rotation.x,
-            collider.rotation.y,
-            collider.rotation.z,
-            collider.rotation.w,
-        ]);
+        let mut words = [0.0f32; COLLIDER_WORDS as usize];
+        words[COLLIDER_CENTER as usize] = collider.position.x;
+        words[COLLIDER_CENTER as usize + 1] = collider.position.y;
+        words[COLLIDER_CENTER as usize + 2] = collider.position.z;
+        words[COLLIDER_CENTER as usize + 3] = radius;
+        words[COLLIDER_EXTENT as usize] = extent.x;
+        words[COLLIDER_EXTENT as usize + 1] = extent.y;
+        words[COLLIDER_EXTENT as usize + 2] = extent.z;
+        words[COLLIDER_EXTENT as usize + 3] = collider.kind() as f32;
+        words[COLLIDER_ROTATION as usize] = collider.rotation.x;
+        words[COLLIDER_ROTATION as usize + 1] = collider.rotation.y;
+        words[COLLIDER_ROTATION as usize + 2] = collider.rotation.z;
+        words[COLLIDER_ROTATION as usize + 3] = collider.rotation.w;
+        out.extend_from_slice(&words);
     }
 }
 
@@ -154,13 +160,20 @@ fn finite_non_negative(value: f32) -> f32 {
 }
 
 /// A unit normal, or `+Y` for a degenerate/non-finite input.
+///
+/// Mirrors the kernel's `unit_or`: the squared length must clear
+/// [`MIN_JITTER_LEN2`], and a normalization that comes out zero (a squared
+/// length that overflowed to infinity) falls back too.
 fn unit_or_y(value: Vec3) -> Vec3 {
     let finite = finite_vec3(value, Vec3::ZERO);
-    if finite.length_squared() > 0.0 {
-        finite.normalize()
-    } else {
-        Vec3::Y
+    let length2 = finite.length_squared();
+    if length2 > MIN_JITTER_LEN2 {
+        let unit = finite / length2.sqrt();
+        if unit.length_squared() > 0.0 {
+            return unit;
+        }
     }
+    Vec3::Y
 }
 
 /// A unit rotation, or the identity for a degenerate/non-finite input.
@@ -168,23 +181,27 @@ fn sanitized_rotation(value: Quat) -> Quat {
     let finite = Quat::from_xyzw(value.x, value.y, value.z, value.w);
     let length2 = finite.length_squared();
     if length2.is_finite() && length2 > 0.0 {
-        finite.normalize()
-    } else {
-        Quat::IDENTITY
+        let unit = finite.normalize();
+        if unit.is_finite() && unit.length_squared() > 0.0 {
+            return unit;
+        }
     }
+    Quat::IDENTITY
 }
 
 /// Bounded collider work of one recorded frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ParticleColliderStats {
-    /// Colliders uploaded to the kernel.
+    /// Colliders in the set (uploaded by the next recording).
     pub colliders: u32,
     /// Colliders the budget dropped.
     pub dropped: u32,
-    /// Bytes uploaded to the collider buffer.
+    /// Packed payload one recording uploads: `COLLIDER_WORDS · 4` bytes per
+    /// collider, `0` for an empty set.
     pub upload_bytes: u64,
-    /// Worst-case analytic tests of one simulate step: the list capacity
-    /// times the collider count.
+    /// Upper bound of analytic tests of one simulate step over a full list:
+    /// the list capacity times the collider count. The kernel tests once per
+    /// live source particle, so the measured count never exceeds it.
     pub query_budget: u64,
 }
 
@@ -246,15 +263,15 @@ impl ParticleColliders {
         self.colliders.is_empty()
     }
 
-    /// Bytes one frame uploads: the packed words of the active colliders
-    /// (never more than `MAX_COLLIDERS · COLLIDER_WORDS · 4`).
+    /// Bytes one recording uploads: the packed words of the active colliders
+    /// (never more than `MAX_COLLIDERS · COLLIDER_WORDS · 4`, `0` when empty).
     #[must_use]
     pub fn upload_bytes(&self) -> u64 {
         self.colliders.len() as u64 * COLLIDER_WORDS as u64 * WORD_BYTES
     }
 
     /// Upper bound of analytic particle-collider tests one simulate step runs
-    /// over `particles` live particles.
+    /// over a list of at most `particles` live particles.
     #[must_use]
     pub fn query_budget(&self, particles: u32) -> u64 {
         particles as u64 * self.colliders.len() as u64

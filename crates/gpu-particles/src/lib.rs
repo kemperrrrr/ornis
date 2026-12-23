@@ -266,7 +266,6 @@ impl Particle {
     /// sort key and the lifetime); the curves, the rotation and the id are
     /// kept. The collision paths use it after resolving a contact.
     #[must_use]
-    // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
     pub fn with_motion(self, position: Vec3, velocity: Vec3, lifetime: f32, key: f32) -> Self {
         Self {
             position,
@@ -317,7 +316,6 @@ impl Particle {
 
 /// Add two vectors lane by lane.
 #[inline(always)]
-// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn vec_add(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(a.x + b.x, a.y + b.y, a.z + b.z)
 }
@@ -369,7 +367,6 @@ pub fn vec_normalize(a: Vec3) -> Vec3 {
 /// Negated view-space depth of `position`: the ascending sort key that puts
 /// the farthest particle first (back-to-front for alpha blending).
 #[inline(always)]
-// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn view_key(position: Vec3, camera: Vec3, forward: Vec3) -> f32 {
     -vec_dot(vec_sub(position, camera), forward)
 }

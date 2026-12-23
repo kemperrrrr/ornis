@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1258) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
 //! One recording of a frame records five kinds of compute work into the
@@ -16,7 +16,7 @@
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1258) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;
@@ -46,7 +46,11 @@ use crate::shaders::particles_generated as shader;
 /// Bytes between uniform parameter blocks: the wgpu default
 /// `min_uniform_buffer_offset_alignment` (256) rounded up to cover the
 /// parameter block (`PARAM_COLUMNS` `vec4`s).
+///
+/// 32 columns exactly fill 512 bytes; a further column needs the next
+/// 256-multiple (768), which this assert turns into a build error.
 const PARAM_STRIDE: u64 = 512;
+const _: () = assert!(ParticleParams::BYTE_SIZE as u64 <= PARAM_STRIDE);
 
 /// Parameter blocks one recording needs on top of its emitters: the frame
 /// block (index 0), the deferred billboard block, the mesh block and the
@@ -73,8 +77,13 @@ const COUNTER_BYTES: u64 = abi::COUNTER_WORDS as u64 * WORD_BYTES;
 /// mesh records (see [`ornis_gpu_abi::particles::ARGS_WORDS`]).
 const ARGS_BYTES: u64 = abi::ARGS_WORDS as u64 * WORD_BYTES;
 
-/// Collider buffer bytes: one frame's analytic collider budget.
+/// Collider bytes of one recording: the analytic collider budget.
 const COLLIDER_BYTES: u64 = abi::MAX_COLLIDERS as u64 * abi::COLLIDER_WORDS as u64 * WORD_BYTES;
+
+/// Bytes of the collider ring: one slice per recording slot, like the
+/// parameter blocks. Without the ring a second recording encoded before the
+/// first one is submitted would overwrite the colliders its dispatches read.
+const COLLIDER_RING_BYTES: u64 = UPLOAD_SLOTS as u64 * COLLIDER_BYTES;
 
 /// Bytes of one `f32` word.
 const WORD_BYTES: u64 = 4;
@@ -212,7 +221,8 @@ pub(crate) struct ParticleGpu {
     /// Draw-indirect record.
     args: wgpu::Buffer,
     /// Analytic colliders the simulate kernel walks (bounded by
-    /// [`ornis_gpu_abi::particles::MAX_COLLIDERS`]).
+    /// [`ornis_gpu_abi::particles::MAX_COLLIDERS`]), ringed per recording slot
+    /// like [`Self::params`].
     colliders: wgpu::Buffer,
     /// Parameter blocks: the recording ring first, then the static sort stages.
     params: wgpu::Buffer,
@@ -266,7 +276,7 @@ impl ParticleGpu {
         });
         let colliders = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("particle colliders"),
-            size: COLLIDER_BYTES,
+            size: COLLIDER_RING_BYTES,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -437,6 +447,25 @@ impl ParticlePipelines {
     }
 }
 
+/// A buffer slice binding of `size` bytes at `offset`: the one construction of
+/// a [`wgpu::BufferBinding`] the compute group uses.
+fn slice_binding(buffer: &wgpu::Buffer, offset: u64, size: u64) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer,
+        offset,
+        size: std::num::NonZeroU64::new(size),
+    })
+}
+
+/// One recording's analytic collider storage: the ring buffer and the byte
+/// offset of its slot.
+struct ColliderSlice<'a> {
+    /// Ringed collider buffer.
+    buffer: &'a wgpu::Buffer,
+    /// Byte offset of this recording's slot.
+    offset: u64,
+}
+
 impl ComputeSet {
     /// The compute bind group of one list parity over the frame's depth.
     // qual:allow(srp, max_parameters=8) reason: "one argument per binding of the compute group"
@@ -449,7 +478,7 @@ impl ComputeSet {
         dst: &wgpu::Buffer,
         counters: &wgpu::Buffer,
         args: &wgpu::Buffer,
-        colliders: &wgpu::Buffer,
+        colliders: ColliderSlice<'_>,
         depth: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         let entries = shader::COMPUTE_RESOURCES
@@ -457,16 +486,14 @@ impl ComputeSet {
             .map(|resource| wgpu::BindGroupEntry {
                 binding: resource.binding,
                 resource: match resource.name {
-                    "params" => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: params,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(shader::PARAM_BYTES),
-                    }),
+                    "params" => slice_binding(params, 0, shader::PARAM_BYTES),
                     "src" => src.as_entire_binding(),
                     "dst" => dst.as_entire_binding(),
                     "counters" => counters.as_entire_binding(),
                     "args" => args.as_entire_binding(),
-                    "colliders" => colliders.as_entire_binding(),
+                    "colliders" => {
+                        slice_binding(colliders.buffer, colliders.offset, COLLIDER_BYTES)
+                    }
                     _ => wgpu::BindingResource::TextureView(depth),
                 },
             })
@@ -757,6 +784,7 @@ impl ParticleState {
     /// HDR layer and `mesh` the frame's shared mesh (the geometry a mesh-style
     /// emitter instances; `None` draws billboards only).
     // qual:allow(srp, max_parameters=9) reason: "the frame's inputs: device, queue, encoder, camera, depth, target, sample count, layer and the shared mesh"
+    // qual:allow(complexity, max_function_lines=89) reason: "one recording: plan, ring slot, frame block and uploads, then the compute chain and the draws; the upload and draw phases are helpers already"
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &mut self,
@@ -830,7 +858,7 @@ impl ParticleState {
         );
         frame.set_lane(abi::COL_DRAW, 0, f32::from_bits(plan.windows));
         upload_blocks(queue, gpu, slot, &frame, &self.emitters);
-        upload_colliders(queue, gpu, &self.colliders);
+        upload_colliders(queue, gpu, slot, &self.colliders);
         self.collider_stats = self.colliders.stats(capacity);
         record_compute(
             self,
@@ -860,12 +888,21 @@ impl ParticleState {
     }
 }
 
-/// Uploads one recording's collider words: one bounded write of at most
-/// `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes.
-fn upload_colliders(queue: &wgpu::Queue, gpu: &ParticleGpu, colliders: &ParticleColliders) {
+/// Uploads one recording's collider words into its ring slot: one bounded
+/// write of at most `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes.
+fn upload_colliders(
+    queue: &wgpu::Queue,
+    gpu: &ParticleGpu,
+    slot: usize,
+    colliders: &ParticleColliders,
+) {
     let words = colliders.words();
     if !words.is_empty() {
-        queue.write_buffer(&gpu.colliders, 0, bytemuck::cast_slice(&words));
+        queue.write_buffer(
+            &gpu.colliders,
+            slot as u64 * COLLIDER_BYTES,
+            bytemuck::cast_slice(&words),
+        );
     }
 }
 
@@ -1154,7 +1191,10 @@ fn record_compute(
         &gpu.lists[1 - parity],
         &gpu.counters,
         &gpu.args,
-        &gpu.colliders,
+        ColliderSlice {
+            buffer: &gpu.colliders,
+            offset: slot as u64 * COLLIDER_BYTES,
+        },
         depth,
     );
     let groups = capacity_groups(gpu.capacity);
