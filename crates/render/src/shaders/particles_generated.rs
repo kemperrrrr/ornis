@@ -1,8 +1,8 @@
 //! GPU particle pass: translated from Rust through LLVM IR.
 //!
 //! The shaders live in `crates/gpu-particles`. One module holds every entry:
-//! the spawn/simulate/pad/sort/args compute kernels and the billboard
-//! vertex/fragment pair.
+//! the spawn/simulate/pad/sort/args compute kernels and the billboard, mesh
+//! and trail vertex stages plus their shared fragment stage.
 //!
 //! `xtask build-shaders --package ornis-gpu-particles --entry all --artifact
 //! crates/render/src/shaders/particles_generated.wgsl` writes the checked-in

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=497) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
+// qual:allow(srp, file_length=498) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
 // qual:allow(srp, max_independent_clusters=8) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers are separate small formulas"
 //! Spawn and simulate kernels.
 //!
@@ -444,7 +444,7 @@ fn with_motion(
         angle: particle.angle,
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook,
-        trail_segments: particle.trail_segments,
+        trail_length: particle.trail_length,
         trail_count: particle.trail_count,
         trail_head: particle.trail_head,
         trail: particle.trail,
@@ -571,6 +571,9 @@ pub fn cs_main_simulate(
         };
         let next = integrate_particle(previous, step);
         let collided = collide_particle(next, params, depth);
+        // The history records the resolved position: a bounced particle's
+        // newest entry is where it is drawn, not the pre-collision point.
+        let collided = crate::push_trail(collided);
         if collided.age < collided.lifetime {
             let slot = counters.atomic_add(write_word(params), 1);
             if slot < limit {

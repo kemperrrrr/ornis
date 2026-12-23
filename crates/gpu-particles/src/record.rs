@@ -35,7 +35,7 @@ use ornis_gpu_abi::particles::STYLE;
 use ornis_gpu_abi::particles::TRAIL_BASE;
 use ornis_gpu_abi::particles::TRAIL_COUNT;
 use ornis_gpu_abi::particles::TRAIL_HEAD;
-use ornis_gpu_abi::particles::TRAIL_SEGMENTS;
+use ornis_gpu_abi::particles::TRAIL_LENGTH;
 use ornis_gpu_abi::particles::TRAIL_WORDS;
 use ornis_gpu_abi::particles::VELOCITY;
 use ornis_gpu_shader::ReadOnly;
@@ -56,7 +56,6 @@ pub type DrawList = Storage<f32, 0, 5, ReadOnly>;
 /// Load the record at word `base` of the source list.
 #[inline(always)]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
-// qual:allow(dry, duplicate) reason: "the three list views are distinct storage types; the translator has no generics to fold them into one loader"
 pub fn load_src(list: SrcList, base: u32) -> Particle {
     let mut trail = [0.0; TRAIL_WORDS as usize];
     let mut word = 0;
@@ -101,7 +100,7 @@ pub fn load_src(list: SrcList, base: u32) -> Particle {
             columns: list.load(base + ATLAS_COLUMNS),
             rows: list.load(base + ATLAS_ROWS),
         },
-        trail_segments: list.load(base + TRAIL_SEGMENTS) as u32,
+        trail_length: list.load(base + TRAIL_LENGTH) as u32,
         trail_count: list.load(base + TRAIL_COUNT) as u32,
         trail_head: list.load(base + TRAIL_HEAD) as u32,
         trail,
@@ -142,7 +141,7 @@ pub fn store_dst(list: DstList, base: u32, particle: Particle) {
     list.store(base + FLIPBOOK_MODE, particle.flipbook.mode);
     list.store(base + ATLAS_COLUMNS, particle.flipbook.columns);
     list.store(base + ATLAS_ROWS, particle.flipbook.rows);
-    list.store(base + TRAIL_SEGMENTS, particle.trail_segments as f32);
+    list.store(base + TRAIL_LENGTH, particle.trail_length as f32);
     list.store(base + TRAIL_COUNT, particle.trail_count as f32);
     list.store(base + TRAIL_HEAD, particle.trail_head as f32);
     let mut word = 0;
@@ -153,15 +152,13 @@ pub fn store_dst(list: DstList, base: u32, particle: Particle) {
 }
 
 /// Load the record at word `base` of the draw list.
+///
+/// The history ring is left zeroed: only the ribbon stage reads it, and it
+/// loads the ring with [`load_trail`]. Loading it here left an empty
+/// 32-iteration loop in the billboard and mesh stages (the loads were dead
+/// but the loop survived).
 #[inline(always)]
-// qual:allow(dry, duplicate) reason: "the draw list is a distinct storage type; the translator has no generics to fold it into the source loader"
 pub fn load_draw(list: DrawList, base: u32) -> Particle {
-    let mut trail = [0.0; TRAIL_WORDS as usize];
-    let mut word = 0;
-    while word < TRAIL_WORDS {
-        trail[word as usize] = list.load(base + TRAIL_BASE + word);
-        word += 1;
-    }
     Particle {
         position: Vec3::new(
             list.load(base + POSITION),
@@ -199,11 +196,27 @@ pub fn load_draw(list: DrawList, base: u32) -> Particle {
             columns: list.load(base + ATLAS_COLUMNS),
             rows: list.load(base + ATLAS_ROWS),
         },
-        trail_segments: list.load(base + TRAIL_SEGMENTS) as u32,
+        trail_length: list.load(base + TRAIL_LENGTH) as u32,
         trail_count: list.load(base + TRAIL_COUNT) as u32,
         trail_head: list.load(base + TRAIL_HEAD) as u32,
-        trail,
+        trail: [0.0; TRAIL_WORDS as usize],
     }
+}
+
+/// Load the history ring of the record at word `base` of the draw list.
+///
+/// The ribbon stage is the only draw stage that reads the ring; keeping it
+/// out of [`load_draw`] keeps the billboard and mesh stages free of it.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+pub fn load_trail(list: DrawList, base: u32) -> [f32; TRAIL_WORDS as usize] {
+    let mut trail = [0.0; TRAIL_WORDS as usize];
+    let mut word = 0;
+    while word < TRAIL_WORDS {
+        trail[word as usize] = list.load(base + TRAIL_BASE + word);
+        word += 1;
+    }
+    trail
 }
 
 /// Exchange the [`RECORD_WORDS`] words of the records at `first` and

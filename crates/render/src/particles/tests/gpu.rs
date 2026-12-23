@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1711) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate, trail coverage and trail history)"
+// qual:allow(srp, file_length=1896) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate, trail coverage and trail history)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -412,6 +412,29 @@ fn unrecorded_generations_keep_the_list_parity() {
     state.update(std::slice::from_ref(&placed), ParticleSettings::default());
     state.update(std::slice::from_ref(&placed), ParticleSettings::default());
     assert_eq!(state.written_list(), initial);
+}
+
+#[test]
+fn trail_draw_stays_on_after_the_emitter_stops_asking() {
+    // The live list keeps its history in the record: a disabled emitter or a
+    // reset trail_length must not cut ribbons of particles still drawing.
+    let trail = instance(ParticleEmitter {
+        trail_length: 4,
+        ..Default::default()
+    });
+    let mut state = ParticleState::default();
+    state.update(std::slice::from_ref(&trail), ParticleSettings::default());
+    assert!(state.draws_trail());
+    let off = instance(ParticleEmitter {
+        trail_length: 0,
+        ..Default::default()
+    });
+    state.update(std::slice::from_ref(&off), ParticleSettings::default());
+    assert!(state.draws_trail(), "the ribbon draw is sticky");
+    // A state that never saw a trail records none.
+    let mut fresh = ParticleState::default();
+    fresh.update(std::slice::from_ref(&off), ParticleSettings::default());
+    assert!(!fresh.draws_trail());
 }
 
 #[test]
@@ -1374,6 +1397,7 @@ fn reference_flat_collision(
     for _ in 0..frames {
         reference::integrate(&mut particle, &env);
         reference::collide(&mut particle, surface, normal, settings.collision);
+        reference::push_trail(&mut particle);
     }
     particle
 }
@@ -1671,13 +1695,14 @@ fn gpu_parity_mesh_style_draws_the_shared_mesh() {
     );
 }
 
-/// Frames the trail tests run: one spawn, then history.
-const TRAIL_FRAMES: u32 = 8;
+/// Frames the trail tests run: one spawn plus eight pushes, so the ninth
+/// frame wraps the ring head from the last slot back to `0`.
+const TRAIL_FRAMES: u32 = 9;
 /// Frame step of the trail tests.
 const TRAIL_DT: f32 = 0.05;
 
 /// One particle moving along +X, spawned on the first frame; `trail` is the
-/// emitter's history length in segments.
+/// emitter's history length in points.
 fn trail_emitter(trail: u32) -> ParticleEmitter {
     ParticleEmitter {
         spawn_rate: 0.0,
@@ -1780,7 +1805,7 @@ fn gpu_parity_trail_covers_more_pixels_along_the_path() {
         read_target(&device, &queue, &target)
     };
     let plain = render(0);
-    let trailed = render(abi::MAX_TRAIL_SEGMENTS);
+    let trailed = render(abi::MAX_TRAIL_POINTS);
     assert!(lit_pixels(&plain) > 0, "the head sprite draws");
     assert!(
         lit_pixels(&trailed) > lit_pixels(&plain),
@@ -1813,7 +1838,7 @@ fn gpu_parity_trail_history_matches_the_cpu_reference() {
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
-    let placed = instance(trail_emitter(abi::MAX_TRAIL_SEGMENTS));
+    let placed = instance(trail_emitter(abi::MAX_TRAIL_POINTS));
     let settings = trail_settings();
     let mut state = ParticleState::default();
     run_frames(
@@ -1844,8 +1869,8 @@ fn gpu_parity_trail_history_matches_the_cpu_reference() {
     let particle = expected.swap_remove(0);
     let record = &words[..abi::RECORD_WORDS as usize];
     assert_eq!(
-        record[abi::TRAIL_SEGMENTS as usize] as u32,
-        particle.trail_segments
+        record[abi::TRAIL_LENGTH as usize] as u32,
+        particle.trail_length
     );
     assert_eq!(
         record[abi::TRAIL_COUNT as usize] as u32,
@@ -1857,6 +1882,11 @@ fn gpu_parity_trail_history_matches_the_cpu_reference() {
         particle.trail_head,
         "both sides wrapped the ring at the same entry"
     );
+    assert_eq!(
+        particle.trail_head, 0,
+        "nine frames wrap the head from the last slot to 0"
+    );
+    assert_eq!(particle.trail_count, abi::MAX_TRAIL_POINTS);
     for word in 0..abi::TRAIL_WORDS as usize {
         let gpu = record[abi::TRAIL_BASE as usize + word];
         let cpu = particle.trail[word];
@@ -1865,4 +1895,176 @@ fn gpu_parity_trail_history_matches_the_cpu_reference() {
             "trail word {word}: {gpu} vs {cpu}"
         );
     }
+}
+
+/// Probe column of the depth-order tests: on the ribbon, away from the head.
+const ORDER_PROBE: usize = 38;
+
+/// The four half-float lanes of target pixel `(x, y)`.
+fn target_texel(words: &[u16], x: usize, y: usize) -> (f32, f32, f32, f32) {
+    let base = (y * TARGET_SIDE + x) * 4;
+    (
+        half_to_f32(words[base]),
+        half_to_f32(words[base + 1]),
+        half_to_f32(words[base + 2]),
+        half_to_f32(words[base + 3]),
+    )
+}
+
+#[test]
+fn gpu_parity_trail_and_sprite_composite_in_depth_order() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
+    let green = Vec4::new(0.0, 1.0, 0.0, 1.0);
+    let trail = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [10.0, 10.0],
+        speed: [2.0, 2.0],
+        direction: Vec3::X,
+        spread_degrees: 0.0,
+        size: [0.05, 0.05],
+        color_start: red,
+        color_end: red,
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        trail_length: abi::MAX_TRAIL_POINTS,
+        ..Default::default()
+    };
+    let sprite = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [10.0, 10.0],
+        speed: [0.0, 0.0],
+        size: [0.8, 0.8],
+        color_start: green,
+        color_end: green,
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 6,
+        ..Default::default()
+    };
+    let settings = trail_settings();
+    // Runs the history frames, then clears and draws one frame so the target
+    // holds exactly the final draw (the head sprites of earlier frames would
+    // otherwise cover the probe along the path).
+    let render = |trail_at: Vec3, sprite_at: Vec3| -> Vec<u16> {
+        let (target, target_view) = target_texture(&device);
+        let emitters = [
+            EmitterInstance::placed(Entity::new(1), trail.clone(), trail_at, Quat::IDENTITY),
+            EmitterInstance::placed(Entity::new(2), sprite.clone(), sprite_at, Quat::IDENTITY),
+        ];
+        let mut state = ParticleState::default();
+        for _ in 0..TRAIL_FRAMES - 1 {
+            state.update(&emitters, settings);
+            submit_frame(
+                &device,
+                &queue,
+                &mut state,
+                &camera,
+                &depth_view,
+                &target_view,
+            );
+        }
+        clear_target(&device, &queue, &target_view);
+        state.update(&emitters, settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        read_target(&device, &queue, &target)
+    };
+    // Near trail over a far sprite: the ribbon must win the probe.
+    let words = render(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+    let (red_lane, green_lane, _, alpha) = target_texel(&words, ORDER_PROBE, 32);
+    assert!(alpha > 0.5, "the probe is covered: {alpha}");
+    assert!(
+        red_lane > green_lane,
+        "the near ribbon composites over the far sprite: red {red_lane} vs green {green_lane}"
+    );
+    // Far trail under a near sprite: the sprite must win the probe.
+    let words = render(Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO);
+    let (red_lane, green_lane, _, alpha) = target_texel(&words, ORDER_PROBE, 32);
+    assert!(alpha > 0.5, "the probe is covered: {alpha}");
+    assert!(
+        green_lane > red_lane,
+        "the near sprite composites over the far ribbon: green {green_lane} vs red {red_lane}"
+    );
+}
+
+#[test]
+fn gpu_parity_args_windows_partition_the_list() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    // An alpha trail emitter: the billboard and ribbon records interleave.
+    let placed = instance(ParticleEmitter {
+        spawn_rate: 400.0,
+        lifetime: [10.0, 10.0],
+        speed: [0.2, 0.2],
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 128,
+        seed: 7,
+        trail_length: abi::MAX_TRAIL_POINTS,
+        ..Default::default()
+    });
+    let settings = trail_settings();
+    let mut state = ParticleState::default();
+    for _ in 0..4 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+    }
+    let args_bytes = crate::read_bytes_back(
+        &device,
+        &queue,
+        state.gpu().expect("particle gpu resources").args(),
+        abi::ARGS_WORDS as u64 * 4,
+    )
+    .expect("args readback");
+    let args: &[u32] = bytemuck::cast_slice(&args_bytes);
+    let live = args[abi::ARGS_INDEX_INSTANCE_COUNT as usize];
+    assert!(live > 0, "the emitter spawned");
+    let bucket = live.div_ceil(abi::DRAW_WINDOWS);
+    let mut total = 0;
+    for window in 0..abi::DRAW_WINDOWS {
+        let base = (window * abi::ARGS_WINDOW_WORDS) as usize;
+        let start = args[base + abi::ARGS_FIRST_INSTANCE as usize];
+        let count = args[base + abi::ARGS_INSTANCE_COUNT as usize];
+        assert_eq!(
+            args[base + abi::ARGS_TRAIL_INSTANCE_COUNT as usize],
+            count,
+            "window {window}: the ribbon covers the sprite's ranks"
+        );
+        assert_eq!(start, window * bucket, "window {window} starts at its rank");
+        let expected = live.saturating_sub(start).min(bucket);
+        assert_eq!(count, expected, "window {window} holds its ranks");
+        total += count;
+    }
+    assert_eq!(total, live, "the windows partition the live list");
+    assert_eq!(
+        args[abi::ARGS_INDEX_INSTANCE_COUNT as usize],
+        live,
+        "the mesh record still covers the whole list"
+    );
 }

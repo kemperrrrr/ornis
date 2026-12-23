@@ -6,10 +6,11 @@
 //! dispatches `log2(capacity) * (log2(capacity) + 1) / 2` stages with
 //! `(k_shift, j_shift)` in the parameter uniform.
 //!
-//! The list is padded to the power-of-two capacity with sentinel records
-//! (key [`SENTINEL_KEY`](ornis_gpu_abi::particles::SENTINEL_KEY)) before the
-//! first stage, so the network always sorts a full power of two and the live
-//! records end up in its first `count` slots.
+//! The list is padded to the power-of-two capacity with sentinel keys
+//! ([`SENTINEL_KEY`](ornis_gpu_abi::particles::SENTINEL_KEY)) before the first
+//! stage, so the network always sorts a full power of two and the live records
+//! end up in its first `count` slots. Only the key (and the sentinel birth id,
+//! for readbacks) of a padded slot is written: the slot is never drawn.
 
 use ornis_gpu_abi::particles::BIRTH;
 use ornis_gpu_abi::particles::COL_LIST;
@@ -24,6 +25,7 @@ use crate::Params;
 use crate::ParticleParams;
 use crate::column;
 use crate::record::swap_dst;
+use ornis_gpu_abi::particles::SENTINEL_BIRTH;
 use ornis_gpu_abi::particles::SENTINEL_KEY;
 use ornis_gpu_shader::Uniform;
 
@@ -79,7 +81,7 @@ pub fn cs_main_pad(
         // constant record (a full-record store lowers to a constant memcpy
         // the shader subset does not support).
         dst.store(slot * RECORD_WORDS + KEY, SENTINEL_KEY);
-        dst.store(slot * RECORD_WORDS + BIRTH, f32::from_bits(u32::MAX));
+        dst.store(slot * RECORD_WORDS + BIRTH, SENTINEL_BIRTH);
     }
 }
 

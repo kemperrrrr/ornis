@@ -6,7 +6,6 @@
 //! shader and the host reference, so the curve helpers here are the single
 //! implementation of the age-to-colour/size mapping.
 
-use ornis_gpu_abi::particles::FLIPBOOK_LOOP;
 use ornis_gpu_abi::particles::FLIPBOOK_ONCE;
 use ornis_gpu_abi::particles::STREAM_FLIPBOOK;
 use ornis_gpu_abi::particles::TRAIL_WORDS;
@@ -15,8 +14,6 @@ use ornis_gpu_shader::clamp;
 use ornis_gpu_shader::floor;
 use ornis_gpu_shader::fract;
 use ornis_gpu_shader::mix;
-
-use crate::ZERO;
 
 /// Flipbook playback state of one particle.
 ///
@@ -41,16 +38,6 @@ pub struct Flipbook {
 }
 
 impl Flipbook {
-    /// The empty playback state, used as the padding value of the sort.
-    pub const EMPTY: Self = Self {
-        frame: 0.0,
-        rate: 0.0,
-        count: 1.0,
-        mode: FLIPBOOK_LOOP,
-        columns: 1.0,
-        rows: 1.0,
-    };
-
     /// The playback state at `age`: the frame selected from the age and the
     /// particle's random phase, the settings kept.
     ///
@@ -148,55 +135,21 @@ pub struct Particle {
     pub angular_speed: f32,
     /// Flipbook playback state of the sprite atlas.
     pub flipbook: Flipbook,
-    /// Trail length in segments (`0` keeps the point sprite).
-    pub trail_segments: u32,
-    /// Valid history entries, at most [`Self::trail_segments`].
+    /// Trail length in history points (`0` keeps the point sprite).
+    pub trail_length: u32,
+    /// Valid history entries, at most [`Self::trail_length`].
     pub trail_count: u32,
     /// Ring index of the newest history entry.
     pub trail_head: u32,
     /// History ring of `(x, y, z, age)` entries (see
     /// [`ornis_gpu_abi::particles::TRAIL_BASE`]).
+    ///
+    /// The draw loader leaves it zeroed: only the ribbon stage reads the
+    /// ring, and [`crate::record::load_trail`] loads it there.
     pub trail: [f32; TRAIL_WORDS as usize],
 }
 
 impl Particle {
-    /// An empty record, used as the padding value of the sort.
-    pub const EMPTY: Self = Self {
-        position: ZERO,
-        velocity: ZERO,
-        age: 0.0,
-        lifetime: 0.0,
-        size_start: 0.0,
-        size_end: 0.0,
-        start_red: 0.0,
-        start_green: 0.0,
-        start_blue: 0.0,
-        start_alpha: 0.0,
-        end_red: 0.0,
-        end_green: 0.0,
-        end_blue: 0.0,
-        end_alpha: 0.0,
-        birth: 0,
-        key: 0.0,
-        blend: 0.0,
-        style: 0.0,
-        angle: 0.0,
-        angular_speed: 0.0,
-        flipbook: Flipbook::EMPTY,
-        trail_segments: 0,
-        trail_count: 0,
-        trail_head: 0,
-        trail: [0.0; TRAIL_WORDS as usize],
-    };
-
-    /// The record with the sentinel key the sort pads with.
-    pub fn sentinel() -> Self {
-        let mut sentinel = Self::EMPTY;
-        sentinel.key = ornis_gpu_abi::particles::SENTINEL_KEY;
-        sentinel.birth = ornis_gpu_abi::particles::SENTINEL_BIRTH as u32;
-        sentinel
-    }
-
     /// Age fraction in `[0, 1]`, the curve parameter of colour and size.
     #[must_use]
     pub fn age_fraction(&self) -> f32 {
@@ -204,7 +157,7 @@ impl Particle {
     }
 
     /// Curve parameter `[0, 1]` at `age`: the age fraction of a history
-    /// segment as well as of the particle itself.
+    /// point as well as of the particle itself.
     #[must_use]
     pub fn curve_fraction(&self, age: f32) -> f32 {
         if self.lifetime > 0.0 {

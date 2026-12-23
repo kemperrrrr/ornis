@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=316) reason: "one kernel crate root: the parameter struct, the shared vector helpers and the spawn/integrate/trail math the host reference calls"
 //! GPU particle system kernels for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One ping-pong list of self-contained particle records is advanced every
@@ -20,7 +21,7 @@
 #![no_std]
 #![warn(missing_docs)]
 
-use ornis_gpu_abi::particles::MAX_TRAIL_SEGMENTS;
+use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
 use ornis_gpu_abi::particles::MIN_JITTER_LEN2;
 use ornis_gpu_abi::particles::PARAM_COLUMNS;
 use ornis_gpu_abi::particles::STREAM_ANGLE;
@@ -32,7 +33,7 @@ use ornis_gpu_abi::particles::STREAM_SHAPE_Z;
 use ornis_gpu_abi::particles::STREAM_SPEED;
 use ornis_gpu_abi::particles::STREAMS_PER_BIRTH;
 use ornis_gpu_abi::particles::TAU;
-use ornis_gpu_abi::particles::TRAIL_WORDS_PER_SEGMENT;
+use ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT;
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::TYPE_TAG_VEC4;
 use ornis_gpu_shader::Uniform;
@@ -208,7 +209,7 @@ pub struct SpawnDesc {
     pub atlas_columns: f32,
     /// Atlas grid rows.
     pub atlas_rows: f32,
-    /// Trail length in segments (`0` keeps the point sprite).
+    /// Trail length in history points (`0` keeps the point sprite).
     pub trail_length: u32,
     /// Camera eye, for the initial sort key.
     pub camera: Vec3,
@@ -278,7 +279,7 @@ pub fn spawn_particle(desc: SpawnDesc, birth: u32) -> Particle {
             columns: desc.atlas_columns,
             rows: desc.atlas_rows,
         },
-        trail_segments: desc.trail_length,
+        trail_length: desc.trail_length,
         trail_count: if desc.trail_length > 0 { 1 } else { 0 },
         trail_head: 0,
         // Entry 0 is the spawn point at age 0; the ring only advances while
@@ -339,7 +340,10 @@ pub struct StepDesc {
 /// with the new velocity, then age, the refreshed sort key and the flipbook
 /// frame selected from the new age.
 ///
-/// The same function runs in the simulate kernel and in the host reference.
+/// The history ring is not advanced here: the simulate kernel calls
+/// [`push_trail`] after the collision response, so the newest entry is the
+/// position the particle is drawn at. The same function runs in the simulate
+/// kernel and in the host reference.
 #[must_use]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
@@ -352,27 +356,6 @@ pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
     );
     let position = vec_add(particle.position, vec_scale(velocity, step.dt));
     let age = particle.age + step.dt;
-    // Push the stepped position into the bounded history ring: the newest
-    // entry is overwritten first once the ring wrapped, so a particle of any
-    // lifetime keeps exactly `MAX_TRAIL_SEGMENTS` entries.
-    let mut trail = particle.trail;
-    let mut trail_count = particle.trail_count;
-    let mut trail_head = particle.trail_head;
-    if particle.trail_segments > 0 {
-        trail_head = if trail_head + 1 < MAX_TRAIL_SEGMENTS {
-            trail_head + 1
-        } else {
-            0
-        };
-        let slot = trail_head * TRAIL_WORDS_PER_SEGMENT;
-        trail[slot as usize] = position.x;
-        trail[slot as usize + 1] = position.y;
-        trail[slot as usize + 2] = position.z;
-        trail[slot as usize + 3] = age;
-        if trail_count < particle.trail_segments {
-            trail_count += 1;
-        }
-    }
     Particle {
         position,
         velocity,
@@ -395,7 +378,62 @@ pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
         angle: wrap_angle(particle.angle + particle.angular_speed * step.dt),
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook.at(age, particle.birth),
-        trail_segments: particle.trail_segments,
+        trail_length: particle.trail_length,
+        trail_count: particle.trail_count,
+        trail_head: particle.trail_head,
+        trail: particle.trail,
+    }
+}
+
+/// Appends the particle's current position and age to its history ring.
+///
+/// Called after the collision response (so the newest entry is the drawn
+/// position), no-op without a trail. The ring wraps at [`MAX_TRAIL_POINTS`]
+/// and the count saturates at the trail length: a particle keeps at most
+/// `trail_length` points whatever its lifetime.
+#[must_use]
+pub fn push_trail(particle: Particle) -> Particle {
+    let mut trail = particle.trail;
+    let mut trail_count = particle.trail_count;
+    let mut trail_head = particle.trail_head;
+    if particle.trail_length > 0 {
+        trail_head = if trail_head + 1 < MAX_TRAIL_POINTS {
+            trail_head + 1
+        } else {
+            0
+        };
+        let slot = trail_head * TRAIL_WORDS_PER_POINT;
+        trail[slot as usize] = particle.position.x;
+        trail[slot as usize + 1] = particle.position.y;
+        trail[slot as usize + 2] = particle.position.z;
+        trail[slot as usize + 3] = particle.age;
+        if trail_count < particle.trail_length {
+            trail_count += 1;
+        }
+    }
+    Particle {
+        position: particle.position,
+        velocity: particle.velocity,
+        age: particle.age,
+        lifetime: particle.lifetime,
+        size_start: particle.size_start,
+        size_end: particle.size_end,
+        start_red: particle.start_red,
+        start_green: particle.start_green,
+        start_blue: particle.start_blue,
+        start_alpha: particle.start_alpha,
+        end_red: particle.end_red,
+        end_green: particle.end_green,
+        end_blue: particle.end_blue,
+        end_alpha: particle.end_alpha,
+        birth: particle.birth,
+        key: particle.key,
+        blend: particle.blend,
+        style: particle.style,
+        angle: particle.angle,
+        angular_speed: particle.angular_speed,
+        flipbook: particle.flipbook,
+        trail_length: particle.trail_length,
         trail_count,
         trail_head,
         trail,

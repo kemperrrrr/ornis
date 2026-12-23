@@ -5,19 +5,25 @@
 //! these constants instead of restating the layout, and the host asserts in
 //! tests that its struct sizes match the word counts here.
 
-/// Largest trail history one particle keeps, in segments.
+/// Largest trail history one particle keeps, in history points.
 ///
 /// The record embeds a fixed ring of this many history entries, so a
 /// particle's trail memory is bounded whatever its lifetime; the emitter
-/// chooses how many of them it uses ([`TRAIL_SEGMENTS`]), the rest stay
-/// unused. Powers of two keep the ring index a plain modulo.
-pub const MAX_TRAIL_SEGMENTS: u32 = 8;
+/// chooses how many of them it uses ([`TRAIL_LENGTH`]), the rest stay
+/// unused. A ribbon through `n` points spans `n - 1` segments, so a full ring
+/// draws at most `MAX_TRAIL_POINTS - 1` segments. Powers of two keep the ring
+/// index a plain modulo.
+pub const MAX_TRAIL_POINTS: u32 = 8;
 /// Words of one history entry: the recorded position (`vec3`) and its age.
-pub const TRAIL_WORDS_PER_SEGMENT: u32 = 4;
+pub const TRAIL_WORDS_PER_POINT: u32 = 4;
 /// Words of the whole history ring.
-pub const TRAIL_WORDS: u32 = MAX_TRAIL_SEGMENTS * TRAIL_WORDS_PER_SEGMENT;
+pub const TRAIL_WORDS: u32 = MAX_TRAIL_POINTS * TRAIL_WORDS_PER_POINT;
 /// Vertices of one trail strip: two sides per history point.
-pub const TRAIL_VERTEX_COUNT: u32 = (MAX_TRAIL_SEGMENTS + 1) * 2;
+///
+/// The strip is a ribbon through the history points, so `2 · n` vertices
+/// cover `n` points (`n - 1` quads); the ring never holds more than
+/// [`MAX_TRAIL_POINTS`].
+pub const TRAIL_VERTEX_COUNT: u32 = MAX_TRAIL_POINTS * 2;
 /// First word of the world-space position (`vec3`).
 pub const POSITION: u32 = 0;
 /// First word of the world-space velocity (`vec3`).
@@ -68,23 +74,26 @@ pub const FLIPBOOK_MODE: u32 = 27;
 pub const ATLAS_COLUMNS: u32 = 28;
 /// Rows of the sprite atlas grid.
 pub const ATLAS_ROWS: u32 = 29;
-/// Trail length of the emitter, in segments (`0` draws the point sprite only).
+/// Trail length of the emitter, in history points (`0` draws the point
+/// sprite only).
 ///
 /// Copied from the emitter at spawn; the record keeps it for the draw, which
-/// expands a ribbon through the history next to the point sprite.
-pub const TRAIL_SEGMENTS: u32 = 30;
-/// Valid history entries, at most [`TRAIL_SEGMENTS`].
+/// expands a ribbon through the history next to the point sprite. `n` points
+/// span `n - 1` ribbon segments, so the longest trail is
+/// [`MAX_TRAIL_POINTS`] points, i.e. seven segments.
+pub const TRAIL_LENGTH: u32 = 30;
+/// Valid history entries, at most [`TRAIL_LENGTH`].
 ///
 /// Starts at one (the spawn point) and grows by one per simulation step until
 /// it reaches the trail length; a longer lifetime never overflows it.
 pub const TRAIL_COUNT: u32 = 31;
 /// Ring index of the newest history entry.
 ///
-/// Entry `k` (0 is newest) sits at `(head + MAX_TRAIL_SEGMENTS - k) %
-/// MAX_TRAIL_SEGMENTS`; the ring wraps by overwriting the oldest entry, so
-/// the history is bounded by [`MAX_TRAIL_SEGMENTS`] regardless of age.
+/// Entry `k` (0 is newest) sits at `(head + MAX_TRAIL_POINTS - k) %
+/// MAX_TRAIL_POINTS`; the ring wraps by overwriting the oldest entry, so
+/// the history is bounded by [`MAX_TRAIL_POINTS`] regardless of age.
 pub const TRAIL_HEAD: u32 = 32;
-/// First word of the history ring: [`MAX_TRAIL_SEGMENTS`] entries of
+/// First word of the history ring: [`MAX_TRAIL_POINTS`] entries of
 /// `(x, y, z, age)`.
 pub const TRAIL_BASE: u32 = 33;
 
@@ -205,10 +214,13 @@ pub const COL_FLIPBOOK: usize = 28;
 ///
 /// `mode` is [`FLIPBOOK_LOOP`] or [`FLIPBOOK_ONCE`]; the other lanes are zero.
 pub const COL_FLIPBOOK_MODE: usize = 29;
-/// `(trail_length, reserved, reserved, reserved)` of the emitter.
+/// `(trail_length, draw_windows, reserved, reserved)` of the emitter.
 ///
-/// `trail_length` is the emitter's history length in segments, clamped to
-/// [`MAX_TRAIL_SEGMENTS`] by the host; the spawn copies it into the record.
+/// `trail_length` is the emitter's history length in points, clamped to
+/// [`MAX_TRAIL_POINTS`] by the host; the spawn copies it into the record. The
+/// frame block carries the number of draw windows in lane 1
+/// ([`DRAW_WINDOWS`]), which the args kernel splits the live list into;
+/// emitter blocks overwrite the column and are not read by the args dispatch.
 pub const COL_TRAIL: usize = 30;
 
 /// Field kind that adds no acceleration.
@@ -267,20 +279,35 @@ pub const MIN_NORMAL_LEN2: f32 = 1.0e-30;
 
 /// `u32` words of the draw-indirect buffer.
 ///
-/// Three records follow each other: the non-indexed billboard record at
-/// [`ARGS_BILLBOARD`] (`DrawIndirectArgs`: `(vertex_count, instance_count,
-/// first_vertex, first_instance)`), the indexed mesh record at [`ARGS_MESH`]
-/// (`DrawIndexedIndirectArgs`: `(index_count, instance_count, first_index,
-/// base_vertex, first_instance)`) and the trail ribbon record at
-/// [`ARGS_TRAIL`], which needs [`TRAIL_VERTEX_COUNT`] vertices instead of the
-/// billboard quad's four.
-pub const ARGS_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_MESH_WORDS + ARGS_TRAIL_WORDS;
-/// First word of the billboard record.
+/// The buffer holds [`DRAW_WINDOWS`] rank windows of the far-to-near list, each
+/// a pair of records: the non-indexed billboard record at [`ARGS_BILLBOARD`]
+/// (`DrawIndirectArgs`: `(vertex_count, instance_count, first_vertex,
+/// first_instance)`) followed by the trail ribbon record at [`ARGS_TRAIL`]
+/// (which needs [`TRAIL_VERTEX_COUNT`] vertices instead of the billboard
+/// quad's four). After the windows comes the indexed mesh record at
+/// [`ARGS_MESH`] (`DrawIndexedIndirectArgs`: `(index_count, instance_count,
+/// first_index, base_vertex, first_instance)`), which still draws the whole
+/// list in one call.
+///
+/// The windows let the pass draw a particle's ribbon and its sprite in
+/// far-to-near order: with one window per particle the blend order is exact;
+/// a longer list splits into `ceil(live / DRAW_WINDOWS)` ranks per window, so
+/// an inversion needs two particles inside one window.
+pub const ARGS_WORDS: u32 = ARGS_MESH + ARGS_MESH_WORDS;
+/// Rank windows the trail/sprite draws alternate over.
+pub const DRAW_WINDOWS: u32 = 16;
+/// Words of one window: the billboard record then the trail record.
+pub const ARGS_WINDOW_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_TRAIL_WORDS;
+/// First word of the billboard record of a window.
 pub const ARGS_BILLBOARD: u32 = 0;
 /// Words of the non-indexed billboard record.
 pub const ARGS_BILLBOARD_WORDS: u32 = 4;
-/// First word of the indexed mesh record.
-pub const ARGS_MESH: u32 = ARGS_BILLBOARD + ARGS_BILLBOARD_WORDS;
+/// First word of the trail ribbon record of a window (a `DrawIndirectArgs`).
+pub const ARGS_TRAIL: u32 = ARGS_BILLBOARD + ARGS_BILLBOARD_WORDS;
+/// Words of the non-indexed trail record.
+pub const ARGS_TRAIL_WORDS: u32 = 4;
+/// First word of the indexed mesh record (after every window).
+pub const ARGS_MESH: u32 = DRAW_WINDOWS * ARGS_WINDOW_WORDS;
 /// Words of the indexed mesh record.
 pub const ARGS_MESH_WORDS: u32 = 5;
 /// Word of the vertex count (four vertices of the billboard strip).
@@ -301,10 +328,6 @@ pub const ARGS_FIRST_INDEX: u32 = ARGS_MESH + 2;
 pub const ARGS_BASE_VERTEX: u32 = ARGS_MESH + 3;
 /// Word of the first mesh instance.
 pub const ARGS_FIRST_INDEX_INSTANCE: u32 = ARGS_MESH + 4;
-/// First word of the trail ribbon record (a `DrawIndirectArgs`).
-pub const ARGS_TRAIL: u32 = ARGS_MESH + ARGS_MESH_WORDS;
-/// Words of the non-indexed trail record.
-pub const ARGS_TRAIL_WORDS: u32 = 4;
 /// Word of the trail vertex count ([`TRAIL_VERTEX_COUNT`]).
 pub const ARGS_TRAIL_VERTEX_COUNT: u32 = ARGS_TRAIL;
 /// Word of the trail instance count (live particles).
@@ -328,6 +351,10 @@ pub const WORKGROUP_SIZE: u32 = 64;
 pub const SENTINEL_KEY: f32 = 1.0e30;
 
 /// Birth id of a padded sort slot.
+///
+/// The record word is `f32`: `u32::MAX` is not representable and rounds to
+/// `2^32`, which a saturating host cast maps back to `u32::MAX`. Padded slots
+/// are never drawn, so the exact bits do not matter.
 pub const SENTINEL_BIRTH: f32 = 4_294_967_295.0;
 
 /// Smallest squared jitter length normalized to a direction.

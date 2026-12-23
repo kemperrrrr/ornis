@@ -11,6 +11,8 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(non_snake_case)]
 
+// qual:allow(srp, file_length=306) reason: "one shader-math module: the OpenPBR BRDF mirrors of the GPU kernels, each a small pure function of the same spec"
+
 use glam::Vec3Swizzles;
 
 /// Pi, re-exported into WGSL kernels by name.
