@@ -2666,13 +2666,14 @@ impl AvbdEngine {
             for (contact, record) in soft_pairs.iter().enumerate() {
                 let range = soft_pair_sides[contact];
                 if range.a_count + range.b_count == 0 {
-                    for _ in 0..2 {
-                        let index = records.len() as u32;
-                        records.push(*record);
-                        record_sides.push(range);
-                        incidences.push((record.a, index));
-                        incidences.push((record.b, index));
-                    }
+                    // One legacy record with one incidence per endpoint: the
+                    // adjacency duplicates it into each endpoint's range, so
+                    // each endpoint stamps it once (the CPU sweep shape).
+                    let index = records.len() as u32;
+                    records.push(*record);
+                    record_sides.push(range);
+                    incidences.push((record.a, index));
+                    incidences.push((record.b, index));
                     continue;
                 }
                 let mut participants = Vec::new();

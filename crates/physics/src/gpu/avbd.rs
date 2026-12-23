@@ -775,6 +775,9 @@ pub struct GpuStepProfile {
     pub submit_wait: std::time::Duration,
     /// Pose/dual readback and applying it to the host bodies.
     pub readback_apply: std::time::Duration,
+    /// Deepest soft-contact penetration after the device sweep (m, `0` when
+    /// no contact penetrates). Diagnostic: contact depth in the solved state.
+    pub deepest_soft_penetration: f32,
 }
 
 /// Outer product of two 3-arrays (row-major): the same op

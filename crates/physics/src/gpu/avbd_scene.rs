@@ -187,7 +187,8 @@ pub struct GpuContactScene {
     pub words: Vec<f32>,
     /// Word offset of the point region.
     pub points_off: usize,
-    /// Number of pair incidence records (two for each ordinary contact).
+    /// Number of pair incidence records: one per endpoint of an ordinary
+    /// contact, one per participant of a weighted contact.
     pub pairs: usize,
     /// Number of points.
     pub points: usize,

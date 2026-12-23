@@ -288,9 +288,9 @@ impl AvbdEngine {
     /// edges plus every soft contact's vertex clique and every element's
     /// vertex clique.
     ///
-    /// Device contacts are single-particle pairs (or a particle and a rigid
-    /// body), but the clique is written for the general weighted side so the
-    /// colouring stays correct for multi-participant rows.
+    /// Device pairs are single-particle endpoints, rigid-body endpoints or
+    /// weighted particle sides; the clique is written for every participant so
+    /// the colouring stays correct for multi-participant rows.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_vertex_edges(&self) -> Vec<GpuAvbdEdge> {
         let mut edges = self.gpu_avbd_edges();

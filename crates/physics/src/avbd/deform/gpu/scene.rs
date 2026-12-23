@@ -138,22 +138,18 @@ impl AvbdEngine {
         Ok((pairs, points, pair_sides, sides))
     }
 
-    /// Pair record copies the soft contacts occupy in the scene:
-    /// - legacy scene (no weighted contact): two endpoint copies per contact;
-    /// - weighted scene: one copy per participant for a weighted contact, and
-    ///   the legacy two-copy form (four incidences) for the rest.
+    /// Pair record copies the soft contacts occupy in the scene: one per
+    /// participant for a weighted contact (the dual owner updates the shared
+    /// point once), two endpoint incidences for the legacy form.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_soft_pair_records(&self) -> usize {
-        let weighted_scene = self.soft_contacts.iter().any(contact_is_weighted);
         self.soft_contacts
             .iter()
             .map(|c| {
-                if !weighted_scene {
-                    2
-                } else if contact_is_weighted(c) {
+                if contact_is_weighted(c) {
                     c.na as usize + c.nb as usize
                 } else {
-                    4
+                    2
                 }
             })
             .sum()

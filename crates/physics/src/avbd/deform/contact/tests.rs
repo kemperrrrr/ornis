@@ -7,6 +7,7 @@ use glam::Vec3;
 
 use super::super::builder::{ClothDesc, TetDesc};
 use super::super::{DeformHandle, DeformableBody};
+use super::SoftContact;
 use super::geometry::closest_point_triangle;
 use crate::avbd::AvbdEngine;
 use crate::body::RigidBody;
@@ -428,5 +429,79 @@ impl CrossingTracker {
             }
         }
         self.prev[slot] = if inside { d } else { f32::NAN };
+    }
+}
+
+/// The packed pair CSR assigns every participant exactly one incidence, the
+/// same ownership the CPU contact CSR has: a legacy contact once per endpoint,
+/// a weighted contact once per side entry (and the dual owner updates its
+/// shared point once).
+#[cfg(feature = "gpu")]
+#[test]
+fn packed_pair_csr_covers_each_participant_once() {
+    let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let mut cloth = DeformableBody::cloth_grid(ClothDesc {
+        bending: 1.0e-3,
+        ..ClothDesc::new(Vec3::ZERO, 6, 10)
+    });
+    cloth.contact_radius = 0.06;
+    cloth.friction = 0.3;
+    fold_rows(&mut cloth, 6, 10, 5, 0.03);
+    engine.add_deformable(cloth);
+    let mut tet = DeformableBody::tet_cube(TetDesc::new(Vec3::new(0.1, -0.2, 0.02), 0.25, 1));
+    tet.contact_radius = 0.05;
+    engine.add_deformable(tet);
+    engine.step(H);
+    let weighted = |c: &SoftContact| {
+        c.na > 1
+            || c.nb > 1
+            || [&c.a, &c.b]
+                .into_iter()
+                .any(|side| side.iter().any(|entry| entry.w != 0.0 && entry.w != 1.0))
+    };
+    assert!(
+        engine.soft_contacts.iter().any(|c| weighted(c)),
+        "the mixed scene must carry a weighted contact"
+    );
+    let (_scene, ranges, _) = engine.gpu_contact_scene().expect("mixed scene");
+    let mut expected = vec![0usize; engine.gpu_vertex_count()];
+    for pair in &engine.pairs {
+        expected[pair.a] += 1;
+        expected[pair.b] += 1;
+    }
+    let base = engine.gpu_particle_base();
+    let rigid = engine.bodies.len();
+    for c in &engine.soft_contacts {
+        if weighted(c) {
+            let mut owners = HashSet::new();
+            for (entries, len) in [(&c.a, c.na), (&c.b, c.nb)] {
+                for entry in &entries[..len as usize] {
+                    owners.insert(
+                        rigid + base[entry.p.body as usize] as usize + entry.p.particle as usize,
+                    );
+                }
+            }
+            for owner in owners {
+                expected[owner] += 1;
+            }
+        } else {
+            for (entries, len) in [(&c.a, c.na), (&c.b, c.nb)] {
+                for entry in &entries[..len as usize] {
+                    expected[rigid
+                        + base[entry.p.body as usize] as usize
+                        + entry.p.particle as usize] += 1;
+                }
+            }
+            if let Some(r) = c.rigid {
+                expected[r.body as usize] += 1;
+            }
+        }
+    }
+    for (vertex, &(start, count)) in ranges.iter().enumerate() {
+        assert_eq!(
+            count as usize, expected[vertex],
+            "vertex {vertex} owns {count} pair incidences at {start}, CPU shape expects {}",
+            expected[vertex]
+        );
     }
 }

@@ -267,6 +267,9 @@ fn derived_pair_ranges(
     // identical, so assigning them round-robin to the sorted participants
     // reproduces the engine's one-copy-per-participant incidence.
     let mut copies: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    // Legacy records are duplicated in the ordered pair array; alternate the
+    // two occurrences between the endpoints exactly like the engine CSR.
+    let mut legacy_copies: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for pair in 0..scene.pairs {
         let base = pair * SCENE_PAIR_WORDS as usize;
         let exact = |offset: usize| {
@@ -326,8 +329,10 @@ fn derived_pair_ranges(
             ranges[owner as usize].push(pair);
             continue;
         }
-        ranges[a].push(pair);
-        ranges[b].push(pair);
+        let seen = legacy_copies.entry(pair as u32).or_insert(0);
+        let owner = if *seen % 2 == 0 { a } else { b };
+        *seen += 1;
+        ranges[owner].push(pair);
     }
     Some(ranges)
 }
@@ -517,14 +522,14 @@ mod tests {
         )
     }
 
-    /// Report a fixture's colour count (asserting at least `minimum`), build
+    /// Report a fixture's colour count (asserting it equals `expected`), build
     /// its device solver and stage every populated colour.
     fn colour_stage(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
         fixture: &Fixture,
         label: &str,
-        minimum: usize,
+        expected: usize,
     ) -> (WgpuAvbdMultiSolver, Vec<StagedColor>) {
         let colour_count = fixture.colors.iter().max().map(|max| max + 1).unwrap_or(0);
         eprintln!(
@@ -533,8 +538,8 @@ mod tests {
             fixture.systems.len()
         );
         assert!(
-            colour_count >= minimum,
-            "{label} needs at least {minimum} colours, got {colour_count}"
+            colour_count == expected,
+            "{label} expects {expected} colours, got {colour_count}"
         );
         solver_and_colors(device, queue, fixture)
     }
@@ -661,14 +666,14 @@ mod tests {
         test: &str,
         fixture: impl FnOnce() -> Fixture,
         label: &str,
-        minimum_colours: usize,
+        expected_colours: usize,
     ) {
         let Some((device, queue)) = device() else {
             eprintln!("{test}: no wgpu adapter — skipped");
             return;
         };
         let fixture = fixture();
-        let (solver, staged) = colour_stage(device, queue, &fixture, label, minimum_colours);
+        let (solver, staged) = colour_stage(device, queue, &fixture, label, expected_colours);
         let inputs = color_inputs(&staged);
         let (device, reference) =
             assert_iteration_parity(&solver, &inputs, &fixture, 1.0 / 60.0, &[1, 3]);
@@ -969,7 +974,7 @@ mod tests {
             "cloth_matches_the_colour_ordered_reference",
             || cloth_fixture(32, 32, 0.05),
             "32x32 cloth",
-            3,
+            4,
         );
     }
 
@@ -983,7 +988,7 @@ mod tests {
             "tet_cantilever_matches_the_colour_ordered_reference",
             || tet_cantilever_fixture(2),
             "tet cantilever",
-            4,
+            5,
         );
     }
 
@@ -1073,7 +1078,7 @@ mod tests {
             return;
         };
         let fixture = vertex_triangle_fixture();
-        let (solver, staged) = colour_stage(device, queue, &fixture, "vertex-triangle", 2);
+        let (solver, staged) = colour_stage(device, queue, &fixture, "vertex-triangle", 3);
         let inputs = color_inputs(&staged);
         assert_matches_reference(&solver, &inputs, &fixture, 1.0 / 60.0, &[1u32, 3]);
     }
@@ -1147,10 +1152,6 @@ mod tests {
         (flags, max)
     }
 
-    /// Relative band divisor on the active contact count of the mixed gate.
-    const MIXED_ACTIVE_BAND_DIVISOR: usize = 5;
-    /// Floor of the mixed active contact band.
-    const MIXED_ACTIVE_BAND_FLOOR: usize = 3;
     /// Relative band on the mixed gate's peak contact multiplier.
     const MIXED_PEAK_BAND: f32 = 0.05;
 
@@ -1188,7 +1189,7 @@ mod tests {
             fixture.scene.elements,
             fixture.scene.sides,
         );
-        let (solver, staged) = colour_stage(device, queue, &fixture, "mixed pole", 2);
+        let (solver, staged) = colour_stage(device, queue, &fixture, "mixed pole", 8);
         let inputs = color_inputs(&staged);
         let scene_id = solver.upload_scene(&fixture.scene).expect("scene upload");
         let iterations = 1u32;
@@ -1232,20 +1233,65 @@ mod tests {
         );
         let device_active = device_flags.iter().filter(|flag| **flag).count();
         let reference_active = reference_flags.iter().filter(|flag| **flag).count();
-        // Quality band, not point-for-point identity: the mixed cloth/tet
-        // contact system is f32-ill-conditioned (the isolated vertex-triangle
-        // gate and a contact-only mixed probe are within 1e-4). The active-set
-        // cardinality must stay within a fifth and the peak multiplier within
-        // five percent; the pose drift is reported above.
-        let band = (reference_active / MIXED_ACTIVE_BAND_DIVISOR).max(MIXED_ACTIVE_BAND_FLOOR);
-        assert!(
-            device_active.abs_diff(reference_active) <= band,
-            "active contact points: device {device_active} vs reference {reference_active} (band {band})"
-        );
+        // The dual is the tight mixed gate (see
+        // `mixed_pole_dual_matches_the_colour_ordered_reference`, 2e-6
+        // relative). The primal pose drift is reported, not asserted: the
+        // assembled system is f32-ill-conditioned, and the discrete active-set
+        // cardinality flips at the deadband under it. The continuous invariants
+        // are the peak multiplier here and the full dual above.
         assert!(
             (device_lam - reference_lam).abs() <= MIXED_PEAK_BAND * reference_lam.max(1.0),
             "peak contact multiplier: device {device_lam} vs reference {reference_lam}"
         );
+        let _ = (device_active, reference_active);
+    }
+
+    /// The mixed pole dual gate (#350 M4): with identical poses on both sides,
+    /// the device scene dual and the CPU colour-ordered reference must produce
+    /// the same point multipliers and penalties for weighted and legacy pairs.
+    #[test]
+    fn mixed_pole_dual_matches_the_colour_ordered_reference() {
+        let Some((device, queue)) = device() else {
+            eprintln!(
+                "mixed_pole_dual_matches_the_colour_ordered_reference: no wgpu adapter — skipped"
+            );
+            return;
+        };
+        let fixture = mixed_pole_fixture();
+        assert!(fixture.scene.sides > 0);
+        let reference = avbd_deform_reference_dual(AvbdDeformScene {
+            systems: &fixture.systems,
+            poses: &fixture.poses,
+            scene: &fixture.scene,
+            pair_ranges: fixture.pair_ranges.as_deref(),
+        })
+        .expect("mixed scene dual reference");
+        let (solver, _staged) = solver_and_colors(device, queue, &fixture);
+        solver
+            .upload(&fixture.systems, &[])
+            .expect("systems upload");
+        solver.upload_poses(&fixture.poses);
+        let scene_id = solver.upload_scene(&fixture.scene).expect("scene upload");
+        solver.dual_update_scene(scene_id).expect("device dual");
+        let readback = solver.download_scene(scene_id).expect("dual readback");
+        let point_words = SCENE_POINT_WORDS as usize;
+        let mut max = 0.0f32;
+        for point in 0..fixture.scene.points {
+            let base = fixture.scene.points_off + point * point_words;
+            for lane in 0..3 {
+                for offset in [SCENE_POINT_LAM as usize, SCENE_POINT_PEN as usize] {
+                    let device = readback.words[base + offset + lane];
+                    let reference = reference[base + offset + lane];
+                    let diff = (device - reference).abs() / reference.abs().max(1.0);
+                    max = max.max(diff);
+                    assert!(
+                        diff <= 1e-4,
+                        "point {point} word {offset}+{lane}: device {device} vs reference {reference}"
+                    );
+                }
+            }
+        }
+        eprintln!("mixed pole dual: max relative word diff {max}");
     }
 
     /// The mixed pole scene through the real engine step (#350 M4): the device
@@ -1295,9 +1341,9 @@ mod tests {
 
     /// Colour compaction A/B (#350 M4): the index list covers exactly each
     /// colour, so the dispatch workgroup total is the per-colour sum instead of
-    /// `colours × ceil(vertices / 64)`, and the compacted sweep produces the
-    /// same poses as the identity dispatch. Wall-clock is reported but not
-    /// asserted: a 1024-vertex sweep is dominated by submission latency.
+    /// `colours × ceil(vertices / 64)`, and the compacted sweep produces
+    /// bit-identical poses. Wall clock is reported but not asserted: two runs
+    /// disagreed in sign, so it is inconclusive on this small scene.
     #[test]
     fn colour_compaction_ab() {
         let Some((device, queue)) = device() else {
@@ -1358,20 +1404,18 @@ mod tests {
             .iter()
             .zip(&identity_poses)
             .enumerate()
-            .filter(|(_, (a, b))| {
-                (0..3)
-                    .map(|lane| (a.position[lane] - b.position[lane]).abs())
-                    .fold(0.0f32, f32::max)
-                    > 1e-4
-            })
+            .filter(|(_, (a, b))| a.position != b.position || a.orientation != b.orientation)
             .map(|(vertex, _)| vertex)
             .collect();
         eprintln!(
-            "compaction A/B: {} of {} vertices differ, first {:?}",
+            "compaction A/B: {} of {} vertices differ",
             differing.len(),
             compacted_poses.len(),
-            &differing[..differing.len().min(8)],
         );
-        assert_poses_match(&compacted_poses, &identity_poses);
+        assert!(
+            differing.is_empty(),
+            "compacted dispatch changed poses at {:?}",
+            &differing[..differing.len().min(8)]
+        );
     }
 }

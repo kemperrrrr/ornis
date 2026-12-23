@@ -1751,7 +1751,6 @@ fn side_velocity<A: StorageAccess, S: StorageAccess>(
 /// `pen (w·sign)² u uᵀ` plus the gradient `f w·sign u`.
 #[inline(always)]
 // qual:allow(srp, max_parameters=7) reason: "the row axis, its force/penalty and the participant weight/sign"
-// qual:allow(dry, fragment) reason: "the six lower-triangle entries are the symmetric outer product written out; a loop would obscure the lane mapping"
 // qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
 fn stamp_weighted_row(
     h: &mut [f32; MATRIX_ELEMS],
@@ -2317,7 +2316,6 @@ fn commit_linear_point(
 /// endpoint-adjacency records from accumulating the same dual state twice.
 // qual:allow(test_quality, untested) reason: "the lane is compared with the real CPU dual_update by the device contact-dual parity tests"
 // qual:allow(srp, max_parameters=6) reason: "systems, poses, scene, lane, point offset and side-list offset are the kernel's full input set"
-// qual:allow(dry, fragment) reason: "the pair record fields are loaded in ABI order; the three-word groups are the record layout, not repeated logic"
 fn contact_dual_lane<A: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,

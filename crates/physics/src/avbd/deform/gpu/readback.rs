@@ -32,6 +32,10 @@ impl AvbdEngine {
             );
             c.gap = cn;
         }
+        let deepest = self.soft_penetration_stats().1;
+        if let Some(profile) = self.gpu_profile.as_mut() {
+            profile.deepest_soft_penetration = deepest;
+        }
     }
 
     /// Validate the packed anchors of the soft-contact point tail against the
