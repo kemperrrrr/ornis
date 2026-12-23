@@ -49,28 +49,19 @@ fn edge_groups(meshes: &[MeshView<'_>]) -> BTreeMap<EdgeKey, Group> {
                     Vec3::from_array(mesh.raw[to as usize]),
                 ];
                 let owner = mesh.owners.map(|owners| owners[triangle]);
-                let (key, edge, forward) = if from_key < to_key {
-                    (
-                        (from_key, to_key),
-                        Edge {
-                            raw,
-                            owner,
-                            points,
-                            primitive,
-                        },
-                        true,
-                    )
+                let mut edge = Edge {
+                    raw,
+                    owner,
+                    points,
+                    primitive,
+                };
+                let forward = from_key < to_key;
+                let key = if forward {
+                    (from_key, to_key)
                 } else {
-                    (
-                        (to_key, from_key),
-                        Edge {
-                            raw: [raw[1], raw[0]],
-                            owner,
-                            points: [points[1], points[0]],
-                            primitive,
-                        },
-                        false,
-                    )
+                    edge.raw.swap(0, 1);
+                    edge.points.swap(0, 1);
+                    (to_key, from_key)
                 };
                 let group = groups.entry(key).or_default();
                 if forward {
