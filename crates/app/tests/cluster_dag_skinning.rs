@@ -374,4 +374,5 @@ fn mannequin_sampled_poses_probe_skinning_and_bounds() {
     report_shared_positions(&meshes, &poses, &skinned);
 }
 
+#[path = "cluster_dag_skinning/skin_quality/mod.rs"]
 mod skin_quality;
