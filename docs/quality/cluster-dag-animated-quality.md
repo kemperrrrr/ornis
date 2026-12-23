@@ -120,3 +120,16 @@ a positive gap is a diagnostic to inspect, not a confirmed visible crack.
 Synthetic tests cover a closed and an opened split, material classification,
 non-collinearity and winding. The accelerated axis-sorted search can degrade
 on densely overlapping coordinates and is intended only as a research probe.
+
+### Observed extended probe
+
+In [Quality run 51405233544, test job](https://github.com/kemperrrrr/ornis/actions/runs/51405233544/job/158835061941),
+the four poses each reported 1,110 / 308 / 25 / 738 exact cross-cluster
+pairs for near / middle / far / mixed-material cuts, respectively. None of
+those pairs exceeded the `1e-4` posed endpoint-gap threshold. Each cut and the
+source had zero unmatched raw edge occurrences, so the split-edge search had
+**no eligible edges** and returned zero candidates. This is not an empirical
+validation of split-edge handling on the mannequin: that behavior is exercised
+by synthetic tests, not by the selected cuts. Other poses, boundaries, assets,
+and T-junction types remain untested. The overall run's macOS job was cancelled
+because a hosted runner could not be allocated; the cited Linux test job passed.
