@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=420) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass and the attach motion history are the whole contract"
+// qual:allow(srp, file_length=450) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass, the ragdoll hand-off and the attach motion history are the whole contract"
 //! GPU IK → FK → joint palette on the render path (issue #381).
 //!
 //! The CPU reference is [`ornis_animation`]'s `apply_ik_stack` →
@@ -41,6 +41,12 @@ pub use attach::{
     publish_attach_models, publish_attach_palettes,
 };
 pub use entry::IkEntry;
+pub(crate) use history::HistoryAlignment;
+pub use history::{
+    HISTORY_MODELS_BINDING, HISTORY_SLOT_NONE, HISTORY_SOURCE_BINDING, HISTORY_SOURCE_COUNT,
+    HISTORY_SOURCE_GENERATION, HISTORY_SOURCE_MAPPING, HISTORY_SOURCE_ORDER_KEPT,
+    HISTORY_SOURCE_WORDS,
+};
 
 /// Entry point of the translated IK kernel (`ornis-gpu-ik`).
 pub const IK_ENTRY: &str = "cs_main";
@@ -65,7 +71,7 @@ pub const SCRATCH_AIM_WORDS: u32 = 16;
 const WORKGROUP: u32 = 64;
 
 /// Bytes per storage word.
-const WORD_BYTES: u64 = 4;
+pub(crate) const WORD_BYTES: u64 = 4;
 
 /// Word of the palette slot inside a root record (`IkRootMeta::palette_slot`).
 pub const META_PALETTE_SLOT: u32 = 22;
@@ -106,10 +112,12 @@ pub const META_JOINT_COUNT: u32 = 21;
 
 /// Words per per-object record (mirrors `PerObjectGpu`: model, normal,
 /// previous model, material id, motion flag, padding).
+// qual:api reason: the record geometry is the contract shared with the kernel
 pub const PER_OBJECT_WORDS: u32 = 52;
 /// Word of the model matrix inside a per-object record.
 pub const PER_OBJECT_MODEL: u32 = 0;
 /// Word of the normal matrix inside a per-object record.
+// qual:api reason: the field offset is the contract shared with the kernel
 pub const PER_OBJECT_NORMAL: u32 = 16;
 /// Word of the previous-model matrix inside a per-object record.
 pub const PER_OBJECT_PREVIOUS_MODEL: u32 = 32;
@@ -187,10 +195,12 @@ impl IkBuffers {
                 input | wgpu::BufferUsages::COPY_SRC,
             ),
             // Palette slot list, then the ragdoll records (side data).
+            // `COPY_SRC` lets a gate read the device-side ragdoll hand-off
+            // back (`IkDraw::record_ragdoll_pose`).
             slots: buffer(
                 "ik palette slots and ragdoll",
                 bytes[5].max(Self::MIN_BYTES),
-                input,
+                input | wgpu::BufferUsages::COPY_SRC,
             ),
         }
     }
@@ -346,6 +356,7 @@ impl IkBufferCache {
             buffers,
             root_count: entry.root_count,
             palette_slots: slots.to_vec(),
+            ragdoll_words: entry.ragdoll.len() as u64,
             history,
             attach_targets: attach_targets.iter().map(|target| target.entity).collect(),
             attach_palette_slots: attach_targets
@@ -383,6 +394,10 @@ pub struct IkDraw {
     pub root_count: u32,
     /// Palette slots the solve writes, in slot order.
     pub palette_slots: Vec<u32>,
+    /// Ragdoll pose words staged in the side-data buffer
+    /// (`IkEntry::ragdoll.len()`): the region [`Self::record_ragdoll_pose`]
+    /// can fill from the device.
+    pub ragdoll_words: u64,
     /// Motion-vector history copies `(previous, current)` per slot: the
     /// palette lives only on the GPU, so the previous bytes come from the
     /// history buffer instead of a host rebuild. A first-seen slot has no
@@ -401,14 +416,53 @@ pub struct IkDraw {
     pub palette_attaches: bool,
 }
 
-/// Words of the per-object history source buffer: the slot count, then the
-/// order flag (mirrors `ornis_gpu_ik::layout`).
-pub const HISTORY_SOURCE_WORDS: u32 = 2;
-/// Word of the slot count in the history source buffer.
-pub const HISTORY_SOURCE_COUNT: u32 = 0;
-/// Word of the order flag in the history source buffer: `0` means the dense
-/// slot order did not change since the history was published.
-pub const HISTORY_SOURCE_ORDER_KEPT: u32 = 1;
+impl IkDraw {
+    /// Byte offset of the ragdoll records inside the side-data buffer: the
+    /// palette slot list comes first. Consumers of the GPU→GPU hand-off
+    /// ([`Self::record_ragdoll_pose`]) address the region here.
+    pub fn ragdoll_offset(&self) -> u64 {
+        self.palette_slots.len() as u64 * WORD_BYTES
+    }
+
+    /// Records a GPU→GPU copy of `joints` ragdoll pose records from `source`
+    /// into the side-data region of this draw: the hand-off point for a
+    /// device-resident ragdoll chain. The chain's owner records this after
+    /// its own dispatch and before [`IkCompute::record`] consumes the pass,
+    /// so the pose never comes back to the CPU; `source` stays the
+    /// producer's buffer.
+    ///
+    /// `source_offset` and the destination offset are 4-byte aligned;
+    /// `source` needs `COPY_SRC` (the side-data buffer has `COPY_DST`).
+    /// Returns `false` (recording nothing) when no ragdoll region was
+    /// staged, `joints` does not fit it, or the source range is out of
+    /// bounds.
+    // qual:api — render-side hand-off point for a device-resident ragdoll;
+    // its first in-tree reader is the GPU gate.
+    pub fn record_ragdoll_pose(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        source_offset: u64,
+        joints: u32,
+    ) -> bool {
+        let size =
+            u64::from(joints) * u64::from(ornis_animation::IK_RAGDOLL_JOINT_WORDS) * WORD_BYTES;
+        if size == 0 || size > self.ragdoll_words * WORD_BYTES {
+            return false;
+        }
+        if !source_offset.is_multiple_of(WORD_BYTES) || source_offset + size > source.size() {
+            return false;
+        }
+        encoder.copy_buffer_to_buffer(
+            source,
+            source_offset,
+            &self.buffers.slots,
+            self.ragdoll_offset(),
+            size,
+        );
+        true
+    }
+}
 
 /// Storage-buffer binding type of the pass.
 fn storage(read_only: bool) -> wgpu::BindingType {

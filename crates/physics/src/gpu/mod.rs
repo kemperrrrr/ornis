@@ -75,8 +75,11 @@ mod si_batches;
 
 pub use aba::{
     ABA_CHAIN_ENTRY, GpuAbaChain, GpuDriveBone, GpuDriveTick, GpuPoseBinding, GpuPoseInput,
-    WgpuAbaSolver, aba_chain_wgsl,
+    REQUIRED_STORAGE_BUFFERS, WgpuAbaSolver, aba_chain_wgsl,
 };
+// The pose record layout of `pose_buffer`: the IK pass's `IkRagdollJoint`
+// contract, re-exported so a consumer can read the buffer without depending on
+// the shader crate.
 pub(crate) use avbd::GPU_BOOL_THRESHOLD;
 pub use avbd::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_SCENE_DUAL_ENTRY, AVBD_STUB_ENTRY,
@@ -102,6 +105,7 @@ pub(crate) use avbd_scene::{ELEMENT_WORDS, PAIR_A, PAIR_B, PAIR_WORDS};
 pub use avbd_scene::{
     GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError, GpuElement,
 };
+pub use ornis_gpu_avbd::aba::{POSE_R, POSE_T, POSE_W, POSE_WORDS};
 pub use si_batches::{
     GpuBatch, LaneInput, SI_CONTACT_ENTRY, contact_solver_wgsl, pack_single_point_batches,
     write_back_acc,

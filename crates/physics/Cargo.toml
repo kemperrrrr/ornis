@@ -44,6 +44,9 @@ rapier = []
 box3d = []
 
 [dev-dependencies]
+# The GPU pose-route gate cross-checks its record layout against the IK pass's
+# `IkRagdollJoint` contract (test-only edge; the library keeps its layering).
+ornis-animation = { path = "../animation", version = "0.1.0" }
 # Integration tests and benchmarks opt into the backend's test-only helpers;
 # normal `gpu` builds do not expose them.
 ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }

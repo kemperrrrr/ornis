@@ -164,167 +164,263 @@ fn attach_palette_history_rotates_on_the_gpu() {
     );
 }
 
+/// Device fixture of the per-object history entries: `records` per-object
+/// records whose previous model starts at a sentinel no history holds, a
+/// distinct model per slot and a distinct history matrix per slot.
+struct HistoryRig {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    records: u32,
+    per_object: wgpu::Buffer,
+    history: wgpu::Buffer,
+    source: wgpu::Buffer,
+    compute: IkCompute,
+}
+
+/// The solved model of `slot` (what the IK pass would have written).
+fn solved(slot: u32) -> glam::Mat4 {
+    glam::Mat4::from_translation(glam::Vec3::new(slot as f32, 0.0, 0.0))
+}
+/// The model `slot` carried at publication.
+fn published(slot: u32) -> glam::Mat4 {
+    glam::Mat4::from_translation(glam::Vec3::new(100.0 + slot as f32, 0.0, 0.0))
+}
+/// A previous model that is neither a solved nor a published matrix.
+fn sentinel(slot: u32) -> glam::Mat4 {
+    glam::Mat4::from_translation(glam::Vec3::new(-1.0 - slot as f32, 0.0, 0.0))
+}
+
+/// A storage buffer of the history fixture: upload, dispatch and readback.
+fn storage_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
+impl HistoryRig {
+    fn new(records: u32) -> Option<Self> {
+        let Ok((device, queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
+            return None;
+        };
+        use crate::renderer::PerObjectGpu;
+        let record_bytes = std::mem::size_of::<PerObjectGpu>() as u64;
+        let per_object = storage_buffer(
+            &device,
+            "history per-object",
+            record_bytes * u64::from(records),
+        );
+        let history_buffer =
+            storage_buffer(&device, "model history", MATRIX_BYTES * u64::from(records));
+        let source = storage_buffer(
+            &device,
+            "history source",
+            (u64::from(HISTORY_SOURCE_WORDS) + u64::from(records)) * 4,
+        );
+        let initial: Vec<PerObjectGpu> = (0..records)
+            .map(|slot| {
+                let mut record: PerObjectGpu = bytemuck::Zeroable::zeroed();
+                record.model = solved(slot).to_cols_array_2d();
+                record.previous_model = sentinel(slot).to_cols_array_2d();
+                record
+            })
+            .collect();
+        queue.write_buffer(&per_object, 0, bytemuck::cast_slice(&initial));
+        let history_models: Vec<[[f32; 4]; 4]> = (0..records)
+            .map(|slot| published(slot).to_cols_array_2d())
+            .collect();
+        queue.write_buffer(&history_buffer, 0, bytemuck::cast_slice(&history_models));
+        Some(Self {
+            compute: IkCompute::new(&device),
+            device,
+            queue,
+            records,
+            per_object,
+            history: history_buffer,
+            source,
+        })
+    }
+
+    /// Writes the source block: the order flag and the slot mapping.
+    fn source(&self, order_flag: u32, mapping: &[u32]) {
+        let mut words = vec![self.records, order_flag, 0];
+        words.extend_from_slice(mapping);
+        self.queue
+            .write_buffer(&self.source, 0, bytemuck::cast_slice(&words));
+    }
+
+    /// Records one history dispatch and waits for it.
+    fn run(&self, publish: bool) {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if publish {
+            self.compute.record_history_publish(
+                &self.device,
+                &mut encoder,
+                &self.source,
+                &self.per_object,
+                &self.history,
+                self.records,
+            );
+        } else {
+            self.compute.record_history_previous(
+                &self.device,
+                &mut encoder,
+                &self.source,
+                &self.per_object,
+                &self.history,
+                self.records,
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    fn records(&self) -> Vec<crate::renderer::PerObjectGpu> {
+        use crate::renderer::PerObjectGpu;
+        let record_bytes = std::mem::size_of::<PerObjectGpu>() as u64;
+        let raw = crate::read_bytes_back(
+            &self.device,
+            &self.queue,
+            &self.per_object,
+            record_bytes * u64::from(self.records),
+        )
+        .expect("per-object readback");
+        bytemuck::cast_slice(&raw).to_vec()
+    }
+
+    fn history(&self) -> Vec<[[f32; 4]; 4]> {
+        let raw = crate::read_bytes_back(
+            &self.device,
+            &self.queue,
+            &self.history,
+            MATRIX_BYTES * u64::from(self.records),
+        )
+        .expect("history readback");
+        bytemuck::cast_slice(&raw).to_vec()
+    }
+}
+
 /// The per-object model history rotates every slot: the previous model comes
 /// from last frame's GPU copy (not the CPU reference), the model is kept, and
 /// the publish stores this frame's model.
 #[test]
 fn per_object_history_rotates_on_the_gpu() {
-    use crate::renderer::PerObjectGpu;
-    let Ok((device, queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
+    let Some(rig) = HistoryRig::new(4) else {
         eprintln!("SKIPPED (per_object_history_rotates_on_the_gpu): no wgpu adapter");
         return;
     };
-    let records: u32 = 4;
-    let record_bytes = std::mem::size_of::<PerObjectGpu>() as u64;
-    let storage =
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-    let per_object = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("history per-object"),
-        size: record_bytes * u64::from(records),
-        usage: storage,
-        mapped_at_creation: false,
-    });
-    let history = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("model history"),
-        size: MATRIX_BYTES * u64::from(records),
-        usage: storage,
-        mapped_at_creation: false,
-    });
-    let source = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("history source"),
-        size: 2 * 4,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let models: Vec<PerObjectGpu> = (0..records)
-        .map(|slot| {
-            let mut record: PerObjectGpu = bytemuck::Zeroable::zeroed();
-            record.model = glam::Mat4::from_translation(glam::Vec3::new(slot as f32, 0.0, 0.0))
-                .to_cols_array_2d();
-            record
-        })
-        .collect();
-    queue.write_buffer(&per_object, 0, bytemuck::cast_slice(&models));
-    let history_models: Vec<[[f32; 4]; 4]> = (0..records)
-        .map(|slot| {
-            glam::Mat4::from_translation(glam::Vec3::new(100.0 + slot as f32, 0.0, 0.0))
-                .to_cols_array_2d()
-        })
-        .collect();
-    queue.write_buffer(&history, 0, bytemuck::cast_slice(&history_models));
-    queue.write_buffer(&source, 0, bytemuck::cast_slice(&[records, 0u32]));
-    let compute = IkCompute::new(&device);
-    let mut encoder = device.create_command_encoder(&Default::default());
-    compute.record_history_previous(
-        &device,
-        &mut encoder,
-        &source,
-        &per_object,
-        &history,
-        records,
-    );
-    compute.record_history_publish(
-        &device,
-        &mut encoder,
-        &source,
-        &per_object,
-        &history,
-        records,
-    );
-    queue.submit(Some(encoder.finish()));
-
-    let raw = crate::read_bytes_back(
-        &device,
-        &queue,
-        &per_object,
-        record_bytes * u64::from(records),
-    )
-    .expect("per-object readback");
-    let records_read: &[PerObjectGpu] = bytemuck::cast_slice(&raw);
-    for (slot, record) in records_read.iter().enumerate() {
+    rig.source(0, &[]);
+    rig.run(false);
+    let records = rig.records();
+    for (slot, record) in records.iter().enumerate() {
+        let slot = slot as u32;
         assert_eq!(
-            record.previous_model, history_models[slot],
+            record.previous_model,
+            published(slot).to_cols_array_2d(),
             "slot {slot} reprojects from the GPU history"
         );
         assert_eq!(
-            record.model, models[slot].model,
+            record.model,
+            solved(slot).to_cols_array_2d(),
             "slot {slot} keeps its solved model"
         );
     }
-    let raw = crate::read_bytes_back(&device, &queue, &history, MATRIX_BYTES * u64::from(records))
-        .expect("history readback");
-    let history_read: &[[[f32; 4]; 4]] = bytemuck::cast_slice(&raw);
-    for (slot, model) in history_read.iter().enumerate() {
+    rig.run(true);
+    let history = rig.history();
+    for (slot, model) in history.iter().enumerate() {
         assert_eq!(
-            *model, models[slot].model,
+            *model,
+            solved(slot as u32).to_cols_array_2d(),
             "slot {slot} publishes this frame's model"
         );
     }
 }
 
-/// A changed dense order skips the previous-model copy: history slot `i` may
-/// belong to another entity, so the CPU-staged previous model stays.
+/// A changed dense order reads the entity mapping: every slot reprojects from
+/// the history of the slot its entity occupied at publication, and the swap
+/// reads both sources before writing either record.
 #[test]
-fn per_object_history_skips_a_changed_order() {
-    use crate::renderer::PerObjectGpu;
-    let Ok((device, queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
-        eprintln!("SKIPPED (per_object_history_skips_a_changed_order): no wgpu adapter");
+fn per_object_history_maps_a_reordered_dense_order() {
+    let Some(rig) = HistoryRig::new(2) else {
+        eprintln!("SKIPPED (per_object_history_maps_a_reordered_dense_order): no wgpu adapter");
         return;
     };
-    let records: u32 = 2;
-    let record_bytes = std::mem::size_of::<PerObjectGpu>() as u64;
-    let storage =
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-    let per_object = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("changed order per-object"),
-        size: record_bytes * u64::from(records),
-        usage: storage,
-        mapped_at_creation: false,
-    });
-    let history = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("changed order history"),
-        size: MATRIX_BYTES * u64::from(records),
-        usage: storage,
-        mapped_at_creation: false,
-    });
-    let source = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("changed order source"),
-        size: 2 * 4,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let history_models: Vec<[[f32; 4]; 4]> = (0..records)
-        .map(|slot| {
-            glam::Mat4::from_translation(glam::Vec3::new(100.0 + slot as f32, 0.0, 0.0))
-                .to_cols_array_2d()
-        })
-        .collect();
-    queue.write_buffer(&history, 0, bytemuck::cast_slice(&history_models));
-    queue.write_buffer(&source, 0, bytemuck::cast_slice(&[records, 1u32]));
-    let compute = IkCompute::new(&device);
-    let mut encoder = device.create_command_encoder(&Default::default());
-    compute.record_history_previous(
-        &device,
-        &mut encoder,
-        &source,
-        &per_object,
-        &history,
-        records,
+    // Slots swapped: current 0 was published at 1 and vice versa.
+    rig.source(1, &[1, 0]);
+    rig.run(false);
+    let records = rig.records();
+    assert_eq!(
+        records[0].previous_model,
+        published(1).to_cols_array_2d(),
+        "slot 0 reprojects from the history of slot 1"
     );
-    queue.submit(Some(encoder.finish()));
+    assert_eq!(
+        records[1].previous_model,
+        published(0).to_cols_array_2d(),
+        "slot 1 reprojects from the history of slot 0 (the swap reads before writes)"
+    );
+    let history = rig.history();
+    assert_eq!(
+        history,
+        vec![
+            published(0).to_cols_array_2d(),
+            published(1).to_cols_array_2d()
+        ],
+        "the previous pass never writes the history"
+    );
+}
 
-    let raw = crate::read_bytes_back(
-        &device,
-        &queue,
-        &per_object,
-        record_bytes * u64::from(records),
-    )
-    .expect("per-object readback");
-    let records_read: &[PerObjectGpu] = bytemuck::cast_slice(&raw);
-    for (slot, record) in records_read.iter().enumerate() {
+/// A slot whose entity has no published history keeps the CPU-staged
+/// previous model (a new entity, or one past the published block).
+#[test]
+fn per_object_history_skips_a_slot_without_history() {
+    let Some(rig) = HistoryRig::new(3) else {
+        eprintln!("SKIPPED (per_object_history_skips_a_slot_without_history): no wgpu adapter");
+        return;
+    };
+    rig.source(1, &[u32::MAX, 0, u32::MAX]);
+    rig.run(false);
+    let records = rig.records();
+    assert_eq!(
+        records[0].previous_model,
+        sentinel(0).to_cols_array_2d(),
+        "slot 0 has no history and keeps the staged previous model"
+    );
+    assert_eq!(
+        records[1].previous_model,
+        published(0).to_cols_array_2d(),
+        "slot 1 maps to published slot 0"
+    );
+    assert_eq!(
+        records[2].previous_model,
+        sentinel(2).to_cols_array_2d(),
+        "slot 2 has no history and keeps the staged previous model"
+    );
+}
+
+/// The frame after a reorder publishes the new order, so the next previous
+/// pass is the identity again: the mapping is a one-frame bridge, not a
+/// permanent mode.
+#[test]
+fn per_object_history_reorder_then_identity_next_frame() {
+    let Some(rig) = HistoryRig::new(3) else {
+        eprintln!("SKIPPED (per_object_history_reorder_then_identity_next_frame): no wgpu adapter");
+        return;
+    };
+    rig.source(1, &[2, 0, 1]);
+    rig.run(false);
+    rig.run(true);
+    rig.source(0, &[]);
+    rig.run(false);
+    let records = rig.records();
+    for (slot, record) in records.iter().enumerate() {
         assert_eq!(
-            record.previous_model, [[0.0; 4]; 4],
-            "slot {slot} keeps the staged previous model on a reordered frame"
+            record.previous_model,
+            solved(slot as u32).to_cols_array_2d(),
+            "slot {slot} reprojects from the re-aligned history"
         );
     }
 }
@@ -444,5 +540,64 @@ fn attach_pass_composes_the_node_delta_into_the_palette() {
     assert_eq!(
         joints[2].matrix, [[0.0; 4]; 4],
         "joints past the target count stay untouched"
+    );
+}
+
+/// The ragdoll pose hand-off copies device words into the side-data region
+/// after the palette slots, bounded by the staged records: the render-side
+/// destination of a device-resident ragdoll chain, no CPU round-trip.
+#[test]
+fn ragdoll_pose_hands_off_on_the_gpu() {
+    use ornis_animation::{IK_RAGDOLL_JOINT_WORDS, IK_ROOT_META_WORDS};
+    let Ok((device, queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
+        eprintln!("SKIPPED (ragdoll_pose_hands_off_on_the_gpu): no wgpu adapter");
+        return;
+    };
+    let records = 2u32;
+    let words: Vec<u32> = (0..records * IK_RAGDOLL_JOINT_WORDS)
+        .map(|lane| 0xB000_0000 + lane)
+        .collect();
+    let source = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ragdoll pose source"),
+        size: u64::from(records * IK_RAGDOLL_JOINT_WORDS) * WORD_BYTES,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&source, 0, bytemuck::cast_slice(&words));
+    let entry = IkEntry {
+        roots: vec![0u32; IK_ROOT_META_WORDS as usize],
+        ragdoll: words.clone(),
+        ..Default::default()
+    };
+    let slot = 5u32;
+    let mut cache = IkBufferCache::default();
+    let draw = cache.stage(&device, &queue, &entry, &[slot], Vec::new());
+    assert_eq!(
+        draw.ragdoll_offset(),
+        WORD_BYTES,
+        "the ragdoll records follow the one slot"
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    assert!(draw.record_ragdoll_pose(&mut encoder, &source, 0, records));
+    assert!(
+        !draw.record_ragdoll_pose(&mut encoder, &source, 0, records + 1),
+        "a pose past the staged region is refused"
+    );
+    queue.submit([encoder.finish()]);
+    let bytes = crate::read_bytes_back(
+        &device,
+        &queue,
+        &draw.buffers.slots,
+        u64::from(1 + records * IK_RAGDOLL_JOINT_WORDS) * WORD_BYTES,
+    )
+    .expect("side-data readback");
+    let staged: &[u32] = bytemuck::cast_slice(&bytes);
+    assert_eq!(staged[0], slot, "the slot list stays");
+    assert_eq!(
+        &staged[1..],
+        words.as_slice(),
+        "the pose region is the device source"
     );
 }

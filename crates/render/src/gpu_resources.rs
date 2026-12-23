@@ -705,7 +705,7 @@ fn record_camera_pass(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("camera render target"),
     });
-    let result = frame3d.render_textured(
+    let result = frame3d.render_textured_camera(
         crate::render_backend::RenderContext {
             device,
             queue,
