@@ -4,6 +4,7 @@
 
 mod gpu;
 
+use super::attach::patch_attach_palettes;
 use super::*;
 use crate::skinning::{PALETTE_BYTE_SIZE, SkinJoint};
 use ornis_animation::IK_ROOT_META_WORDS;
