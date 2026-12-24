@@ -7,7 +7,7 @@
 //! `(k_shift, j_shift)` in the parameter uniform.
 //!
 //! The list is padded to the power-of-two capacity with sentinel keys
-//! ([`SENTINEL_KEY`](ornis_gpu_abi::particles::SENTINEL_KEY)) before the first
+//! ([`SENTINEL_KEY`]) before the first
 //! stage, so the network always sorts a full power of two and the live records
 //! end up in its first `count` slots. Only the key (and the sentinel birth id,
 //! for readbacks) of a padded slot is written: the slot is never drawn.

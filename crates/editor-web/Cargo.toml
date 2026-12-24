@@ -12,6 +12,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 editor-protocol = { path = "../editor-protocol", version = "0.1.0" }
+# Game HUD components and the engine ↔ UI HUD vocabulary; the overlay root
+# lives in this crate because only it owns the webview transport.
+ornis-ui-web = { path = "../ui-web", version = "0.1.0" }
 # No `asset!`/manganis: the default `lib` feature pulls manganis, which
 # requires a const-serialize alpha and fails the workspace outdated gate.
 dioxus = { version = "0.7", default-features = false, features = ["web", "minimal", "logger"] }

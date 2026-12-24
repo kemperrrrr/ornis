@@ -1326,8 +1326,10 @@ pub struct EnvironmentDesc {
     pub ambient: AmbientDesc,
     /// `Light` components in entity order.
     pub lights: Vec<LightDesc>,
-    /// Active `Camera` component: the marked one, else the first in entity
-    /// order, else `None` when the scene carries no camera component.
+    /// Primary `Camera` component: the first marked active, else the first
+    /// in entity order, else `None` when the scene carries no camera
+    /// component. Further active cameras render too (#490), but the
+    /// environment carries only the primary one.
     pub camera: Option<CameraDesc>,
 }
 
@@ -1583,6 +1585,8 @@ impl CameraTarget {
     }
 }
 
+pub use crate::scene_viewport::{CameraViewport, ViewportRect};
+
 /// Number of object layers a [`CameraLayers`] mask covers (`RenderLayer`
 /// stores four bits).
 const CAMERA_LAYER_COUNT: u8 = 16;
@@ -1634,9 +1638,9 @@ impl Default for CameraLayers {
 /// Viewing camera described look-at style.
 ///
 /// Vectors travel as `[f32; 3]`, `fov`/`near`/`far` as `f32`; the additive
-/// `projection`, `output`, `layers` and `order` fields ride alongside (absent
-/// in older payloads, which load as a perspective camera into the window,
-/// seeing every layer, at order `0`).
+/// `projection`, `output`, `layers`, `order` and `viewport` fields ride
+/// alongside (absent in older payloads, which load as a perspective camera
+/// into the window, seeing every layer, at order `0`, over the whole output).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
 #[component(name = "Camera")]
 pub struct CameraDesc {
@@ -1679,9 +1683,17 @@ pub struct CameraDesc {
     /// both.
     #[serde(default, skip_serializing_if = "is_zero_order")]
     pub order: i32,
+    /// Region of the output this camera draws into. Absent means the whole
+    /// output, so every pre-viewport payload renders exactly as before.
+    /// With several active window cameras each viewport is drawn in
+    /// `order`, and a later camera never erases an earlier one outside its
+    /// region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<CameraViewport>,
     /// Whether this is the active camera. A scene may carry several
-    /// `Camera` components; the active one drives the viewport. Absent
-    /// means inactive (and older files never carry it).
+    /// `Camera` components; every active one renders (the first active
+    /// window camera is the interactive primary view). Absent means
+    /// inactive (and older files never carry it).
     #[serde(default, skip_serializing_if = "is_inactive")]
     pub active: bool,
 }
@@ -1725,6 +1737,7 @@ impl Default for CameraDesc {
             output: CameraTarget::Window,
             layers: CameraLayers::ALL,
             order: 0,
+            viewport: None,
             active: false,
         }
     }
@@ -1831,6 +1844,7 @@ impl CameraDesc {
             output: CameraTarget::Window,
             layers: CameraLayers::ALL,
             order: 0,
+            viewport: None,
             active: false,
         })
     }
@@ -1862,6 +1876,7 @@ impl CameraDesc {
             output: CameraTarget::Window,
             layers: CameraLayers::ALL,
             order: 0,
+            viewport: None,
             active: false,
         })
     }
@@ -2785,9 +2800,11 @@ impl Scene {
     /// Strict environment read: every `Light`/`Camera`/`Ambient` payload is
     /// parsed.
     ///
-    /// Ambiguous singletons (several active cameras, several `Ambient`
-    /// components) follow the live-session rule: the first is used and the
-    /// conflict is reported by [`select_active_camera`]/[`select_ambient`].
+    /// Several active cameras are legitimate (#490: every one renders); the
+    /// environment carries the primary one, chosen by
+    /// [`select_active_camera`]. Duplicate `Ambient` components follow the
+    /// live-session rule: the first is used and [`select_ambient`] reports
+    /// the conflict.
     ///
     /// # Errors
     ///
@@ -2938,18 +2955,14 @@ fn environment_entity(
     })
 }
 
-/// The active camera among the `Camera` components.
+/// The primary camera among the `Camera` components.
 ///
-/// Several cameras are allowed. The first marked `active` wins; if none is
-/// marked the first in order wins. Several marks are ambiguous: the first is
-/// used and the conflict is reported (the save path rejects it). This is the
-/// one rule shared with the live editor session
-/// (`environment_from_store`), so the file and the world never disagree.
+/// Several cameras are allowed and every active one renders (#490); this
+/// returns the one that drives the interactive window view: the first marked
+/// `active`, or the first in entity order when none is marked. This is the
+/// one rule shared with the live editor session (`environment_from_store`),
+/// so the file and the world never disagree.
 pub fn select_active_camera(cameras: &[CameraDesc]) -> Option<CameraDesc> {
-    let active = cameras.iter().filter(|camera| camera.active).count();
-    if active > 1 {
-        eprintln!("scene: {active} active cameras; the first marked one is used");
-    }
     cameras
         .iter()
         .find(|camera| camera.active)
@@ -4244,6 +4257,116 @@ Scene(
             serde_json::from_str::<CameraTarget>(r#"{"Texture":{"id":"x","width":4,"height":0}}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn camera_viewport_round_trips_and_stays_absent_by_default() {
+        let split = CameraDesc {
+            viewport: Some(CameraViewport::relative(0.0, 0.0, 0.5, 1.0).expect("valid")),
+            active: true,
+            order: -1,
+            ..CameraDesc::default()
+        };
+        for text in [
+            ron::ser::to_string(&split).expect("ron"),
+            serde_json::to_string(&split).expect("json"),
+        ] {
+            let back: CameraDesc = if text.starts_with('{') {
+                serde_json::from_str(&text).expect("json round-trip")
+            } else {
+                ron::de::from_str(&text).expect("ron round-trip")
+            };
+            assert_eq!(back, split, "{text}");
+        }
+
+        // Invalid wire forms are rejected at deserialize time; a relative
+        // viewport is the snake_case enum form in both RON and JSON.
+        assert!(
+            ron::de::from_str::<CameraViewport>(
+                r#"relative(x: 0.0, y: 0.0, width: 0.5, height: 1.0)"#
+            )
+            .is_ok()
+        );
+        for bad in [
+            r#"{"relative":{"x":0.0,"y":0.0,"width":0.0,"height":1.0}}"#,
+            r#"{"relative":{"x":-0.5,"y":0.0,"width":0.5,"height":1.0}}"#,
+            r#"{"pixels":{"x":0,"y":0,"width":10,"height":0}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CameraViewport>(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(CameraViewport::relative(f32::NAN, 0.0, 0.5, 1.0).is_none());
+        assert_eq!(CameraViewport::pixels(0, 0, 0, 10), None, "zero extent");
+
+        // The default camera keeps its pre-viewport wire shape.
+        let plain = ron::ser::to_string(&CameraDesc::default()).expect("ron");
+        assert!(!plain.contains("viewport"), "viewport leaked into {plain}");
+    }
+
+    /// Several active cameras (each with its own region and order) survive a
+    /// scene save/load: #490 makes them a legitimate scene, not a conflict.
+    #[test]
+    fn several_active_cameras_round_trip_through_a_scene() {
+        let camera = |x: f32, width: f32, order: i32| {
+            serde_json::to_value(CameraDesc {
+                position: Vec3::new(x, 2.5, 9.0),
+                viewport: Some(
+                    CameraViewport::relative(x, 0.0, width, 1.0).expect("valid viewport"),
+                ),
+                order,
+                active: true,
+                ..CameraDesc::default()
+            })
+            .expect("camera json")
+        };
+        let mut scene = Scene::default();
+        for (id, camera) in [
+            ("left", camera(0.0, 0.5, 0)),
+            ("right", camera(0.5, 0.5, 1)),
+        ] {
+            let mut components = BTreeMap::new();
+            components.insert("Name".to_owned(), serde_json::json!(id));
+            components.insert("Camera".to_owned(), camera);
+            scene.entities.push(EntityDesc {
+                id: Some(id.to_owned()),
+                name: id.to_owned(),
+                components,
+                ..EntityDesc::default()
+            });
+        }
+        scene.promote_to_current();
+        let text = scene.to_ron().expect("save");
+        let reloaded = Scene::from_ron(&text).expect("reload");
+        let cameras: Vec<CameraDesc> = reloaded
+            .entities
+            .iter()
+            .filter_map(|entity| {
+                entity
+                    .components
+                    .get("Camera")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+            })
+            .collect();
+        assert_eq!(cameras.len(), 2, "{text}");
+        assert!(cameras.iter().all(|camera| camera.active));
+        assert_eq!(cameras[0].order, 0);
+        assert_eq!(cameras[1].order, 1);
+        assert_eq!(
+            cameras[1]
+                .viewport
+                .expect("right viewport")
+                .resolve((640, 480)),
+            Some(ViewportRect {
+                x: 320,
+                y: 0,
+                width: 320,
+                height: 480
+            })
+        );
+        // The primary follows the first active camera.
+        assert_eq!(reloaded.active_camera().map(|c| c.position.x), Some(0.0));
     }
 
     #[test]

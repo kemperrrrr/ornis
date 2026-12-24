@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=560) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
+// qual:allow(srp, file_length=640) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
 // qual:allow(srp, max_independent_clusters=4) reason: "the field math, the bounce, the facing normal and the trail ring are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
@@ -42,7 +42,9 @@ use ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT;
 use ornis_gpu_abi::particles::UNIT_SCALE;
 
 use crate::particles::EmitterRuntime;
+use crate::particles::LookCurve;
 use crate::particles::ParticleCollision;
+use crate::particles::ParticleCurveKey;
 use crate::particles::ParticleEmitter;
 use crate::particles::ParticleField;
 use crate::particles::ParticleSettings;
@@ -144,6 +146,8 @@ pub struct SimParticle {
     pub angular_speed: f32,
     /// Flipbook playback state of the sprite atlas.
     pub flipbook: Flipbook,
+    /// Interior keys of the size/colour curve.
+    pub curve: LookCurve,
     /// Trail length in history points (`0` keeps the point sprite).
     pub trail_length: u32,
     /// Valid history entries, at most [`Self::trail_length`].
@@ -176,6 +180,7 @@ impl SimParticle {
             angle: 0.0,
             angular_speed: 0.0,
             flipbook: Flipbook::NONE,
+            curve: LookCurve::NONE,
             trail_length: 0,
             trail_count: 0,
             trail_head: 0,
@@ -193,21 +198,87 @@ impl SimParticle {
         }
     }
 
-    /// Billboard size at the current age (the draw's interpolation).
-    pub fn size(&self) -> f32 {
-        mix(self.size_start, self.size_end, self.age_fraction())
-    }
-
-    /// Linear RGBA at the current age (the draw's interpolation).
-    pub fn color(&self) -> Vec4 {
-        let fraction = self.age_fraction();
-        Vec4::new(
-            mix(self.color_start.x, self.color_end.x, fraction),
-            mix(self.color_start.y, self.color_end.y, fraction),
-            mix(self.color_start.z, self.color_end.z, fraction),
-            mix(self.color_start.w, self.color_end.w, fraction),
+    /// Billboard size and linear RGBA at the current age: the draw's curve
+    /// evaluation, mirrored from the kernel's `Particle::look`.
+    pub fn look(&self) -> (f32, Vec4) {
+        evaluate_look(
+            self.age_fraction(),
+            (self.size_start, self.size_end),
+            (self.color_start, self.color_end),
+            self.curve.keys(),
         )
     }
+
+    /// Billboard size at the current age.
+    pub fn size(&self) -> f32 {
+        self.look().0
+    }
+
+    /// Linear RGBA at the current age.
+    pub fn color(&self) -> Vec4 {
+        self.look().1
+    }
+}
+
+/// Size and linear RGBA at age fraction `t`: the host mirror of the shader's
+/// curve evaluation.
+///
+/// `size` and `color` are the `(start, end)` endpoint pairs at times `0`/`1`.
+/// The profile is piecewise linear through them and `keys` (ordered by time),
+/// held constant outside the outer keys. With no keys the arithmetic is the
+/// plain endpoint mix `start + (end - start) · t`, so a default emitter is
+/// unchanged.
+#[must_use]
+pub fn evaluate_look(
+    t: f32,
+    size: (f32, f32),
+    color: (Vec4, Vec4),
+    keys: &[ParticleCurveKey],
+) -> (f32, Vec4) {
+    let (size_start, size_end) = size;
+    let (color_start, color_end) = color;
+    let mut time = 0.0;
+    let mut size = size_start;
+    let mut color = color_start;
+    let mut index = 0;
+    while index < keys.len() {
+        let key = keys[index];
+        if t <= key.time {
+            let span = key.time - time;
+            let local = if span > 0.0 {
+                ((t - time) / span).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            size = mix(size, key.size, local);
+            color = Vec4::new(
+                mix(color.x, key.color.x, local),
+                mix(color.y, key.color.y, local),
+                mix(color.z, key.color.z, local),
+                mix(color.w, key.color.w, local),
+            );
+        } else {
+            size = key.size;
+            color = key.color;
+        }
+        time = key.time;
+        index += 1;
+    }
+    let tail = 1.0 - time;
+    let local = if tail > 0.0 {
+        ((t - time) / tail).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (
+        mix(size, size_end, local),
+        Vec4::new(
+            mix(color.x, color_end.x, local),
+            mix(color.y, color_end.y, local),
+            mix(color.z, color_end.z, local),
+            mix(color.w, color_end.w, local),
+        ),
+    )
 }
 
 /// The hash finalizer of the spawn RNG (shared constants with the shader).
@@ -299,6 +370,8 @@ pub struct SpawnInput {
     pub atlas_columns: f32,
     /// Atlas grid rows.
     pub atlas_rows: f32,
+    /// Interior keys of the size/colour curve.
+    pub curve: LookCurve,
     /// Trail length in history points (`0` keeps the point sprite).
     pub trail_length: u32,
     /// Camera eye.
@@ -342,6 +415,7 @@ impl SpawnInput {
             frame_mode: flipbook.mode.kernel_id() as f32,
             atlas_columns: flipbook.columns as f32,
             atlas_rows: flipbook.rows as f32,
+            curve: LookCurve::from_keys(&emitter.curve),
             trail_length: emitter.trail_length.min(MAX_TRAIL_POINTS),
             camera,
             forward,
@@ -401,6 +475,7 @@ pub fn spawn(input: &SpawnInput, birth: u32) -> SimParticle {
             columns: input.atlas_columns,
             rows: input.atlas_rows,
         },
+        curve: input.curve,
         trail_length: input.trail_length,
         trail_count: if input.trail_length > 0 { 1 } else { 0 },
         trail_head: 0,

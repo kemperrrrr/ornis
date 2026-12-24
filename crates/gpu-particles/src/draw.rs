@@ -1,23 +1,24 @@
-// qual:allow(srp, file_length=460) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/trail/mesh vertex stages plus the fragment stage"
-// qual:allow(srp, max_independent_clusters=3) reason: "the atlas UV window is one small mapping beside the view helpers; both vertex stages share it"
+// qual:allow(srp, file_length=470) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/trail/mesh vertex stages plus the fragment stage"
+// qual:allow(srp, max_independent_clusters=3) reason: "the atlas UV window is one small mapping beside the view helpers; all vertex stages share it"
 //! Particle draw: the indirect args kernel plus the vertex/fragment stages.
 //!
-//! The args kernel publishes the indirect records of the live count: the
-//! billboard and trail ribbon records per rank window of the far-to-near list
-//! (the host alternates the two draws over the windows so a particle's ribbon
-//! and its sprite stay in depth order), and the indexed mesh record (index
-//! count of the frame's shared mesh) over the whole list. The billboard vertex
-//! stage expands one camera-facing quad per live particle record (four
-//! vertices, triangle strip, no vertex buffer); the trail vertex stage expands
-//! the record's bounded history into a ribbon strip; the mesh vertex stage
-//! draws the shared mesh once per particle (`vs_main_mesh`, indexed, the
-//! g-buffer vertex layout), transforming each vertex by the particle's
-//! position and size. Every stage writes the same varyings, so the fragment
-//! stage runs unchanged for all of them: it turns the UV into a radial sprite,
-//! modulates it by the host-provided base-colour texture, fades it against the
-//! scene depth (soft particles: no hard seam where a sprite intersects
-//! geometry) and writes premultiplied colour, so one pipeline serves additive
-//! (`alpha = 0`) and alpha-blended emitters with `ONE / ONE_MINUS_SRC_ALPHA`.
+//! The args kernel publishes the indirect records of the live count: one set
+//! per rank window of the far-to-near list (a single set over the whole list
+//! when the order is irrelevant), holding the non-indexed billboard record,
+//! the trail ribbon record and the indexed mesh record (index count of the
+//! frame's shared mesh) so the host can alternate them in depth order. The
+//! billboard vertex stage expands one camera-facing quad per live particle
+//! record (four vertices, triangle strip, no vertex buffer); the trail vertex
+//! stage expands the record's bounded history into a ribbon strip; the mesh
+//! vertex stage draws the shared mesh once per particle (`vs_main_mesh`,
+//! indexed, the g-buffer vertex layout), transforming each vertex by the
+//! particle's position and size. Every stage writes the same varyings, so the
+//! fragment stage runs unchanged for all of them: it turns the UV into a
+//! radial sprite, modulates it by the host-provided base-colour texture, fades
+//! it against the scene depth (soft particles: no hard seam where a sprite
+//! intersects geometry) and writes premultiplied colour, so one pipeline
+//! serves additive (`alpha = 0`) and alpha-blended emitters with
+//! `ONE / ONE_MINUS_SRC_ALPHA`.
 
 use ornis_gpu_abi::particles::ARGS_BASE_VERTEX;
 use ornis_gpu_abi::particles::ARGS_FIRST_INDEX;
@@ -34,13 +35,13 @@ use ornis_gpu_abi::particles::ARGS_TRAIL_VERTEX_COUNT;
 use ornis_gpu_abi::particles::ARGS_VERTEX_COUNT;
 use ornis_gpu_abi::particles::ARGS_WINDOW_WORDS;
 use ornis_gpu_abi::particles::COL_CAMERA;
+use ornis_gpu_abi::particles::COL_DRAW;
 use ornis_gpu_abi::particles::COL_FORWARD;
 use ornis_gpu_abi::particles::COL_GRAVITY;
 use ornis_gpu_abi::particles::COL_INV_VIEW_PROJ;
 use ornis_gpu_abi::particles::COL_LIST;
 use ornis_gpu_abi::particles::COL_RIGHT;
 use ornis_gpu_abi::particles::COL_SPAWN;
-use ornis_gpu_abi::particles::COL_TRAIL;
 use ornis_gpu_abi::particles::COL_VIEW;
 use ornis_gpu_abi::particles::COL_VIEW_PROJ;
 use ornis_gpu_abi::particles::DEPTH_CLEAR;
@@ -159,16 +160,12 @@ fn capacity(params: Params) -> u32 {
 /// clear kernel's read-and-adjust idiom (a wrapped `u32` difference), so the
 /// next frame's simulate reads the true live count.
 ///
-/// The billboard and trail records are published per rank window of the
-/// far-to-near list (lane 1 of [`COL_TRAIL`] carries the window count): window
-/// `w` covers ranks `[w · bucket, min((w + 1) · bucket, live))` with
-/// `bucket = ceil(live / windows)` of both records, so the pass can draw a
-/// particle's ribbon and sprite in depth order. The mesh record still covers
-/// the whole list in one call.
+/// The records are the `draw_windows` rank windows of the list
+/// ([`COL_DRAW`]): window `w` covers ranks
+/// `[w · ceil(live / draw_windows), min((w + 1) · ceil(live / draw_windows),
+/// live))` of the billboard, trail ribbon and mesh records, so the host can
+/// alternate all three draws over the windows in far-to-near order.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
-// The shader subset has no `u32::div_ceil`: the widened division is its
-// manual form.
-#[allow(clippy::manual_div_ceil)]
 #[gpu_entry(compute(threads(1)))]
 pub fn cs_main_args(
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<ParticleParams>,
@@ -193,21 +190,21 @@ pub fn cs_main_args(
     };
     counters.atomic_add(write_word(params), live.wrapping_sub(survivors));
     let (_, index_count, _, _) = column::<{ COL_VIEW }>(params);
-    let (_, windows_lane, _, _) = column::<{ COL_TRAIL }>(params);
+    // The index count travels as a bitcast `u32`: an `f32` word would round
+    // counts past 2^24.
+    let indices = f32::to_bits(index_count);
+    let (windows_lane, _, _, _) = column::<{ COL_DRAW }>(params);
     // The host always uploads at least one window; the guard keeps a zeroed
     // frame block from dividing by zero, and the clamp keeps a stray value
     // inside the args buffer.
-    let requested = if windows_lane >= 1.0 {
-        windows_lane as u32
-    } else {
-        1
-    };
-    let windows = if requested < DRAW_WINDOWS {
-        requested
+    let requested = f32::to_bits(windows_lane);
+    let at_least_one = if requested > 0 { requested } else { 1 };
+    let windows = if at_least_one < DRAW_WINDOWS {
+        at_least_one
     } else {
         DRAW_WINDOWS
     };
-    let bucket = (live + windows - 1) / windows;
+    let bucket = live.div_ceil(windows);
     let mut window = 0;
     while window < windows {
         let start = window * bucket;
@@ -229,15 +226,14 @@ pub fn cs_main_args(
         args.store(base + ARGS_TRAIL_INSTANCE_COUNT, count);
         args.store(base + ARGS_TRAIL_FIRST_VERTEX, 0);
         args.store(base + ARGS_TRAIL_FIRST_INSTANCE, start);
+        // The shared mesh instances of the window.
+        args.store(base + ARGS_INDEX_COUNT, indices);
+        args.store(base + ARGS_INDEX_INSTANCE_COUNT, count);
+        args.store(base + ARGS_FIRST_INDEX, 0);
+        args.store(base + ARGS_BASE_VERTEX, 0);
+        args.store(base + ARGS_FIRST_INDEX_INSTANCE, start);
         window += 1;
     }
-    // The index count travels as a bitcast `u32`: an `f32` word would round
-    // counts past 2^24.
-    args.store(ARGS_INDEX_COUNT, f32::to_bits(index_count));
-    args.store(ARGS_INDEX_INSTANCE_COUNT, live);
-    args.store(ARGS_FIRST_INDEX, 0);
-    args.store(ARGS_BASE_VERTEX, 0);
-    args.store(ARGS_FIRST_INDEX_INSTANCE, 0);
 }
 
 /// Lane `ROW` of `view_proj · (x, y, z, w)`.
@@ -326,7 +322,7 @@ fn atlas_uv(particle: Particle, u: f32, v: f32) -> (f32, f32) {
 /// vertex stage collapses the instances it must not draw because the indirect
 /// record counts every live particle. A negative gate draws every value.
 #[inline(always)]
-fn gated_size(particle: Particle, style: f32, mode: f32) -> f32 {
+fn gated_size(particle: Particle, size: f32, style: f32, mode: f32) -> f32 {
     let style_scale = if style == STYLE_ALL {
         1.0
     } else {
@@ -337,7 +333,16 @@ fn gated_size(particle: Particle, style: f32, mode: f32) -> f32 {
     } else {
         matched(particle.blend, mode)
     };
-    particle.size() * style_scale * mode_scale
+    size * style_scale * mode_scale
+}
+
+/// Curve-evaluated colour and the style/blend-gated quad scale.
+#[inline(always)]
+fn scaled_look(particle: Particle, params: Params) -> (f32, f32, f32, f32, f32) {
+    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
+    let (size, red, green, blue, alpha) = particle.look();
+    let scale = gated_size(particle, size, style, mode);
+    (scale, red, green, blue, alpha)
 }
 
 /// Billboard vertex stage: one camera-facing quad per particle record.
@@ -356,8 +361,8 @@ pub fn vs_main(
     let (right, up, _) = view_basis(params);
     // Draw gates: lane 0 is the style of this pipeline (billboard), lane 2 the
     // blend mode of the forward layer. Negative draws every particle.
-    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
-    let scale = gated_size(particle, style, mode);
+    // One curve evaluation per vertex feeds both the quad size and the colour.
+    let (scale, red, green, blue, alpha) = scaled_look(particle, params);
     // The corner turns with the particle angle around the quad centre, so a
     // textured sprite rotates; the UV stays the unrotated corner, which ties
     // the texel to the geometry that carries it.
@@ -373,12 +378,7 @@ pub fn vs_main(
     );
     let (u, v) = atlas_uv(particle, sx * UV_HALF + UV_HALF, UV_HALF - sy * UV_HALF);
     vertex_store_2::<{ UV_LOCATION }>(u, v);
-    vertex_store_4::<{ COLOR_LOCATION }>(
-        particle.color_lane::<0>(),
-        particle.color_lane::<1>(),
-        particle.color_lane::<2>(),
-        particle.color_lane::<{ ALPHA_LANE as usize }>(),
-    );
+    vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
     // Third and fourth lanes: the quad's linear corner coordinates, so the
     // fragment can build the disc mask after interpolation (interpolating
     // the mask itself would average zeros). Mesh particles write the centre.
@@ -401,8 +401,7 @@ pub fn vs_main_mesh(
 ) {
     let particle = load_draw(particles, instance_index() * RECORD_WORDS);
     let (right, up, forward) = view_basis(params);
-    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
-    let scale = gated_size(particle, style, mode);
+    let (scale, red, green, blue, alpha) = scaled_look(particle, params);
     let x = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 0>();
     let y = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 1>();
     let z = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 2>();
@@ -423,12 +422,7 @@ pub fn vs_main_mesh(
     let input_v = vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 1>();
     let (u, v) = atlas_uv(particle, input_u, input_v);
     vertex_store_2::<{ UV_LOCATION }>(u, v);
-    vertex_store_4::<{ COLOR_LOCATION }>(
-        particle.color_lane::<0>(),
-        particle.color_lane::<1>(),
-        particle.color_lane::<2>(),
-        particle.color_lane::<{ ALPHA_LANE as usize }>(),
-    );
+    vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
     vertex_store_4::<{ DEPTH_LOCATION }>(-particle.key, particle.blend, 0.0, 0.0);
 }
 
@@ -516,7 +510,8 @@ pub fn vs_main_trail(
     let across = vec_unit_or(vec_cross(tangent, forward), right);
     let age = trail_age(&trail, particle.trail_head, entry);
     let fraction = particle.curve_fraction(age);
-    let half_width = particle.size_at(fraction);
+    // One curve evaluation per vertex feeds both the ribbon width and colour.
+    let (half_width, red, green, blue, alpha) = particle.look_at(fraction);
     let sign = if side == 0 { -1.0 } else { 1.0 };
     let world = vec_add(point, vec_scale(across, half_width * sign * gate));
     vertex_position(
@@ -531,12 +526,7 @@ pub fn vs_main_trail(
         entry as f32 / live as f32,
     );
     vertex_store_2::<{ UV_LOCATION }>(u, v);
-    vertex_store_4::<{ COLOR_LOCATION }>(
-        particle.color_lane_at::<0>(fraction),
-        particle.color_lane_at::<1>(fraction),
-        particle.color_lane_at::<2>(fraction),
-        particle.color_lane_at::<{ ALPHA_LANE as usize }>(fraction),
-    );
+    vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
     let (cx, cy, cz, _) = column::<{ COL_CAMERA }>(params);
     let depth = -view_key(point, Vec3::new(cx, cy, cz), forward);
     vertex_store_4::<{ DEPTH_LOCATION }>(depth, particle.blend, sign * gate, 0.0);

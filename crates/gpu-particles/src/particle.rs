@@ -1,12 +1,14 @@
 //! The particle record value type.
 //!
 //! [`Particle`] is one record of the list as the kernels move it (see
-//! [`ornis_gpu_abi::particles`] for the word layout) and [`Flipbook`] is its
-//! sprite-atlas playback state. Both are plain value types shared by the
-//! shader and the host reference, so the curve helpers here are the single
-//! implementation of the age-to-colour/size mapping.
+//! [`ornis_gpu_abi::particles`] for the word layout), [`Curve`]/[`CurveKey`]
+//! carry its interior size/colour keys and [`Flipbook`] is its sprite-atlas
+//! playback state. All are plain value types shared by the shader and the host
+//! reference, so the curve helpers here are the single implementation of the
+//! age-to-colour/size mapping.
 
 use ornis_gpu_abi::particles::FLIPBOOK_ONCE;
+use ornis_gpu_abi::particles::MAX_CURVE_KEYS;
 use ornis_gpu_abi::particles::STREAM_FLIPBOOK;
 use ornis_gpu_abi::particles::TRAIL_WORDS;
 use ornis_gpu_shader::Vec3;
@@ -28,7 +30,7 @@ pub struct Flipbook {
     pub rate: f32,
     /// Frames in the sprite atlas.
     pub count: f32,
-    /// Mode: [`FLIPBOOK_LOOP`] or
+    /// Mode: [`FLIPBOOK_LOOP`](ornis_gpu_abi::particles::FLIPBOOK_LOOP) or
     /// [`FLIPBOOK_ONCE`].
     pub mode: f32,
     /// Atlas grid columns.
@@ -86,6 +88,112 @@ pub fn flipbook_phase(birth: u32) -> f32 {
     crate::rng::hash_unit(birth, STREAM_FLIPBOOK)
 }
 
+/// One interior key of the size/colour curve: the look at an age fraction
+/// between the record's two endpoints.
+#[derive(Clone, Copy)]
+pub struct CurveKey {
+    /// Age fraction of the key, in `(0, 1)`.
+    pub time: f32,
+    /// Billboard size at the key.
+    pub size: f32,
+    /// Red lane of the linear colour at the key.
+    pub red: f32,
+    /// Green lane of the linear colour at the key.
+    pub green: f32,
+    /// Blue lane of the linear colour at the key.
+    pub blue: f32,
+    /// Alpha lane of the linear colour at the key.
+    pub alpha: f32,
+}
+
+impl CurveKey {
+    /// The neutral key: zero time and zero look.
+    pub const EMPTY: Self = Self {
+        time: 0.0,
+        size: 0.0,
+        red: 0.0,
+        green: 0.0,
+        blue: 0.0,
+        alpha: 0.0,
+    };
+}
+
+/// Interior keys of one particle's size/colour curve.
+///
+/// The endpoints stay in the record's own words: the curve is the piecewise
+/// linear profile through the endpoint at time `0`, the keys (ordered by
+/// time) and the endpoint at time `1`. A count of zero is the plain 2-key
+/// linear pair of a default emitter.
+#[derive(Clone, Copy)]
+pub struct Curve {
+    /// Number of keys in force (`0..=MAX_CURVE_KEYS`).
+    pub count: f32,
+    /// First interior key.
+    pub key0: CurveKey,
+    /// Second interior key (empty past the count).
+    pub key1: CurveKey,
+    /// Third interior key.
+    pub key2: CurveKey,
+    /// Fourth interior key.
+    pub key3: CurveKey,
+}
+
+impl Curve {
+    /// No interior keys: the linear endpoint pair.
+    pub const EMPTY: Self = Self {
+        count: 0.0,
+        key0: CurveKey::EMPTY,
+        key1: CurveKey::EMPTY,
+        key2: CurveKey::EMPTY,
+        key3: CurveKey::EMPTY,
+    };
+
+    /// The key field at `index`, or `None` past the last field.
+    ///
+    /// One arm per field of the struct: the assertion below walks this to tie
+    /// [`MAX_CURVE_KEYS`] to the fields the record and the uniform carry.
+    const fn field(index: u32) -> Option<CurveKey> {
+        let curve = Self::EMPTY;
+        match index {
+            0 => Some(curve.key0),
+            1 => Some(curve.key1),
+            2 => Some(curve.key2),
+            3 => Some(curve.key3),
+            _ => None,
+        }
+    }
+
+    /// Number of concrete key fields of the struct.
+    const KEY_FIELDS: u32 = {
+        let mut count = 0;
+        while Self::field(count).is_some() {
+            count += 1;
+        }
+        count
+    };
+
+    /// The key at `index` (`0..count`).
+    ///
+    /// The shader has no arrays, so the four keys are selected with an
+    /// if-chain; the loop only ever asks for an index below the count.
+    #[inline(always)]
+    fn key(&self, index: u32) -> CurveKey {
+        if index == 0 {
+            self.key0
+        } else if index == 1 {
+            self.key1
+        } else if index == 2 {
+            self.key2
+        } else {
+            self.key3
+        }
+    }
+}
+
+// The record stores and the uniform packs one slot per key field of `Curve`:
+// raising MAX_CURVE_KEYS without adding a field would drop keys silently.
+const _: () = assert!(MAX_CURVE_KEYS == Curve::KEY_FIELDS);
+
 /// One particle, as the record stores it (see [`ornis_gpu_abi::particles`]).
 ///
 /// A plain value type: the simulation helpers take and return it by value, so
@@ -135,6 +243,8 @@ pub struct Particle {
     pub angular_speed: f32,
     /// Flipbook playback state of the sprite atlas.
     pub flipbook: Flipbook,
+    /// Interior keys of the size/colour curve.
+    pub curve: Curve,
     /// Trail length in history points (`0` keeps the point sprite).
     pub trail_length: u32,
     /// Valid history entries, at most [`Self::trail_length`].
@@ -167,36 +277,73 @@ impl Particle {
         }
     }
 
+    /// Billboard size and linear RGBA at curve parameter `t` in `[0, 1]`,
+    /// returned as `(size, red, green, blue, alpha)`.
+    ///
+    /// The profile is piecewise linear through the endpoint at time `0`, the
+    /// interior keys and the endpoint at time `1` (see [`Curve`]). With no
+    /// interior keys the arithmetic is the plain endpoint mix
+    /// `start + (end - start) · t`, so a default emitter is unchanged.
+    #[must_use]
+    pub fn look_at(&self, t: f32) -> (f32, f32, f32, f32, f32) {
+        let count = self.curve.count as u32;
+        let mut time = 0.0;
+        let mut size = self.size_start;
+        let mut red = self.start_red;
+        let mut green = self.start_green;
+        let mut blue = self.start_blue;
+        let mut alpha = self.start_alpha;
+        let mut index = 0u32;
+        while index < count {
+            let key = self.curve.key(index);
+            if t <= key.time {
+                let span = key.time - time;
+                let local = if span > 0.0 {
+                    clamp((t - time) / span, 0.0, 1.0)
+                } else {
+                    1.0
+                };
+                size = mix(size, key.size, local);
+                red = mix(red, key.red, local);
+                green = mix(green, key.green, local);
+                blue = mix(blue, key.blue, local);
+                alpha = mix(alpha, key.alpha, local);
+            } else {
+                size = key.size;
+                red = key.red;
+                green = key.green;
+                blue = key.blue;
+                alpha = key.alpha;
+            }
+            time = key.time;
+            index += 1;
+        }
+        let tail = 1.0 - time;
+        let local = if tail > 0.0 {
+            clamp((t - time) / tail, 0.0, 1.0)
+        } else {
+            1.0
+        };
+        (
+            mix(size, self.size_end, local),
+            mix(red, self.end_red, local),
+            mix(green, self.end_green, local),
+            mix(blue, self.end_blue, local),
+            mix(alpha, self.end_alpha, local),
+        )
+    }
+
+    /// Billboard size and linear RGBA at the current age: the draw's curve
+    /// evaluation, returned as `(size, red, green, blue, alpha)`.
+    #[must_use]
+    pub fn look(&self) -> (f32, f32, f32, f32, f32) {
+        self.look_at(self.age_fraction())
+    }
+
     /// Billboard size at the current age.
     #[must_use]
     pub fn size(&self) -> f32 {
-        self.size_at(self.age_fraction())
-    }
-
-    /// Billboard size at curve parameter `fraction`.
-    #[must_use]
-    pub fn size_at(&self, fraction: f32) -> f32 {
-        mix(self.size_start, self.size_end, fraction)
-    }
-
-    /// Colour lane `LANE` at the current age.
-    #[must_use]
-    pub fn color_lane<const LANE: usize>(&self) -> f32 {
-        self.color_lane_at::<LANE>(self.age_fraction())
-    }
-
-    /// Colour lane `LANE` at curve parameter `fraction`.
-    #[must_use]
-    pub fn color_lane_at<const LANE: usize>(&self, fraction: f32) -> f32 {
-        if LANE == 0 {
-            mix(self.start_red, self.end_red, fraction)
-        } else if LANE == 1 {
-            mix(self.start_green, self.end_green, fraction)
-        } else if LANE == 2 {
-            mix(self.start_blue, self.end_blue, fraction)
-        } else {
-            mix(self.start_alpha, self.end_alpha, fraction)
-        }
+        self.look().0
     }
 }
 

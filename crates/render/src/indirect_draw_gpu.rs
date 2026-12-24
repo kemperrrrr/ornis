@@ -425,6 +425,7 @@ fn submit_stages_spheres_only_for_indirect() {
         .insert(crate::gpu_resources::GpuSurfaceState {
             size: (W, H),
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         });
     engine
         .world_mut()

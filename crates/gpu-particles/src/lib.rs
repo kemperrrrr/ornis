@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=316) reason: "one kernel crate root: the parameter struct, the shared vector helpers and the spawn/integrate/trail math the host reference calls"
+// qual:allow(srp, file_length=325) reason: "one kernel crate root: the parameter struct, the shared vector helpers and the spawn/integrate/trail math the host reference calls"
 //! GPU particle system kernels for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One ping-pong list of self-contained particle records is advanced every
@@ -51,6 +51,8 @@ pub mod rng;
 pub mod simulate;
 pub mod sort;
 
+pub use particle::Curve;
+pub use particle::CurveKey;
 pub use particle::Flipbook;
 pub use particle::Particle;
 pub use particle::flipbook_frame;
@@ -209,6 +211,8 @@ pub struct SpawnDesc {
     pub atlas_columns: f32,
     /// Atlas grid rows.
     pub atlas_rows: f32,
+    /// Interior keys of the size/colour curve.
+    pub curve: Curve,
     /// Trail length in history points (`0` keeps the point sprite).
     pub trail_length: u32,
     /// Camera eye, for the initial sort key.
@@ -279,6 +283,7 @@ pub fn spawn_particle(desc: SpawnDesc, birth: u32) -> Particle {
             columns: desc.atlas_columns,
             rows: desc.atlas_rows,
         },
+        curve: desc.curve,
         trail_length: desc.trail_length,
         trail_count: if desc.trail_length > 0 { 1 } else { 0 },
         trail_head: 0,
@@ -378,6 +383,7 @@ pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
         angle: wrap_angle(particle.angle + particle.angular_speed * step.dt),
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook.at(age, particle.birth),
+        curve: particle.curve,
         trail_length: particle.trail_length,
         trail_count: particle.trail_count,
         trail_head: particle.trail_head,
@@ -433,6 +439,7 @@ pub fn push_trail(particle: Particle) -> Particle {
         angle: particle.angle,
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook,
+        curve: particle.curve,
         trail_length: particle.trail_length,
         trail_count,
         trail_head,

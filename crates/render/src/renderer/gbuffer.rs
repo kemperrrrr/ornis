@@ -799,6 +799,7 @@ impl Renderer3D {
         g: &GbufferTargets<'_>,
         mesh: &Mesh,
         indirect: bool,
+        require_meshlets: bool,
     ) -> bool {
         assert!(g.motion.is_none() && g.previous_depth.is_none());
         let guard = read_lock(&self.culler);
@@ -842,8 +843,8 @@ impl Renderer3D {
         let mut pass = begin_gbuffer_pass(encoder, &attachments, g.depth, wgpu::LoadOp::Load);
         match (indirect, meshlets.as_ref()) {
             (true, Some(meshlets)) => self.draw_meshlet_batch(&mut pass, mesh, meshlets, false),
-            (true, None) => return false,
-            (false, _) => self.draw_shared_batch(device, &mut pass, mesh, batch, false),
+            (true, None) if require_meshlets => return false,
+            _ => self.draw_shared_batch(device, &mut pass, mesh, batch, false),
         }
         true
     }

@@ -58,6 +58,7 @@ mod shadows;
 #[cfg(test)]
 pub(crate) mod test_util;
 mod triangle_cull;
+mod window_view;
 
 pub(crate) use aa::{AaPipelines, AaState, AaUniform};
 /// Anti-aliasing pass inputs (re-exported for pass authors; see
@@ -99,6 +100,7 @@ pub use occlusion::{
     OcclusionCounts, OcclusionSnapshot, hiz_reference_occluded, hiz_reference_pyramid,
     hiz_reference_sphere_occluded,
 };
+pub(crate) use triangle_cull::PrepassRole;
 use triangle_cull::bind_custom_indices;
 pub use triangle_cull::{MIN_CULLED_TRIANGLES, TriangleCulling};
 #[cfg(feature = "test-util")]
@@ -456,6 +458,10 @@ pub struct Renderer3D {
     /// Format override of the next composite output (camera render targets,
     /// see [`Renderer3D::set_output_format`]); `None` means [`Self::format`].
     output_format: std::sync::RwLock<Option<wgpu::TextureFormat>>,
+    /// Region and load policy of the next presented-target write (several
+    /// window cameras per frame, see [`Renderer3D::set_window_view`]);
+    /// default is the whole target, cleared.
+    window_view: std::sync::RwLock<window_view::WindowView>,
     width: u32,
     height: u32,
     gbuffer: GBufferTextures,
@@ -508,16 +514,44 @@ pub struct Renderer3D {
     /// GPU-side copy of the last frame's palette slots: the motion-vector
     /// history of GPU-IK entries, whose palette never reaches the host.
     palette_history: std::sync::RwLock<wgpu::Buffer>,
-    /// Palette slot each entity held last frame (GPU-IK history lookup).
+    /// Palette slot each entity held at the last window staging (GPU-IK
+    /// history lookup). Only the window staging writes it: a texture-camera
+    /// pass reuses the staged custom draws instead of re-staging, so it
+    /// cannot replace the map with its filtered subset, and the window upload
+    /// rewrites it with the full set afterwards. Palette growth clears it
+    /// (the palette history is recreated empty).
     previous_ik_slots: std::sync::RwLock<HashMap<Entity, u32>>,
     /// GPU-side copy of the last presented frame's model matrix per
-    /// per-object slot: the motion-vector history of attach records the
-    /// GPU-IK pass patches in place. Slots reorder between frames, so
-    /// [`Self::previous_attach_slots`] keys the lookup by entity.
+    /// per-object slot: the motion-vector history of every record, including
+    /// the attach ones the GPU-IK pass patches in place. One compute pass
+    /// rotates it for all slots (see [`crate::ik`]); slots reorder between
+    /// frames, so the attach lookup is keyed by entity.
     attach_model_history: std::sync::RwLock<wgpu::Buffer>,
     /// Per-object slot each attached object held in the last presented
     /// frame (the attach history lookup).
     previous_attach_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// Palette slot of each attached object's target palette in the last
+    /// presented frame: the attach pass patches the palette on the GPU, so
+    /// the CPU previous palette cannot know its delta and the next frame
+    /// reprojects from the GPU history by entity instead.
+    previous_attach_palette_slots: std::sync::RwLock<HashMap<Entity, u32>>,
+    /// History source words the per-object model history pass reads: the
+    /// header (slot count, order flag, publication generation) and the slot
+    /// mapping (see [`crate::ik`]). Written once per frame by the record
+    /// upload.
+    history_source: std::sync::RwLock<wgpu::Buffer>,
+    /// Dense entity order the per-object history was last published for:
+    /// the slot mapping of an upload is computed against it, and a camera
+    /// pre-pass never replaces it (only the window frame publishes).
+    published_history: std::sync::RwLock<crate::ik::HistoryAlignment>,
+    /// Publication generation of the per-object history: bumped by every
+    /// window publish and by every invalidation (buffer growth), so an
+    /// upload can only claim alignment with a snapshot of the same
+    /// generation.
+    history_generation: std::sync::atomic::AtomicU32,
+    /// Per-object slots the history pass covers this frame (the record
+    /// count of the last upload).
+    history_slots: std::sync::atomic::AtomicU32,
     /// Per-object slot each attached object holds in the staged frame.
     staged_attach_slots: std::sync::RwLock<HashMap<Entity, u32>>,
     /// Motion-vector validity of the staged attached objects: valid only
@@ -1387,6 +1421,18 @@ mod mannequin_dag_gpu;
 #[cfg(test)]
 #[path = "../mannequin_joint_gpu.rs"]
 mod mannequin_joint_gpu;
+
+#[cfg(test)]
+#[path = "../mannequin_lod_gpu.rs"]
+mod mannequin_lod_gpu;
+
+#[cfg(test)]
+#[path = "../mannequin_calibrate_gpu.rs"]
+mod mannequin_calibrate_gpu;
+
+#[cfg(test)]
+#[path = "../mannequin_timer_gpu.rs"]
+mod mannequin_timer_gpu;
 
 #[cfg(test)]
 #[path = "../meshlet_draw_gpu.rs"]

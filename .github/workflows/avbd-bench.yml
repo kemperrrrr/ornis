@@ -1,12 +1,14 @@
 # AVBD full-step benchmark on Linux/Vulkan (lavapipe).
 #
 # Required vs informational:
-# - REQUIRED correctness gate: the harness asserts zero GPU fallbacks and the
-#   180-step trajectory parity limits. A red run means the device path diverged
-#   or fell back, not that it was slower.
+# - REQUIRED correctness gate: the harness asserts zero GPU fallbacks, the
+#   per-step one-step local parity norm (issue #524) and, on the small scene,
+#   the 180-step trajectory parity limits. A red run means the device path
+#   diverged or fell back, not that it was slower.
 # - INFORMATIONAL performance report: there is no timing threshold. Step times
 #   depend on the runner and the Mesa/lavapipe version, so they are published
-#   for comparison, never used to fail the job.
+#   for comparison, never used to fail the job. On the 1k-body run the long
+#   drift is informational too: it is chaos-dominated, the local norm is the gate.
 #
 # Results are uploaded as an artifact and mirrored into the job summary.
 name: AVBD trajectory benchmark
@@ -67,17 +69,37 @@ jobs:
           cargo bench -p ornis-physics --features gpu --bench gpu_avbd_trajectory 2>&1 | tee target/avbd-trajectory.log
           {
             echo '## AVBD full-step benchmark (Linux/Vulkan, lavapipe)'
-            echo 'Informational timings; required gate is fallbacks == 0 and 180-step parity.'
+            echo 'Informational timings; required gate is fallbacks == 0, the local one-step norm and the 180-step parity limits.'
             echo '```'
             cat target/avbd-trajectory.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload benchmark log
+      - name: Measure 1k-body parity on Linux/Vulkan
+        shell: bash
+        run: |
+          set -o pipefail
+          # Short horizons: the local one-step norm is what gates here, and a
+          # 1k-body CPU reference step is seconds, not milliseconds. The long
+          # drift is printed as the informational chaos indicator (#524).
+          ORNIS_AVBD_STACKS=250 ORNIS_AVBD_PER_STACK=4 \
+          ORNIS_AVBD_STEPS=5 ORNIS_AVBD_WARMUP_STEPS=1 \
+          ORNIS_AVBD_RUNS=1 ORNIS_AVBD_SETTLE_STEPS=30 \
+          ORNIS_AVBD_PARITY_STEPS=10 \
+          cargo bench -p ornis-physics --features gpu --bench gpu_avbd_trajectory 2>&1 | tee target/avbd-trajectory-1k.log
+          {
+            echo '## AVBD 1k-body parity (Linux/Vulkan, lavapipe)'
+            echo 'Required gate: zero fallbacks and the one-step local norm; long drift is informational.'
+            echo '```'
+            cat target/avbd-trajectory-1k.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: avbd-trajectory-linux-vulkan
-          path: target/avbd-trajectory.log
+          path: target/avbd-trajectory*.log
           retention-days: 14
           if-no-files-found: error

@@ -210,7 +210,7 @@ impl Renderer3D {
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("taa pass"),
             color_attachments: &[
-                Some(clear_color_attachment(target)),
+                Some(self.window_color_attachment(target)),
                 Some(clear_color_attachment(history_write)),
             ],
             depth_stencil_attachment: None,
@@ -218,6 +218,7 @@ impl Renderer3D {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        self.confine_to_window_view(&mut rpass);
         rpass.set_pipeline(&self.aa_passes.taa);
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
@@ -303,12 +304,13 @@ impl Renderer3D {
         });
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("aa edge pass"),
-            color_attachments: &[Some(clear_color_attachment(target))],
+            color_attachments: &[Some(self.window_color_attachment(target))],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        self.confine_to_window_view(&mut rpass);
         rpass.set_pipeline(&self.aa_passes.edge);
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);

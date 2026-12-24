@@ -74,6 +74,26 @@ pub const FLIPBOOK_MODE: u32 = 27;
 pub const ATLAS_COLUMNS: u32 = 28;
 /// Rows of the sprite atlas grid.
 pub const ATLAS_ROWS: u32 = 29;
+/// Interior keys the look curve packs into one record.
+///
+/// A particle's look curve is the 2-key linear pair [`SIZE_START`]/
+/// [`SIZE_END`] and [`COLOR_START`]/[`COLOR_END`] at times `0`/`1`, refined by
+/// up to this many interior keys at increasing times inside `(0, 1)`. A
+/// default emitter has none, so its record evaluates the plain linear pair.
+pub const MAX_CURVE_KEYS: u32 = 4;
+/// Words of one interior curve key: time, size and linear RGBA.
+pub const CURVE_KEY_WORDS: u32 = 6;
+/// Interior key count (`0..=MAX_CURVE_KEYS`).
+pub const CURVE_COUNT: u32 = ATLAS_ROWS + 1;
+/// First word of the interior keys ([`CURVE_KEY_WORDS`] each, ordered by
+/// time).
+pub const CURVE_KEYS: u32 = CURVE_COUNT + 1;
+/// Word of an interior key's age fraction.
+pub const CURVE_KEY_TIME: u32 = 0;
+/// Word of an interior key's billboard size.
+pub const CURVE_KEY_SIZE: u32 = 1;
+/// First word of an interior key's linear RGBA.
+pub const CURVE_KEY_COLOR: u32 = 2;
 /// Trail length of the emitter, in history points (`0` draws the point
 /// sprite only).
 ///
@@ -81,30 +101,30 @@ pub const ATLAS_ROWS: u32 = 29;
 /// expands a ribbon through the history next to the point sprite. `n` points
 /// span `n - 1` ribbon segments, so the longest trail is
 /// [`MAX_TRAIL_POINTS`] points, i.e. seven segments.
-pub const TRAIL_LENGTH: u32 = 30;
+pub const TRAIL_LENGTH: u32 = CURVE_KEYS + MAX_CURVE_KEYS * CURVE_KEY_WORDS;
 /// Valid history entries, at most [`TRAIL_LENGTH`].
 ///
 /// Starts at one (the spawn point) and grows by one per simulation step until
 /// it reaches the trail length; a longer lifetime never overflows it.
-pub const TRAIL_COUNT: u32 = 31;
+pub const TRAIL_COUNT: u32 = TRAIL_LENGTH + 1;
 /// Ring index of the newest history entry.
 ///
 /// Entry `k` (0 is newest) sits at `(head + MAX_TRAIL_POINTS - k) %
 /// MAX_TRAIL_POINTS`; the ring wraps by overwriting the oldest entry, so
 /// the history is bounded by [`MAX_TRAIL_POINTS`] regardless of age.
-pub const TRAIL_HEAD: u32 = 32;
+pub const TRAIL_HEAD: u32 = TRAIL_COUNT + 1;
 /// First word of the history ring: [`MAX_TRAIL_POINTS`] entries of
 /// `(x, y, z, age)`.
-pub const TRAIL_BASE: u32 = 33;
+pub const TRAIL_BASE: u32 = TRAIL_HEAD + 1;
 
 /// `f32` words of one particle record.
 ///
-/// The record is fully self-contained: spawn state, the curves' endpoints,
-/// the flipbook playback settings (so the shared simulate pass never needs
-/// per-emitter data), the trail history ring and the values the sort and the
-/// draw need. Survivors and spawns append to a compact list without a side
-/// table; the history travels with the record through compaction and sorting,
-/// so it needs no identity mapping of its own.
+/// The record is fully self-contained: spawn state, the size/colour curve
+/// (two endpoints plus interior keys), the flipbook playback settings (so the
+/// shared simulate pass never needs per-emitter data), the trail history ring
+/// and the values the sort and the draw need. Survivors and spawns append to
+/// a compact list without a side table; the history travels with the record
+/// through compaction and sorting, so it needs no identity mapping of its own.
 pub const RECORD_WORDS: u32 = TRAIL_BASE + TRAIL_WORDS;
 
 /// Flipbook mode that wraps to the first frame after the last.
@@ -125,7 +145,7 @@ pub const STYLE_ALL: f32 = -1.0;
 /// the shader unpacks with `vec4_lane`, so the WGSL uniform layout (16-byte
 /// aligned vectors) and the plain `[[f32; 4]; N]` host struct agree by
 /// construction.
-pub const PARAM_COLUMNS: usize = 31;
+pub const PARAM_COLUMNS: usize = COL_TRAIL + 1;
 /// `(dt, spawn_count, first_birth, seed)`.
 pub const COL_FRAME: usize = 0;
 /// `(capacity, counter_write, sort_k_shift, sort_j_shift)`.
@@ -214,14 +234,32 @@ pub const COL_FLIPBOOK: usize = 28;
 ///
 /// `mode` is [`FLIPBOOK_LOOP`] or [`FLIPBOOK_ONCE`]; the other lanes are zero.
 pub const COL_FLIPBOOK_MODE: usize = 29;
-/// `(trail_length, draw_windows, reserved, reserved)` of the emitter.
+/// `(draw_windows, reserved, reserved, reserved)`.
+///
+/// `draw_windows` is the number of rank windows of the draw-indirect buffer
+/// the recording publishes ([`DRAW_WINDOWS`] when billboard, trail ribbon and
+/// mesh draws interleave by depth, `1` when the list order is irrelevant).
+/// The args kernel splits the live list into `draw_windows` windows of
+/// `ceil(live / draw_windows)` ranks; the host draws exactly as many windows.
+pub const COL_DRAW: usize = 30;
+/// `(count, reserved, reserved, reserved)` of the look curve's interior keys.
+///
+/// The spawn kernel copies the keys into the particle record, where the shared
+/// simulate pass and the draw read them; lanes past the count are zero.
+pub const COL_CURVE: usize = COL_DRAW + 1;
+/// First column of interior curve key `0`: each key is two `vec4`s,
+/// `(time, size, red, green)` then `(blue, alpha, reserved, reserved)`, and
+/// the keys follow each other every [`CURVE_KEY_COLUMNS`] columns.
+pub const COL_CURVE_KEY: usize = COL_CURVE + 1;
+/// Columns one interior curve key occupies.
+pub const CURVE_KEY_COLUMNS: usize = 2;
+/// Columns of the curve block: the count plus every key.
+pub const CURVE_COLUMNS: usize = 1 + MAX_CURVE_KEYS as usize * CURVE_KEY_COLUMNS;
+/// `(trail_length, reserved, reserved, reserved)` of the emitter.
 ///
 /// `trail_length` is the emitter's history length in points, clamped to
-/// [`MAX_TRAIL_POINTS`] by the host; the spawn copies it into the record. The
-/// frame block carries the number of draw windows in lane 1
-/// ([`DRAW_WINDOWS`]), which the args kernel splits the live list into;
-/// emitter blocks overwrite the column and are not read by the args dispatch.
-pub const COL_TRAIL: usize = 30;
+/// [`MAX_TRAIL_POINTS`] by the host; the spawn copies it into the record.
+pub const COL_TRAIL: usize = COL_CURVE + CURVE_COLUMNS;
 
 /// Field kind that adds no acceleration.
 pub const FIELD_NONE: u32 = 0;
@@ -277,27 +315,30 @@ pub const DEPTH_CLEAR: f32 = 1.0;
 /// instead of dividing by zero.
 pub const MIN_NORMAL_LEN2: f32 = 1.0e-30;
 
-/// `u32` words of the draw-indirect buffer.
+/// Rank windows the alpha draw splits the sorted list into.
 ///
-/// The buffer holds [`DRAW_WINDOWS`] rank windows of the far-to-near list, each
-/// a pair of records: the non-indexed billboard record at [`ARGS_BILLBOARD`]
-/// (`DrawIndirectArgs`: `(vertex_count, instance_count, first_vertex,
-/// first_instance)`) followed by the trail ribbon record at [`ARGS_TRAIL`]
-/// (which needs [`TRAIL_VERTEX_COUNT`] vertices instead of the billboard
-/// quad's four). After the windows comes the indexed mesh record at
-/// [`ARGS_MESH`] (`DrawIndexedIndirectArgs`: `(index_count, instance_count,
-/// first_index, base_vertex, first_instance)`), which still draws the whole
-/// list in one call.
-///
-/// The windows let the pass draw a particle's ribbon and its sprite in
-/// far-to-near order: with one window per particle the blend order is exact;
-/// a longer list splits into `ceil(live / DRAW_WINDOWS)` ranks per window, so
-/// an inversion needs two particles inside one window.
-pub const ARGS_WORDS: u32 = ARGS_MESH + ARGS_MESH_WORDS;
-/// Rank windows the trail/sprite draws alternate over.
+/// Billboard, trail ribbon and mesh particles are separate pipelines, so
+/// their draws are style-major; alternating them over the far-to-near list in
+/// rank windows keeps the blending order exact as long as one window holds
+/// one particle, and bounds an inversion to two particles of the same window
+/// (`ceil(live / DRAW_WINDOWS)` consecutive ranks) beyond that. Additive
+/// emitters need no order: their draws commute over the windows.
 pub const DRAW_WINDOWS: u32 = 16;
-/// Words of one window: the billboard record then the trail record.
-pub const ARGS_WINDOW_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_TRAIL_WORDS;
+/// `u32` words of one window: billboard, trail ribbon and indexed mesh records.
+pub const ARGS_WINDOW_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_TRAIL_WORDS + ARGS_MESH_WORDS;
+/// `u32` words of the draw-indirect buffer: [`DRAW_WINDOWS`] rank windows.
+///
+/// Window `w` starts at `w * ARGS_WINDOW_WORDS` and holds the non-indexed
+/// billboard record at [`ARGS_BILLBOARD`] (`DrawIndirectArgs`:
+/// `(vertex_count, instance_count, first_vertex, first_instance)`), the trail
+/// ribbon record at [`ARGS_TRAIL`] (which needs [`TRAIL_VERTEX_COUNT`]
+/// vertices instead of the billboard quad's four) and the indexed mesh record
+/// at [`ARGS_MESH`] (`DrawIndexedIndirectArgs`:
+/// `(index_count, instance_count, first_index, base_vertex, first_instance)`).
+/// The args kernel writes one set per rank window of the list and the host
+/// draws them in order; a recording with a single window draws the whole list
+/// as one set.
+pub const ARGS_WORDS: u32 = ARGS_WINDOW_WORDS * DRAW_WINDOWS;
 /// First word of the billboard record of a window.
 pub const ARGS_BILLBOARD: u32 = 0;
 /// Words of the non-indexed billboard record.
@@ -306,8 +347,8 @@ pub const ARGS_BILLBOARD_WORDS: u32 = 4;
 pub const ARGS_TRAIL: u32 = ARGS_BILLBOARD + ARGS_BILLBOARD_WORDS;
 /// Words of the non-indexed trail record.
 pub const ARGS_TRAIL_WORDS: u32 = 4;
-/// First word of the indexed mesh record (after every window).
-pub const ARGS_MESH: u32 = DRAW_WINDOWS * ARGS_WINDOW_WORDS;
+/// First word of the indexed mesh record of a window.
+pub const ARGS_MESH: u32 = ARGS_TRAIL + ARGS_TRAIL_WORDS;
 /// Words of the indexed mesh record.
 pub const ARGS_MESH_WORDS: u32 = 5;
 /// Word of the vertex count (four vertices of the billboard strip).

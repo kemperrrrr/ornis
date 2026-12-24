@@ -45,16 +45,22 @@
 //! Additive emitters need no order. Premultiplied-alpha emitters are drawn
 //! with `ONE / ONE_MINUS_SRC_ALPHA`; when any alpha emitter is present the
 //! list is sorted far-to-near by a bitonic network in compute (see the `gpu`
-//! module). The choice over OIT: the sort is one pass over the existing list
-//! with no extra attachments or composite step, and the particle count is
-//! bounded by design, so the `O(n log² n)` network stays cheap; OIT would add
-//! two full-screen targets and a resolve pass to every plan.
+//! module). Billboard and mesh particles are two pipelines, so their draws are
+//! style-major; the pass alternates the pair over [`DRAW_WINDOWS`] rank windows
+//! of the sorted list, which is exact while a window holds one particle and
+//! bounds an inversion to two particles of one window beyond that. The choice
+//! over OIT: the sort is one pass over the existing list with no extra
+//! attachments or composite step, and the particle count is bounded by design,
+//! so the `O(n log² n)` network stays cheap; OIT would add two full-screen
+//! targets and a resolve pass to every plan.
+//!
+//! [`DRAW_WINDOWS`]: ornis_gpu_abi::particles::DRAW_WINDOWS
 //!
 //! # Trails
 //!
 //! [`ParticleEmitter::trail_length`] turns a particle's recent path into a
 //! ribbon: the simulation keeps a ring of the last
-//! [`MAX_TRAIL_POINTS`](ornis_gpu_abi::particles::MAX_TRAIL_POINTS)
+//! [`MAX_TRAIL_POINTS`]
 //! positions (with the age each was recorded at) inside the record, and a
 //! second vertex stage expands it into a triangle strip. The ring lives in the
 //! record on purpose: records travel through compaction and sorting, so the
@@ -85,7 +91,7 @@
 //! `trail_length` back to `0` does not cut the ribbons of particles that are
 //! still drawing their sprites (the record decides what a particle draws).
 //! Re-enabling the trail resumes from the kept history; only a fresh
-//! [`ParticleState`] starts without the ribbon draw.
+//! `ParticleState` starts without the ribbon draw.
 //!
 //! # Depth collision
 //!
@@ -133,6 +139,7 @@ use ornis_gpu_abi::particles::COLLISION_NONE;
 use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
 use ornis_gpu_abi::particles::FIELD_NONE;
 use ornis_gpu_abi::particles::FIELD_TURBULENCE;
+use ornis_gpu_abi::particles::MAX_CURVE_KEYS;
 use ornis_gpu_abi::particles::MAX_FIELD_FREQUENCY;
 use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
 use ornis_gpu_abi::particles::MIN_FIELD_FREQUENCY;
@@ -483,6 +490,87 @@ impl ParticleFlipbook {
     }
 }
 
+/// One key of a particle's size/colour curve, at an age fraction.
+///
+/// The curve is the piecewise linear profile through the emitter's start
+/// endpoint at time `0`, these interior keys and its end endpoint at time `1`.
+/// Values are sanitized on use: the time is clamped to `[0, 1]` and only keys
+/// strictly inside `(0, 1)` survive (a key at an endpoint would replace it or
+/// be discarded by it), keys are ordered by time (the first key at a time
+/// wins, at most [`MAX_CURVE_KEYS`]
+/// survive), the size is non-negative and the colour lanes are finite and
+/// non-negative (HDR colour is kept; only negatives clamp).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ParticleCurveKey {
+    /// Age fraction of the key.
+    pub time: f32,
+    /// Billboard size at the key.
+    pub size: f32,
+    /// Linear RGBA at the key.
+    #[serde(with = "wire_vec4")]
+    pub color: Vec4,
+}
+
+impl ParticleCurveKey {
+    /// The neutral key at time zero with a zero look.
+    pub const NONE: Self = Self {
+        time: 0.0,
+        size: 0.0,
+        color: Vec4::ZERO,
+    };
+
+    /// A copy with a finite time in `[0, 1]` and a finite non-negative look.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            time: finite_or(self.time, 0.0, 0.0).min(1.0),
+            size: finite_or(self.size, 0.0, 0.0),
+            color: finite_vec4(self.color, Vec4::ZERO).max(Vec4::ZERO),
+        }
+    }
+}
+
+/// Fixed-capacity interior keys of one look curve, sanitized for packing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LookCurve {
+    /// Keys in force (`0..=MAX_CURVE_KEYS`).
+    pub count: u32,
+    /// The keys ordered by time; entries past `count` are
+    /// [`ParticleCurveKey::NONE`].
+    pub keys: [ParticleCurveKey; MAX_CURVE_KEYS as usize],
+}
+
+impl LookCurve {
+    /// No interior keys: the 2-key linear endpoint pair of a default emitter.
+    pub const NONE: Self = Self {
+        count: 0,
+        keys: [ParticleCurveKey::NONE; MAX_CURVE_KEYS as usize],
+    };
+
+    /// The sanitized keys of `keys`: interior times only (`(0, 1)`), ordered
+    /// by time, deduplicated and capped at
+    /// [`MAX_CURVE_KEYS`].
+    #[must_use]
+    pub fn from_keys(keys: &[ParticleCurveKey]) -> Self {
+        let sanitized = sanitize_curve_keys(keys);
+        let mut slots = [ParticleCurveKey::NONE; MAX_CURVE_KEYS as usize];
+        for (slot, key) in slots.iter_mut().zip(&sanitized) {
+            *slot = *key;
+        }
+        Self {
+            count: sanitized.len() as u32,
+            keys: slots,
+        }
+    }
+
+    /// The keys in force (the count clamped to the packed capacity).
+    #[must_use]
+    pub fn keys(&self) -> &[ParticleCurveKey] {
+        let count = (self.count as usize).min(self.keys.len());
+        &self.keys[..count]
+    }
+}
+
 /// The ECS particle emitter.
 ///
 /// The entity transform places the emitter: its translation is the spawn
@@ -526,6 +614,11 @@ pub struct ParticleEmitter {
     /// Linear RGBA at death.
     #[serde(with = "wire_vec4")]
     pub color_end: Vec4,
+    /// Interior keys of the size/colour curve between the endpoints: with
+    /// none the look is the plain linear [`Self::size`] /
+    /// [`Self::color_start`]→[`Self::color_end`] pair.
+    #[serde(default)]
+    pub curve: Vec<ParticleCurveKey>,
     /// Compositing mode.
     pub blend: ParticleBlend,
     /// Draw style: camera-facing billboards or instances of the frame mesh.
@@ -536,7 +629,7 @@ pub struct ParticleEmitter {
     /// Trail length in history points: `0` (the default) draws the point
     /// sprite only, a value draws a ribbon through the last `n` recorded
     /// positions as well, clamped to
-    /// [`MAX_TRAIL_POINTS`](ornis_gpu_abi::particles::MAX_TRAIL_POINTS).
+    /// [`MAX_TRAIL_POINTS`].
     /// `n` points span `n - 1` ribbon segments.
     ///
     /// The history is sampled once per simulation step and lives in the
@@ -567,6 +660,7 @@ impl Default for ParticleEmitter {
             size: [0.05, 0.02],
             color_start: Vec4::ONE,
             color_end: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            curve: Vec::new(),
             blend: ParticleBlend::Additive,
             style: ParticleStyle::Billboard,
             flipbook: ParticleFlipbook::default(),
@@ -597,6 +691,7 @@ impl ParticleEmitter {
         ];
         copy.color_start = finite_vec4(copy.color_start, Vec4::ONE);
         copy.color_end = finite_vec4(copy.color_end, Vec4::new(1.0, 1.0, 1.0, 0.0));
+        copy.curve = sanitize_curve_keys(&copy.curve);
         copy.flipbook = copy.flipbook.sanitized();
         copy.trail_length = copy.trail_length.min(MAX_TRAIL_POINTS);
         copy.max_particles = if copy.max_particles == 0 {
@@ -1090,6 +1185,28 @@ fn finite_or(value: f32, fallback: f32, min: f32) -> f32 {
     } else {
         fallback
     }
+}
+
+/// Sanitizes `keys` into a time-ordered, deduplicated, capped list of interior
+/// keys.
+///
+/// Every key is sanitized ([`ParticleCurveKey::sanitized`]) and keys at the
+/// endpoint times `0`/`1` are dropped: the endpoints own those values (a key at
+/// `0` would replace the start, a key at `1` is always discarded by the end),
+/// so a curve only ever carries keys strictly inside `(0, 1)`. The list is
+/// sorted by time, the first key at a repeated time wins, and at most
+/// [`MAX_CURVE_KEYS`](ornis_gpu_abi::particles::MAX_CURVE_KEYS) remain: the
+/// record's fixed curve region.
+fn sanitize_curve_keys(keys: &[ParticleCurveKey]) -> Vec<ParticleCurveKey> {
+    let mut sanitized: Vec<ParticleCurveKey> = keys
+        .iter()
+        .map(|key| key.sanitized())
+        .filter(|key| key.time > 0.0 && key.time < 1.0)
+        .collect();
+    sanitized.sort_by(|a, b| a.time.total_cmp(&b.time));
+    sanitized.dedup_by(|later, earlier| later.time <= earlier.time);
+    sanitized.truncate(MAX_CURVE_KEYS as usize);
+    sanitized
 }
 
 /// Orders a range pair and raises both ends to `min`.
