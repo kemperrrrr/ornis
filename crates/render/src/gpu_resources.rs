@@ -288,6 +288,12 @@ impl GpuTexturedMaterials {
     /// so create it with [`crate::textures::TextureRole::BaseColor`] or
     /// [`crate::textures::TextureRole::Emissive`].
     ///
+    /// `filter` goes to the texture's own sampler. Material draws sample
+    /// every material texture, dynamic ones included, with the renderer's
+    /// shared material sampler (linear filtering, `Repeat` wrapping), so a
+    /// fragment near one edge of the texture can blend in the opposite
+    /// edge.
+    ///
     /// # Errors
     ///
     /// [`crate::textures::DynamicTextureError::NameTaken`] when `name` is already registered,

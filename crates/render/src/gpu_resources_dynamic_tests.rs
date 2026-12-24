@@ -62,22 +62,53 @@ fn dominant(frame: &[u8], channel: usize) -> usize {
         .count()
 }
 
-/// Green-dominant texels in the left half and red-dominant texels in the
-/// right half of the textured quad, which sits right of the frame centre.
-fn halves(frame: &[u8]) -> (usize, usize) {
-    let half = |x0: usize, x1: usize, channel: usize| {
-        frame
-            .chunks_exact(64 * 4)
-            .flat_map(|row| row[x0 * 4..x1 * 4].chunks_exact(4))
-            .filter(|texel| {
-                (0..3)
-                    .filter(|other| *other != channel)
-                    .all(|other| texel[channel] > texel[other].saturating_add(20))
-            })
-            .count()
-    };
-    // The quad spans roughly the right half of the 64-wide frame.
-    (half(33, 48, 1), half(48, 63, 0))
+/// Pixel columns of the quad whose samples come from one left-half texel
+/// only: `37` from texel `x = 0` and `40` from texel `x = 1`.
+const UPDATED_COLUMNS: [usize; 2] = [37, 40];
+
+/// Texels of `column` over the rows the quad covers (`24..=39`).
+fn column(frame: &[u8], column: usize) -> impl Iterator<Item = &[u8]> {
+    frame
+        .chunks_exact(64 * 4)
+        .skip(24)
+        .take(16)
+        .map(move |row| &row[column * 4..column * 4 + 4])
+}
+
+/// Green-dominant texels in the left part of the textured quad, which sits
+/// right of the frame centre.
+fn green_left(frame: &[u8]) -> usize {
+    frame
+        .chunks_exact(64 * 4)
+        .flat_map(|row| row[33 * 4..48 * 4].chunks_exact(4))
+        .filter(|texel| {
+            texel[1] > texel[0].saturating_add(20) && texel[1] > texel[2].saturating_add(20)
+        })
+        .count()
+}
+
+/// Texels of the quad that sample only the right half of the texture, which
+/// a partial update of its left half must leave alone.
+///
+/// The quad (`add_mesh` at `x = 1`, world `x` in `0.3..=1.7`) spans pixel
+/// columns `35..=50` of the 64-wide frame under
+/// `OrbitCamera::looking_at((0, 0, 5), ZERO)` (fov 60 degrees), and the
+/// texture seam `u = 0.5` projects to `x = 43.1`. Material slots sample
+/// with the renderer's shared linear `Repeat` sampler, not the per-texture
+/// filter, so two bands blend across texel borders: the seam
+/// (`u * 4` within 0.5 of 2, columns `41..=44`) and the quad's right edge,
+/// where `Repeat` wraps to the updated left column (`u * 4 > 3.5`,
+/// columns `49..=50`). Columns `45..=48` (`u * 4` in `2.62..=3.40`) blend
+/// only right-half texels. Likewise columns `37` and `40` (`u * 4` =
+/// `0.56` and `1.33`) sit within half a texel of the centres of texels
+/// `x = 0` and `x = 1`, so each is green-dominant only when that texel was
+/// updated.
+fn unchanged_right(frame: &[u8]) -> Vec<[u8; 4]> {
+    frame
+        .chunks_exact(64 * 4)
+        .flat_map(|row| row[45 * 4..49 * 4].chunks_exact(4))
+        .map(|texel| [texel[0], texel[1], texel[2], texel[3]])
+        .collect()
 }
 
 fn submit(engine: &Engine) {
@@ -144,14 +175,25 @@ fn a_partial_update_of_a_dynamic_texture_reaches_the_next_frame() {
     .expect("update");
     submit(&engine);
     let green = pixels(&engine, &device, &queue);
-    let (green_left, green_right) = halves(&green);
-    let (_, red_right) = halves(&red);
-    assert!(green_left > 0, "the update reaches the next frame");
+    assert!(green_left(&green) > 0, "the update reaches the next frame");
+    for updated in UPDATED_COLUMNS {
+        assert!(
+            column(&green, updated)
+                .all(|t| t[1] > t[0].saturating_add(20) && t[1] > t[2].saturating_add(20)),
+            "column {updated} samples an updated left-half texel and is green"
+        );
+    }
+    let right_before = unchanged_right(&red);
+    assert!(
+        right_before.iter().any(|t| t[0] > t[1].saturating_add(20)),
+        "the right half of the texture is red before the update"
+    );
     assert_eq!(
-        green_right, red_right,
+        unchanged_right(&green),
+        right_before,
         "the right half, outside the updated rectangle, is unchanged"
     );
-    assert_eq!(halves(&red).0, 0, "no green before the update");
+    assert_eq!(green_left(&red), 0, "no green before the update");
 
     // Another material image comes and goes, so the refresh uploads and
     // evicts; the dynamic texture and its binding survive.
