@@ -6,7 +6,7 @@
 //!
 //! Writes `target/dynamic_texture_before.png` and
 //! `target/dynamic_texture_after.png`, prints the measured cost of a partial
-//! update on this machine (M1 in the tracked report) and exits 0. Without a
+//! update on this machine (including the wait for the GPU) and exits 0. Without a
 //! wgpu adapter it prints SKIP.
 
 use std::error::Error;
@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use ornis_render::gpu_test;
 use ornis_render::textures::{
-    CpuImage, DynamicTexture, MaterialTextureSet, TextureCache, TextureRole,
+    CpuImage, DynamicTexture, MaterialTextureSet, TextureCache, TextureHandle, TextureRole,
 };
 
 /// Texture edge in texels.
@@ -120,7 +120,6 @@ fn read_back(
 }
 
 /// Writes RGBA8 pixels as a PNG.
-// qual:allow(test_quality, untested) reason: "probe: exercised by running it, not by unit tests"
 fn write_png(path: &str, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
     let file = std::fs::File::create(path)?;
     let mut png = png::Encoder::new(file, SIZE, SIZE);
@@ -136,8 +135,14 @@ fn texel(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
     [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
 }
 
+/// Current cache handle of `dynamic`.
+fn handle_of(cache: &TextureCache, dynamic: DynamicTexture) -> Result<TextureHandle, &'static str> {
+    cache
+        .dynamic_handle(dynamic)
+        .ok_or("dynamic texture released")
+}
+
 /// Writes `dynamic` as a PNG of `pixels`.
-// qual:allow(test_quality, untested) reason: "probe: exercised by running it against a device, not by unit tests"
 fn save(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -145,7 +150,9 @@ fn save(
     dynamic: DynamicTexture,
     path: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let entry = cache.get(dynamic.handle).ok_or("entry evicted")?;
+    let entry = cache
+        .get(handle_of(cache, dynamic)?)
+        .ok_or("entry evicted")?;
     let pixels = read_back(device, queue, &entry.texture)?;
     write_png(path, &pixels)
 }
@@ -160,6 +167,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut cache = TextureCache::new();
     let dynamic = cache.create_dynamic(
         &device,
+        &queue,
         [SIZE, SIZE],
         TextureRole::Emissive,
         wgpu::FilterMode::Nearest,
@@ -184,7 +192,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The token is an ordinary cache handle: a material set binds it like any
     // uploaded image, so a sprite or overlay layer can sample it.
     let mut textures = MaterialTextureSet::default();
-    textures.set(TextureRole::Emissive, dynamic.handle);
+    textures.set(TextureRole::Emissive, handle_of(&cache, dynamic)?);
     println!("texture bound to material role {:?}", TextureRole::Emissive);
     // Time partial updates: enqueue + one wait for the GPU to drain.
     let step = solid(PATCH, PATCH, PATCH_COLOR);
@@ -196,9 +204,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     device.poll(wgpu::PollType::wait_indefinitely())?;
     let per_update = start.elapsed().as_secs_f64() * MICROS_PER_SECOND / f64::from(UPDATES);
-    println!("{UPDATES} partial updates: {per_update:.2} us/update (M1, include wait)");
+    println!("{UPDATES} partial updates: {per_update:.2} us/update (includes GPU wait)");
     // The patch is still the only changed region in the saved frame.
-    let entry = cache.get(dynamic.handle).ok_or("entry evicted")?;
+    let entry = cache
+        .get(handle_of(&cache, dynamic)?)
+        .ok_or("entry evicted")?;
     let pixels = read_back(&device, &queue, &entry.texture)?;
     assert_eq!(
         texel(&pixels, PATCH_ORIGIN[0] + 1, PATCH_ORIGIN[1] + 1),

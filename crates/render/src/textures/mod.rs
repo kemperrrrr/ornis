@@ -281,6 +281,10 @@ pub struct TextureCache {
     index: HashMap<u64, TextureHandle>,
     /// Keys requested since [`Self::begin_use`].
     used: HashSet<u64>,
+    /// Keys of dynamic textures (see the `dynamic` module): they belong to the game,
+    /// not to the frame's material set, so [`Self::evict_unused`] keeps them
+    /// until [`TextureCache::remove_dynamic`] releases them.
+    pinned: HashSet<u64>,
 }
 
 impl TextureCache {
@@ -290,6 +294,7 @@ impl TextureCache {
             entries: Vec::new(),
             index: HashMap::new(),
             used: HashSet::new(),
+            pinned: HashSet::new(),
         }
     }
 
@@ -311,7 +316,7 @@ impl TextureCache {
     /// hysteresis: an image that disappears for one frame is dropped and
     /// re-uploaded when it returns.
     pub(crate) fn evict_unused(&mut self) -> bool {
-        if self.index.keys().all(|key| self.used.contains(key)) {
+        if self.index.keys().all(|key| self.is_live(key)) {
             return false;
         }
         let old = std::mem::take(&mut self.entries);
@@ -319,7 +324,7 @@ impl TextureCache {
         let mut slots: Vec<Option<GpuTexture>> = old.into_iter().map(Some).collect();
         let mut kept = Vec::new();
         for (key, handle) in old_index {
-            if !self.used.contains(&key) {
+            if !self.is_live(&key) {
                 continue;
             }
             let Some(entry) = slots.get_mut(handle.index()).and_then(Option::take) else {
@@ -338,6 +343,12 @@ impl TextureCache {
         self.entries = entries;
         self.index = index;
         true
+    }
+
+    /// True when the entry under `key` survives [`Self::evict_unused`]: it
+    /// was requested this frame, or it is a dynamic texture.
+    fn is_live(&self, key: &u64) -> bool {
+        self.used.contains(key) || self.pinned.contains(key)
     }
 
     /// Number of uploaded entries.
