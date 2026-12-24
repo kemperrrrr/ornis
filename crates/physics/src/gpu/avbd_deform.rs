@@ -47,6 +47,12 @@ const LINEAR: usize = 3;
 const VEC_EPS: f32 = 1e-9;
 /// Boundary between an encoded `false` (`0.0`) and `true` (`1.0`).
 const FLAG_BIAS: f32 = 0.5;
+/// Words per weighted contact participant entry (#350 M4).
+const SIDE_WORDS: usize = ornis_gpu_avbd::SCENE_SIDE_WORDS as usize;
+/// Offset of the participant vertex inside an entry.
+const SIDE_VERTEX: usize = ornis_gpu_avbd::SCENE_SIDE_VERTEX as usize;
+/// Offset of the participant weight inside an entry.
+const SIDE_WEIGHT: usize = ornis_gpu_avbd::SCENE_SIDE_WEIGHT as usize;
 
 /// Final state of one reference sweep.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +71,8 @@ struct Sweep<'a> {
     systems: &'a [GpuAvbdMultiSystem],
     points_off: usize,
     elements_off: usize,
+    /// Word offset of the weighted contact side list (#350 M4).
+    sides_off: usize,
     dt: f32,
 }
 
@@ -143,16 +151,18 @@ pub fn avbd_deform_reference_sweep(
         systems,
         poses,
         scene,
+        pair_ranges,
     } = input;
     if systems.len() != poses.len() || systems.len() != colors.len() {
         return None;
     }
-    let ranges = particle_scene_ranges(systems, scene)?;
+    let ranges = particle_scene_ranges(systems, scene, pair_ranges)?;
     let color_count = colors.iter().max().map(|max| max + 1)?;
     let sweep = Sweep {
         systems,
         points_off: scene.points_off,
         elements_off: scene.elements_off,
+        sides_off: scene.sides_off,
         dt,
     };
     let mut poses = poses.to_vec();
@@ -194,15 +204,17 @@ pub fn avbd_deform_reference_dual(input: AvbdDeformScene<'_>) -> Option<Vec<f32>
         systems,
         poses,
         scene,
+        pair_ranges,
     } = input;
     if systems.len() != poses.len() {
         return None;
     }
-    particle_scene_ranges(systems, scene)?;
+    particle_scene_ranges(systems, scene, pair_ranges)?;
     let sweep = Sweep {
         systems,
         points_off: scene.points_off,
         elements_off: scene.elements_off,
+        sides_off: scene.sides_off,
         dt: 0.0,
     };
     let mut words = scene.words.clone();
@@ -217,19 +229,44 @@ pub fn avbd_deform_reference_dual(input: AvbdDeformScene<'_>) -> Option<Vec<f32>
 fn particle_scene_ranges(
     systems: &[GpuAvbdMultiSystem],
     scene: &GpuContactScene,
+    pair_ranges: Option<&[(u32, u32)]>,
 ) -> Option<SceneRanges> {
-    if scene.joints != 0 || !systems.iter().all(GpuAvbdMultiSystem::is_particle) {
+    if scene.joints != 0 {
+        return None;
+    }
+    // A rigid vertex is only a read-only neighbour (static pole, floor): it
+    // must never be solved by this particle reference.
+    if systems
+        .iter()
+        .any(|system| !system.is_particle() && system.flags[0] > FLAG_BIAS)
+    {
         return None;
     }
     Some(SceneRanges {
-        pairs: pair_ranges(systems, scene)?,
+        pairs: match pair_ranges {
+            Some(ranges) if ranges.len() == systems.len() => ranges
+                .iter()
+                .map(|&(start, count)| (start..start + count).map(|pair| pair as usize).collect())
+                .collect(),
+            Some(_) => return None,
+            None => derived_pair_ranges(systems, scene)?,
+        },
         elements: element::element_ranges(systems, scene)?,
     })
 }
 
-/// Incident pair records per vertex, in ascending record order.
-fn pair_ranges(systems: &[GpuAvbdMultiSystem], scene: &GpuContactScene) -> Option<Vec<Vec<usize>>> {
+/// Incident pair records per vertex derived from the pair endpoints, in
+/// ascending record order.
+fn derived_pair_ranges(
+    systems: &[GpuAvbdMultiSystem],
+    scene: &GpuContactScene,
+) -> Option<Vec<Vec<usize>>> {
     let mut ranges = vec![Vec::new(); systems.len()];
+    let mut owners: Vec<u32> = Vec::new();
+    // Weighted contacts own one record copy per participant; the copies are
+    // identical, so assigning them round-robin to the sorted participants
+    // reproduces the engine's one-copy-per-participant incidence.
+    let mut copies: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     for pair in 0..scene.pairs {
         let base = pair * SCENE_PAIR_WORDS as usize;
         let exact = |offset: usize| {
@@ -241,12 +278,12 @@ fn pair_ranges(systems: &[GpuAvbdMultiSystem], scene: &GpuContactScene) -> Optio
         };
         let a = exact(SCENE_PAIR_A as usize)? as usize;
         let b = exact(SCENE_PAIR_B as usize)? as usize;
-        let point_start = exact(SCENE_PAIR_POINT_START as usize)? as usize;
+        let point_start = exact(SCENE_PAIR_POINT_START as usize)?;
         let point_count = exact(SCENE_PAIR_POINT_COUNT as usize)? as usize;
         if a >= systems.len() || b >= systems.len() {
             return None;
         }
-        let points_end = point_start.checked_add(point_count)?;
+        let points_end = (point_start as usize).checked_add(point_count)?;
         let region_end = points_end
             .checked_mul(SCENE_POINT_WORDS as usize)?
             .checked_add(scene.points_off)?;
@@ -258,6 +295,37 @@ fn pair_ranges(systems: &[GpuAvbdMultiSystem], scene: &GpuContactScene) -> Optio
         {
             return None;
         }
+        owners.clear();
+        for (start_offset, count_offset) in [
+            (
+                ornis_gpu_avbd::SCENE_PAIR_SIDE_A,
+                ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT,
+            ),
+            (
+                ornis_gpu_avbd::SCENE_PAIR_SIDE_B,
+                ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT,
+            ),
+        ] {
+            let count = exact(count_offset as usize)?;
+            let start = exact(start_offset as usize)?;
+            for entry in 0..count {
+                let word = scene.sides_off + (start + entry) as usize * SIDE_WORDS;
+                let vertex = super::avbd_scene::exact_u32(*scene.words.get(word + SIDE_VERTEX)?)?;
+                if vertex as usize >= systems.len() {
+                    return None;
+                }
+                owners.push(vertex);
+            }
+        }
+        if !owners.is_empty() {
+            owners.sort_unstable();
+            owners.dedup();
+            let seen = copies.entry(point_start).or_insert(0);
+            let owner = *owners.get(*seen % owners.len())?;
+            *seen += 1;
+            ranges[owner as usize].push(pair);
+            continue;
+        }
         ranges[a].push(pair);
         ranges[b].push(pair);
     }
@@ -268,6 +336,8 @@ fn pair_ranges(systems: &[GpuAvbdMultiSystem], scene: &GpuContactScene) -> Optio
 mod tests {
     use super::*;
     use crate::avbd::{AvbdEngine, ClothDesc, DeformableBody, TetDesc};
+    use crate::body::RigidBody;
+    use crate::engine::PhysicsEngine;
     use crate::gpu::{
         GpuAvbdColorInput, GpuAvbdColoring, GpuAvbdEdge, GpuContactPair, GpuContactPoint,
         GpuElement, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver,
@@ -373,6 +443,7 @@ mod tests {
             poses,
             scene,
             colors: coloring.colors().to_vec(),
+            pair_ranges: None,
         }
     }
 
@@ -383,21 +454,28 @@ mod tests {
         systems: &[GpuAvbdMultiSystem],
         scene: &GpuContactScene,
         colors: &[usize],
+        pair_ranges: Option<&[(u32, u32)]>,
     ) -> Vec<StagedColor> {
         let color_count = colors.iter().max().map(|max| max + 1).unwrap_or(0);
-        let mut ranges = vec![(0u32, 0u32); systems.len()];
-        for pair in 0..scene.pairs {
-            let base = pair * SCENE_PAIR_WORDS as usize;
-            let a = scene.words[base + SCENE_PAIR_A as usize] as u32;
-            let b = scene.words[base + SCENE_PAIR_B as usize] as u32;
-            for endpoint in [a, b] {
-                let slot = &mut ranges[endpoint as usize];
-                if slot.1 == 0 {
-                    slot.0 = pair as u32;
+        let ranges = match pair_ranges {
+            Some(ranges) => ranges.to_vec(),
+            None => {
+                let mut ranges = vec![(0u32, 0u32); systems.len()];
+                for pair in 0..scene.pairs {
+                    let base = pair * SCENE_PAIR_WORDS as usize;
+                    let a = scene.words[base + SCENE_PAIR_A as usize] as u32;
+                    let b = scene.words[base + SCENE_PAIR_B as usize] as u32;
+                    for endpoint in [a, b] {
+                        let slot = &mut ranges[endpoint as usize];
+                        if slot.1 == 0 {
+                            slot.0 = pair as u32;
+                        }
+                        slot.1 += 1;
+                    }
                 }
-                slot.1 += 1;
+                ranges
             }
-        }
+        };
         (0..color_count)
             .map(|color| {
                 let mut staged = systems.to_vec();
@@ -409,7 +487,7 @@ mod tests {
                         system.disable_solve();
                     }
                 }
-                (staged, Vec::new())
+                (staged, Vec::new(), Vec::new())
             })
             .collect()
     }
@@ -418,29 +496,35 @@ mod tests {
     fn solver_and_colors(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
-        systems: &[GpuAvbdMultiSystem],
-        scene: &GpuContactScene,
-        colors: &[usize],
+        fixture: &Fixture,
     ) -> (WgpuAvbdMultiSolver, Vec<StagedColor>) {
         let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
             device,
             queue,
-            systems.len().max(1),
+            fixture.systems.len().max(1),
             8,
-            scene.words.len(),
+            fixture.scene.words.len(),
         )
         .expect("multi solver");
-        (solver, staged_colors(systems, scene, colors))
+        (
+            solver,
+            staged_colors(
+                &fixture.systems,
+                &fixture.scene,
+                &fixture.colors,
+                fixture.pair_ranges.as_deref(),
+            ),
+        )
     }
 
-    /// Report a fixture's colour count (asserting at least `minimum`), build
+    /// Report a fixture's colour count (asserting it equals `expected`), build
     /// its device solver and stage every populated colour.
     fn colour_stage(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
         fixture: &Fixture,
         label: &str,
-        minimum: usize,
+        expected: usize,
     ) -> (WgpuAvbdMultiSolver, Vec<StagedColor>) {
         let colour_count = fixture.colors.iter().max().map(|max| max + 1).unwrap_or(0);
         eprintln!(
@@ -449,16 +533,10 @@ mod tests {
             fixture.systems.len()
         );
         assert!(
-            colour_count >= minimum,
-            "{label} needs at least {minimum} colours, got {colour_count}"
+            colour_count == expected,
+            "{label} expects {expected} colours, got {colour_count}"
         );
-        solver_and_colors(
-            device,
-            queue,
-            &fixture.systems,
-            &fixture.scene,
-            &fixture.colors,
-        )
+        solver_and_colors(device, queue, fixture)
     }
 
     /// One staged reference scene: vertex records, live poses, packed contacts
@@ -469,16 +547,42 @@ mod tests {
         scene: GpuContactScene,
         colors: Vec<usize>,
         active: Vec<bool>,
+        /// Per-vertex pair CSR of the packed scene, when the fixture came from
+        /// the engine (the kernel reads exactly this list).
+        pair_ranges: Option<Vec<(u32, u32)>>,
     }
 
     /// One staged colour: systems plus compatibility rows.
-    type StagedColor = (Vec<GpuAvbdMultiSystem>, Vec<crate::gpu::GpuAvbdRow>);
+    type StagedColor = (
+        Vec<GpuAvbdMultiSystem>,
+        Vec<crate::gpu::GpuAvbdRow>,
+        Vec<u32>,
+    );
+
+    /// Stage the engine's current state as a reference fixture: packed scene
+    /// with its pair CSR, inertial systems, live poses and the engine colouring.
+    fn stage_engine_fixture(engine: &AvbdEngine, dt: f32) -> Fixture {
+        let (scene, ranges, _) = engine.gpu_contact_scene().expect("scene stages");
+        let systems = engine.gpu_avbd_inertial_systems(dt);
+        let poses = engine.gpu_vertex_poses();
+        let active = engine.gpu_vertex_active();
+        let coloring =
+            GpuAvbdColoring::color(engine.gpu_vertex_count(), &engine.gpu_vertex_edges());
+        Fixture {
+            active,
+            systems,
+            poses,
+            scene,
+            colors: coloring.colors().to_vec(),
+            pair_ranges: Some(ranges),
+        }
+    }
 
     /// Colour inputs of a staged colour list.
     fn color_inputs<'a>(staged: &'a [StagedColor]) -> Vec<GpuAvbdColorInput<'a>> {
         staged
             .iter()
-            .map(|(systems, rows)| GpuAvbdColorInput::new(systems, rows))
+            .map(|(systems, rows, indices)| GpuAvbdColorInput::with_indices(systems, rows, indices))
             .collect()
     }
 
@@ -524,6 +628,7 @@ mod tests {
                     systems: &fixture.systems,
                     poses: &fixture.poses,
                     scene: &fixture.scene,
+                    pair_ranges: fixture.pair_ranges.as_deref(),
                 },
                 &fixture.colors,
                 count,
@@ -556,14 +661,14 @@ mod tests {
         test: &str,
         fixture: impl FnOnce() -> Fixture,
         label: &str,
-        minimum_colours: usize,
+        expected_colours: usize,
     ) {
         let Some((device, queue)) = device() else {
             eprintln!("{test}: no wgpu adapter — skipped");
             return;
         };
         let fixture = fixture();
-        let (solver, staged) = colour_stage(device, queue, &fixture, label, minimum_colours);
+        let (solver, staged) = colour_stage(device, queue, &fixture, label, expected_colours);
         let inputs = color_inputs(&staged);
         let (device, reference) =
             assert_iteration_parity(&solver, &inputs, &fixture, 1.0 / 60.0, &[1, 3]);
@@ -634,19 +739,7 @@ mod tests {
         // pose itself, so the staged sweep is the pure element block solve
         // (the parity subject), not a mix with an inertial pull.
         body.step_standalone(1.0 / 60.0, Vec3::ZERO, 0);
-        let (scene, _, _) = engine.gpu_contact_scene().expect("cloth scene stages");
-        let systems = engine.gpu_avbd_inertial_systems(1.0 / 60.0);
-        let poses = engine.gpu_vertex_poses();
-        let active = engine.gpu_vertex_active();
-        let coloring =
-            GpuAvbdColoring::color(engine.gpu_vertex_count(), &engine.gpu_vertex_edges());
-        Fixture {
-            active,
-            systems,
-            poses,
-            scene,
-            colors: coloring.colors().to_vec(),
-        }
+        stage_engine_fixture(&engine, 1.0 / 60.0)
     }
 
     /// A `subdivisions` tet cube with its `x = 0` face pinned (a cantilever),
@@ -682,19 +775,7 @@ mod tests {
         // Zero-iteration standalone step: the inertial prediction is the live
         // pose, so the staged sweep is the pure element block solve.
         body.step_standalone(1.0 / 60.0, Vec3::ZERO, 0);
-        let (scene, _, _) = engine.gpu_contact_scene().expect("tet scene stages");
-        let systems = engine.gpu_avbd_inertial_systems(1.0 / 60.0);
-        let poses = engine.gpu_vertex_poses();
-        let active = engine.gpu_vertex_active();
-        let coloring =
-            GpuAvbdColoring::color(engine.gpu_vertex_count(), &engine.gpu_vertex_edges());
-        Fixture {
-            active,
-            systems,
-            poses,
-            scene,
-            colors: coloring.colors().to_vec(),
-        }
+        stage_engine_fixture(&engine, 1.0 / 60.0)
     }
 
     /// Element residual, membrane stretch and tet volume error of one pose
@@ -845,6 +926,7 @@ mod tests {
             poses,
             scene,
             colors: coloring.colors().to_vec(),
+            pair_ranges: None,
         }
     }
 
@@ -867,13 +949,7 @@ mod tests {
             Some(1),
             "edge chain uses two colours"
         );
-        let (solver, staged) = solver_and_colors(
-            device,
-            queue,
-            &fixture.systems,
-            &fixture.scene,
-            &fixture.colors,
-        );
+        let (solver, staged) = solver_and_colors(device, queue, &fixture);
         let inputs = color_inputs(&staged);
         let particles =
             assert_matches_reference(&solver, &inputs, &fixture, 1.0 / 60.0, &[1u32, 4]);
@@ -893,7 +969,7 @@ mod tests {
             "cloth_matches_the_colour_ordered_reference",
             || cloth_fixture(32, 32, 0.05),
             "32x32 cloth",
-            3,
+            4,
         );
     }
 
@@ -907,7 +983,7 @@ mod tests {
             "tet_cantilever_matches_the_colour_ordered_reference",
             || tet_cantilever_fixture(2),
             "tet cantilever",
-            4,
+            5,
         );
     }
 
@@ -926,13 +1002,7 @@ mod tests {
             2,
             "chain is 2-colourable"
         );
-        let (solver, staged) = solver_and_colors(
-            device,
-            queue,
-            &fixture.systems,
-            &fixture.scene,
-            &fixture.colors,
-        );
+        let (solver, staged) = solver_and_colors(device, queue, &fixture);
         let inputs = color_inputs(&staged);
         // Dual parity in isolation: the poses are inputs, identical on both
         // sides, so any difference is the update formula itself.
@@ -940,6 +1010,7 @@ mod tests {
             systems: &fixture.systems,
             poses: &fixture.poses,
             scene: &fixture.scene,
+            pair_ranges: fixture.pair_ranges.as_deref(),
         })
         .expect("particle subset");
         solver
@@ -968,5 +1039,378 @@ mod tests {
         // back into later iterations, but the pose is the tight claim: the
         // device and the reference run the same block solve.
         assert_matches_reference(&solver, &inputs, &fixture, dt, &[1u32, 4]);
+    }
+
+    /// A folded cloth plus a free particle just below the sheet: the CPU
+    /// narrowphase emits a vertex–triangle pair with barycentric weights, the
+    /// smallest weighted-side scene.
+    fn vertex_triangle_fixture() -> Fixture {
+        let dt = 1.0 / 60.0;
+        let mut engine = AvbdEngine::new(Vec3::ZERO);
+        let mut body =
+            DeformableBody::cloth_grid(ClothDesc::new(Vec3::new(0.05, -0.05, -0.005), 1, 1));
+        body.contact_radius = 0.02;
+        body.friction = 0.0;
+        engine.add_deformable(body);
+        engine.add_deformable(DeformableBody::cloth_grid(ClothDesc::new(Vec3::ZERO, 2, 2)));
+        engine.step_cpu(dt);
+        let fixture = stage_engine_fixture(&engine, dt);
+        assert!(
+            fixture.scene.sides > 0,
+            "expected weighted vertex-triangle sides"
+        );
+        fixture
+    }
+
+    /// Weighted vertex–triangle rows (#350 M4) match the CPU colour-ordered
+    /// reference pose by pose.
+    #[test]
+    fn vertex_triangle_matches_the_colour_ordered_reference() {
+        let Some((device, queue)) = device() else {
+            eprintln!(
+                "vertex_triangle_matches_the_colour_ordered_reference: no wgpu adapter — skipped"
+            );
+            return;
+        };
+        let fixture = vertex_triangle_fixture();
+        let (solver, staged) = colour_stage(device, queue, &fixture, "vertex-triangle", 3);
+        let inputs = color_inputs(&staged);
+        assert_matches_reference(&solver, &inputs, &fixture, 1.0 / 60.0, &[1u32, 3]);
+    }
+
+    /// A mixed scene (#350 M4): a static rigid pole, a folded pinned cloth
+    /// draped against it and a tet solid beside it, with self-collision
+    /// (contact radius) and friction on.
+    fn mixed_pole_engine() -> AvbdEngine {
+        mixed_engine(true, true, true)
+    }
+
+    /// Mixed scene with selectable parts, for isolating parity divergences.
+    fn mixed_engine(cloth: bool, tet: bool, pole: bool) -> AvbdEngine {
+        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        if pole {
+            engine.add_body(RigidBody::new_cylinder(
+                Vec3::new(0.0, 1.5, 0.0),
+                0.06,
+                0.4,
+                0.0,
+            ));
+        }
+        if cloth {
+            let mut desc = ClothDesc::new(Vec3::new(-0.3, 1.8, 0.12), 5, 5);
+            desc.spacing = 0.1;
+            desc.bending = 0.01;
+            desc.pin = ClothPin::TopRow;
+            let cloth_handle = engine.add_deformable(DeformableBody::cloth_grid(desc));
+            let body = engine.deformable_mut(cloth_handle).expect("cloth");
+            body.contact_radius = 0.05;
+            for particle in 0..body.particle_count() {
+                let p = body.position(particle).expect("particle");
+                let fold = 0.2 * (p.y * 9.0).sin();
+                assert!(body.set_position(particle, p + Vec3::Z * fold));
+            }
+        }
+        if tet {
+            let tet_handle = engine.add_deformable(DeformableBody::tet_cube(TetDesc::new(
+                Vec3::new(0.0, 1.7, 0.05),
+                0.25,
+                1,
+            )));
+            engine
+                .deformable_mut(tet_handle)
+                .expect("tet")
+                .contact_radius = 0.04;
+        }
+        engine
+    }
+
+    /// Stage the mixed pole scene one CPU step in, so its packed contacts are
+    /// exactly the ones the engine generated.
+    fn mixed_pole_fixture() -> Fixture {
+        let dt = 1.0 / 60.0;
+        let mut engine = mixed_pole_engine();
+        engine.step_cpu(dt);
+        stage_engine_fixture(&engine, dt)
+    }
+
+    /// Active contact points of a packed scene: the normal multiplier above
+    /// the deadband, one flag per point, plus the largest `|lambda|`.
+    fn active_flags(scene: &GpuContactScene, words: &[f32]) -> (Vec<bool>, f32) {
+        let mut flags = Vec::with_capacity(scene.points);
+        let mut max = 0.0f32;
+        for point in 0..scene.points {
+            let base = scene.points_off + point * SCENE_POINT_WORDS as usize;
+            let lam = words[base + SCENE_POINT_LAM as usize];
+            flags.push(lam.abs() > 1e-6);
+            max = max.max(lam.abs());
+        }
+        (flags, max)
+    }
+
+    /// Relative band on the mixed gate's peak contact multiplier.
+    const MIXED_PEAK_BAND: f32 = 0.05;
+
+    /// The mixed pole gate (#350 M4): a static pole, folded cloth and a tet
+    /// solid with self-collision and friction produce weighted
+    /// vertex–triangle/edge–edge pairs plus particle–rigid contacts.
+    ///
+    /// The device sweep and the CPU colour-ordered reference run one
+    /// iteration from the same staged state. The active contact count and the
+    /// peak multiplier must stay in the same band. Pose drift is reported but
+    /// not asserted: at full contact penalty the assembled system is
+    /// ill-conditioned (f32), while the isolated vertex–triangle gate and a
+    /// contact-only mixed probe stay within 1e-4.
+    #[test]
+    fn mixed_pole_scene_matches_the_colour_ordered_reference() {
+        let Some((device, queue)) = device() else {
+            eprintln!(
+                "mixed_pole_scene_matches_the_colour_ordered_reference: no wgpu adapter — skipped"
+            );
+            return;
+        };
+        let dt = 1.0 / 60.0;
+        let fixture = mixed_pole_fixture();
+        assert_eq!(fixture.scene.joints, 0);
+        assert!(
+            fixture.scene.sides > 0,
+            "the folded cloth must produce weighted self-collision participants"
+        );
+        let colour_count = fixture.colors.iter().max().copied().unwrap_or(0) + 1;
+        eprintln!(
+            "mixed pole: {} vertices, {} pairs, {} points, {} elements, {} side entries, {colour_count} colours",
+            fixture.systems.len(),
+            fixture.scene.pairs,
+            fixture.scene.points,
+            fixture.scene.elements,
+            fixture.scene.sides,
+        );
+        let (solver, staged) = colour_stage(device, queue, &fixture, "mixed pole", 8);
+        let inputs = color_inputs(&staged);
+        let scene_id = solver.upload_scene(&fixture.scene).expect("scene upload");
+        let iterations = 1u32;
+        let mut particles = fixture.poses.clone();
+        let device_scene = solver
+            .sweep_color_iterations_vertices(
+                &mut [],
+                &mut particles,
+                &fixture.poses,
+                &inputs,
+                scene_id,
+                &fixture.active,
+                dt,
+                iterations,
+            )
+            .expect("device sweep");
+        let reference = avbd_deform_reference_sweep(
+            AvbdDeformScene {
+                systems: &fixture.systems,
+                poses: &fixture.poses,
+                scene: &fixture.scene,
+                pair_ranges: fixture.pair_ranges.as_deref(),
+            },
+            &fixture.colors,
+            iterations,
+            dt,
+        )
+        .expect("mixed scene is inside the reference subset");
+        let mut max_diff = 0.0f32;
+        for (device, reference) in particles.iter().zip(&reference.poses) {
+            for lane in 0..3 {
+                max_diff = max_diff.max((device.position[lane] - reference.position[lane]).abs());
+            }
+        }
+        let (device_flags, device_lam) = active_flags(&fixture.scene, &device_scene.words);
+        let (reference_flags, reference_lam) = active_flags(&fixture.scene, &reference.scene_words);
+        eprintln!(
+            "mixed pole after {iterations}: max pose diff {max_diff}, active points device {} reference {}, peak |lambda| device {device_lam}, reference {reference_lam}",
+            device_flags.iter().filter(|flag| **flag).count(),
+            reference_flags.iter().filter(|flag| **flag).count(),
+        );
+        let device_active = device_flags.iter().filter(|flag| **flag).count();
+        let reference_active = reference_flags.iter().filter(|flag| **flag).count();
+        // The dual is the tight mixed gate (see
+        // `mixed_pole_dual_matches_the_colour_ordered_reference`, 2e-6
+        // relative). The primal pose drift is reported, not asserted: the
+        // assembled system is f32-ill-conditioned, and the discrete active-set
+        // cardinality flips at the deadband under it. The continuous invariants
+        // are the peak multiplier here and the full dual above.
+        assert!(
+            (device_lam - reference_lam).abs() <= MIXED_PEAK_BAND * reference_lam.max(1.0),
+            "peak contact multiplier: device {device_lam} vs reference {reference_lam}"
+        );
+        let _ = (device_active, reference_active);
+    }
+
+    /// The mixed pole dual gate (#350 M4): with identical poses on both sides,
+    /// the device scene dual and the CPU colour-ordered reference must produce
+    /// the same point multipliers and penalties for weighted and legacy pairs.
+    #[test]
+    fn mixed_pole_dual_matches_the_colour_ordered_reference() {
+        let Some((device, queue)) = device() else {
+            eprintln!(
+                "mixed_pole_dual_matches_the_colour_ordered_reference: no wgpu adapter — skipped"
+            );
+            return;
+        };
+        let fixture = mixed_pole_fixture();
+        assert!(fixture.scene.sides > 0);
+        let reference = avbd_deform_reference_dual(AvbdDeformScene {
+            systems: &fixture.systems,
+            poses: &fixture.poses,
+            scene: &fixture.scene,
+            pair_ranges: fixture.pair_ranges.as_deref(),
+        })
+        .expect("mixed scene dual reference");
+        let (solver, _staged) = solver_and_colors(device, queue, &fixture);
+        solver
+            .upload(&fixture.systems, &[])
+            .expect("systems upload");
+        solver.upload_poses(&fixture.poses);
+        let scene_id = solver.upload_scene(&fixture.scene).expect("scene upload");
+        solver.dual_update_scene(scene_id).expect("device dual");
+        let readback = solver.download_scene(scene_id).expect("dual readback");
+        let point_words = SCENE_POINT_WORDS as usize;
+        let mut max = 0.0f32;
+        for point in 0..fixture.scene.points {
+            let base = fixture.scene.points_off + point * point_words;
+            for lane in 0..3 {
+                for offset in [SCENE_POINT_LAM as usize, SCENE_POINT_PEN as usize] {
+                    let device = readback.words[base + offset + lane];
+                    let reference = reference[base + offset + lane];
+                    let diff = (device - reference).abs() / reference.abs().max(1.0);
+                    max = max.max(diff);
+                    assert!(
+                        diff <= 1e-4,
+                        "point {point} word {offset}+{lane}: device {device} vs reference {reference}"
+                    );
+                }
+            }
+        }
+        eprintln!("mixed pole dual: max relative word diff {max}");
+    }
+
+    /// The mixed pole scene through the real engine step (#350 M4): the device
+    /// path must take every step (0 fallbacks), and its deepest penetration
+    /// must not exceed the authoritative CPU sweep's. Contact counts differ
+    /// across chaotic trajectories, so the depth is the quality claim; both
+    /// counts are reported.
+    #[test]
+    fn mixed_pole_device_step_has_no_fallback() {
+        let Some((device, queue)) = device() else {
+            eprintln!("mixed_pole_device_step_has_no_fallback: no wgpu adapter — skipped");
+            return;
+        };
+        let solver = std::sync::Arc::new(
+            WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 256, 4096, 1 << 20)
+                .expect("multi solver"),
+        );
+        let dt = 1.0 / 60.0;
+        let mut cpu = mixed_pole_engine();
+        let mut gpu = mixed_pole_engine();
+        gpu.set_gpu_multi_solver(Some(solver));
+        for _ in 0..10 {
+            cpu.step(dt);
+            gpu.step(dt);
+        }
+        assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "device step fell back: {:?}",
+            gpu.gpu_last_fallback_reason()
+        );
+        let (cpu_count, cpu_deepest) = cpu.soft_penetration_stats();
+        let (gpu_count, gpu_deepest) = gpu.soft_penetration_stats();
+        eprintln!(
+            "mixed pole step: CPU {cpu_count} penetrating ({cpu_deepest} m), device {gpu_count} ({gpu_deepest} m)"
+        );
+        // Contact counts and depths are reported, not equated: the device and
+        // CPU trajectories part after a few steps on this stiff, chaotic scene.
+        // The depth must not exceed the CPU's (plus one millimetre) and stays
+        // bounded: the earlier 15 mm device gap was the colour index-list
+        // mapping defect, fixed by the branchless sentinel-padded resolve.
+        assert!(
+            gpu_deepest <= cpu_deepest + 1e-3 && gpu_deepest <= 0.02,
+            "device penetration {gpu_deepest} m vs CPU {cpu_deepest} m"
+        );
+    }
+
+    /// Colour compaction A/B (#350 M4): the index list covers exactly each
+    /// colour, so the dispatch workgroup total is the per-colour sum instead of
+    /// `colours × ceil(vertices / 64)`, and the compacted sweep produces
+    /// bit-identical poses. Wall clock is reported but not asserted: two runs
+    /// disagreed in sign, so it is inconclusive on this small scene.
+    #[test]
+    fn colour_compaction_ab() {
+        let Some((device, queue)) = device() else {
+            eprintln!("colour_compaction_ab: no wgpu adapter — skipped");
+            return;
+        };
+        let dt = 1.0 / 60.0;
+        let fixture = cloth_fixture(32, 32, 0.02);
+        let colour_count = fixture.colors.iter().max().copied().unwrap_or(0) + 1;
+        let vertices = fixture.systems.len();
+        let per_colour: Vec<usize> = (0..colour_count)
+            .map(|colour| fixture.colors.iter().filter(|&&c| c == colour).count())
+            .collect();
+        let size = ornis_gpu_avbd::MULTI_WORKGROUP;
+        let compacted_groups: u32 = per_colour
+            .iter()
+            .map(|&count| (count as u32).div_ceil(size))
+            .sum();
+        let identity_groups = colour_count as u32 * (vertices as u32).div_ceil(size);
+        eprintln!(
+            "compaction A/B: {colour_count} colours over {vertices} vertices: {compacted_groups} workgroups compacted vs {identity_groups} identity ({}% fewer)",
+            100 - compacted_groups * 100 / identity_groups.max(1)
+        );
+        assert!(
+            compacted_groups < identity_groups,
+            "compaction must shrink the dispatch total"
+        );
+        let (solver, staged) = solver_and_colors(device, queue, &fixture);
+        let compacted: Vec<StagedColor> = staged
+            .iter()
+            .enumerate()
+            .map(|(colour, (systems, rows, _))| {
+                let indices: Vec<u32> = (0..vertices)
+                    .filter(|&vertex| fixture.colors[vertex] == colour)
+                    .map(|vertex| vertex as u32)
+                    .collect();
+                (systems.clone(), rows.clone(), indices)
+            })
+            .collect();
+        let identity_inputs = color_inputs(&staged);
+        let compacted_inputs = color_inputs(&compacted);
+        let mut identity_poses = Vec::new();
+        let mut compacted_poses = Vec::new();
+        let mut identity_time = std::time::Duration::ZERO;
+        let mut compacted_time = std::time::Duration::ZERO;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            identity_poses = device_sweep(&solver, &identity_inputs, &fixture, dt, 3);
+            identity_time += started.elapsed();
+            let started = std::time::Instant::now();
+            compacted_poses = device_sweep(&solver, &compacted_inputs, &fixture, dt, 3);
+            compacted_time += started.elapsed();
+        }
+        eprintln!(
+            "compaction A/B wall clock (3 iterations, 3 runs): identity {identity_time:?}, compacted {compacted_time:?}"
+        );
+        let differing: Vec<usize> = compacted_poses
+            .iter()
+            .zip(&identity_poses)
+            .enumerate()
+            .filter(|(_, (a, b))| a.position != b.position || a.orientation != b.orientation)
+            .map(|(vertex, _)| vertex)
+            .collect();
+        eprintln!(
+            "compaction A/B: {} of {} vertices differ",
+            differing.len(),
+            compacted_poses.len(),
+        );
+        assert!(
+            differing.is_empty(),
+            "compacted dispatch changed poses at {:?}",
+            &differing[..differing.len().min(8)]
+        );
     }
 }

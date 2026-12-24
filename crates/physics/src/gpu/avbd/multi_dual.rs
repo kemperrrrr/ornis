@@ -108,8 +108,8 @@ impl WgpuAvbdMultiSolver {
                 metadata.joints_off,
                 metadata.elements_off,
                 metadata.elements,
-                0,
-                0,
+                metadata.sides_off,
+                metadata.sides,
             ]),
         );
         Ok(metadata)
@@ -219,12 +219,12 @@ impl WgpuAvbdMultiSolver {
             .and_then(|words| (metadata.joints_off as usize).checked_add(words))
             .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
         let elements_off = metadata.elements_off as usize;
-        let joint_incidence = elements_off.checked_sub(joint_incidence_off).ok_or(
-            GpuContactSceneError::MalformedElementRegion {
+        let joint_incidence = (metadata.sides_off as usize)
+            .checked_sub(joint_incidence_off)
+            .ok_or(GpuContactSceneError::MalformedElementRegion {
                 elements_off,
                 words: metadata.words,
-            },
-        )?;
+            })?;
         let element_incidence_off = (metadata.elements as usize)
             .checked_mul(crate::gpu::ELEMENT_WORDS)
             .and_then(|words| elements_off.checked_add(words))
@@ -247,6 +247,8 @@ impl WgpuAvbdMultiSolver {
             elements: metadata.elements as usize,
             element_incidence_off,
             element_incidence,
+            sides_off: metadata.sides_off as usize,
+            sides: metadata.sides as usize,
         })
     }
 

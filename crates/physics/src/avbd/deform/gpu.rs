@@ -6,11 +6,11 @@
 //! pair CSR, the element CSR and colouring. A particle is a vertex record with
 //! `dof_kind = PARTICLE`, identity orientation and zero material anchors.
 //!
-//! Ported rows: sphere contacts (single unit-weight particle per side, or one
-//! side a rigid body) and membrane, bending, tet and distance (edge)
-//! elements. Damping has no device scene record yet. Anything outside that
-//! subset is a typed [`GpuDeformUnsupported`] and the step falls back to the
-//! authoritative CPU sweep with one counted fallback.
+//! Ported rows: sphere contacts (single unit-weight particle per side, one
+//! side a rigid body, or weighted particle sides since M4), membrane, bending,
+//! tet and distance (edge) elements. Damping has no device scene record yet.
+//! Anything outside that subset is a typed [`GpuDeformUnsupported`] and the
+//! step falls back to the authoritative CPU sweep with one counted fallback.
 
 use crate::avbd::AvbdEngine;
 
@@ -19,6 +19,7 @@ use crate::gpu::{GpuAvbdEdge, GpuAvbdMultiSystem, GpuAvbdPose};
 
 mod element;
 mod element_validate;
+mod readback;
 mod scene;
 
 /// Why the deformable roster cannot be projected onto the device kernel.
@@ -42,20 +43,24 @@ pub(crate) enum GpuDeformUnsupported {
         /// Damping rate (1/s).
         damping: f32,
     },
-    /// A contact side is not one unit-weight particle.
-    #[error(
-        "contact {contact} side {side} has {participants} participants, the device stages one unit-weight particle per side"
-    )]
+    /// A weighted contact (more than one participant or a non-unit weight on a
+    /// side) also names a rigid endpoint. The device weighted row is
+    /// particle-only; a rigid side would need its 6-DOF lever rows staged too.
+    #[error("contact {contact} has weighted particle sides and a rigid endpoint")]
+    WeightedRigid {
+        /// Soft-contact index.
+        contact: usize,
+    },
+    /// A contact side is empty and the other side is not a rigid endpoint.
+    #[error("contact {contact} side {side} has no participants")]
     ContactSide {
         /// Soft-contact index.
         contact: usize,
         /// `"a"` or `"b"`.
         side: &'static str,
-        /// Participants on that side.
-        participants: usize,
     },
-    /// A contact side carries a non-unit weight.
-    #[error("contact {contact} side {side} has weight {weight}, the device stages unit weights")]
+    /// A contact side carries a non-finite weight.
+    #[error("contact {contact} side {side} has non-finite weight {weight}")]
     ContactWeight {
         /// Soft-contact index.
         contact: usize,
@@ -127,8 +132,9 @@ impl AvbdEngine {
     ///
     /// `None` means the projection is supported: every element is a ported
     /// kind (since M3: membrane, bending, tet and distance edges), no
-    /// damping, every contact a single unit-weight particle per side (rigid
-    /// endpoint allowed on side B), every referenced particle in range.
+    /// damping, every contact participant in range with finite weights (a
+    /// weighted side is ported since M4; a rigid endpoint on a weighted pair
+    /// is not), every referenced particle in range.
     pub(crate) fn gpu_deform_projection_error(&self) -> Option<GpuDeformUnsupported> {
         for (index, body) in self.deformables.iter().enumerate() {
             if body
@@ -161,49 +167,40 @@ impl AvbdEngine {
         contact: usize,
         c: &SoftContact,
     ) -> Option<GpuDeformUnsupported> {
-        let mut participants = 0usize;
+        let weighted = scene::contact_is_weighted(c);
+        if weighted && c.rigid.is_some() {
+            return Some(GpuDeformUnsupported::WeightedRigid { contact });
+        }
         for (side, entries, len) in [("a", &c.a, c.na), ("b", &c.b, c.nb)] {
-            let side_error = |participants| GpuDeformUnsupported::ContactSide {
-                contact,
-                side,
-                participants,
-            };
             if len == 0 {
                 // Side B may be a rigid endpoint instead.
                 if side == "b" && c.rigid.is_some() {
                     continue;
                 }
-                return Some(side_error(0));
+                return Some(GpuDeformUnsupported::ContactSide { contact, side });
             }
-            if len > 1 {
-                return Some(side_error(len as usize));
-            }
-            participants += 1;
-            let entry = entries[0];
-            if entry.w != 1.0 {
-                return Some(GpuDeformUnsupported::ContactWeight {
-                    contact,
-                    side,
-                    weight: entry.w,
-                });
-            }
-            let inside = (entry.p.body as usize) < self.deformables.len()
-                && (entry.p.particle as usize)
-                    < self.deformables[entry.p.body as usize].particle_count();
-            if !inside {
-                return Some(GpuDeformUnsupported::ContactParticle {
-                    contact,
-                    body: entry.p.body,
-                    particle: entry.p.particle,
-                });
+            for entry in &entries[..len as usize] {
+                if !entry.w.is_finite() {
+                    return Some(GpuDeformUnsupported::ContactWeight {
+                        contact,
+                        side,
+                        weight: entry.w,
+                    });
+                }
+                let inside = (entry.p.body as usize) < self.deformables.len()
+                    && (entry.p.particle as usize)
+                        < self.deformables[entry.p.body as usize].particle_count();
+                if !inside {
+                    return Some(GpuDeformUnsupported::ContactParticle {
+                        contact,
+                        body: entry.p.body,
+                        particle: entry.p.particle,
+                    });
+                }
             }
         }
-        if participants == 0 {
-            return Some(GpuDeformUnsupported::ContactSide {
-                contact,
-                side: "a",
-                participants: 0,
-            });
+        if c.na == 0 && c.nb == 0 && c.rigid.is_none() {
+            return Some(GpuDeformUnsupported::ContactSide { contact, side: "a" });
         }
         None
     }
@@ -291,9 +288,9 @@ impl AvbdEngine {
     /// edges plus every soft contact's vertex clique and every element's
     /// vertex clique.
     ///
-    /// Device contacts are single-particle pairs (or a particle and a rigid
-    /// body), but the clique is written for the general weighted side so the
-    /// colouring stays correct for multi-participant rows.
+    /// Device pairs are single-particle endpoints, rigid-body endpoints or
+    /// weighted particle sides; the clique is written for every participant so
+    /// the colouring stays correct for multi-participant rows.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_vertex_edges(&self) -> Vec<GpuAvbdEdge> {
         let mut edges = self.gpu_avbd_edges();

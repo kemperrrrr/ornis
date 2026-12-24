@@ -1,6 +1,8 @@
 //! One root's packed GPU-IK inputs and their staging-time slot resolution.
 
-use super::{META_NODE_COUNT, META_NODE_OFFSET};
+use super::{
+    META_NODE_COUNT, META_NODE_OFFSET, META_PALETTE_SLOT, META_SLOT_COUNT, META_SLOT_LIST_OFFSET,
+};
 use ornis_animation::{
     IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_RAGDOLL_JOINT_WORDS,
     IK_ROOT_META_WORDS, IK_SKELETON_JOINT_WORDS,
@@ -31,6 +33,13 @@ pub struct IkEntry {
     /// They ride the side-data buffer after the palette slot list (binding 6),
     /// so the per-object buffer keeps binding 7 for the attach patch.
     pub ragdoll: Vec<u32>,
+    /// Device-resident pose of a GPU ragdoll chain that overwrites
+    /// [`Self::ragdoll`] GPU→GPU before the solve (the handler is
+    /// [`IkDraw::record_ragdoll_pose`](super::IkDraw::record_ragdoll_pose)):
+    /// the chain's owner stages one [`RagdollPoseSource`](super::RagdollPoseSource)
+    /// per skeleton root, and the extraction attaches it here when it fits
+    /// the packed region. `None` keeps the CPU-packed blend.
+    pub ragdoll_pose: Option<super::RagdollPoseSource>,
     /// Node and attachment records appended to the solver scratch
     /// ([`IK_NODE_WORDS`](ornis_animation::IK_NODE_WORDS) /
     /// [`IK_ATTACH_WORDS`](ornis_animation::IK_ATTACH_WORDS) each): the
@@ -132,6 +141,7 @@ impl Default for IkEntry {
             skeleton: Vec::new(),
             effectors: Vec::new(),
             ragdoll: Vec::new(),
+            ragdoll_pose: None,
             nodes: Vec::new(),
             node_entities: Vec::new(),
             attach_targets: Vec::new(),
@@ -155,3 +165,21 @@ const _: () = {
     assert!(ornis_animation::IK_NODE_WORDS == 36);
     assert!(ornis_animation::IK_ATTACH_WORDS == 20);
 };
+
+/// Copies root words and patches their staged palette-slot metadata.
+pub(super) fn stage_roots(entry: &IkEntry, slots: &[u32]) -> Vec<u32> {
+    let mut roots = entry.roots.clone();
+    if let Some(first) = slots.first() {
+        // The slot list lives in its own binding, so its offset is zero.
+        if let Some(count) = roots.get_mut(META_SLOT_COUNT as usize) {
+            *count = slots.len() as u32;
+        }
+        if let Some(offset) = roots.get_mut(META_SLOT_LIST_OFFSET as usize) {
+            *offset = 0;
+        }
+        if let Some(slot) = roots.get_mut(META_PALETTE_SLOT as usize) {
+            *slot = *first;
+        }
+    }
+    roots
+}
