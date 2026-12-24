@@ -79,6 +79,9 @@ serde_json = "1"
 # computed with libm's `sinf` / `cosf`, the same bits on every runner.
 libm = "0.2"
 ornis-gpu-cluster = { path = "../gpu-cluster", version = "0.1.0" }
+# The kernel's layout copy: the history/per-object constants are asserted
+# against the host ones in `tests/ik_layout_parity.rs`.
+ornis-gpu-ik = { path = "../gpu-ik", version = "0.1.0" }
 ornis-gpu-gbuffer = { path = "../gpu-gbuffer", version = "0.1.0" }
 ornis-gpu-openpbr = { path = "../gpu-openpbr", version = "0.1.0" }
 ornis-gpu-pbr = { path = "../gpu-pbr", version = "0.1.0" }

@@ -31,6 +31,8 @@ pub mod mode_gating;
 /// Sequential-impulse/XPBD physics runtime over the unified world.
 pub mod physics_runtime;
 pub mod ragdoll_g5;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub mod ragdoll_gpu;
 pub mod ragdoll_proxy;
 pub mod ragdoll_runtime;
 pub mod ragdoll_sync;
@@ -167,6 +169,10 @@ pub fn install_skeletal_animation(engine: &mut Engine) {
     engine
         .fixed_schedule_mut()
         .prepend_system(crate::ragdoll_wiring::RagdollProxySync::new());
+    // §8.7: the GPU chain owner steps next to the CPU chain once a root opts
+    // into `RagdollCompute::Gpu`; without device/queue resources it no-ops.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    crate::ragdoll_gpu::install_gpu_ragdoll(engine);
     let _ = engine
         .fixed_schedule_mut()
         .try_order_before("ragdoll_proxy_sync", "physics_sync_in");

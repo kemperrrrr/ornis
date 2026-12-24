@@ -4,6 +4,7 @@
 
 mod gpu;
 
+use super::attach::patch_attach_palettes;
 use super::*;
 use crate::skinning::{PALETTE_BYTE_SIZE, SkinJoint};
 use ornis_animation::IK_ROOT_META_WORDS;
@@ -102,18 +103,16 @@ fn patch_attach_palettes_writes_the_kept_records_in_order() {
     let mut nodes = vec![0u32; node_count * IK_NODE_WORDS as usize + 2 * IK_ATTACH_WORDS as usize];
     let attach_at =
         |index: usize| node_count * IK_NODE_WORDS as usize + index * IK_ATTACH_WORDS as usize;
-    let targets = [
-        AttachStage {
-            entity: ornis_core::Entity::new(1),
-            instance_slot: 4,
-            palette: Some(AttachPalette { slot: 7, joints: 3 }),
-        },
-        AttachStage {
-            entity: ornis_core::Entity::new(2),
-            instance_slot: 5,
-            palette: None,
-        },
-    ];
+    let first = AttachStage {
+        entity: ornis_core::Entity::new(1),
+        instance_slot: 4,
+        palette: Some(AttachPalette { slot: 7, joints: 3 }),
+    };
+    let mut second = first;
+    second.entity = ornis_core::Entity::new(2);
+    second.instance_slot = 5;
+    second.palette = None;
+    let targets = [first, second];
     patch_attach_palettes(&mut nodes, node_count, &targets);
     assert_eq!(nodes[attach_at(0) + IK_ATTACH_PALETTE as usize], 7);
     assert_eq!(nodes[attach_at(0) + IK_ATTACH_JOINTS as usize], 3);
@@ -155,4 +154,23 @@ fn palette_words_match_the_skin_joint_layout() {
         std::mem::offset_of!(crate::renderer::PerObjectGpu, normal_matrix) as u32 / 4,
         PER_OBJECT_NORMAL
     );
+}
+
+#[test]
+fn staged_roots_patch_slots_without_mutating_the_source() {
+    let entry = IkEntry {
+        roots: vec![u32::MAX; IK_ROOT_META_WORDS as usize],
+        ..Default::default()
+    };
+    let patched = stage_roots(&entry, &[9, 4]);
+    assert_eq!(patched[META_SLOT_COUNT as usize], 2);
+    assert_eq!(patched[META_SLOT_LIST_OFFSET as usize], 0);
+    assert_eq!(patched[META_PALETTE_SLOT as usize], 9);
+    assert_eq!(entry.roots[META_SLOT_COUNT as usize], u32::MAX);
+    assert_eq!(stage_roots(&entry, &[]), entry.roots);
+    let short = IkEntry {
+        roots: vec![1],
+        ..Default::default()
+    };
+    assert_eq!(stage_roots(&short, &[9]), short.roots);
 }
