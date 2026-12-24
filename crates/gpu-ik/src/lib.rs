@@ -20,7 +20,8 @@
 //! (`ornis-animation`'s `ik_gpu` records); [`math`] mirrors glam's
 //! quaternion/matrix algorithms operation for operation so the palette
 //! matches the reference within the documented tolerance. [`solver`] is the
-//! entry and the stages.
+//! entry and the stages; [`history`] rotates the per-object model history the
+//! motion vectors read, so a model the GPU patched never needs a host copy.
 //!
 //! The pass runs one invocation per root record. Admission (which roots may
 //! run here at all) is the host's `IkGpuRequest::admit`; this kernel assumes
@@ -30,9 +31,12 @@
 #![no_std]
 #![warn(missing_docs)]
 
+pub mod history;
 pub mod layout;
 pub mod math;
 pub mod solver;
 
+pub use history::cs_main_history_previous;
+pub use history::cs_main_history_publish;
 pub use solver::cs_main;
 pub use solver::cs_main_attach;
