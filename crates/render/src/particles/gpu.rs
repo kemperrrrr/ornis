@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1210) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
 //! One recording of a frame records five kinds of compute work into the
@@ -16,7 +16,7 @@
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1210) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;

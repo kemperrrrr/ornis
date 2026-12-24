@@ -256,7 +256,6 @@ impl Curve {
     /// The shader has no arrays, so the four keys are selected with an
     /// if-chain; the loop only ever asks for an index below the count.
     #[inline(always)]
-    // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
     fn key(&self, index: u32) -> CurveKey {
         if index == 0 {
             self.key0
@@ -380,7 +379,6 @@ impl Particle {
     /// interior keys the arithmetic is the plain endpoint mix
     /// `start + (end - start) · t`, so a default emitter is unchanged.
     #[must_use]
-    // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
     pub fn look(&self) -> (f32, f32, f32, f32, f32) {
         let t = self.age_fraction();
         let count = self.curve.count as u32;

@@ -66,7 +66,6 @@ const KEY3: u32 = KEY2 + CURVE_KEY_WORDS;
 /// Load the record at word `base` of the source list.
 #[inline(always)]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
-// qual:allow(dry, duplicate) reason: "the three list views are distinct storage types; the translator has no generics to fold them into one loader"
 pub fn load_src(list: SrcList, base: u32) -> Particle {
     Particle {
         position: Vec3::new(
@@ -199,7 +198,6 @@ fn store_curve_dst(list: DstList, base: u32, curve: Curve) {
 
 /// Load the record at word `base` of the draw list.
 #[inline(always)]
-// qual:allow(dry, duplicate) reason: "the draw list is a distinct storage type; the translator has no generics to fold it into the source loader"
 pub fn load_draw(list: DrawList, base: u32) -> Particle {
     Particle {
         position: Vec3::new(
@@ -244,7 +242,6 @@ pub fn load_draw(list: DrawList, base: u32) -> Particle {
 
 /// Load one interior curve key at word `base` of the draw list.
 #[inline(always)]
-// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 // qual:allow(dry, duplicate) reason: "the draw list is a distinct storage type; the translator has no generics to fold it into the source loader"
 fn load_key_draw(list: DrawList, base: u32) -> CurveKey {
     CurveKey {
@@ -259,7 +256,6 @@ fn load_key_draw(list: DrawList, base: u32) -> CurveKey {
 
 /// Load the interior curve keys at word `base` of the draw list.
 #[inline(always)]
-// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 fn load_curve_draw(list: DrawList, base: u32) -> Curve {
     Curve {
         count: list.load(base + CURVE_COUNT),

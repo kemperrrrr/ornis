@@ -304,6 +304,15 @@ fn gated_size(particle: Particle, size: f32, style: f32, mode: f32) -> f32 {
     size * style_scale * mode_scale
 }
 
+/// Curve-evaluated colour and the style/blend-gated quad scale.
+#[inline(always)]
+fn scaled_look(particle: Particle, params: Params) -> (f32, f32, f32, f32, f32) {
+    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
+    let (size, red, green, blue, alpha) = particle.look();
+    let scale = gated_size(particle, size, style, mode);
+    (scale, red, green, blue, alpha)
+}
+
 /// Billboard vertex stage: one camera-facing quad per particle record.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
 #[gpu_entry(vertex)]
@@ -320,10 +329,8 @@ pub fn vs_main(
     let (right, up, _) = view_basis(params);
     // Draw gates: lane 0 is the style of this pipeline (billboard), lane 2 the
     // blend mode of the forward layer. Negative draws every particle.
-    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
     // One curve evaluation per vertex feeds both the quad size and the colour.
-    let (size, red, green, blue, alpha) = particle.look();
-    let scale = gated_size(particle, size, style, mode);
+    let (scale, red, green, blue, alpha) = scaled_look(particle, params);
     // The corner turns with the particle angle around the quad centre, so a
     // textured sprite rotates; the UV stays the unrotated corner, which ties
     // the texel to the geometry that carries it.
@@ -362,9 +369,7 @@ pub fn vs_main_mesh(
 ) {
     let particle = load_draw(particles, instance_index() * RECORD_WORDS);
     let (right, up, forward) = view_basis(params);
-    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
-    let (size, red, green, blue, alpha) = particle.look();
-    let scale = gated_size(particle, size, style, mode);
+    let (scale, red, green, blue, alpha) = scaled_look(particle, params);
     let x = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 0>();
     let y = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 1>();
     let z = vertex_input_lane::<{ POSITION_LOCATION }, { VEC3_LANES }, 2>();

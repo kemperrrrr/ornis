@@ -459,7 +459,7 @@ impl ParticleFlipbook {
 /// Values are sanitized on use: the time is clamped to `[0, 1]` and only keys
 /// strictly inside `(0, 1)` survive (a key at an endpoint would replace it or
 /// be discarded by it), keys are ordered by time (the first key at a time
-/// wins, at most [`MAX_CURVE_KEYS`](ornis_gpu_abi::particles::MAX_CURVE_KEYS)
+/// wins, at most [`MAX_CURVE_KEYS`]
 /// survive), the size is non-negative and the colour lanes are finite and
 /// non-negative (HDR colour is kept; only negatives clamp).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -511,7 +511,7 @@ impl LookCurve {
 
     /// The sanitized keys of `keys`: interior times only (`(0, 1)`), ordered
     /// by time, deduplicated and capped at
-    /// [`MAX_CURVE_KEYS`](ornis_gpu_abi::particles::MAX_CURVE_KEYS).
+    /// [`MAX_CURVE_KEYS`].
     #[must_use]
     pub fn from_keys(keys: &[ParticleCurveKey]) -> Self {
         let sanitized = sanitize_curve_keys(keys);
