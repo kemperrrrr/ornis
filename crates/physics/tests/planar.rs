@@ -470,7 +470,7 @@ fn planar_si_confluence_one_vs_many_threads() {
 }
 
 // The former AVBD known limit is closed by the anchored SixDof projection
-// (`project_anchored_sixdof_locks`): the penalty race leaves a residual
+// inlined in `AvbdEngine::step_inner`: the penalty race leaves a residual
 // swing whose BDF1 read is a nonzero off-normal spin, and the projection
 // puts the pose exactly on the plane-lock manifold. It keeps its historical
 // `known_limit_*` name as the issue's identifier; it is a plain gate now.
@@ -481,4 +481,57 @@ fn known_limit_avbd_planar_drop_settle_stays_in_plane() {
     let bodies = drop_settle_scene(&mut e);
     run_drop_settle(&mut e, &bodies, &plane, DROP_STEPS);
     assert_drop_settle_rest(&e, &bodies, &plane, |_| false);
+}
+
+/// The anchored AVBD projection removes only the swing: a fast free twist
+/// about the plane normal survives, on XY and on an arbitrary tilted plane,
+/// while a small initial tilt is projected away.
+#[test]
+fn planar_avbd_projection_keeps_free_twist() {
+    let tilted = MotionPlane::new(
+        Vec3::new(0.3, -0.2, 0.5),
+        UnitVec3::try_from(Vec3::new(1.0, 2.0, 3.0).normalize()).expect("unit normal"),
+    );
+    for plane in [MotionPlane::XY, tilted] {
+        let normal = plane.normal();
+        let mut e = AvbdEngine::new(Vec3::ZERO);
+        let anchor = add_plane_anchor(&mut e, plane);
+        let body = planar_body(
+            &plane,
+            &PlanarShape::Rect {
+                half_extents: Vec2::new(0.5, 0.3),
+            },
+            PlanarPose {
+                position: Vec2::new(1.0, 2.0),
+                angle: 0.0,
+            },
+            PLANAR_THICKNESS,
+            1.0,
+        )
+        .expect("rect builds");
+        let h = e.add_body(body);
+        constrain_to_plane(&mut e, anchor, h).expect("plane lock");
+        let q0 = e.get_body(h).expect("body live").orientation;
+        let tangent = normal.any_orthonormal_vector();
+        {
+            let b = e.get_body_mut(h).expect("body live");
+            b.orientation = Quat::from_axis_angle(tangent, SNAP_TILT) * b.orientation;
+            b.angular_velocity = normal * TWIST_TARGET;
+        }
+        for step in 0..HALF_TURN_STEPS {
+            e.step(DT);
+            let b = e.get_body(h).expect("body live");
+            let t = tilt(normal, q0, b);
+            assert!(
+                t < TILT_LOCK_TOLERANCE,
+                "normal {normal:?} step {step}: tilt drifted under fast twist, {t}"
+            );
+        }
+        let b = e.get_body(h).expect("body live");
+        let twist = b.angular_velocity.dot(normal);
+        assert!(
+            (twist - TWIST_TARGET).abs() < TWIST_TOLERANCE,
+            "normal {normal:?}: twist about the normal must stay free, {twist}"
+        );
+    }
 }
