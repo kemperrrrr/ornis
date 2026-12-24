@@ -66,7 +66,9 @@ impl UvRect {
         let [tw, th] = texture_size;
         // A zero texture cannot be sampled; callers validate sizes through
         // SpriteSheet, so this mirrors the division rather than hiding it.
-        let scale = |v: u32, total: u32| {
+        // The far edge is summed in `u64`, so a rectangle near `u32::MAX`
+        // cannot overflow the addition.
+        let scale = |v: u64, total: u32| {
             if total == 0 {
                 0.0
             } else {
@@ -74,8 +76,11 @@ impl UvRect {
             }
         };
         Self {
-            min: [scale(x, tw), scale(y, th)],
-            max: [scale(x + w, tw), scale(y + h, th)],
+            min: [scale(u64::from(x), tw), scale(u64::from(y), th)],
+            max: [
+                scale(u64::from(x) + u64::from(w), tw),
+                scale(u64::from(y) + u64::from(h), th),
+            ],
         }
     }
 
@@ -104,13 +109,18 @@ impl UvRect {
     /// Rectangle shrunk by `inset` on every side, clamped to stay
     /// non-inverted: a half-texel inset keeps linear sampling from bleeding
     /// neighbouring frames in. A flipped rectangle keeps its orientation.
+    /// A negative `inset` grows the rectangle instead.
     pub fn inset(self, inset: [f32; 2]) -> Self {
         let shrink = |a: f32, b: f32, amount: f32| {
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let flipped = a > b;
+            let (lo, hi) = if flipped { (b, a) } else { (a, b) };
             let half = (hi - lo) * HALF;
             let amount = amount.min(half);
-            let (lo, hi) = (lo + amount, hi - amount);
-            if a <= b { (lo, hi) } else { (hi, lo) }
+            if flipped {
+                (hi - amount, lo + amount)
+            } else {
+                (lo + amount, hi - amount)
+            }
         };
         let (x0, x1) = shrink(self.min[0], self.max[0], inset[0]);
         let (y0, y1) = shrink(self.min[1], self.max[1], inset[1]);
@@ -200,9 +210,10 @@ impl SpriteSheet {
         }
     }
 
-    /// Number of frames.
+    /// Number of frames, saturating at [`u32::MAX`] for grids whose product
+    /// does not fit.
     pub fn frame_count(&self) -> u32 {
-        self.columns * self.rows
+        self.columns.saturating_mul(self.rows)
     }
 
     /// UV rectangle of frame `index` in row-major order, or `None` when the
@@ -220,8 +231,17 @@ impl SpriteSheet {
         if column >= self.columns || row >= self.rows {
             return None;
         }
-        let x = self.margin[0] + column * (self.frame[0] + self.spacing[0]);
-        let y = self.margin[1] + row * (self.frame[1] + self.spacing[1]);
+        // Texel offsets are computed in `u64`: `frame + spacing` and the
+        // products cannot overflow for any `u32` input, and a frame that
+        // starts past the last addressable texel is reported as absent.
+        let offset = |margin: u32, index: u32, frame: u32, spacing: u32| {
+            u64::from(margin) + u64::from(index) * (u64::from(frame) + u64::from(spacing))
+        };
+        let x = offset(self.margin[0], column, self.frame[0], self.spacing[0]);
+        let y = offset(self.margin[1], row, self.frame[1], self.spacing[1]);
+        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+            return None;
+        };
         Some(UvRect::from_texels(
             [x, y, self.frame[0], self.frame[1]],
             self.texture_size,
@@ -231,11 +251,13 @@ impl SpriteSheet {
 
 /// Frames that fit along one axis, or `None` when not even one does.
 fn grid_axis(size: u32, frame: u32, margin: u32, spacing: u32) -> Option<u32> {
-    let usable = size.checked_sub(2 * margin)?;
+    let usable = u64::from(size).checked_sub(2 * u64::from(margin))?;
+    let usable = u32::try_from(usable).ok()?;
     if usable < frame {
         return None;
     }
-    Some((usable - frame) / (frame + spacing) + 1)
+    let pitch = u64::from(frame) + u64::from(spacing);
+    u32::try_from(u64::from(usable - frame) / pitch + 1).ok()
 }
 
 #[cfg(test)]
@@ -324,5 +346,36 @@ mod tests {
         // A flipped rectangle stays flipped and shrinks inward.
         let flipped = UvRect::new([0.5, 0.5], [0.0, 0.0]).inset([0.1, 0.1]);
         assert_eq!(flipped, UvRect::new([0.4, 0.4], [0.1, 0.1]));
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    #[test]
+    fn huge_margin_and_spacing_do_not_overflow() {
+        let h = TextureHandle::from_raw(0);
+        assert!(matches!(
+            SpriteSheet::with_padding(h, [8, 8], [4, 4], [u32::MAX, 0], [0, 0]),
+            Err(SheetError::TooSmall { .. })
+        ));
+        // spacing = u32::MAX leaves room for one frame per axis.
+        let sheet = SpriteSheet::with_padding(h, [8, 8], [4, 4], [0, 0], [u32::MAX, u32::MAX])
+            .expect("one frame fits");
+        assert_eq!((sheet.columns, sheet.rows), (1, 1));
+        assert_eq!(sheet.frame(0).expect("frame").max, [0.5, 0.5]);
+        assert!(sheet.frame_xy(1, 0).is_none());
+    }
+
+    #[test]
+    fn texel_rectangle_past_u32_max_keeps_its_far_edge() {
+        // `x + w` overflows `u32`; the far edge must stay past the near one
+        // (and past the texture edge) instead of wrapping to zero.
+        // (f32 cannot separate `x` and `x + 4` at this magnitude, so the
+        // check is that the edge did not wrap back to zero.)
+        let uv = UvRect::from_texels([u32::MAX - 1, 0, 4, 1], [16, 4]);
+        assert!(uv.max[0] >= uv.min[0], "{uv:?}");
+        assert!(uv.max[0] > 1.0, "{uv:?}");
     }
 }

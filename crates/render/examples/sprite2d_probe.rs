@@ -177,9 +177,12 @@ mod tests {
     fn scene_has_one_run_per_layer() {
         let prepared = scene(sheet()).prepare();
         assert_eq!(prepared.vertices().len(), (FRAMES + 2) as usize * 6);
-        // Layers 0, 1 and 2: the additive glow is its own run.
-        assert_eq!(prepared.runs().len(), 3);
-        assert_eq!(prepared.runs()[2].blend, SpriteBlend::Additive);
+        // Runs split on blend changes, not on layers: the four grid frames
+        // and the flipped overlay are alpha, the additive glow is its own run.
+        assert_eq!(prepared.runs().len(), 2);
+        assert_eq!(prepared.runs()[0].blend, SpriteBlend::Alpha);
+        assert_eq!(prepared.runs()[0].vertices, 0..(FRAMES + 1) * 6);
+        assert_eq!(prepared.runs()[1].blend, SpriteBlend::Additive);
         assert!(
             prepared
                 .runs()

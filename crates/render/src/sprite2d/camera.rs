@@ -22,6 +22,9 @@ pub enum Camera2dError {
     /// The view size must be positive and finite on both axes.
     #[error("camera size {0:?} must be positive and finite")]
     InvalidSize([f32; 2]),
+    /// The view centre must be finite on both axes.
+    #[error("camera center {0:?} must be finite")]
+    InvalidCenter([f32; 2]),
 }
 
 /// Orthographic camera looking at the 2D world plane.
@@ -76,12 +79,12 @@ impl Camera2d {
     ///
     /// # Errors
     ///
-    /// [`Camera2dError::InvalidSize`] for a non-finite centre (the camera
+    /// [`Camera2dError::InvalidCenter`] for a non-finite centre (the camera
     /// keeps its previous centre then).
     // qual:api — host-side view control, not called inside this crate.
     pub fn set_center(&mut self, center: [f32; 2]) -> Result<(), Camera2dError> {
         if !center.iter().all(|axis| axis.is_finite()) {
-            return Err(Camera2dError::InvalidSize(self.size));
+            return Err(Camera2dError::InvalidCenter(center));
         }
         self.center = center;
         Ok(())
@@ -144,7 +147,8 @@ impl Camera2d {
     /// Pixel position of world point `point` in a `viewport`-sized frame.
     ///
     /// The returned coordinate is continuous: a world point at a pixel corner
-    /// maps to an integer, a pixel centre to `n + 0.5`.
+    /// maps to an integer, a pixel centre to `n + 0.5`. Both `viewport` axes
+    /// must be non-zero (a zero axis yields infinite or NaN coordinates).
     // qual:api — editor/picking API, exercised by integration tests.
     pub fn world_to_screen(&self, point: [f32; 2], viewport: [u32; 2]) -> [f32; 2] {
         let clip = self.world_to_clip(point);
@@ -152,7 +156,8 @@ impl Camera2d {
     }
 
     /// World point under pixel position `pixel` of a `viewport`-sized frame
-    /// (inverse of [`Self::world_to_screen`]).
+    /// (inverse of [`Self::world_to_screen`]). Both `viewport` axes must be
+    /// non-zero, as for [`Self::world_to_screen`].
     // qual:api — editor/picking API, exercised by integration tests.
     pub fn screen_to_world(&self, pixel: [f32; 2], viewport: [u32; 2]) -> [f32; 2] {
         let ndc = pixel_to_ndc(pixel, viewport);
@@ -280,5 +285,12 @@ mod tests {
             [100.0, 100.0],
             "failed resize keeps the view"
         );
+        // NaN never compares equal, so pin the variant and payload separately.
+        let rejected = camera.set_center([f32::NAN, 0.0]);
+        assert!(matches!(
+            rejected,
+            Err(Camera2dError::InvalidCenter([x, 0.0])) if x.is_nan()
+        ));
+        assert_eq!(camera.center(), [100.0, 50.0], "failed move keeps the view");
     }
 }

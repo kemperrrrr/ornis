@@ -64,7 +64,6 @@ impl Sprite {
 
     /// Sets the anchor (quad fraction that lands on `position`).
     #[must_use]
-    // qual:api — fluent host API, not called inside this crate.
     pub fn anchored(mut self, anchor: [f32; 2]) -> Self {
         self.anchor = anchor;
         self

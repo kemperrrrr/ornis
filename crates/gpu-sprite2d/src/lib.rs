@@ -79,7 +79,6 @@ impl GpuStruct for Camera2d {
 
 /// Lane `ROW` of `view_proj · (x, y, 0, 1)`.
 #[inline(always)]
-// qual:allow(test_quality, untested) reason: "shader helper: runs only in the GPU module; crates/render/tests/sprite2d_frame_pixel.rs executes the lowered WGSL"
 fn clip_lane<const ROW: usize>(
     camera: &Uniform<Camera2d, GROUP, CAMERA_BINDING>,
     x: f32,

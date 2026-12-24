@@ -77,11 +77,8 @@ impl SamplerKey {
 
 /// Index of `blend` in the pipeline table.
 pub(super) fn blend_index(blend: SpriteBlend) -> usize {
-    match blend {
-        SpriteBlend::Alpha => 0,
-        SpriteBlend::Additive => 1,
-        SpriteBlend::Opaque => 2,
-    }
+    // Declaration order is the pipeline table order (pinned by the test below).
+    blend as usize
 }
 
 /// Blend state of `blend`; `None` is a plain replace.

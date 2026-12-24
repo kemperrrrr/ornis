@@ -1,16 +1,16 @@
 //! 2D sprite rendering: atlas frames, layer-sorted batching, pixel-art
 //! filtering and alpha/additive blending.
 //!
-//! The module is split along the frame path: [`atlas`] turns a texture and a
-//! frame grid into normalized UV rectangles, [`sprite`] is the per-quad
-//! description (position, size, anchor, tint, layer, blend), [`batch`]
+//! The module is split along the frame path: [`atlas`](crate::sprite2d::atlas) turns a texture and a
+//! frame grid into normalized UV rectangles, [`sprite`](crate::sprite2d::sprite) is the per-quad
+//! description (position, size, anchor, tint, layer, blend), [`batch`](crate::sprite2d::batch)
 //! collects sprites, sorts them by layer and expands them into interleaved
-//! vertices with one blend run per contiguous mode, [`camera`] is the
-//! orthographic 2D view with world/screen conversion, and [`gpu`] uploads the
+//! vertices with one blend run per contiguous mode, [`camera`](crate::sprite2d::camera) is the
+//! orthographic 2D view with world/screen conversion, and [`gpu`](crate::sprite2d::gpu) uploads the
 //! batch through the generated `ornis-gpu-sprite2d` pipelines.
 //!
 //! Pixel-art crispness comes from the sampler, not the shader: the batch
-//! defaults to [`FilterMode::Nearest`] with clamped addressing, and the GPU
+//! defaults to [`FilterMode::Nearest`](crate::sprite2d::batch::FilterMode::Nearest) with clamped addressing, and the GPU
 //! pass builds its samplers per filter/address pair.
 //!
 //! # Example

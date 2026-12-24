@@ -76,7 +76,10 @@ pub struct SpriteDraw<'a> {
     /// Sorted sprites to draw.
     pub batch: &'a SpriteBatch,
     /// Texture and default sampler of the batch's sheet (the pass binds its
-    /// own sampler, see [`SpriteRenderer2D::draw`]).
+    /// own sampler, see [`SpriteRenderer2D::draw`]). Must be the texture
+    /// `batch.sheet.texture` was uploaded as: the pass binds this view and
+    /// cannot check the handle, while the batch's UV rectangles are
+    /// normalized by `batch.sheet.texture_size`.
     pub atlas: &'a GpuTexture,
 }
 
@@ -167,7 +170,6 @@ impl SpriteRenderer2D {
     /// pass's own (filter/address from the batch). The camera uniform is a
     /// fresh buffer per draw, so several draws with different cameras can be
     /// recorded into one submit without the last upload winning.
-    // qual:allow(iosp) reason: "one wgpu pass interleaves uploads with recording by design; splitting would require a second encoder"
     // qual:allow(dry, boilerplate) reason: "wgpu bind-group and pass descriptors are struct literals with one non-default field each"
     pub fn draw(
         &mut self,

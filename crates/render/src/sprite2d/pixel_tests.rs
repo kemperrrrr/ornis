@@ -26,8 +26,6 @@ const SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const LINEAR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Bytes per RGBA8 pixel.
 const BPP: u32 = 4;
-/// `copy_texture_to_buffer` row alignment.
-const ROW_ALIGN: u32 = 256;
 /// Per-channel tolerance of the golden comparison.
 const TOL: u8 = 2;
 /// Pixels the golden may differ by more than [`TOL`] on.
@@ -166,58 +164,7 @@ fn render(
     clear_target(&mut encoder, &view, wgpu::Color::BLACK);
     record(&mut renderer, &mut encoder, &view);
     queue.submit([encoder.finish()]);
-    read_back(device, queue, &target)
-}
-
-/// Copies the target into a mapped buffer and strips the row padding.
-fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::Texture) -> Vec<u8> {
-    let padded = (W * BPP).div_ceil(ROW_ALIGN) * ROW_ALIGN;
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("sprite2d pixel gate readback"),
-        size: (padded * H) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("sprite2d pixel gate readback"),
-    });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: target,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(H),
-            },
-        },
-        wgpu::Extent3d {
-            width: W,
-            height: H,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([encoder.finish()]);
-    let slice = readback.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll readback");
-    let data = slice.get_mapped_range().expect("mapped");
-    let mut pixels = vec![0u8; (W * H * BPP) as usize];
-    let row_bytes = (W * BPP) as usize;
-    for y in 0..H as usize {
-        let row = &data[y * padded as usize..][..row_bytes];
-        pixels[y * row_bytes..][..row_bytes].copy_from_slice(row);
-    }
-    drop(data);
-    readback.unmap();
-    pixels
+    crate::renderer::test_util::readback_texture(device, queue, &target, (W, H), BPP)
 }
 
 /// A sprite of `frame` at `(x, y)` sized `size` with the top-left anchor.
