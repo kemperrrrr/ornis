@@ -253,20 +253,28 @@ pub const IK_NODE_GLOBAL_ROTATION: u32 = 24;
 pub const IK_NODE_GLOBAL_SCALE: u32 = 28;
 
 /// One object attached under a node, as a storage record: the per-object slot
-/// its instance record lives in and its object-local correction.
+/// its instance record lives in, the palette a skinned target draws through,
+/// and its object-local correction.
 ///
 /// The correction is `inverse(node_global) · instance_model`, measured at
 /// extraction: it isolates everything below the node (the attach chain plus
 /// the mesh's own size bake) from the node pose. The kernel computes
-/// `node_global · local` and writes it (with its inverse transpose) into the
-/// per-object record at `instance_slot`.
+/// `node_global · local`; for a non-skinned target it writes that (with its
+/// inverse transpose) into the per-object record at `instance_slot`, for a
+/// skinned one it stores it back here and the attach pass composes it into
+/// `palette_slot`'s joints after every solve (#563).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct IkAttachGpu {
     /// Per-object record slot of the attached renderable.
     pub instance_slot: u32,
+    /// Palette slot the skinned target draws through (unused otherwise).
+    pub palette_slot: u32,
+    /// Joints of that palette the attach pass transforms; `0` keeps the
+    /// per-object patch.
+    pub palette_joints: u32,
     /// Padding to the matrix alignment.
-    pub _pad: [u32; IK_ATTACH_PAD_WORDS],
+    pub _pad: u32,
     /// Local matrix from the node down to the attached object.
     pub local: [[f32; 4]; 4],
 }
@@ -275,8 +283,12 @@ pub struct IkAttachGpu {
 pub const IK_ATTACH_WORDS: u32 = 20;
 /// Word of the per-object instance slot.
 pub const IK_ATTACH_SLOT: u32 = 0;
-/// Words of padding between the slot and the matrix.
-pub const IK_ATTACH_PAD_WORDS: usize = 3;
+/// Word of the palette slot a skinned target draws through.
+pub const IK_ATTACH_PALETTE: u32 = 1;
+/// Word of the palette joint count (`0`: per-object patch only).
+pub const IK_ATTACH_JOINTS: u32 = 2;
+/// Words of padding between the fields and the matrix.
+pub const IK_ATTACH_PAD_WORDS: usize = 1;
 /// Word of the local matrix.
 pub const IK_ATTACH_LOCAL: u32 = 4;
 
@@ -1083,6 +1095,8 @@ mod tests {
         assert_eq!(offset_of!(IkNodeGpu, _tail), 128);
         assert_eq!(size_of::<IkAttachGpu>(), IK_ATTACH_WORDS as usize * 4);
         assert_eq!(offset_of!(IkAttachGpu, instance_slot), 0);
+        assert_eq!(offset_of!(IkAttachGpu, palette_slot), 4);
+        assert_eq!(offset_of!(IkAttachGpu, palette_joints), 8);
         assert_eq!(offset_of!(IkAttachGpu, local), 16);
     }
 

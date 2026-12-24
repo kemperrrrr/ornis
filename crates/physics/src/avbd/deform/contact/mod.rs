@@ -329,6 +329,28 @@ impl SoftContact {
     }
 }
 
+impl AvbdEngine {
+    /// Diagnostic penetration summary of the current soft contacts: how many
+    /// have a negative normal gap and the deepest `|gap|` (m).
+    ///
+    /// Read after a completed step: the CPU dual writes `gap` as it commits,
+    /// the device path refreshes it from the solved poses. Never a solver
+    /// input.
+    #[cfg(feature = "gpu")]
+    pub fn soft_penetration_stats(&self) -> (usize, f32) {
+        self.soft_contacts
+            .iter()
+            .filter(|contact| contact.gap < -PENETRATION_TOL)
+            .fold((0, 0.0), |(count, deepest), contact| {
+                (count + 1, deepest.max(-contact.gap))
+            })
+    }
+}
+
+/// Normal gap below which a soft contact counts as penetrating (m).
+#[cfg(feature = "gpu")]
+const PENETRATION_TOL: f32 = 1e-4;
+
 /// Orthonormal tangent frame of a contact normal.
 fn contact_tangents(n: Vec3) -> (Vec3, Vec3) {
     let t1 = tangent_basis(n).0;

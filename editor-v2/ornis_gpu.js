@@ -19,6 +19,7 @@ const unavailable = (name) => () => {
 
 export const global_invocation_lane = unavailable("global_invocation_lane");
 export const gpu_abs = unavailable("gpu_abs");
+export const gpu_acos = unavailable("gpu_acos");
 export const gpu_atan2 = unavailable("gpu_atan2");
 export const gpu_cos = unavailable("gpu_cos");
 export const gpu_cross3_lane = unavailable("gpu_cross3_lane");

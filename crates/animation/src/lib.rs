@@ -74,7 +74,13 @@ pub use blend::{
 
 mod events;
 pub use events::{AnimEvent, AnimEventOut, AnimEventQueue, ClipEvents};
+
+mod movie_clip;
+pub use movie_clip::{ClipError, ClipEvent, Frame, FrameSample, MovieClip, MoviePlayer, PlayState};
+
+mod tween;
 use events::{CursorStep, emit_step};
+pub use tween::{Easing, Lerp, SpriteTransform, Tween, TweenError, TweenStep};
 
 mod ik;
 use ik::apply_ik_stack;
@@ -91,9 +97,9 @@ mod ik_limits;
 mod ik_solve;
 pub use ik_curve::{SpineCurve, SpineCurves, SpineLut, apply_spine_curves};
 pub use ik_gpu::{
-    IK_ATTACH_LOCAL, IK_ATTACH_PAD_WORDS, IK_ATTACH_SLOT, IK_ATTACH_WORDS, IK_BASE_PULL_WORDS,
-    IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_JOINT_NONE, IK_NODE_ATTACH_COUNT,
-    IK_NODE_ATTACH_OFFSET, IK_NODE_FALLBACK_ROTATION, IK_NODE_FALLBACK_SCALE,
+    IK_ATTACH_JOINTS, IK_ATTACH_LOCAL, IK_ATTACH_PAD_WORDS, IK_ATTACH_PALETTE, IK_ATTACH_SLOT,
+    IK_ATTACH_WORDS, IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_JOINT_NONE,
+    IK_NODE_ATTACH_COUNT, IK_NODE_ATTACH_OFFSET, IK_NODE_FALLBACK_ROTATION, IK_NODE_FALLBACK_SCALE,
     IK_NODE_FALLBACK_TRANSLATION, IK_NODE_GLOBAL_ROTATION, IK_NODE_GLOBAL_SCALE,
     IK_NODE_GLOBAL_TRANSLATION, IK_NODE_GLOBAL_WORDS, IK_NODE_JOINT, IK_NODE_PARENT,
     IK_NODE_ROTATION, IK_NODE_SCALE, IK_NODE_TAIL_WORDS, IK_NODE_TRANSLATION, IK_NODE_WORDS,

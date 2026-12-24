@@ -13,9 +13,10 @@
 //! plane normal, [`PlanarShape::Polygon`] a prism hull recentered on its area
 //! centroid. Supported solver: SequentialImpulse (directly or
 //! [`Engine`](crate::Engine) with [`RoutingKind::Single`](crate::RoutingKind)).
-//! AVBD accepts the joint but is a known limit (see the crate tests), XPBD
-//! rejects it, and `Islands` routing can move a plane-locked island to AVBD —
-//! all outside the K1 scope.
+//! AVBD accepts the joint, and its anchored plane-lock is now held by a hard
+//! projection onto the lock manifold (swing removed, free twist kept); XPBD
+//! rejects it, and `Islands` routing can move a plane-locked island to AVBD.
+//! K1 itself targets SequentialImpulse.
 //!
 //! # Example
 //!
@@ -461,8 +462,9 @@ fn snap_to_plane(
 /// `planar_joint_kind()` joint between `anchor.body()` and `body`. Orientation is not corrected:
 /// the tilt at call time becomes the lock's zero, so bodies from `planar_body` are planar
 /// already. Supported solver: SequentialImpulse (directly or `Engine` with `RoutingKind::Single`).
-/// AVBD accepts the joint but is a known limit (see tests); XPBD rejects it; `Islands` routing can
-/// move an island to AVBD, which is not supported in K1.
+/// AVBD accepts the joint, and its anchored plane-lock is now held by a hard projection onto the
+/// lock manifold (swing removed, free twist kept); XPBD rejects it. `Islands` routing can move an
+/// island to AVBD.
 ///
 /// # Errors
 ///

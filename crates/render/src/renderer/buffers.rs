@@ -1,9 +1,11 @@
-// qual:allow(srp, file_length=440) reason: "Keep palette and instance buffer history together until this pinned module budget is exceeded"
+// qual:allow(srp, file_length=390) reason: "Keep palette and instance buffer history together until this pinned module budget is exceeded"
 //! Growable GPU stores: per-object instances, materials, and skinning palettes with their capacity management and upload entry points.
 use super::*;
 use crate::antialias::MotionValidity;
 use ornis_core::Entity;
 mod instance_records;
+mod temporal;
+use temporal::{previous_instance_state, previous_palette_frame};
 #[cfg(feature = "test-util")]
 mod profile_hooks;
 pub(crate) use instance_records::{InstanceFrame, RecordCache};
@@ -141,67 +143,6 @@ pub struct InstanceData {
 /// kept as a named helper so the upload path reads as one reservation.
 pub(crate) fn staging_capacity_for_instances(needed: usize) -> usize {
     needed
-}
-
-fn previous_instance_state(
-    instance: &InstanceData,
-    entity: Option<Entity>,
-    previous_by_entity: &std::collections::HashMap<Entity, Mat4>,
-    requested_validity: MotionValidity,
-    identity_complete: bool,
-) -> (Mat4, MotionValidity) {
-    let previous = entity
-        .and_then(|entity| previous_by_entity.get(&entity).copied())
-        .unwrap_or(instance.model_matrix);
-    let validity = match entity {
-        Some(entity) if identity_complete && previous_by_entity.contains_key(&entity) => {
-            requested_validity
-        }
-        _ => MotionValidity::Invalid,
-    };
-    (previous, validity)
-}
-
-fn previous_palette_frame(
-    previous_by_entity: &std::collections::HashMap<Entity, Vec<u8>>,
-    current_bytes: &[u8],
-    entities: &[Entity],
-    count: usize,
-) -> (
-    Vec<u8>,
-    Vec<MotionValidity>,
-    std::collections::HashMap<Entity, Vec<u8>>,
-) {
-    let identity_complete = entities.len() >= count;
-    let mut previous_bytes = Vec::with_capacity(count * PALETTE_BYTE_SIZE);
-    let mut motion_validity = Vec::with_capacity(count);
-    let mut next_by_entity = std::collections::HashMap::with_capacity(count);
-    for slot in 0..count {
-        let start = slot * PALETTE_BYTE_SIZE;
-        let end = start + PALETTE_BYTE_SIZE;
-        let current = &current_bytes[start..end];
-        let entity = entities.get(slot).copied();
-        let previous = if identity_complete {
-            entity.and_then(|entity| {
-                previous_by_entity
-                    .get(&entity)
-                    .filter(|previous| previous.len() == PALETTE_BYTE_SIZE)
-            })
-        } else {
-            None
-        };
-        if let Some(previous) = previous {
-            previous_bytes.extend_from_slice(previous);
-            motion_validity.push(MotionValidity::Valid);
-        } else {
-            previous_bytes.extend_from_slice(current);
-            motion_validity.push(MotionValidity::Invalid);
-        }
-        if identity_complete && let Some(entity) = entity {
-            next_by_entity.insert(entity, current.to_vec());
-        }
-    }
-    (previous_bytes, motion_validity, next_by_entity)
 }
 
 impl Renderer3D {
@@ -357,6 +298,13 @@ impl Renderer3D {
             *write_lock(&self.attach_model_history) =
                 Self::create_attach_history_buffer(device, slots);
             write_lock(&self.previous_attach_slots).clear();
+            // The per-object history was recreated empty too: the next
+            // history pass must not reproject from it. The generation bump
+            // and the cleared snapshot invalidate every alignment an upload
+            // could still claim from before the growth.
+            self.history_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *write_lock(&self.published_history) = crate::ik::HistoryAlignment::default();
             // A slot staged this frame may still carry `Valid` motion: with
             // the history reset there is no previous model to reproject
             // from, so the gate must read invalid for one frame.
@@ -525,6 +473,7 @@ impl Renderer3D {
             // The history buffer was just recreated empty: a remembered slot
             // would reproject from zeros, so the next frame starts historyless.
             write_lock(&self.previous_ik_slots).clear();
+            write_lock(&self.previous_attach_palette_slots).clear();
         }
     }
 

@@ -24,14 +24,14 @@ mod levels;
 #[cfg(feature = "test-util")]
 mod profile;
 mod resident;
-mod spheres;
 
 use levels::CullerLod;
 pub(crate) use levels::region_binding;
 
 /// Binding slot of the `CullParams` uniform in [`CULL_COMPUTE_WGSL`].
 const PARAMS_BINDING: u32 = 0;
-/// Binding slot of the source spheres (see the `spheres` submodule).
+/// Binding slot of the source per-object records the kernel derives its
+/// spheres from (#563).
 const SRC_BINDING: u32 = 1;
 /// Binding slot of the dense destination array.
 const DST_BINDING: u32 = 2;
@@ -88,18 +88,13 @@ pub struct Culler {
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     params_buffer: wgpu::Buffer,
-    /// The source records the indirect draws bind: the culler's own
-    /// upload buffer, or the renderer's per-object buffer for a resident
-    /// culler (#127, see [`Culler::try_new_over`]). The pass itself reads
-    /// [`Self::spheres`].
+    /// The source records the indirect draws bind and this pass reads: the
+    /// culler's own upload buffer, or the renderer's per-object buffer for a
+    /// resident culler (#127, see [`Culler::try_new_over`]). The kernel
+    /// derives each instance's bounding sphere from the record's model
+    /// matrix on the device (#563), so a pose the GPU rewrote after staging
+    /// is culled exactly and no second sphere buffer exists.
     pub(crate) src_buffer: wgpu::Buffer,
-    /// One bounding sphere per source record, the only input of the
-    /// pass (16 bytes against the record's 208, #127).
-    spheres: wgpu::Buffer,
-    /// Whether [`Self::spheres`] matches the source records — always
-    /// for an owning culler, which writes both together; for a resident
-    /// one see [`Culler::sync_spheres`].
-    spheres_current: std::sync::atomic::AtomicBool,
     /// Resident CPU-side staging: `prev` is the last uploaded frame,
     /// `next` is reused across frames (no per-frame allocation), so a
     /// static scene re-uploads nothing — only the dirty runs tracked
@@ -224,7 +219,6 @@ impl Culler {
         let (capacity, regions) = shape;
         let lod = CullerLod::new(device, capacity, regions);
         let (dst_buffer, args_buffer, params_buffer) = culler_buffers(device, &lod);
-        let spheres = spheres::sphere_buffer(device, capacity);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("culler shader"),
             source: wgpu::ShaderSource::Wgsl(CULL_COMPUTE_WGSL.into()),
@@ -258,7 +252,7 @@ impl Culler {
         });
         let buffers = [
             (PARAMS_BINDING, &params_buffer),
-            (SRC_BINDING, &spheres),
+            (SRC_BINDING, &src_buffer),
             (DST_BINDING, &dst_buffer),
             (ARGS_BINDING, &args_buffer),
             (LEVELS_BINDING, &lod.levels),
@@ -280,8 +274,6 @@ impl Culler {
             bind_group,
             params_buffer,
             src_buffer,
-            spheres,
-            spheres_current: std::sync::atomic::AtomicBool::new(false),
             staging: std::sync::Mutex::new(CullerStaging::default()),
             staged_count: std::sync::atomic::AtomicU32::new(0),
             upload_valid: std::sync::atomic::AtomicBool::new(false),
@@ -300,11 +292,11 @@ impl Culler {
     }
 
     /// One write of the staged records' dirty runs into the source
-    /// buffer, and of their spheres into the sphere buffer — the single
-    /// dirty-fill implementation
+    /// buffer — the single dirty-fill implementation
     /// [`Culler::compact`], [`Culler::compact_changed`] and the profile
-    /// hook all share (one copy of the offset/size/write loop). Runs whose clean gap is
-    /// small merge into one write first (see [`merge_close_ranges`]).
+    /// hook all share (one copy of the offset/size/write loop). Runs whose
+    /// clean gap is small merge into one write first (see
+    /// [`merge_close_ranges`]).
     fn write_dirty(&self, queue: &wgpu::Queue, records: &[PerObjectGpu], ranges: &[DirtyRange]) {
         let merged;
         let ranges = if ranges.len() > 1 {
@@ -321,7 +313,6 @@ impl Culler {
                 bytemuck::cast_slice(&records[start..start + range.count as usize]),
             );
         }
-        self.write_sphere_runs(queue, records, ranges);
     }
 
     /// One staging transition under the resident lock: `build` fills the

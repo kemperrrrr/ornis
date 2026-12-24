@@ -63,8 +63,9 @@
 //! particle-rigid with friction. Attachment joints between a particle and a
 //! rigid body are still absent (S4). Sleep is an `Engine`-level concern (S6).
 //! Membrane, bending, tet and distance rows run on the GPU device path since
-//! #350 M3; the CPU sweep stays authoritative and is what a declined scene
-//! falls back to.
+//! #350 M3; weighted self-collision sides (vertex-triangle, edge-edge) and the
+//! particle-rigid coupling rows since M4. The CPU sweep stays authoritative and
+//! is what a declined scene falls back to.
 
 mod api;
 mod bend;

@@ -30,6 +30,7 @@ use crate::{transport, viewport};
 
 mod actions;
 mod browser;
+pub(crate) mod game;
 mod hierarchy;
 mod hierarchy_tree;
 mod icon;
@@ -49,10 +50,25 @@ extern "C" {
     fn load_viewport() -> js_sys::Promise;
 }
 
+/// Loads the viewport glue module once the page DOM is mounted.
+///
+/// `viewport.js` boots on load and needs `#canvas`/`#viewport` to exist; the
+/// root-relative specifier keeps working under the native shell's custom
+/// protocol as well. Shared by the editor and game roots.
+fn boot_viewport(mut store: Store) {
+    spawn_local(async move {
+        if let Err(error) = JsFuture::from(load_viewport()).await {
+            store
+                .write()
+                .log(format!("viewport module failed to load: {error:?}"), true);
+        }
+    });
+}
+
 /// The full editor layout for one open project.
 #[component]
 pub fn Editor() -> Element {
-    let mut store = use_context_provider(|| Signal::new(EditorState::default()));
+    let store = use_context_provider(|| Signal::new(EditorState::default()));
     let state = store.read();
     let hide_left = state.hide_left;
     let hide_right = state.hide_right;
@@ -67,15 +83,7 @@ pub fn Editor() -> Element {
     }
 
     use_hook(move || boot(store));
-    use_effect(move || {
-        spawn_local(async move {
-            if let Err(error) = JsFuture::from(load_viewport()).await {
-                store
-                    .write()
-                    .log(format!("viewport module failed to load: {error:?}"), true);
-            }
-        });
-    });
+    use_effect(move || boot_viewport(store));
     use_hook(move || install_shortcuts(store));
 
     rsx! {

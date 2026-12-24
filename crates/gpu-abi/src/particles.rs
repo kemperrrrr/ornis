@@ -7,11 +7,12 @@
 
 /// `f32` words of one particle record.
 ///
-/// The record is fully self-contained: spawn state, the curves' endpoints and
-/// the flipbook playback settings (so the shared simulate pass never needs
-/// per-emitter data) and the values the sort and the draw need. Survivors and
-/// spawns append to a compact list without a side table.
-pub const RECORD_WORDS: u32 = 30;
+/// The record is fully self-contained: spawn state, the size/colour curve
+/// (two endpoints plus interior keys) and the flipbook playback settings (so
+/// the shared simulate pass never needs per-emitter data) and the values the
+/// sort and the draw need. Survivors and spawns append to a compact list
+/// without a side table.
+pub const RECORD_WORDS: u32 = CURVE_KEYS + MAX_CURVE_KEYS * CURVE_KEY_WORDS;
 /// First word of the world-space position (`vec3`).
 pub const POSITION: u32 = 0;
 /// First word of the world-space velocity (`vec3`).
@@ -62,6 +63,26 @@ pub const FLIPBOOK_MODE: u32 = 27;
 pub const ATLAS_COLUMNS: u32 = 28;
 /// Rows of the sprite atlas grid.
 pub const ATLAS_ROWS: u32 = 29;
+/// Interior keys the look curve packs into one record.
+///
+/// A particle's look curve is the 2-key linear pair [`SIZE_START`]/
+/// [`SIZE_END`] and [`COLOR_START`]/[`COLOR_END`] at times `0`/`1`, refined by
+/// up to this many interior keys at increasing times inside `(0, 1)`. A
+/// default emitter has none, so its record evaluates the plain linear pair.
+pub const MAX_CURVE_KEYS: u32 = 4;
+/// Words of one interior curve key: time, size and linear RGBA.
+pub const CURVE_KEY_WORDS: u32 = 6;
+/// Interior key count (`0..=MAX_CURVE_KEYS`).
+pub const CURVE_COUNT: u32 = ATLAS_ROWS + 1;
+/// First word of the interior keys ([`CURVE_KEY_WORDS`] each, ordered by
+/// time).
+pub const CURVE_KEYS: u32 = CURVE_COUNT + 1;
+/// Word of an interior key's age fraction.
+pub const CURVE_KEY_TIME: u32 = 0;
+/// Word of an interior key's billboard size.
+pub const CURVE_KEY_SIZE: u32 = 1;
+/// First word of an interior key's linear RGBA.
+pub const CURVE_KEY_COLOR: u32 = 2;
 
 /// Flipbook mode that wraps to the first frame after the last.
 pub const FLIPBOOK_LOOP: f32 = 0.0;
@@ -81,7 +102,7 @@ pub const STYLE_ALL: f32 = -1.0;
 /// the shader unpacks with `vec4_lane`, so the WGSL uniform layout (16-byte
 /// aligned vectors) and the plain `[[f32; 4]; N]` host struct agree by
 /// construction.
-pub const PARAM_COLUMNS: usize = 30;
+pub const PARAM_COLUMNS: usize = COL_CURVE + CURVE_COLUMNS;
 /// `(dt, spawn_count, first_birth, seed)`.
 pub const COL_FRAME: usize = 0;
 /// `(capacity, counter_write, sort_k_shift, sort_j_shift)`.
@@ -170,6 +191,27 @@ pub const COL_FLIPBOOK: usize = 28;
 ///
 /// `mode` is [`FLIPBOOK_LOOP`] or [`FLIPBOOK_ONCE`]; the other lanes are zero.
 pub const COL_FLIPBOOK_MODE: usize = 29;
+/// `(draw_windows, reserved, reserved, reserved)`.
+///
+/// `draw_windows` is the number of rank window pairs of the draw-indirect
+/// buffer the recording publishes ([`DRAW_WINDOWS`] when alpha billboard and
+/// mesh particles interleave, `1` when the list order is irrelevant). The
+/// args kernel splits the live list into `draw_windows` windows of
+/// `ceil(live / draw_windows)` ranks; the host draws exactly as many pairs.
+pub const COL_DRAW: usize = 30;
+/// `(count, reserved, reserved, reserved)` of the look curve's interior keys.
+///
+/// The spawn kernel copies the keys into the particle record, where the shared
+/// simulate pass and the draw read them; lanes past the count are zero.
+pub const COL_CURVE: usize = COL_DRAW + 1;
+/// First column of interior curve key `0`: each key is two `vec4`s,
+/// `(time, size, red, green)` then `(blue, alpha, reserved, reserved)`, and
+/// the keys follow each other every [`CURVE_KEY_COLUMNS`] columns.
+pub const COL_CURVE_KEY: usize = COL_CURVE + 1;
+/// Columns one interior curve key occupies.
+pub const CURVE_KEY_COLUMNS: usize = 2;
+/// Columns of the curve block: the count plus every key.
+pub const CURVE_COLUMNS: usize = 1 + MAX_CURVE_KEYS as usize * CURVE_KEY_COLUMNS;
 
 /// Field kind that adds no acceleration.
 pub const FIELD_NONE: u32 = 0;
@@ -225,15 +267,29 @@ pub const DEPTH_CLEAR: f32 = 1.0;
 /// instead of dividing by zero.
 pub const MIN_NORMAL_LEN2: f32 = 1.0e-30;
 
-/// `u32` words of the draw-indirect buffer.
+/// Rank windows the alpha draw splits the sorted list into.
 ///
-/// Two records follow each other: the non-indexed billboard record at
-/// [`ARGS_BILLBOARD`] (`DrawIndirectArgs`: `(vertex_count, instance_count,
-/// first_vertex, first_instance)`) and the indexed mesh record at
-/// [`ARGS_MESH`] (`DrawIndexedIndirectArgs`: `(index_count, instance_count,
-/// first_index, base_vertex, first_instance)`).
-pub const ARGS_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_MESH_WORDS;
-/// First word of the billboard record.
+/// Billboard and mesh particles are two pipelines, so their draws are
+/// style-major; alternating the pair over the far-to-near list in rank
+/// windows keeps the blending order exact as long as one window holds one
+/// particle, and bounds an inversion to two particles of the same window
+/// (`ceil(live / DRAW_WINDOWS)` consecutive ranks) beyond that. Additive
+/// emitters need no order: their draws commute over the windows.
+pub const DRAW_WINDOWS: u32 = 16;
+/// `u32` words of one window pair: the billboard record then the mesh record.
+pub const ARGS_WINDOW_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_MESH_WORDS;
+/// `u32` words of the draw-indirect buffer: [`DRAW_WINDOWS`] window pairs.
+///
+/// Window `w` starts at `w * ARGS_WINDOW_WORDS` and holds the non-indexed
+/// billboard record at [`ARGS_BILLBOARD`] (`DrawIndirectArgs`:
+/// `(vertex_count, instance_count, first_vertex, first_instance)`) followed
+/// by the indexed mesh record at [`ARGS_MESH`] (`DrawIndexedIndirectArgs`:
+/// `(index_count, instance_count, first_index, base_vertex, first_instance)`).
+/// The args kernel writes one pair per rank window of the list and the host
+/// draws them in order; a recording with a single window draws the whole
+/// list as one pair.
+pub const ARGS_WORDS: u32 = ARGS_WINDOW_WORDS * DRAW_WINDOWS;
+/// First word of the billboard record of a window.
 pub const ARGS_BILLBOARD: u32 = 0;
 /// Words of the non-indexed billboard record.
 pub const ARGS_BILLBOARD_WORDS: u32 = 4;
