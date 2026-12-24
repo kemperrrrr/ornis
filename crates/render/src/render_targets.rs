@@ -223,6 +223,14 @@ impl CameraTextureBindings {
             .map(|(_, handle)| *handle)
     }
 
+    /// Adds the texture named `id` unless a camera texture already owns that
+    /// name (a camera output wins over a dynamic texture of the same name).
+    pub(crate) fn insert_if_absent(&mut self, id: RenderTextureId, handle: TextureHandle) {
+        if self.handle(&id).is_none() {
+            self.entries.push((id, handle));
+        }
+    }
+
     /// True when no camera texture is bound.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

@@ -31,7 +31,7 @@ const BYTES_PER_PIXEL: u32 = 4;
 static NEXT_DYNAMIC_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Rejected dynamic-texture creation, update or release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DynamicTextureError {
     /// Both axes must have texels.
     #[error("dynamic texture size {0:?} must be non-zero")]
@@ -69,6 +69,12 @@ pub enum DynamicTextureError {
     /// The image itself is invalid.
     #[error("invalid image: {0}")]
     Image(#[from] TextureUploadError),
+    /// Another dynamic texture of the renderer already has this name.
+    #[error("dynamic texture name {0} is already used")]
+    NameTaken(crate::render_targets::RenderTextureId),
+    /// No dynamic texture of the renderer has this name.
+    #[error("no dynamic texture named {0}")]
+    UnknownName(crate::render_targets::RenderTextureId),
 }
 
 /// Token of one dynamic texture in a [`TextureCache`].
@@ -287,7 +293,6 @@ impl TextureCache {
         self.handle_of_key(key)
     }
 
-    // qual:api — public release API for game code; the module tests are its gate
     /// Releases `texture`: drops its GPU texture and forgets its id.
     ///
     /// Like eviction, this renumbers the handles of the entries after it.
@@ -335,6 +340,97 @@ fn check_region(
             origin,
             size,
         })
+    }
+}
+
+/// Dynamic textures of one renderer, registered under material texture names.
+///
+/// A material samples a dynamic texture the same way it samples a camera
+/// output: its [`MaterialRenderTargets`] slot names the texture
+/// ([`RenderTextureId`]). The registry keeps the stable token, never a cache
+/// handle, so every frame resolves the current handle again through
+/// [`TextureCache::dynamic_handle`] after eviction renumbered the cache.
+///
+/// [`MaterialRenderTargets`]: ornis_assets::material_images::MaterialRenderTargets
+/// [`RenderTextureId`]: crate::render_targets::RenderTextureId
+#[derive(Debug, Default)]
+pub(crate) struct NamedDynamicTextures {
+    entries: Vec<(crate::render_targets::RenderTextureId, DynamicTexture)>,
+}
+
+impl NamedDynamicTextures {
+    /// Token registered under `name`, if any.
+    fn token(&self, name: &crate::render_targets::RenderTextureId) -> Option<DynamicTexture> {
+        self.entries
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, texture)| *texture)
+    }
+
+    /// Fails when `name` is already registered.
+    ///
+    /// # Errors
+    ///
+    /// [`DynamicTextureError::NameTaken`] when `name` is already registered.
+    pub(crate) fn ensure_free(
+        &self,
+        name: &crate::render_targets::RenderTextureId,
+    ) -> Result<(), DynamicTextureError> {
+        if self.token(name).is_some() {
+            return Err(DynamicTextureError::NameTaken(name.clone()));
+        }
+        Ok(())
+    }
+
+    /// Registers an already created `texture` under `name`.
+    pub(crate) fn insert(
+        &mut self,
+        name: crate::render_targets::RenderTextureId,
+        texture: DynamicTexture,
+    ) {
+        self.entries.push((name, texture));
+    }
+
+    /// Token registered under `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`DynamicTextureError::UnknownName`] when no texture has `name`.
+    pub(crate) fn get(
+        &self,
+        name: &crate::render_targets::RenderTextureId,
+    ) -> Result<DynamicTexture, DynamicTextureError> {
+        self.token(name)
+            .ok_or_else(|| DynamicTextureError::UnknownName(name.clone()))
+    }
+
+    /// Releases the texture registered under `name` and forgets the name.
+    ///
+    /// # Errors
+    ///
+    /// [`DynamicTextureError::UnknownName`] when no texture has `name`.
+    pub(crate) fn remove(
+        &mut self,
+        cache: &mut TextureCache,
+        name: &crate::render_targets::RenderTextureId,
+    ) -> Result<(), DynamicTextureError> {
+        let texture = self.get(name)?;
+        self.entries.retain(|(known, _)| known != name);
+        cache.remove_dynamic(texture)
+    }
+
+    /// Adds every live named texture to the material `bindings`, resolved to
+    /// its current handle. A name a camera texture already binds is kept.
+    pub(crate) fn bind(
+        &self,
+        cache: &TextureCache,
+        bindings: &mut crate::render_targets::CameraTextureBindings,
+    ) {
+        for (name, texture) in &self.entries {
+            if let Some(handle) = cache.dynamic_handle(*texture) {
+                bindings.insert_if_absent(name.clone(), handle);
+            }
+        }
     }
 }
 

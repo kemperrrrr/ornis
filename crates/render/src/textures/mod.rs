@@ -53,6 +53,8 @@
 mod dynamic;
 mod volume;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use dynamic::NamedDynamicTextures;
 pub use dynamic::{DynamicTexture, DynamicTextureError};
 pub use volume::GpuTexture3d;
 pub use volume::VolumeSize;
