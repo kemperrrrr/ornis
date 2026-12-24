@@ -80,9 +80,12 @@ impl ReadbackRing {
         if !self.has_capacity() {
             return Ok(false);
         }
-        self.device = Some(device.clone());
+        if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            return Err(RecordingError::MissingCopySrc);
+        }
         let order = TexelOrder::of(texture.format())
             .ok_or(RecordingError::UnsupportedFormat(texture.format()))?;
+        self.device = Some(device.clone());
         let (width, height) = (texture.width(), texture.height());
         let bytes_per_row = (width * BYTES_PER_PIXEL).div_ceil(COPY_BYTES_PER_ROW_ALIGNMENT)
             * COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -125,9 +128,13 @@ impl ReadbackRing {
     }
 
     /// A free buffer of at least `size` bytes, or a fresh one.
+    ///
+    /// Smaller buffers left over from a previous window size are dropped so
+    /// growing the window does not accumulate unused allocations.
     fn take_buffer(&mut self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
-        if let Some(index) = self.free.iter().position(|buffer| buffer.size() >= size) {
-            return self.free.swap_remove(index);
+        self.free.retain(|buffer| buffer.size() >= size);
+        if let Some(buffer) = self.free.pop() {
+            return buffer;
         }
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("video frame readback"),
@@ -168,10 +175,14 @@ impl ReadbackRing {
             let Some(device) = self.device.clone() else {
                 return;
             };
-            if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
-                return;
+            let before = self.pending.len();
+            let poll = device.poll(wgpu::PollType::wait_indefinitely());
+            if poll.is_ok() {
+                self.drain();
             }
-            self.drain();
+            if should_stop_waiting(poll, before, self.pending.len()) {
+                break;
+            }
         }
     }
 
@@ -259,5 +270,19 @@ impl ReadbackRing {
             Some(Err(_)) | None => self.failed += 1,
         }
         self.free.push(pending.buffer);
+    }
+}
+
+/// Whether `wait_for_pending` must stop polling because the device errored or
+/// reported an empty queue without delivering any pending map callbacks.
+pub(super) fn should_stop_waiting(
+    poll: Result<wgpu::PollStatus, wgpu::PollError>,
+    before: usize,
+    after: usize,
+) -> bool {
+    match poll {
+        Err(_) => true,
+        Ok(wgpu::PollStatus::QueueEmpty) => after == before,
+        Ok(_) => false,
     }
 }

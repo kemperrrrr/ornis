@@ -53,6 +53,11 @@ impl CaptureGate {
     }
 }
 
+/// Upper bound on duplicate frames emitted for a single wall-clock gap
+/// (e.g. if the host sleeps mid-recording), so the encoder cannot stall
+/// writing millions of identical frames.
+pub(crate) const MAX_REPEATS_PER_GAP: u32 = 3600;
+
 /// Constant-rate filler on the encoder thread: holds each captured frame
 /// until the next tick shows how long it stayed on screen.
 #[derive(Debug, Default)]
@@ -69,14 +74,22 @@ impl FramePacer {
 
     /// Accepts the frame captured at `tick`; returns the previously held
     /// frame with the number of output frames it occupies (always at
-    /// least one when returned).
+    /// least one when returned, capped at `MAX_REPEATS_PER_GAP`).
     ///
     /// Two frames in one tick keep the newer one: the older never reaches
-    /// the output.
+    /// the output. Out-of-order frames with `tick < last_tick` are ignored
+    /// without rolling the clock back.
     pub fn push(&mut self, tick: u64, frame: RgbaFrame) -> Option<(RgbaFrame, u32)> {
+        if let Some(previous_tick) = self.last_tick
+            && tick < previous_tick
+        {
+            return None;
+        }
         let emitted = match (self.held.take(), self.last_tick) {
             (Some(previous), Some(previous_tick)) if tick > previous_tick => {
-                let repeats = u32::try_from(tick - previous_tick).unwrap_or(u32::MAX);
+                let repeats = u32::try_from(tick - previous_tick)
+                    .unwrap_or(MAX_REPEATS_PER_GAP)
+                    .min(MAX_REPEATS_PER_GAP);
                 Some((previous, repeats))
             }
             _ => None,

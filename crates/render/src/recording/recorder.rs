@@ -60,8 +60,9 @@ impl VideoRecorder {
         Self::start_with_sink(settings, Box::new(sink))
     }
 
-    /// Starts a recording into a host-supplied sink (the browser's
-    /// WebCodecs glue in wasm builds).
+    /// Starts a recording into a host-supplied sink on a dedicated encoder
+    /// thread (native hosts only; wasm hosts drive `CaptureGate`,
+    /// `FramePacer`, `RgbaFrame` and `VideoSink` directly).
     ///
     /// # Errors
     ///
@@ -119,8 +120,7 @@ impl VideoRecorder {
     /// backpressured (encoder behind) frames are no-ops.
     ///
     /// Native only: the present path and its command-buffer handover live in
-    /// [`crate::gpu_resources`], which does not exist for wasm32 (the browser
-    /// host feeds [`push_cpu_frame`](Self::push_cpu_frame) instead).
+    /// [`crate::gpu_resources`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn record_frame(
         &mut self,
@@ -160,10 +160,10 @@ impl VideoRecorder {
     /// Queues one already-captured CPU frame at `elapsed` since the
     /// recording started, bypassing the GPU readback.
     ///
-    /// This is the entry point for frame sources that own their pixels
+    /// This is the entry point for native frame sources that own their pixels
     /// instead of presenting a surface: a demo playback that renders into an
-    /// offscreen texture (see #492), the editor viewport, or a browser host.
-    /// The frame is paced exactly like a read-back one.
+    /// offscreen texture (see #492) or the editor viewport. The frame is paced
+    /// exactly like a read-back one.
     // qual:api reason: the host-side frame sources (demo replay, browser glue) live outside this crate and do not exist in the workspace yet
     pub fn push_cpu_frame(&mut self, elapsed: Duration, frame: RgbaFrame) {
         if !self.is_active() {
@@ -196,8 +196,16 @@ impl VideoRecorder {
         let summary = worker
             .join()
             .map_err(|_| RecordingError::WorkerPanicked)??;
+        if let Some(error) = self.fatal_error.take() {
+            return Err(error);
+        }
         self.summary = Some(summary.clone());
         Ok(summary)
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_fatal_error(&mut self, error: RecordingError) {
+        self.fatal_error = Some(error);
     }
 }
 

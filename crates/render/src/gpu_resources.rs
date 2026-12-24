@@ -1511,7 +1511,7 @@ impl System for RenderPresent {
     }
 
     fn access(&self) -> SystemAccess {
-        SystemAccess::new()
+        let access = SystemAccess::new()
             .reads::<GpuDevice>()
             .reads::<GpuQueue>()
             .reads::<GpuSurface>()
@@ -1545,7 +1545,13 @@ impl System for RenderPresent {
             .reads::<GpuTexturedMaterials>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<FrameCommandBuffers>()
-            .writes::<FramePresentTarget>()
+            .writes::<FramePresentTarget>();
+        // The extraction attaches the device pose of a GPU ragdoll chain to
+        // its IK entry. Native-only: wgpu handles are `!Send` on wasm, so the
+        // lane cannot be declared there (and is never read there either).
+        #[cfg(not(target_arch = "wasm32"))]
+        let access = access.reads_lane::<crate::ik::RagdollPoseSource>();
+        access
     }
 
     fn run(&self, resources: &Resources) {

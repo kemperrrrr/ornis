@@ -146,8 +146,10 @@ pub use ao::{
 pub use color_grading::{ColorGrading, Lut3d, LutError, Tonemapper, Vignette, WhiteBalance};
 pub use recording::{
     CaptureGate, FramePacer, FrameRate, FrameSize, RecordingError, RecordingSettings,
-    RecordingSummary, RgbaFrame, VideoRecorder, VideoRecorderSlot, VideoSink,
+    RecordingSummary, RgbaFrame, VideoSink,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use recording::{VideoRecorder, VideoRecorderSlot};
 /// Whether GPU-gated tests and benches must fail instead of skipping on
 /// adapter-less hosts: set when `ORNIS_REQUIRE_GPU` is non-empty and not
 /// `"0"` (the CI GPU lane exports it, so a missing adapter surfaces as red

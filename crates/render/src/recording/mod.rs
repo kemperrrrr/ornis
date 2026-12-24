@@ -1,6 +1,6 @@
 //! Video recording of the final presented image (#493).
 //!
-//! [`VideoRecorder`] hangs off the present path: the `RenderFlush` system
+//! On native hosts, `VideoRecorder` hangs off the present path: the `RenderFlush` system
 //! copies the acquired surface texture into a small ring of `MAP_READ`
 //! buffers (a `copy_texture_to_buffer` recorded into the frame's own
 //! submit), maps them asynchronously and hands the pixels to an encoder
@@ -24,12 +24,12 @@
 //! "encoding + muxing out", and the muxer is a general MP4 writer, not a
 //! video-only one.
 //!
-//! In the browser (wasm32) there is no OpenH264 build: the capture core
-//! ([`RgbaFrame`], [`CaptureGate`], [`FramePacer`], the readback ring)
-//! compiles unchanged, and the host supplies a [`VideoSink`] backed by
-//! WebCodecs (`VideoEncoder`, H.264 or VP9) plus a matching muxer. The
-//! wasm viewport owns that glue; nothing here pulls a C codec into the
-//! wasm build.
+//! In the browser (wasm32) there are no OS threads or OpenH264 build:
+//! `VideoRecorder` and the GPU readback ring are native-only, while the
+//! capture core ([`RgbaFrame`], [`CaptureGate`], [`FramePacer`],
+//! [`VideoSink`]) compiles unchanged so the wasm host can drive them
+//! directly on top of WebCodecs (`VideoEncoder`, H.264 or VP9) plus a
+//! matching muxer. Nothing here pulls a C codec into the wasm build.
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -38,17 +38,20 @@ use thiserror::Error;
 
 mod frame;
 mod pacer;
-mod readback;
-mod recorder;
 
 #[cfg(not(target_family = "wasm"))]
 mod h264;
+#[cfg(not(target_family = "wasm"))]
+mod readback;
+#[cfg(not(target_family = "wasm"))]
+mod recorder;
 
 #[cfg(test)]
 mod tests;
 
 pub use frame::RgbaFrame;
 pub use pacer::{CaptureGate, FramePacer};
+#[cfg(not(target_family = "wasm"))]
 pub use recorder::{VideoRecorder, VideoRecorderSlot};
 
 /// Frames per second of a recording, always positive.
@@ -218,6 +221,9 @@ pub enum RecordingError {
     /// The capture texture's format has no 8-bit RGBA/BGRA readback.
     #[error("unsupported capture texture format {0:?}")]
     UnsupportedFormat(wgpu::TextureFormat),
+    /// The capture texture was created without `COPY_SRC` usage.
+    #[error("capture texture lacks COPY_SRC usage")]
+    MissingCopySrc,
     /// File creation or a muxer write failed.
     #[error("recording io: {0}")]
     Io(#[from] std::io::Error),

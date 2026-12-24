@@ -102,6 +102,13 @@ impl H264Mp4Sink {
         if !size.width().is_multiple_of(2) || !size.height().is_multiple_of(2) {
             return Err(RecordingError::odd_size(size));
         }
+        if size.width() > u32::from(u16::MAX) || size.height() > u32::from(u16::MAX) {
+            return Err(RecordingError::InvalidSize {
+                width: size.width(),
+                height: size.height(),
+                reason: "MP4 track dimensions must fit in u16",
+            });
+        }
         let fps = settings.fps;
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(
@@ -152,6 +159,13 @@ impl H264Mp4Sink {
 
     /// Encodes one frame and muxes it as an AVCC sample.
     fn encode_and_mux(&mut self, frame: &RgbaFrame) -> Result<(), RecordingError> {
+        if frame.width() != self.size.width() || frame.height() != self.size.height() {
+            return Err(RecordingError::InvalidSize {
+                width: frame.width(),
+                height: frame.height(),
+                reason: "frame size does not match recording size",
+            });
+        }
         let rgba = RgbaSliceU8::new(
             frame.pixels(),
             (frame.width() as usize, frame.height() as usize),
@@ -166,8 +180,14 @@ impl H264Mp4Sink {
                 continue;
             };
             match header & NAL_TYPE_MASK {
-                NAL_SPS => keep_first(&mut self.sps, payload),
-                NAL_PPS => keep_first(&mut self.pps, payload),
+                NAL_SPS => {
+                    keep_first(&mut self.sps, payload);
+                    continue;
+                }
+                NAL_PPS => {
+                    keep_first(&mut self.pps, payload);
+                    continue;
+                }
                 NAL_IDR => is_sync = true,
                 _ => {}
             }
@@ -176,6 +196,9 @@ impl H264Mp4Sink {
             sample.extend_from_slice(payload);
         }
         self.ensure_track()?;
+        if sample.is_empty() {
+            return Ok(());
+        }
         if self.track_id == 0 {
             self.queued.push((sample, is_sync));
         } else {
@@ -201,8 +224,8 @@ impl H264Mp4Sink {
             timescale: movie_timescale(self.fps),
             language: "und".to_owned(),
             media_conf: MediaConfig::AvcConfig(AvcConfig {
-                width: u16::try_from(self.size.width()).unwrap_or(u16::MAX),
-                height: u16::try_from(self.size.height()).unwrap_or(u16::MAX),
+                width: self.size.width() as u16,
+                height: self.size.height() as u16,
                 seq_param_set: sps,
                 pic_param_set: pps,
             }),

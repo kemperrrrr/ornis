@@ -103,6 +103,9 @@ impl RgbaFrame {
     /// Downscaling averages every covered source texel; upscaling repeats
     /// the nearest source texel. Alpha is averaged like the color channels.
     pub fn resized(&self, size: FrameSize) -> Self {
+        if self.width == size.width() && self.height == size.height() {
+            return self.clone();
+        }
         // Half-open source texel range covered by destination index.
         let range = |index: u32, dest: u32, source: u32| -> (u32, u32) {
             let start = u64::from(index) * u64::from(source) / u64::from(dest);

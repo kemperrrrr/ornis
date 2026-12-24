@@ -359,9 +359,9 @@ fn assign_record_size(
     }
 }
 
-/// `WxH` dimensions, e.g. `1280x720`.
+/// `WxH` dimensions, e.g. `1280x720` or `1280X720`.
 fn parse_frame_size(value: &str) -> Option<FrameSize> {
-    let (width, height) = value.split_once('x')?;
+    let (width, height) = value.split_once(['x', 'X'])?;
     FrameSize::new(width.trim().parse().ok()?, height.trim().parse().ok()?).ok()
 }
 
@@ -1427,7 +1427,9 @@ impl ApplicationHandler for GameApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = matches!(event.state, ElementState::Pressed);
-                if pressed && event.physical_key == PhysicalKey::Code(winit::keyboard::KeyCode::F9)
+                if pressed
+                    && !event.repeat
+                    && event.physical_key == PhysicalKey::Code(winit::keyboard::KeyCode::F9)
                 {
                     let size = ctx.window.inner_size();
                     // F9 recordings never overwrite the launch file: they

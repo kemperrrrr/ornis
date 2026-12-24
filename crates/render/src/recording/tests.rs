@@ -3,9 +3,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_family = "wasm"))]
+use super::VideoRecorder;
 use super::frame::{RgbaFrame, TexelOrder};
 use super::pacer::{CaptureGate, FramePacer};
-use super::{FrameRate, FrameSize, RecordingError, RecordingSettings, VideoRecorder, VideoSink};
+use super::{FrameRate, FrameSize, RecordingError, RecordingSettings, VideoSink};
 
 /// 10 fps, the rate of the deterministic pacing tests.
 fn ten_fps() -> FrameRate {
@@ -25,6 +27,7 @@ fn solid(width: u32, height: u32, color: [u8; 4]) -> RgbaFrame {
 
 fn assert_send_sync<T: Send + Sync>() {}
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn recording_slot_is_a_world_resource() {
     assert_send_sync::<super::VideoRecorderSlot>();
@@ -88,6 +91,37 @@ fn pacer_keeps_the_newest_frame_of_a_tick() {
 }
 
 #[test]
+fn pacer_ignores_backward_ticks_without_rolling_back_clock() {
+    let mut pacer = FramePacer::new();
+    let a = solid(1, 1, [1, 1, 1, 1]);
+    let backward = solid(1, 1, [9, 9, 9, 9]);
+    let b = solid(1, 1, [2, 2, 2, 2]);
+    assert!(pacer.push(5, a.clone()).is_none());
+    assert!(
+        pacer.push(3, backward).is_none(),
+        "out-of-order tick must be ignored"
+    );
+    let (held, repeats) = pacer.push(7, b.clone()).expect("advances from tick 5");
+    assert_eq!((held.pixel(0, 0), repeats), (a.pixel(0, 0), 2));
+    assert_eq!(
+        pacer.finish().map(|last| last.pixel(0, 0)),
+        Some(b.pixel(0, 0))
+    );
+}
+
+#[test]
+fn pacer_caps_huge_repeat_gaps() {
+    let mut pacer = FramePacer::new();
+    let a = solid(1, 1, [1, 1, 1, 1]);
+    let b = solid(1, 1, [2, 2, 2, 2]);
+    assert!(pacer.push(0, a).is_none());
+    let (_, repeats) = pacer
+        .push(u64::from(super::pacer::MAX_REPEATS_PER_GAP) + 500, b)
+        .expect("huge gap emits capped repeats");
+    assert_eq!(repeats, super::pacer::MAX_REPEATS_PER_GAP);
+}
+
+#[test]
 fn padded_bgra_rows_unpack_to_tight_rgba() {
     // 2x2 BGRA frame with a 12-byte row stride (8 used, 4 padding).
     #[rustfmt::skip]
@@ -129,6 +163,7 @@ fn resize_keeps_the_frame_at_its_own_size() {
     );
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn worker_pads_a_variable_rate_sequence_to_a_constant_rate() {
     // Three captured frames at ticks 0, 1 and 3 (the cadence of a playback
@@ -172,6 +207,7 @@ fn worker_pads_a_variable_rate_sequence_to_a_constant_rate() {
     );
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn cpu_frames_record_a_playback_at_a_constant_rate() {
     // The path a demo playback (#492) or a browser host uses: frames arrive
@@ -203,10 +239,12 @@ fn cpu_frames_record_a_playback_at_a_constant_rate() {
 }
 
 /// Sink collecting every frame the encoder thread produces.
+#[cfg(not(target_family = "wasm"))]
 struct CollectSink {
     frames: Arc<Mutex<Vec<RgbaFrame>>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl VideoSink for CollectSink {
     fn write_frame(&mut self, frame: &RgbaFrame) -> Result<(), RecordingError> {
         self.frames
@@ -221,6 +259,43 @@ impl VideoSink for CollectSink {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn stop_surfaces_fatal_capture_error_instead_of_empty_summary() {
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let sink = CollectSink {
+        frames: Arc::clone(&collected),
+    };
+    let settings = RecordingSettings::new(
+        "fatal-error-test.mp4",
+        FrameSize::new(2, 2).expect("non-zero"),
+        ten_fps(),
+    );
+    let mut recorder = VideoRecorder::start_with_sink(settings, Box::new(sink)).expect("recorder");
+    recorder.inject_fatal_error(RecordingError::MissingCopySrc);
+    assert!(!recorder.is_active());
+    assert!(matches!(
+        recorder.stop(),
+        Err(RecordingError::MissingCopySrc)
+    ));
+    assert!(matches!(recorder.stop(), Err(RecordingError::Stopped)));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn readback_wait_stops_on_queue_empty_without_progress() {
+    use super::readback::should_stop_waiting;
+
+    assert!(should_stop_waiting(Ok(wgpu::PollStatus::QueueEmpty), 2, 2));
+    assert!(!should_stop_waiting(Ok(wgpu::PollStatus::QueueEmpty), 2, 1));
+    assert!(!should_stop_waiting(
+        Ok(wgpu::PollStatus::WaitSucceeded),
+        2,
+        2
+    ));
+}
+
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn capture_reads_the_final_texture_without_stalling_the_render_loop() {
     let Some((device, queue)) = crate::try_headless_device() else {
@@ -432,6 +507,33 @@ mod h264 {
         assert!(matches!(
             H264Mp4Sink::create(&settings),
             Err(RecordingError::InvalidSize { width: 63, .. })
+        ));
+    }
+
+    #[test]
+    fn h264_rejects_dimensions_exceeding_u16() {
+        let video = temp_video("oversize");
+        let size = FrameSize::new(u32::from(u16::MAX) + 1, 48).expect("non-zero");
+        let settings = RecordingSettings::new(&video.0, size, ten_fps());
+        assert!(matches!(
+            H264Mp4Sink::create(&settings),
+            Err(RecordingError::InvalidSize { .. })
+        ));
+    }
+
+    #[test]
+    fn h264_rejects_mismatched_frame_size() {
+        let video = temp_video("mismatch");
+        let size = FrameSize::new(64, 48).expect("non-zero");
+        let settings = RecordingSettings::new(&video.0, size, ten_fps());
+        let mut sink = H264Mp4Sink::create(&settings).expect("sink");
+        assert!(matches!(
+            sink.write_frame(&solid(32, 32, [10, 20, 30, 255])),
+            Err(RecordingError::InvalidSize {
+                width: 32,
+                height: 32,
+                ..
+            })
         ));
     }
 }
