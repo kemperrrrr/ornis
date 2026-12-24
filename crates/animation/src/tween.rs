@@ -124,6 +124,7 @@ impl Lerp for SpriteTransform {
         Self {
             position: self.position.lerp(other.position, t),
             scale: self.scale.lerp(other.scale, t),
+            // Linear in radians as stored; not the shortest arc.
             rotation: self.rotation.lerp(other.rotation, t),
             opacity: self.opacity.lerp(other.opacity, t),
         }
@@ -184,6 +185,9 @@ impl<T: Lerp> Tween<T> {
     /// Advances by `dt` seconds and returns the sampled value.
     ///
     /// Negative or non-finite deltas are ignored; time clamps to the duration.
+    /// Once the end is reached, every later call keeps returning
+    /// `finished == true` (a state, not a one-shot notification) until
+    /// [`restart`](Self::restart).
     pub fn advance(&mut self, dt: f32) -> TweenStep<T> {
         if dt.is_finite() && dt > 0.0 {
             self.elapsed = (self.elapsed + dt).min(self.duration);
@@ -200,8 +204,13 @@ impl<T: Lerp> Tween<T> {
     }
 
     /// Value at `time` seconds into the tween (clamped to the ends).
+    /// A `NaN` time samples the start value.
     pub fn value_at(&self, time: f32) -> T {
-        let progress = (time / self.duration).clamp(0.0, 1.0);
+        let progress = if time.is_nan() {
+            0.0
+        } else {
+            (time / self.duration).clamp(0.0, 1.0)
+        };
         self.start.lerp(self.end, self.easing.apply(progress))
     }
 
@@ -210,7 +219,8 @@ impl<T: Lerp> Tween<T> {
         (self.elapsed / self.duration).clamp(0.0, 1.0)
     }
 
-    /// True once the duration elapsed.
+    /// True once the duration elapsed; stays true on every later query until
+    /// [`restart`](Self::restart).
     pub fn is_finished(&self) -> bool {
         self.elapsed >= self.duration
     }
@@ -324,5 +334,51 @@ mod tests {
         assert_eq!(tween.advance(-0.5).value, 0.0);
         assert_eq!(tween.advance(f32::NAN).value, 0.0);
         assert_eq!(tween.advance(0.5).value, 0.5);
+    }
+
+    #[test]
+    fn rejects_negative_and_infinite_durations() {
+        for bad in [-1.0, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                matches!(
+                    Tween::new(0.0, 1.0, bad, Easing::Linear),
+                    Err(TweenError::InvalidDuration(_))
+                ),
+                "duration {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_and_infinite_steps() {
+        let mut tween = Tween::new(0.0, 1.0, 1.0, Easing::Linear).expect("tween");
+        assert_eq!(tween.advance(0.0).value, 0.0);
+        assert_eq!(tween.advance(-0.0).value, 0.0);
+        assert_eq!(tween.advance(f32::INFINITY).value, 0.0);
+        let done = tween.advance(f32::MAX);
+        assert_eq!(done.value, 1.0);
+        assert!(done.finished);
+    }
+
+    #[test]
+    fn finished_stays_true_until_restart() {
+        let mut tween = Tween::new(0.0, 1.0, 1.0, Easing::Linear).expect("tween");
+        assert!(tween.advance(1.0).finished);
+        assert!(tween.advance(0.0).finished);
+        assert!(tween.advance(0.5).finished);
+        assert!(tween.is_finished());
+        tween.restart();
+        assert!(!tween.advance(0.0).finished);
+    }
+
+    #[test]
+    fn value_at_clamps_outside_the_range_and_maps_nan_to_the_start() {
+        let tween = Tween::new(2.0, 6.0, 2.0, Easing::Linear).expect("tween");
+        assert_eq!(tween.value_at(-1.0), 2.0);
+        assert_eq!(tween.value_at(f32::NEG_INFINITY), 2.0);
+        assert_eq!(tween.value_at(3.0), 6.0);
+        assert_eq!(tween.value_at(f32::INFINITY), 6.0);
+        assert_eq!(tween.value_at(1.0), 4.0);
+        assert_eq!(tween.value_at(f32::NAN), 2.0);
     }
 }

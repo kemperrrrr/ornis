@@ -249,6 +249,11 @@ impl MoviePlayer {
     }
 
     /// Seconds played since [`Self::play`].
+    ///
+    /// A once clip stops at the clip duration. A looping clip keeps this
+    /// within one loop (`0..duration`), so long runs do not lose `f32`
+    /// precision; it is the position inside the current loop, not the total
+    /// time played.
     pub fn time(&self) -> f32 {
         self.time
     }
@@ -273,9 +278,16 @@ impl MoviePlayer {
 
     /// Advances by `dt` seconds and reports what changed.
     ///
-    /// Non-positive or non-finite deltas do nothing. A looping clip wraps; a
-    /// once clip reports [`ClipEvent::Completed`] exactly once at its end and
-    /// then moves to [`PlayState::Finished`].
+    /// Non-positive or non-finite deltas do nothing. A looping clip wraps
+    /// (its [`time`](Self::time) stays within one loop); a once clip reports
+    /// [`ClipEvent::Completed`] exactly once at its end and then moves to
+    /// [`PlayState::Finished`].
+    ///
+    /// One call reports one event. When a once clip reaches its end in the
+    /// same call that changes the frame, the result is [`ClipEvent::Completed`]
+    /// and the frame change is not reported separately; the visible frame is
+    /// always readable through [`atlas_index`](Self::atlas_index) and
+    /// [`frame_index`](Self::frame_index) after the call.
     pub fn advance(&mut self, dt: f32) -> ClipEvent {
         if self.state != PlayState::Playing {
             return ClipEvent::None;
@@ -284,7 +296,14 @@ impl MoviePlayer {
             return ClipEvent::None;
         };
         if dt.is_finite() && dt > 0.0 {
-            self.time += dt;
+            if clip.looping {
+                // Fold the step into one loop first, so a huge dt cannot
+                // overflow the sum to infinity before the wrap.
+                let total = clip.duration();
+                self.time = (self.time + dt % total) % total;
+            } else {
+                self.time += dt;
+            }
         }
         if !clip.looping && self.time >= clip.duration() {
             self.time = clip.duration();
@@ -424,5 +443,139 @@ mod tests {
         }
         assert_eq!(fast.frame_index(), slow.frame_index());
         assert_eq!(fast.atlas_index(), slow.atlas_index());
+    }
+
+    #[test]
+    fn frames_with_different_durations_hold_for_their_own_time() {
+        let clip = MovieClip::new(
+            [
+                Frame::new(10, 0.25),
+                Frame::new(11, 0.5),
+                Frame::new(12, 0.125),
+            ],
+            false,
+        )
+        .expect("clip");
+        assert_eq!(clip.duration(), 0.875);
+        let cases = [
+            (0.0, 0, 10),
+            (0.125, 0, 10),
+            (0.25, 1, 11),
+            (0.625, 1, 11),
+            (0.75, 2, 12),
+            (0.875, 2, 12),
+        ];
+        for (time, index, atlas) in cases {
+            let sample = clip.sample(time);
+            assert_eq!(
+                (sample.index, sample.atlas_index),
+                (index, atlas),
+                "t={time}"
+            );
+        }
+        assert!(clip.sample(0.875).finished);
+    }
+
+    #[test]
+    fn rejects_negative_and_infinite_durations() {
+        for bad in [-0.1, f32::NEG_INFINITY, f32::INFINITY, -0.0] {
+            assert!(
+                matches!(
+                    MovieClip::new([Frame::new(0, 0.1), Frame::new(1, bad)], false),
+                    Err(ClipError::InvalidDuration { index: 1, .. })
+                ),
+                "duration {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_zero_and_non_finite_steps_do_not_advance() {
+        for looping in [false, true] {
+            let mut player = MoviePlayer::new();
+            player.play(clip(looping));
+            player.advance(0.15);
+            let held = player.time();
+            for dt in [-0.1, -0.0, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert_eq!(player.advance(dt), ClipEvent::None, "dt={dt}");
+                assert_eq!(player.time(), held, "dt={dt}");
+                assert_eq!(player.frame_index(), Some(1), "dt={dt}");
+            }
+        }
+    }
+
+    #[test]
+    fn huge_step_completes_a_once_clip_on_its_last_frame() {
+        let mut player = MoviePlayer::new();
+        player.play(clip(false));
+        assert_eq!(player.advance(f32::MAX), ClipEvent::Completed);
+        assert_eq!(player.state(), PlayState::Finished);
+        assert_eq!(player.time(), clip(false).duration());
+        assert_eq!(
+            (player.frame_index(), player.atlas_index()),
+            (Some(3), Some(3))
+        );
+        assert_eq!(player.advance(f32::MAX), ClipEvent::None);
+    }
+
+    #[test]
+    fn huge_step_keeps_a_looping_clip_finite_and_wrapped() {
+        let looping = clip(true);
+        let mut player = MoviePlayer::new();
+        player.play(looping.clone());
+        for dt in [1.0e30, f32::MAX, 0.45] {
+            player.advance(dt);
+            let time = player.time();
+            assert!(
+                time.is_finite() && (0.0..looping.duration()).contains(&time),
+                "dt={dt} time={time}"
+            );
+        }
+        // 0.45 s past the last position lands where direct sampling does.
+        let expected = looping.sample(player.time());
+        assert_eq!(player.frame_index(), Some(expected.index));
+    }
+
+    #[test]
+    fn looping_time_stays_within_one_loop_and_keeps_precision() {
+        let looping = clip(true);
+        let mut player = MoviePlayer::new();
+        player.play(looping.clone());
+        // About five hours of 1/64 s steps (exact in f32). Unwrapped, the
+        // accumulated f32 time would be ~18000 s, where 1/64 s steps vanish.
+        let step = 1.0 / 64.0;
+        let steps: u32 = 5 * 3600 * 64 + 7;
+        for i in 0..steps {
+            player.advance(step);
+            let time = player.time();
+            assert!(
+                (0.0..looping.duration()).contains(&time),
+                "step {i}: time={time}"
+            );
+        }
+        // 0.4 s is 25.6 steps, so compare against the exact position in f64.
+        let exact = (f64::from(steps) * f64::from(step)) % f64::from(looping.duration());
+        assert!(
+            (f64::from(player.time()) - exact).abs() < 1.0e-5,
+            "time={} exact={exact}",
+            player.time()
+        );
+        assert_eq!(
+            player.frame_index(),
+            Some(looping.sample(exact as f32).index)
+        );
+    }
+
+    #[test]
+    fn completion_on_a_frame_change_reports_completed_and_shows_the_last_frame() {
+        let mut player = MoviePlayer::new();
+        player.play(clip(false));
+        assert_eq!(player.frame_index(), Some(0));
+        assert_eq!(player.advance(0.4), ClipEvent::Completed);
+        assert_eq!(player.state(), PlayState::Finished);
+        assert_eq!(
+            (player.frame_index(), player.atlas_index()),
+            (Some(3), Some(3))
+        );
     }
 }
