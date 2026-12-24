@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1102) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
 //! One recording of a frame records five kinds of compute work into the
@@ -16,7 +16,7 @@
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1102) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;
@@ -67,8 +67,8 @@ const UPLOAD_SLOTS: usize = 4;
 /// Counter buffer bytes: the two ping-pong list counts.
 const COUNTER_BYTES: u64 = abi::COUNTER_WORDS as u64 * WORD_BYTES;
 
-/// Indirect args bytes: the billboard record followed by the indexed mesh
-/// record (see [`ornis_gpu_abi::particles::ARGS_WORDS`]).
+/// Indirect args bytes: the draw window pairs of the billboard and indexed
+/// mesh records (see [`ornis_gpu_abi::particles::ARGS_WORDS`]).
 const ARGS_BYTES: u64 = abi::ARGS_WORDS as u64 * WORD_BYTES;
 
 /// Bytes of one `f32` word.
@@ -751,6 +751,15 @@ impl ParticleState {
                 .emitters
                 .iter()
                 .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Mesh);
+        let alpha = self
+            .emitters
+            .iter()
+            .any(|emitter| emitter.instance.emitter.blend == ParticleBlend::Alpha);
+        let billboard = self
+            .emitters
+            .iter()
+            .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Billboard);
+        let plan = DrawPlan::new(alpha, billboard, draw_mesh);
         let slot_blocks = self.emitters.len() + FIXED_BLOCKS;
         let current = self.gpu.as_ref().map(|gpu| (gpu.capacity, gpu.slot_blocks));
         // The list ping-pong advances once per recorded generation, not per
@@ -779,7 +788,8 @@ impl ParticleState {
         let slot = self.next_slot;
         self.next_slot = (slot + 1) % UPLOAD_SLOTS;
         let counter_write = if parity == 0 { 1.0 } else { 0.0 };
-        let frame = frame_params(&self.settings, capacity, counter_write, index_count, camera);
+        let mut frame = frame_params(&self.settings, capacity, counter_write, index_count, camera);
+        frame.set_lane(abi::COL_DRAW, 0, f32::from_bits(plan.windows));
         upload_blocks(queue, gpu, slot, &frame, &self.emitters);
         record_compute(
             self,
@@ -790,6 +800,7 @@ impl ParticleState {
             sample_count,
             slot,
             parity,
+            plan,
         );
         record_draw(
             gpu,
@@ -803,7 +814,7 @@ impl ParticleState {
             layer,
             &sprite,
             mesh,
-            draw_mesh,
+            plan,
         );
     }
 }
@@ -1068,7 +1079,7 @@ fn dispatch_once(
 }
 
 /// Records the compute chain of one recording into the frame encoder.
-// qual:allow(srp, max_parameters=8) reason: "one argument per dispatch input: the state, the gpu resources, the device, the encoder, the frame depth, the sample count, the ring slot and the parity"
+// qual:allow(srp, max_parameters=9) reason: "one argument per dispatch input: the state, the gpu resources, the device, the encoder, the frame depth, the sample count, the ring slot, the parity and the draw plan"
 #[allow(clippy::too_many_arguments)]
 fn record_compute(
     state: &ParticleState,
@@ -1079,6 +1090,7 @@ fn record_compute(
     sample_count: u32,
     slot: usize,
     parity: usize,
+    plan: DrawPlan,
 ) {
     let compute = gpu.pipelines.compute_for(sample_count);
     let group = compute.group(
@@ -1130,10 +1142,7 @@ fn record_compute(
         frame_offset,
         1,
     );
-    let alpha = state
-        .emitters
-        .iter()
-        .any(|emitter| emitter.instance.emitter.blend == ParticleBlend::Alpha);
+    let alpha = plan.alpha;
     if alpha {
         dispatch_once(
             encoder,
@@ -1178,9 +1187,116 @@ fn upload_block(
     );
 }
 
-/// Records the indirect billboard draw over the destination list and, when
-/// `draw_mesh`, the indexed mesh draw from the frame's shared geometry.
-// qual:allow(srp, max_parameters=12) reason: "one argument per draw input: the gpu state, device, encoder, ring slot, parity, depth, target, sample count, layer, sprite binding, shared mesh and the mesh-draw flag"
+/// What one recording draws and in how many depth windows.
+#[derive(Debug, Clone, Copy)]
+struct DrawPlan {
+    /// Any emitter blends alpha: the list needs the far-to-near sort.
+    alpha: bool,
+    /// Draw the shared mesh instances: a mesh-style emitter and an indexed
+    /// shared mesh are both present.
+    mesh: bool,
+    /// Rank windows the alpha billboard/mesh pair alternates over: `1` when
+    /// the list order is irrelevant,
+    /// [`DRAW_WINDOWS`](ornis_gpu_abi::particles::DRAW_WINDOWS) when billboard
+    /// and mesh particles both blend alpha.
+    windows: u32,
+}
+
+impl DrawPlan {
+    /// Plans the draws of a list with `billboard`/`mesh` styles, `alpha` when
+    /// any emitter blends alpha.
+    ///
+    /// Only a frame with both styles and alpha blending needs the depth
+    /// interleave: additive blending is order-independent, and one style
+    /// draws in the sorted order as a single pair.
+    fn new(alpha: bool, billboard: bool, mesh: bool) -> Self {
+        let windows = if alpha && billboard && mesh {
+            abi::DRAW_WINDOWS
+        } else {
+            1
+        };
+        Self {
+            alpha,
+            mesh,
+            windows,
+        }
+    }
+}
+
+/// Byte offset of indirect record `record` of draw `window`.
+fn record_offset(window: u32, record: u32) -> u64 {
+    (window * abi::ARGS_WINDOW_WORDS + record) as u64 * WORD_BYTES
+}
+
+/// Inputs shared by the draw bind groups of one recording.
+struct DrawBindings<'a> {
+    /// Device the groups are created on.
+    device: &'a wgpu::Device,
+    /// Parameter ring and list buffers of the recording.
+    gpu: &'a ParticleGpu,
+    /// Parameter ring slot of the recording.
+    slot: usize,
+    /// Read half of the list ping-pong.
+    parity: usize,
+    /// Frame depth the fragment stage samples.
+    depth: &'a wgpu::TextureView,
+    /// Sprite base-colour binding.
+    sprite: &'a SpriteBinding,
+}
+
+impl DrawBindings<'_> {
+    /// The draw bind group of parameter block `block` in `layout`.
+    fn group(&self, layout: &wgpu::BindGroupLayout, block: usize) -> wgpu::BindGroup {
+        let entries = shader::DRAW_RESOURCES
+            .iter()
+            .map(|resource| wgpu::BindGroupEntry {
+                binding: resource.binding,
+                resource: match resource.name {
+                    "params" => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.gpu.params,
+                        offset: self.gpu.ring_offset(self.slot, block),
+                        size: std::num::NonZeroU64::new(shader::PARAM_BYTES),
+                    }),
+                    "particles" => self.gpu.lists[1 - self.parity].as_entire_binding(),
+                    "sprite" => wgpu::BindingResource::TextureView(&self.sprite.view),
+                    "sprite_sampler" => wgpu::BindingResource::Sampler(&self.sprite.sampler),
+                    _ => wgpu::BindingResource::TextureView(self.depth),
+                },
+            })
+            .collect::<Vec<_>>();
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle draw group"),
+            layout,
+            entries: &entries,
+        })
+    }
+}
+
+/// Draws one window of the alpha interleave: the billboard record, then the
+/// mesh record when the shared mesh draws.
+// qual:allow(srp, max_parameters=6) reason: "one argument per draw input: the pass, the gpu state, the pipeline set, the two bind groups and the window"
+fn draw_alpha_pair(
+    pass: &mut wgpu::RenderPass<'_>,
+    gpu: &ParticleGpu,
+    variant: &DrawSet,
+    alpha_group: &wgpu::BindGroup,
+    mesh_group: Option<&wgpu::BindGroup>,
+    window: u32,
+) {
+    pass.set_pipeline(&variant.alpha);
+    pass.set_bind_group(0, alpha_group, &[]);
+    pass.draw_indirect(&gpu.args, record_offset(window, abi::ARGS_BILLBOARD));
+    if let Some(mesh_group) = mesh_group {
+        pass.set_pipeline(&variant.mesh);
+        pass.set_bind_group(0, mesh_group, &[]);
+        pass.draw_indexed_indirect(&gpu.args, record_offset(window, abi::ARGS_MESH));
+    }
+}
+
+/// Records the indirect billboard draws over the destination list and, when
+/// planned, the indexed mesh draws from the frame's shared geometry,
+/// alternating the two styles over the rank windows of the sorted list.
+// qual:allow(srp, max_parameters=12) reason: "one argument per draw input: the gpu state, device, encoder, ring slot, parity, depth, target, sample count, layer, sprite binding, shared mesh and the draw plan"
 #[allow(clippy::too_many_arguments)]
 fn record_draw(
     gpu: &ParticleGpu,
@@ -1194,32 +1310,16 @@ fn record_draw(
     layer: ParticleLayer,
     sprite: &SpriteBinding,
     mesh: Option<&Mesh>,
-    draw_mesh: bool,
+    plan: DrawPlan,
 ) {
     let variant = gpu.pipelines.draw_for(sample_count);
-    let group = |block: usize| {
-        let entries = shader::DRAW_RESOURCES
-            .iter()
-            .map(|resource| wgpu::BindGroupEntry {
-                binding: resource.binding,
-                resource: match resource.name {
-                    "params" => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &gpu.params,
-                        offset: gpu.ring_offset(slot, block),
-                        size: std::num::NonZeroU64::new(shader::PARAM_BYTES),
-                    }),
-                    "particles" => gpu.lists[1 - parity].as_entire_binding(),
-                    "sprite" => wgpu::BindingResource::TextureView(&sprite.view),
-                    "sprite_sampler" => wgpu::BindingResource::Sampler(&sprite.sampler),
-                    _ => wgpu::BindingResource::TextureView(depth),
-                },
-            })
-            .collect::<Vec<_>>();
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("particle draw group"),
-            layout: &variant.layout,
-            entries: &entries,
-        })
+    let bindings = DrawBindings {
+        device,
+        gpu,
+        slot,
+        parity,
+        depth,
+        sprite,
     };
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("particle draw"),
@@ -1237,28 +1337,49 @@ fn record_draw(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    let billboard_args = abi::ARGS_BILLBOARD as u64 * WORD_BYTES;
-    match layer {
-        ParticleLayer::Deferred => {
-            pass.set_pipeline(&variant.alpha);
-            pass.set_bind_group(0, &group(gpu.slot_blocks - DEFERRED_BLOCK), &[]);
-            pass.draw_indirect(&gpu.args, billboard_args);
-        }
-        ParticleLayer::Forward => {
-            pass.set_pipeline(&variant.additive);
-            pass.set_bind_group(0, &group(gpu.slot_blocks - ADDITIVE_BLOCK), &[]);
-            pass.draw_indirect(&gpu.args, billboard_args);
-            pass.set_pipeline(&variant.alpha);
-            pass.set_bind_group(0, &group(gpu.slot_blocks - ALPHA_BLOCK), &[]);
-            pass.draw_indirect(&gpu.args, billboard_args);
-        }
-    }
-    if draw_mesh && let Some(mesh) = mesh {
-        pass.set_pipeline(&variant.mesh);
-        pass.set_bind_group(0, &group(gpu.slot_blocks - MESH_BLOCK), &[]);
+    let mesh_group = plan
+        .mesh
+        .then(|| bindings.group(&variant.layout, gpu.slot_blocks - MESH_BLOCK));
+    if plan.mesh
+        && let Some(mesh) = mesh
+    {
         pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed_indirect(&gpu.args, abi::ARGS_MESH as u64 * WORD_BYTES);
+    }
+    match layer {
+        ParticleLayer::Deferred => {
+            let alpha_group = bindings.group(&variant.layout, gpu.slot_blocks - DEFERRED_BLOCK);
+            for window in 0..plan.windows {
+                draw_alpha_pair(
+                    &mut pass,
+                    gpu,
+                    variant,
+                    &alpha_group,
+                    mesh_group.as_ref(),
+                    window,
+                );
+            }
+        }
+        ParticleLayer::Forward => {
+            // Additive particles are order-independent: every window once.
+            let additive_group = bindings.group(&variant.layout, gpu.slot_blocks - ADDITIVE_BLOCK);
+            pass.set_pipeline(&variant.additive);
+            pass.set_bind_group(0, &additive_group, &[]);
+            for window in 0..plan.windows {
+                pass.draw_indirect(&gpu.args, record_offset(window, abi::ARGS_BILLBOARD));
+            }
+            let alpha_group = bindings.group(&variant.layout, gpu.slot_blocks - ALPHA_BLOCK);
+            for window in 0..plan.windows {
+                draw_alpha_pair(
+                    &mut pass,
+                    gpu,
+                    variant,
+                    &alpha_group,
+                    mesh_group.as_ref(),
+                    window,
+                );
+            }
+        }
     }
 }
 

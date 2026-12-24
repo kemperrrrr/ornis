@@ -1,9 +1,13 @@
 // qual:allow(srp, file_length=900) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant and the attach motion staging are the renderer's mesh seam"
 //! Custom and skinned mesh upload, staging, and draw recording (color and shadow entries) for `Renderer3D`.
+mod validation;
+pub(crate) use validation::validate_rows;
+
 use super::gbuffer::GbufferResolveSlot;
 use super::shadows::CUBE_FACE_COUNT;
 use super::*;
 use crate::antialias::MotionValidity;
+use crate::ik::{AttachPalette, AttachStage};
 use ornis_core::Entity;
 /// Upload one inline `MeshDesc::Custom` soup as its own [`Mesh`].
 ///
@@ -53,36 +57,6 @@ pub fn upload_custom_mesh(
         bounding_radius: f32::INFINITY,
         lods: Vec::new(),
     })
-}
-
-/// Shared validation of pre-converted vertex rows + a triangle index list.
-///
-/// # Errors
-///
-/// [`crate::mesh_upload::UploadError::EmptyMesh`] for an empty side,
-/// [`crate::mesh_upload::UploadError::InvalidMesh`] for a non-triangle
-/// count or an index past `vertex_count`.
-pub(crate) fn validate_rows(
-    vertex_count: usize,
-    indices: &[u32],
-) -> Result<(), crate::mesh_upload::UploadError> {
-    use crate::mesh_upload::UploadError;
-    use ornis_mesh_editor::MeshError;
-    if vertex_count == 0 || indices.is_empty() {
-        return Err(UploadError::EmptyMesh);
-    }
-    if !indices.len().is_multiple_of(TRIANGLE_VERTS) {
-        return Err(UploadError::InvalidMesh(
-            MeshError::IndexCountNotMultipleOfThree,
-        ));
-    }
-    if indices
-        .iter()
-        .any(|index| (*index as usize) >= vertex_count)
-    {
-        return Err(UploadError::InvalidMesh(MeshError::IndexOutOfBounds));
-    }
-    Ok(())
 }
 
 /// Upload interleaved [`SkinnedVertex`] rows as their own [`Mesh`].
@@ -320,6 +294,36 @@ type AttachedSlot = (Entity, u32);
 /// Motion gate of one attached object: its entity and whether the attach
 /// history can reproject it.
 type AttachValidity = (Entity, MotionValidity);
+
+/// Palette target of every staged skinned entry that draws through a palette:
+/// entity → slot and joint count, the fields the attach pass needs.
+///
+/// Only entries with a staged palette handle qualify (GPU skinning that really
+/// draws); a CPU-skinned target keeps the per-object patch.
+fn attach_palettes(
+    entries: &[CustomMeshEntry],
+    slots: &[Option<PaletteHandle>],
+) -> std::collections::HashMap<Entity, AttachPalette> {
+    entries
+        .iter()
+        .zip(slots)
+        .filter_map(|(entry, handle)| {
+            let handle = (*handle)?;
+            let joints = match (&entry.ik, &entry.joint_palette) {
+                (Some(ik), _) => *ik.roots.get(crate::ik::META_JOINT_COUNT as usize)?,
+                (None, Some(palette)) => palette.len() as u32,
+                (None, None) => return None,
+            };
+            (joints > 0).then_some((
+                entry.entity,
+                AttachPalette {
+                    slot: handle.get(),
+                    joints,
+                },
+            ))
+        })
+        .collect()
+}
 
 /// Resolves the attached objects of one IK group against the final slot map:
 /// the `(entity, slot)` records the node stage patches (only targets that
@@ -675,6 +679,7 @@ impl Renderer3D {
         }
         let mut ik_draws: Vec<Option<crate::ik::Shared<crate::ik::IkDraw>>> =
             (0..entries.len()).map(|_| None).collect();
+        let palettes = attach_palettes(entries, entry_slots);
         let previous_attach = read_lock(&self.previous_attach_slots);
         let mut staged_attach: std::collections::HashMap<Entity, u32> =
             std::collections::HashMap::new();
@@ -692,10 +697,20 @@ impl Renderer3D {
                 .collect();
             // Attached objects this group patches: their final slot is known
             // now, and the previous slot (if any) is the GPU history source.
+            // A skinned one also names its palette, so the attach pass can
+            // compose the node delta inside the skeleton's palette (#563).
             let (attach_targets, motion) =
                 resolve_attach_targets(&input.attach_targets, resolved, &previous_attach);
-            for (entity, slot) in &attach_targets {
-                staged_attach.insert(*entity, *slot);
+            let attach_targets: Vec<AttachStage> = attach_targets
+                .into_iter()
+                .map(|(entity, instance_slot)| AttachStage {
+                    entity,
+                    instance_slot,
+                    palette: palettes.get(&entity).copied(),
+                })
+                .collect();
+            for target in &attach_targets {
+                staged_attach.insert(target.entity, target.instance_slot);
             }
             attach_motion.extend(motion);
             let nodes = input.nodes_with_slots(resolved);
@@ -720,6 +735,41 @@ impl Renderer3D {
                 ik_draws[index] = Some(crate::ik::Shared::clone(&draw));
             }
         }
+        // A palette the attach pass patches but no IK draw publishes still has
+        // GPU history when the object was attached last frame: the prepass
+        // copies its patched palette back into the previous-palette buffer.
+        // Without that history the CPU previous palette does not know the
+        // delta, so the motion stays invalid instead of reprojecting stale
+        // data.
+        let published: std::collections::HashSet<u32> = ik_draws
+            .iter()
+            .flatten()
+            .flat_map(|draw| draw.palette_slots.iter().copied())
+            .collect();
+        let previous_attach_palette = read_lock(&self.previous_attach_palette_slots);
+        for (entity, validity) in attach_motion.iter_mut() {
+            if let Some(palette) = palettes.get(entity)
+                && !published.contains(&palette.slot)
+                && !previous_attach_palette.contains_key(entity)
+            {
+                *validity = MotionValidity::Invalid;
+            }
+        }
+        // An object that drew through an attach-patched palette last frame
+        // but is not attached this frame gets no GPU copy now: unless an IK
+        // draw publishes its palette, the CPU previous palette misses last
+        // frame's delta and the motion must not reuse it.
+        for entity in previous_attach_palette.keys() {
+            if staged_attach.contains_key(entity) {
+                continue;
+            }
+            if let Some(palette) = palettes.get(entity)
+                && !published.contains(&palette.slot)
+            {
+                attach_motion.insert(*entity, MotionValidity::Invalid);
+            }
+        }
+        drop(previous_attach_palette);
         drop(previous_attach);
         *write_lock(&self.staged_attach_slots) = staged_attach;
         *write_lock(&self.attach_motion) = attach_motion;
@@ -943,6 +993,10 @@ impl Renderer3D {
                 ik_slots.push((entries[*entry_index].entity, slot.get()));
             }
         }
+        // The window staging owns this map: it is the only caller of
+        // `stage_ik_groups`, and a texture-camera pass reuses the staged draws
+        // rather than re-staging, so it never replaces the full set with its
+        // filtered subset.
         if !ik_slots.is_empty() || !read_lock(&self.previous_ik_slots).is_empty() {
             let slots: std::collections::HashMap<Entity, u32> = ik_slots.into_iter().collect();
             *write_lock(&self.previous_ik_slots) = slots;

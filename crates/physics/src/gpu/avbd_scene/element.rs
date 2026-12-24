@@ -53,9 +53,10 @@ pub struct GpuElement {
 impl GpuContactScene {
     /// Append element records and the vertex→element incidence list.
     ///
-    /// Must run after the joint incidence list is attached (the element region
-    /// is the scene tail: `[..][joint incidence][elements][element
-    /// incidence]`). Returns `(start, count)` per vertex, the range the kernel
+    /// Must run after the joint incidence list (and the weighted contact side
+    /// list, when one is attached) is in place: the element region is the
+    /// scene tail: `[..][joint incidence][sides][elements][element
+    /// incidence]`. Returns `(start, count)` per vertex, the range the kernel
     /// reads from each system record's `row_start`/`row_count` words; rigid
     /// vertices have empty ranges.
     ///

@@ -68,6 +68,20 @@ impl WgpuAvbdMultiSolver {
                     capacity: self.max_bodies.max(self.max_rows) as u64,
                 });
             }
+            if color.indices.len() > bodies_count {
+                return Err(GpuDispatchError::CapacityExceeded {
+                    resource: "colour index list",
+                    needed: color.indices.len() as u64,
+                    capacity: bodies_count as u64,
+                });
+            }
+            if color
+                .indices
+                .iter()
+                .any(|&index| index as usize >= bodies_count)
+            {
+                return Err(GpuDispatchError::SceneSnapshotMismatch);
+            }
         }
         if bodies.len() > bodies_count || active.len() != bodies_count {
             return Err(GpuDispatchError::SceneSnapshotMismatch);
@@ -130,7 +144,6 @@ impl WgpuAvbdMultiSolver {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         colors: &[GpuAvbdColorInput<'_>],
-        groups: u32,
         metadata: SceneMetadata,
         iters: u32,
     ) -> Result<(), GpuDispatchError> {
@@ -139,15 +152,25 @@ impl WgpuAvbdMultiSolver {
             .lock()
             .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
         slots.ensure(&self.device, self.max_bodies, self.max_rows, colors.len())?;
+        let limit = self.device.limits().max_compute_workgroups_per_dimension;
+        let mut groups = Vec::with_capacity(colors.len());
         for (slot, color) in colors.iter().enumerate() {
-            self.write_color_systems(&slots, slot, color.systems, color.rows);
+            self.write_color_systems(&slots, slot, color.systems, color.rows, color.indices);
+            // A compacted colour dispatches exactly its vertex list; the
+            // identity list keeps the whole-roster dispatch of M0-M3.
+            let lanes = if color.indices.is_empty() {
+                color.systems.len() as u32
+            } else {
+                color.indices.len() as u32
+            };
+            groups.push(multi_workgroups(lanes, limit)?);
         }
         for _ in 0..iters {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("physics_avbd_fused_colour_iteration"),
                 timestamp_writes: None,
             });
-            for slot in 0..colors.len() {
+            for (slot, &groups) in groups.iter().enumerate() {
                 let bind_group = self.color_bind_group(&slots, slot);
                 self.encode_primal_dispatch(&mut cpass, bind_group, groups);
             }
@@ -313,16 +336,12 @@ impl WgpuAvbdMultiSolver {
         self.stage_colour_metadata(colors)?;
         let metadata = self.prepare_contact_dual(scene_id)?;
         self.write_packed_params(bodies_count as u32, metadata, dt)?;
-        let groups = multi_workgroups(
-            bodies_count as u32,
-            self.device.limits().max_compute_workgroups_per_dimension,
-        )?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_fused_colour_loop"),
             });
-        self.encode_color_iterations(&mut encoder, colors, groups, metadata, iters)?;
+        self.encode_color_iterations(&mut encoder, colors, metadata, iters)?;
         self.encode_dual_state_readback(&mut encoder, metadata)?;
         #[cfg(test)]
         self.pose_readback_copies

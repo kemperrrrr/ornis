@@ -1039,10 +1039,9 @@ fn extract_with_stats(
             };
             let member = extracted.custom_meshes.len();
             // A skinned mesh attached under a node follows the node's GPU
-            // solve through its per-object model: the palette already carries
-            // the CPU world pose, so the correction (identity instance) is the
-            // node's GPU-vs-CPU delta the vertex stage multiplies after
-            // skinning.
+            // solve through its palette: the correction (identity instance)
+            // is the node's GPU-vs-CPU delta, and the attach pass composes it
+            // into the skeleton's palette after every solve (#563).
             record_pending_attach(
                 entity,
                 AttachKind::Custom(member as u32),
@@ -1414,7 +1413,11 @@ fn finalize_ik_entries(
                 };
                 let attach = IkAttachGpu {
                     instance_slot: slot,
-                    _pad: [0; ornis_animation::IK_ATTACH_PAD_WORDS],
+                    // Palette fields are filled at staging, when the final
+                    // palette slot of a skinned target is known.
+                    palette_slot: 0,
+                    palette_joints: 0,
+                    _pad: 0,
                     local: plan.correction.to_cols_array_2d(),
                 };
                 entry

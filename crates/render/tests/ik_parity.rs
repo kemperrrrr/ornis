@@ -866,12 +866,19 @@ fn run_gpu_nodes(
     });
     let mut cache = IkBufferCache::default();
     let nodes = ik.nodes_with_slots(resolved);
-    // The slot-aware stage carries the attached objects whose per-object
-    // records the solve patches: the motion history rotates them by entity.
-    let attach_targets: Vec<(Entity, u32)> = ik
+    // The slot-aware stage carries the attached objects whose records the
+    // solve patches: the motion history rotates them by entity. The palette
+    // target is only set for entries that draw skinned on the GPU; this
+    // fixture's attached objects are a sphere and a static custom.
+    let attach_targets: Vec<ornis_render::ik::AttachStage> = ik
         .attach_targets
         .iter()
         .filter_map(|entity| resolved.get(entity).map(|slot| (*entity, *slot)))
+        .map(|(entity, instance_slot)| ornis_render::ik::AttachStage {
+            entity,
+            instance_slot,
+            palette: None,
+        })
         .collect();
     let draw = cache.stage_group(
         device,

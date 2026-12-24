@@ -24,7 +24,7 @@ use crate::ragdoll_runtime::{RagdollProxy, RagdollRuntime};
 /// Follow-servo stiffness of a driven hinge (1/s²; `AccelerationBased`,
 /// so it scales with mass by construction). Damping and the torque budget
 /// ride the bone's [`ornis_animation::RagdollMotor`] (§4.2).
-const DRIVE_STIFFNESS: f32 = 100.0;
+pub(crate) const DRIVE_STIFFNESS: f32 = 100.0;
 /// Quaternion half-angle factor: `2·atan2` reads the rad angle out of a
 /// unit quaternion's twist.
 const TWIST_FACTOR: f32 = 2.0;

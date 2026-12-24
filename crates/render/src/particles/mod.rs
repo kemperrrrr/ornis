@@ -45,10 +45,16 @@
 //! Additive emitters need no order. Premultiplied-alpha emitters are drawn
 //! with `ONE / ONE_MINUS_SRC_ALPHA`; when any alpha emitter is present the
 //! list is sorted far-to-near by a bitonic network in compute (see the `gpu`
-//! module). The choice over OIT: the sort is one pass over the existing list
-//! with no extra attachments or composite step, and the particle count is
-//! bounded by design, so the `O(n log² n)` network stays cheap; OIT would add
-//! two full-screen targets and a resolve pass to every plan.
+//! module). Billboard and mesh particles are two pipelines, so their draws are
+//! style-major; the pass alternates the pair over [`DRAW_WINDOWS`] rank windows
+//! of the sorted list, which is exact while a window holds one particle and
+//! bounds an inversion to two particles of one window beyond that. The choice
+//! over OIT: the sort is one pass over the existing list with no extra
+//! attachments or composite step, and the particle count is bounded by design,
+//! so the `O(n log² n)` network stays cheap; OIT would add two full-screen
+//! targets and a resolve pass to every plan.
+//!
+//! [`DRAW_WINDOWS`]: ornis_gpu_abi::particles::DRAW_WINDOWS
 //!
 //! # Depth collision
 //!

@@ -33,3 +33,25 @@ pub fn device(
     };
     ornis_wgpu_backend::test_gpu::device(wanted, limits)
 }
+
+/// Records a one-workgroup timestamp bracket around a GPU measurement.
+/// The end of the leading bracket and start of the trailing bracket delimit
+/// the work, without requiring `TIMESTAMP_QUERY_INSIDE_ENCODERS`.
+// qual:api — consumed by the separate frame-cull integration-test crate.
+pub fn timestamp_bracket(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    queries: &wgpu::QuerySet,
+    first: u32,
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("GPU timestamp bracket"),
+        timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+            query_set: queries,
+            beginning_of_pass_write_index: Some(first),
+            end_of_pass_write_index: Some(first + 1),
+        }),
+    });
+    pass.set_pipeline(pipeline);
+    pass.dispatch_workgroups(1, 1, 1);
+}

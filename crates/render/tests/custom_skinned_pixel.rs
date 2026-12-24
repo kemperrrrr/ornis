@@ -348,8 +348,8 @@ fn push_ik_triangle(engine: &mut Engine, mode: ornis_animation::IkMode) {
         let mesh = store.create_entity();
         store.insert(mesh, TransformDesc::IDENTITY);
         // A skinned mesh under the node: its palette carries the CPU world
-        // pose, so the node patch composes the GPU-vs-CPU node delta into the
-        // per-object model the vertex stage multiplies after skinning.
+        // pose, so the attach pass composes the GPU-vs-CPU node delta into
+        // the palette before the vertex stage blends it.
         store.insert(mesh, ornis_core::ChildOf(node));
         store.insert(mesh, ornis_core::GlobalTransform::default());
         store.insert(
@@ -419,6 +419,19 @@ fn ik_frame(scene: &common::HeadlessScene, mode: ornis_animation::IkMode) -> Vec
         .renderer
         .upload_materials(&scene.device, &scene.queue, &upload.materials);
     assert_eq!(staged.len(), 2, "valid entries stage");
+    if mode.is_gpu() {
+        // The attached skinned mesh draws through a palette, so its node
+        // delta must be routed into that palette (#563), not the per-object
+        // model the vertex stage multiplies after skinning.
+        let draw = staged
+            .iter()
+            .find_map(|entry| entry.ik.as_deref())
+            .expect("the GPU solve is staged");
+        assert!(
+            draw.palette_attaches,
+            "the skinned attachment composes its node delta into the palette"
+        );
+    }
     let mut instances: Vec<ornis_render::InstanceData> = upload.instances.clone();
     instances.extend(staged.iter().map(|entry| entry.instance));
     scene
