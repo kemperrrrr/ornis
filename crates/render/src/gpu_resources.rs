@@ -69,7 +69,9 @@ use crate::renderer::{
     Renderer3D, StagedCustomMesh, TexturedGbufferDraw, custom_draw_items,
 };
 use ornis_animation::{JointPose, Skeleton, SkinnedMesh};
-use ornis_assets::scene::{CameraDesc, CameraTextureDesc, MaterialDesc, MeshDesc, TransformDesc};
+use ornis_assets::scene::{
+    CameraDesc, CameraTextureDesc, MaterialDesc, MeshDesc, RenderTextureId, TransformDesc,
+};
 
 /// Wrapper over `wgpu::Device` as an ECS resource.
 pub struct GpuDevice(pub wgpu::Device);
@@ -215,6 +217,8 @@ struct TexturedMaterials {
     geometry: crate::extraction::TexturedGeometryCache,
     /// Camera output textures by name, bound into material slots.
     cameras: CameraTextures,
+    /// Dynamic textures by name, bound into material slots like camera outputs.
+    dynamics: crate::textures::NamedDynamicTextures,
     /// Texture-camera passes of the frame, in draw order.
     camera_passes: Vec<CameraPass>,
     /// Main window camera of the frame, restored after the texture passes.
@@ -240,6 +244,7 @@ impl Default for TexturedMaterials {
             counts: TexturedDegradeCounts::default(),
             geometry: crate::extraction::TexturedGeometryCache::default(),
             cameras: CameraTextures::new(),
+            dynamics: crate::textures::NamedDynamicTextures::default(),
             camera_passes: Vec::new(),
             main_camera: None,
             frame_instances: Vec::new(),
@@ -275,6 +280,117 @@ impl GpuTexturedMaterials {
             .unwrap_or_else(|e| e.into_inner())
             .error
             .clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TexturedMaterials> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // qual:api — public renderer API for game code; the dynamic-texture gates are its test
+    /// Creates a dynamic texture named `name` in the material texture cache.
+    ///
+    /// A material samples it like a camera output texture: its
+    /// `MaterialImages::render_targets` slot (base color or emissive) names
+    /// `name`. The next frame resolves the name again, so the binding
+    /// survives eviction and handle renumbering. Only color slots sample it,
+    /// so create it with [`crate::textures::TextureRole::BaseColor`] or
+    /// [`crate::textures::TextureRole::Emissive`].
+    ///
+    /// `filter` goes to the texture's own sampler. Material draws sample
+    /// every material texture, dynamic ones included, with the renderer's
+    /// shared material sampler (linear filtering, `Repeat` wrapping), so a
+    /// fragment near one edge of the texture can blend in the opposite
+    /// edge.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::textures::DynamicTextureError::NameTaken`] when `name` is already registered,
+    /// plus the errors of [`crate::textures::TextureCache::create_dynamic`].
+    pub fn create_dynamic_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        name: RenderTextureId,
+        size: [u32; 2],
+        role: crate::textures::TextureRole,
+        filter: wgpu::FilterMode,
+    ) -> Result<crate::textures::DynamicTexture, crate::textures::DynamicTextureError> {
+        let state = &mut *self.lock();
+        state.dynamics.ensure_free(&name)?;
+        let texture = state
+            .cache
+            .textures_mut()
+            .create_dynamic(device, queue, size, role, filter)?;
+        state.dynamics.insert(name, texture);
+        Ok(texture)
+    }
+
+    // qual:api — public renderer API for game code; the dynamic-texture gates are its test
+    /// Uploads `image` into `origin` of the dynamic texture named `name`.
+    ///
+    /// The change is sampled by the next frame that draws the material.
+    ///
+    /// # Errors
+    ///
+    /// [`DynamicTextureError::UnknownName`] when no texture has `name`, plus
+    /// the errors of [`crate::textures::TextureCache::write_dynamic`].
+    ///
+    /// [`DynamicTextureError::UnknownName`]: crate::textures::DynamicTextureError::UnknownName
+    pub fn write_dynamic_texture(
+        &self,
+        queue: &wgpu::Queue,
+        name: &RenderTextureId,
+        origin: [u32; 2],
+        image: &crate::textures::CpuImage,
+    ) -> Result<(), crate::textures::DynamicTextureError> {
+        let state = &mut *self.lock();
+        let texture = state.dynamics.get(name)?;
+        state
+            .cache
+            .textures_mut()
+            .write_dynamic(queue, texture, origin, image)
+    }
+
+    // qual:api — public renderer API for game code; the dynamic-texture gates are its test
+    /// Uploads `image` over the whole dynamic texture named `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`DynamicTextureError::UnknownName`] when no texture has `name`, plus
+    /// the errors of [`crate::textures::TextureCache::write_dynamic_all`].
+    ///
+    /// [`DynamicTextureError::UnknownName`]: crate::textures::DynamicTextureError::UnknownName
+    pub fn write_dynamic_texture_all(
+        &self,
+        queue: &wgpu::Queue,
+        name: &RenderTextureId,
+        image: &crate::textures::CpuImage,
+    ) -> Result<(), crate::textures::DynamicTextureError> {
+        let state = &mut *self.lock();
+        let texture = state.dynamics.get(name)?;
+        state
+            .cache
+            .textures_mut()
+            .write_dynamic_all(queue, texture, image)
+    }
+
+    // qual:api — public renderer API for game code; the dynamic-texture gates are its test
+    /// Releases the dynamic texture named `name`.
+    ///
+    /// Materials that name it fall back to their CPU image or the neutral
+    /// fallback from the next frame on.
+    ///
+    /// # Errors
+    ///
+    /// [`DynamicTextureError::UnknownName`] when no texture has `name`.
+    ///
+    /// [`DynamicTextureError::UnknownName`]: crate::textures::DynamicTextureError::UnknownName
+    pub fn remove_dynamic_texture(
+        &self,
+        name: &RenderTextureId,
+    ) -> Result<(), crate::textures::DynamicTextureError> {
+        let state = &mut *self.lock();
+        state.dynamics.remove(state.cache.textures_mut(), name)
     }
 
     /// Counts from the last textured frame that finished preparation.
@@ -411,6 +527,7 @@ fn refresh_uploaded_images(
     let TexturedMaterials {
         cache,
         cameras,
+        dynamics,
         table: last_table,
         image_keys: last_keys,
         ..
@@ -429,7 +546,8 @@ fn refresh_uploaded_images(
     for desc in camera_textures {
         let _ = cameras.ensure(device, cache.textures_mut(), desc);
     }
-    let bindings = cameras.bindings(cache.textures());
+    let mut bindings = cameras.bindings(cache.textures());
+    dynamics.bind(cache.textures(), &mut bindings);
     let image_keys = material_image_keys(images, &bindings);
     if image_keys == *last_keys && !removed_camera {
         return Ok(());
@@ -440,7 +558,8 @@ fn refresh_uploaded_images(
         .upload_table(device, queue, images, &bindings)
         .map_err(|error| format!("material image upload: {error}"))?;
     if cache.textures_mut().evict_unused() {
-        let bindings = cameras.bindings(cache.textures());
+        let mut bindings = cameras.bindings(cache.textures());
+        dynamics.bind(cache.textures(), &mut bindings);
         table = cache
             .upload_table(device, queue, images, &bindings)
             .map_err(|error| format!("material image upload: {error}"))?;
@@ -2192,6 +2311,10 @@ mod textured_tests;
 #[cfg(test)]
 #[path = "gpu_resources_camera_tests.rs"]
 mod camera_tests;
+
+#[cfg(test)]
+#[path = "gpu_resources_dynamic_tests.rs"]
+mod dynamic_tests;
 
 #[cfg(test)]
 #[path = "gpu_resources_window_camera_tests.rs"]
