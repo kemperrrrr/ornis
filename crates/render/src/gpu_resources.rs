@@ -52,11 +52,10 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use glam::{Mat4, Vec3};
+use glam::Vec3;
 use ornis_core::{ComponentChanges, Resources, SmartStore, System, SystemAccess};
 
 use crate::antialias::MotionValidity;
-use crate::camera::{CameraView, camera_view_projection};
 use crate::color_grading::ColorGrading;
 use crate::extraction::{
     ExtractionStats, FrameUpload, RenderLights, cull_and_cap_decals, extract_render_data,
@@ -64,9 +63,7 @@ use crate::extraction::{
 };
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
-use crate::render_targets::{
-    CameraPass, CameraTextureBindings, CameraTextures, WindowCamera, ordered, window_cameras,
-};
+use crate::render_targets::{CameraPass, CameraTextureBindings, CameraTextures, ordered};
 use crate::renderer::{
     CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceData, InstanceFrame, MaterialIdx,
     Renderer3D, StagedCustomMesh, TexturedGbufferDraw, custom_draw_items,
@@ -137,56 +134,14 @@ impl FrameCommandBuffers {
 #[derive(Debug, Default)]
 pub struct FramePresentTarget(pub Mutex<Option<wgpu::SurfaceTexture>>);
 
-/// Window camera passes of the frame and the per-object batch they filter.
-///
-/// `RenderSubmit` fills it and `RenderPresent` draws the passes in order.
-/// Installed by [`install_gpu_resources`] for every host, textured or not:
-/// several window cameras per frame (#490) are not a textured-material
-/// feature.
-#[derive(Default)]
-pub struct WindowFrame(Mutex<WindowFrameData>);
+#[path = "gpu_resources_window_views.rs"]
+mod window_views;
 
-/// What one frame leaves for the window pass loop.
-///
-/// `passes` empty (or one primary pass without a viewport) is the classic
-/// single interactive view: [`RenderPresent`] takes the unchanged fast path
-/// and never reads the batch. The records are kept only when a pass filters
-/// by layer, so the common frame copies nothing.
-#[derive(Default)]
-struct WindowFrameData {
-    /// Window camera passes in draw order.
-    passes: Vec<WindowCamera>,
-    /// Per-object records of the frame (spheres then customs).
-    instances: Vec<InstanceData>,
-    /// Entity of each record, parallel to `instances`.
-    entities: Vec<ornis_core::Entity>,
-    /// Motion validity of each record, parallel to `instances`.
-    motion: Vec<MotionValidity>,
-    /// Layer of every drawn entity.
-    entity_layers: HashMap<ornis_core::Entity, u8>,
-    /// Number of sphere records at the front of `instances`: the customs
-    /// follow them and keep their slots whatever a camera filters out.
-    sphere_count: u32,
-}
-
-/// Whether the frame needs the per-pass loop instead of the single
-/// interactive view: more than one camera, a region, or a layer mask.
-fn needs_multi_view(passes: &[WindowCamera]) -> bool {
-    passes.len() > 1
-        || passes
-            .iter()
-            .any(|pass| pass.viewport.is_some() || !pass.sees_all())
-}
-
-/// Whether `pass` sees `entity`, drawn on `layers` (a missing entry is
-/// layer 0).
-fn pass_sees(
-    pass: &WindowCamera,
-    layers: &HashMap<ornis_core::Entity, u8>,
-    entity: ornis_core::Entity,
-) -> bool {
-    pass.sees(layers.get(&entity).copied().unwrap_or(0))
-}
+pub use window_views::WindowFrame;
+use window_views::{
+    WindowBatchRef, WindowViewInputs, draw_window_views_plain, draw_window_views_textured,
+    frame_cameras, needs_multi_view, publish_window_frame,
+};
 
 /// Registers [`FrameCommandBuffers`] in the engine world (stage 1 handover).
 ///
@@ -673,46 +628,6 @@ fn texture_cameras(cameras: &[(u32, CameraDesc)]) -> (Vec<CameraPass>, Vec<Camer
     (passes, textures)
 }
 
-/// Camera passes and window views of one frame.
-struct FrameCameras {
-    /// Texture cameras in draw order.
-    texture: Vec<CameraPass>,
-    /// Distinct output textures they render into.
-    textures: Vec<CameraTextureDesc>,
-    /// Window cameras in draw order.
-    window: Vec<WindowCamera>,
-    /// Interactive orbit view of the frame.
-    orbit: CameraView,
-    /// Its view-projection at the primary window camera's region aspect.
-    main: (Mat4, Vec3),
-}
-
-/// Reads the `Camera` lane once into both kinds of passes.
-///
-/// The primary window camera is the interactive view: its `viewport` decides
-/// the aspect of `main`, the projection decal culling and CSM are built from.
-fn frame_cameras(
-    store: &SmartStore,
-    orbit: &crate::camera::OrbitCamera,
-    surface: (u32, u32),
-) -> FrameCameras {
-    let entries = camera_entries(store);
-    let (texture, textures) = texture_cameras(&entries);
-    let orbit = orbit.view_parameters();
-    let window = window_cameras(&entries, surface, &orbit);
-    let size = window
-        .iter()
-        .find(|pass| pass.primary)
-        .map_or(surface, |pass| pass.size(surface));
-    FrameCameras {
-        texture,
-        textures,
-        window,
-        orbit,
-        main: camera_view_projection(&orbit, size),
-    }
-}
-
 /// Warns once that two cameras render into one output name with different
 /// descriptors: the first in draw order defines the texture, the later one
 /// writes into it at the first one's extent.
@@ -885,206 +800,6 @@ fn render_camera_passes(
     if let Some((view_proj, eye)) = state.main_camera {
         renderer.set_camera(queue, &view_proj.to_cols_array_2d(), eye.to_array());
     }
-}
-
-/// Sphere instance records of the frame visible to `pass`.
-fn filtered_instances(pass: &WindowCamera, data: &WindowFrameData) -> Vec<InstanceData> {
-    data.instances
-        .iter()
-        .take(data.sphere_count as usize)
-        .zip(&data.entities)
-        .filter(|(_, entity)| pass_sees(pass, &data.entity_layers, **entity))
-        .map(|(instance, _)| *instance)
-        .collect()
-}
-
-/// Plain custom draws of `staged` visible to a camera.
-///
-/// The untextured half of [`mixed_draws`]: a host without textured material
-/// state draws every custom through the plain pipeline, so only the layer
-/// filter applies.
-fn visible_customs<'a>(
-    staged: &'a [StagedCustomMesh],
-    base_slot: u32,
-    visible: &dyn Fn(ornis_core::Entity) -> bool,
-) -> Vec<crate::renderer::CustomGbufferDraw<'a>> {
-    staged
-        .iter()
-        .zip(custom_draw_items(staged, base_slot))
-        .filter(|(entry, _)| visible(entry.entity))
-        .map(|(_, draw)| draw)
-        .collect()
-}
-
-/// Draws every window camera pass in order, each confined to its region.
-///
-/// `record` records one pass against the already-set camera and window
-/// view; it receives the pass and the number of sphere instances to draw.
-/// Passes after the first load the target instead of clearing it, so an
-/// overlapping camera draws over the earlier view instead of erasing it. A
-/// pass with a layer mask re-uploads the filtered batch; the full batch and
-/// the motion history are restored afterwards, exactly like the texture
-/// camera passes.
-fn render_window_views(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    fs: &mut GpuFrameState,
-    data: &WindowFrameData,
-    mut record: impl FnMut(&mut GpuFrameState, &WindowCamera, u32),
-) {
-    let history = fs.renderer.take_instance_history();
-    let mut filtered = false;
-    for (index, pass) in data.passes.iter().enumerate() {
-        let count = if pass.sees_all() {
-            if filtered {
-                fs.renderer.upload_instances_with_motion_flags(
-                    device,
-                    queue,
-                    &data.instances,
-                    &data.motion,
-                    &data.entities,
-                );
-                filtered = false;
-            }
-            data.sphere_count
-        } else {
-            let instances = filtered_instances(pass, data);
-            let count = instances.len() as u32;
-            fs.renderer.upload_instances(device, queue, &instances);
-            filtered = true;
-            count
-        };
-        fs.renderer.set_camera(
-            queue,
-            &pass.view_proj.to_cols_array_2d(),
-            pass.eye.to_array(),
-        );
-        fs.renderer.set_window_view(pass.viewport, index > 0);
-        record(fs, pass, count);
-    }
-    fs.renderer.set_window_view(None, false);
-    fs.renderer.restore_instance_history(history);
-    if filtered {
-        fs.renderer.upload_instances_with_motion_flags(
-            device,
-            queue,
-            &data.instances,
-            &data.motion,
-            &data.entities,
-        );
-    }
-}
-
-/// Frame batch and destination of the window camera passes.
-#[derive(Clone, Copy)]
-struct WindowViewInputs<'a> {
-    /// Presented target the passes draw into.
-    target: &'a wgpu::TextureView,
-    /// Handover sink for the recorded command buffers.
-    buffers: &'a FrameCommandBuffers,
-    /// Staged custom meshes of the frame.
-    customs: &'a [StagedCustomMesh],
-    /// Shared sphere mesh.
-    mesh: &'a Mesh,
-    /// Sphere instances at the front of the per-object buffer.
-    instance_count: u32,
-}
-
-/// Records the window camera passes of a textured frame plan.
-///
-/// Texture cameras already ran, so the material table holds their outputs.
-// qual:allow(srp, max_parameters=6) reason: "the GPU handles, the locked state and the frame batch the passes draw"
-fn draw_window_views_textured(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    fs: &mut GpuFrameState,
-    state: &TexturedMaterials,
-    data: &WindowFrameData,
-    inputs: WindowViewInputs<'_>,
-) {
-    let WindowViewInputs {
-        target,
-        buffers,
-        customs,
-        mesh,
-        instance_count,
-    } = inputs;
-    render_window_views(device, queue, fs, data, |fs, pass, count| {
-        let (customs, textured_draws) = mixed_draws(customs, instance_count, state, &|entity| {
-            pass_sees(pass, &data.entity_layers, entity)
-        });
-        let GpuFrameState { renderer, frame3d } = fs;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("window camera view"),
-        });
-        renderer.clear_textured_draw_error();
-        let result = frame3d.render_textured(
-            crate::render_backend::RenderContext {
-                device,
-                queue,
-                encoder: &mut encoder,
-                target,
-            },
-            renderer,
-            mesh,
-            count,
-            &customs,
-            &textured_draws,
-        );
-        renderer.finish_textured_draw_present();
-        match result {
-            Ok(()) => {
-                buffers
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(encoder.finish());
-                // Submit per view like the texture camera passes: the camera
-                // uniform and the instance buffer are shared, so the next
-                // view's writes must not land before this one runs.
-                buffers.flush(queue);
-            }
-            Err(error) => eprintln!("ornis: window camera view skipped: {error}"),
-        }
-    });
-}
-
-/// Records the window camera passes of a plain frame plan.
-// qual:allow(srp, max_parameters=6) reason: "the GPU handles, the locked frame state and the frame batch the passes draw"
-fn draw_window_views_plain(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    fs: &mut GpuFrameState,
-    data: &WindowFrameData,
-    inputs: WindowViewInputs<'_>,
-) {
-    let WindowViewInputs {
-        target,
-        buffers,
-        customs,
-        mesh,
-        instance_count,
-    } = inputs;
-    render_window_views(device, queue, fs, data, |fs, pass, count| {
-        let customs = visible_customs(customs, instance_count, &|entity| {
-            pass_sees(pass, &data.entity_layers, entity)
-        });
-        let GpuFrameState { renderer, frame3d } = fs;
-        let context = BufferRenderContext {
-            device,
-            queue,
-            target,
-            renderer,
-            mesh,
-            instance_count: count,
-            buffers,
-            customs: &customs,
-        };
-        let _ = frame3d.render_to_buffers(context);
-        // Submit per view: the camera uniform and the instance buffer are
-        // shared, so the next view's writes must not land before this runs.
-        buffers.flush(queue);
-    });
 }
 
 /// Registers [`GpuMesh`] in the world plus its rebuild system (X2).
@@ -1531,7 +1246,7 @@ impl System for RenderSubmit {
         access
     }
 
-    // qual:allow(complexity, max_cognitive=26) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_cognitive=22) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
     // qual:allow(complexity, max_function_lines=244) reason: "the submit orchestrates extract, textured table, uploads and staging in frame order; splitting would hide that order"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {
@@ -1751,10 +1466,12 @@ impl System for RenderSubmit {
         publish_window_frame(
             resources.get::<WindowFrame>(),
             &cameras.window,
-            &instances,
-            &instance_entities,
-            &motion_valid,
-            custom_base,
+            WindowBatchRef {
+                instances: &instances,
+                entities: &instance_entities,
+                motion: &motion_valid,
+                sphere_count: custom_base,
+            },
             store,
         );
         publish_camera_frame(
@@ -1811,52 +1528,6 @@ fn publish_camera_frame(
     state.frame_instances = instances;
     state.frame_entities = entities;
     state.frame_motion = motion;
-}
-
-/// Publishes the frame's window camera passes (and, when a pass filters by
-/// layer, the batch they filter) to the present system.
-///
-/// Called after staging so the stored records are the final per-object
-/// batch. A frame whose passes all see every layer copies nothing: the fast
-/// path never reads the records.
-// qual:allow(srp, max_parameters=7) reason: "the sink, the ordered cameras and the frame batch they filter"
-fn publish_window_frame(
-    window_frame: Option<&WindowFrame>,
-    passes: &[WindowCamera],
-    instances: &[InstanceData],
-    entities: &[ornis_core::Entity],
-    motion: &[MotionValidity],
-    sphere_count: u32,
-    store: &SmartStore,
-) {
-    let Some(window_frame) = window_frame else {
-        return;
-    };
-    let mut data = window_frame.0.lock().unwrap_or_else(|e| e.into_inner());
-    *data = WindowFrameData {
-        passes: passes.to_vec(),
-        ..WindowFrameData::default()
-    };
-    if passes.iter().all(WindowCamera::sees_all) {
-        return;
-    }
-    let layers = store.read_lane::<crate::extraction::RenderLayer>();
-    data.entity_layers = entities
-        .iter()
-        .map(|entity| {
-            (
-                *entity,
-                layers
-                    .as_ref()
-                    .and_then(|lane| lane.get(*entity))
-                    .map_or(0, |layer| layer.index()),
-            )
-        })
-        .collect();
-    data.instances = instances.to_vec();
-    data.entities = entities.to_vec();
-    data.motion = motion.to_vec();
-    data.sphere_count = sphere_count;
 }
 
 /// Frame present system: acquire → record (E2: encoder as a frame resource).
@@ -1927,86 +1598,42 @@ impl System for RenderPresent {
     }
 
     fn run(&self, resources: &Resources) {
-        let Some(device) = resources.get::<GpuDevice>() else {
-            return;
-        };
-        let Some(queue) = resources.get::<GpuQueue>() else {
-            return;
-        };
-        let Some(surface_state) = resources.get::<GpuSurfaceState>().cloned() else {
-            return;
-        };
-        let Some(surface) = resources.get::<GpuSurface>() else {
-            return;
-        };
-        let Some(store) = resources.get::<SmartStore>() else {
-            return;
-        };
-        let Some(frame_state) = resources.get::<Mutex<GpuFrameState>>() else {
-            return;
-        };
-        let Some(mesh_resource) = resources.get::<Mutex<GpuMesh>>() else {
-            return;
-        };
-        let Some(custom_meshes) = resources.get::<GpuCustomMeshes>() else {
-            return;
-        };
-        let Some(buffers) = resources.get::<FrameCommandBuffers>() else {
-            return;
-        };
-        let Some(present_target) = resources.get::<FramePresentTarget>() else {
+        let (
+            Some(device),
+            Some(queue),
+            Some(surface_state),
+            Some(surface),
+            Some(store),
+            Some(frame_state),
+            Some(mesh_resource),
+            Some(custom_meshes),
+            Some(buffers),
+            Some(present_target),
+        ) = (
+            resources.get::<GpuDevice>(),
+            resources.get::<GpuQueue>(),
+            resources.get::<GpuSurfaceState>(),
+            resources.get::<GpuSurface>(),
+            resources.get::<SmartStore>(),
+            resources.get::<Mutex<GpuFrameState>>(),
+            resources.get::<Mutex<GpuMesh>>(),
+            resources.get::<GpuCustomMeshes>(),
+            resources.get::<FrameCommandBuffers>(),
+            resources.get::<FramePresentTarget>(),
+        )
+        else {
             return;
         };
         let textured = resources.get::<GpuTexturedMaterials>();
         if textured.is_some_and(|state| state.last_error().is_some()) {
             return;
         }
-        let window_frame = resources.get::<WindowFrame>();
-
-        // Acquire swapchain texture. Hold the Surface lock only for the acquire
-        // and for an optional reconfigure on Outdated/Lost.
-        let frame = {
-            let guard = surface.0.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    drop(guard);
-                    // Reconfigure with the last known size/format and default
-                    // present parameters (matches GameApp::initialize).
-                    let guard = surface.0.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.configure(
-                        &device.0,
-                        &wgpu::SurfaceConfiguration {
-                            usage: surface_state.usage,
-                            format: surface_state.format,
-                            width: surface_state.size.0.max(1),
-                            height: surface_state.size.1.max(1),
-                            present_mode: crate::render_backend::surface_present_mode(),
-                            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-                            view_formats: vec![],
-                            desired_maximum_frame_latency: 2,
-                            color_space: wgpu::SurfaceColorSpace::Auto,
-                        },
-                    );
-                    return;
-                }
-                wgpu::CurrentSurfaceTexture::Occluded
-                | wgpu::CurrentSurfaceTexture::Timeout
-                | wgpu::CurrentSurfaceTexture::Validation => {
-                    return;
-                }
-            }
-        };
-
-        let Some(frame) = frame else {
+        let Some(frame) = acquire_surface_frame(&device.0, surface, surface_state) else {
             return;
         };
-
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-
         // X4: instance count straight from the lane canon — no snapshot.
         let instance_count = textured.map_or_else(
             || extract_render_data(store).instances.len() as u32,
@@ -2018,7 +1645,6 @@ impl System for RenderPresent {
                     .instance_count
             },
         );
-
         {
             // X2: the mesh is its own resource — lock order mesh before
             // frame state (RenderMesh holds only the mesh lock).
@@ -2029,18 +1655,13 @@ impl System for RenderPresent {
                 .0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Custom instances were uploaded contiguously above the sphere
-            // slots, so each item draws its single-instance range.
             let mut fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
-            // Several window cameras, a region or a layer mask take the
-            // per-pass loop; anything else keeps the single interactive view
-            // unchanged.
-            let window_data =
-                window_frame.map(|frame| frame.0.lock().unwrap_or_else(|e| e.into_inner()));
-            let multi_view = window_data
-                .as_ref()
-                .is_some_and(|data| needs_multi_view(&data.passes));
+            let window_data = resources
+                .get::<WindowFrame>()
+                .map(|wf| wf.0.lock().unwrap_or_else(|e| e.into_inner()));
             let window_inputs = WindowViewInputs {
+                device: &device.0,
+                queue: &queue.0,
                 target: &frame_view,
                 buffers,
                 customs: &customs_state,
@@ -2049,128 +1670,18 @@ impl System for RenderPresent {
             };
             if let Some(textured_state) = textured {
                 let mut state = textured_state.0.lock().unwrap_or_else(|e| e.into_inner());
-                if !textured_host_compatible(&fs)
-                    || fs.renderer.indirect_draw()
-                    || fs.frame3d.parallel_recording()
-                {
-                    note_present_error(
-                        &mut state,
-                        "textured frames require Off or MSAA, matching samples, direct draws and sequential recording",
-                    );
-                    return;
-                }
-                // Texture cameras draw first, each into its own texture;
-                // the window camera below samples those textures through
-                // the material table, so it must run after them.
-                render_camera_passes(
-                    &device.0,
-                    &queue.0,
+                if !present_textured_frame(
                     &mut fs,
-                    &mesh_state.mesh,
-                    &customs_state,
                     &mut state,
-                    buffers,
-                );
-                if multi_view {
-                    let Some(data) = window_data.as_ref() else {
-                        return;
-                    };
-                    draw_window_views_textured(
-                        &device.0,
-                        &queue.0,
-                        &mut fs,
-                        &state,
-                        data,
-                        window_inputs,
-                    );
-                    state.present_error = None;
-                } else {
-                    let (customs, textured_draws) =
-                        mixed_draws(&customs_state, instance_count, &state, &|_| true);
-                    let GpuFrameState { renderer, frame3d } = &mut *fs;
-                    let mut encoder =
-                        device
-                            .0
-                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("native textured frame"),
-                            });
-                    renderer.clear_textured_draw_error();
-                    let result = frame3d.render_textured(
-                        crate::render_backend::RenderContext {
-                            device: &device.0,
-                            queue: &queue.0,
-                            encoder: &mut encoder,
-                            target: &frame_view,
-                        },
-                        renderer,
-                        &mesh_state.mesh,
-                        instance_count,
-                        &customs,
-                        &textured_draws,
-                    );
-                    renderer.finish_textured_draw_present();
-                    if let Err(error) = result {
-                        note_present_error(&mut state, &error.to_string());
-                        return;
-                    }
-                    state.present_error = None;
-                    buffers
-                        .0
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(encoder.finish());
-                }
-            } else if multi_view {
-                // The indirect batch belongs to the full batch of one view;
-                // per-camera filtering invalidates its compacted list.
-                fs.renderer.disarm_indirect_batch();
-                let Some(data) = window_data.as_ref() else {
+                    window_data.as_deref(),
+                    window_inputs,
+                ) {
                     return;
-                };
-                draw_window_views_plain(&device.0, &queue.0, &mut fs, data, window_inputs);
-            } else {
-                let all_customs = custom_draw_items(&customs_state, instance_count);
-                // renderer + frame3d from the same Mutex<GpuFrameState>.
-                // Raw pointers avoid double &mut borrow of disjoint fields through
-                // a single MutexGuard (safe: different fields).
-                let renderer = &fs.renderer as *const Renderer3D;
-                let frame3d = &mut fs.frame3d as *mut RenderFrame3D;
-                // SAFETY: both pointers derive from `fs`, whose MutexGuard is
-                // held for the whole block; they target disjoint fields
-                // (`renderer` is only used through `&`-methods with interior
-                // mutability, `frame3d` only written), so no aliasing `&mut`
-                // exists, and neither pointer escapes the block.
-                unsafe {
-                    // Slice 2c selection: compact the staged batch when the
-                    // opt-in flag armed it (a no-op resetting to direct
-                    // otherwise); the gbuffer node submits the armed batch
-                    // indirectly, shadows stay direct, and a
-                    // `CapacityExceeded` compact falls back to direct.
-                    // The mesh's LOD levels (#126) let the compaction
-                    // sort the batch by level when a selection is on.
-                    (*renderer).prepare_indirect_batch(
-                        &device.0,
-                        &queue.0,
-                        crate::gpu_culling::LevelRanges::of(&mesh_state.mesh),
-                    );
-                    // E2: encoder context as frame data — per-pass encoders
-                    // land in FrameCommandBuffers; submit + present live in
-                    // RenderFlush now.
-                    let context = BufferRenderContext {
-                        device: &device.0,
-                        queue: &queue.0,
-                        target: &frame_view,
-                        renderer: &*renderer,
-                        mesh: &mesh_state.mesh,
-                        instance_count,
-                        buffers,
-                        customs: &all_customs,
-                    };
-                    let _ = (*frame3d).render_to_buffers(context);
                 }
+            } else {
+                present_plain_frame(&mut fs, window_data.as_deref(), window_inputs);
             }
         }
-
         // Hand the acquired frame over: recording and the ordered
         // submit + present now compose inside one schedule.
         let mut slot = present_target
@@ -2178,6 +1689,171 @@ impl System for RenderPresent {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = Some(frame);
+    }
+}
+
+/// Acquires the next swapchain texture, reconfiguring on Outdated/Lost.
+fn acquire_surface_frame(
+    device: &wgpu::Device,
+    surface: &GpuSurface,
+    surface_state: &GpuSurfaceState,
+) -> Option<wgpu::SurfaceTexture> {
+    let guard = surface.0.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(frame)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+        wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            drop(guard);
+            // Reconfigure with the last known size/format and default
+            // present parameters (matches GameApp::initialize).
+            let guard = surface.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.configure(
+                device,
+                &wgpu::SurfaceConfiguration {
+                    usage: surface_state.usage,
+                    format: surface_state.format,
+                    width: surface_state.size.0.max(1),
+                    height: surface_state.size.1.max(1),
+                    present_mode: crate::render_backend::surface_present_mode(),
+                    alpha_mode: wgpu::CompositeAlphaMode::Auto,
+                    view_formats: vec![],
+                    desired_maximum_frame_latency: 2,
+                    color_space: wgpu::SurfaceColorSpace::Auto,
+                },
+            );
+            None
+        }
+        wgpu::CurrentSurfaceTexture::Occluded
+        | wgpu::CurrentSurfaceTexture::Timeout
+        | wgpu::CurrentSurfaceTexture::Validation => None,
+    }
+}
+
+/// Records the textured frame (texture cameras first, then either multi-view
+/// window passes or the single interactive view). Returns `false` if the
+/// frame was skipped due to an incompatibility or render error.
+fn present_textured_frame(
+    fs: &mut GpuFrameState,
+    state: &mut TexturedMaterials,
+    window_data: Option<&window_views::WindowFrameData>,
+    inputs: WindowViewInputs<'_>,
+) -> bool {
+    if !textured_host_compatible(fs)
+        || fs.renderer.indirect_draw()
+        || fs.frame3d.parallel_recording()
+    {
+        note_present_error(
+            state,
+            "textured frames require Off or MSAA, matching samples, direct draws and sequential recording",
+        );
+        return false;
+    }
+    // Texture cameras draw first, each into its own texture; the window
+    // camera below samples those textures through the material table, so it
+    // must run after them.
+    render_camera_passes(
+        inputs.device,
+        inputs.queue,
+        fs,
+        inputs.mesh,
+        inputs.customs,
+        state,
+        inputs.buffers,
+    );
+    if let Some(data) = window_data.filter(|data| needs_multi_view(&data.passes)) {
+        draw_window_views_textured(fs, state, data, inputs);
+        state.present_error = None;
+        return true;
+    }
+    let (customs, textured_draws) =
+        mixed_draws(inputs.customs, inputs.instance_count, state, &|_| true);
+    let GpuFrameState { renderer, frame3d } = fs;
+    let mut encoder = inputs
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("textured frame"),
+        });
+    renderer.clear_textured_draw_error();
+    let result = frame3d.render_textured(
+        crate::render_backend::RenderContext {
+            device: inputs.device,
+            queue: inputs.queue,
+            encoder: &mut encoder,
+            target: inputs.target,
+        },
+        renderer,
+        inputs.mesh,
+        inputs.instance_count,
+        &customs,
+        &textured_draws,
+    );
+    renderer.finish_textured_draw_present();
+    if let Err(error) = result {
+        note_present_error(state, &error.to_string());
+        return false;
+    }
+    state.present_error = None;
+    inputs
+        .buffers
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(encoder.finish());
+    true
+}
+
+/// Records the plain (untextured) frame: either the multi-view window loop
+/// or the single interactive view with optional GPU indirect compaction.
+fn present_plain_frame(
+    fs: &mut GpuFrameState,
+    window_data: Option<&window_views::WindowFrameData>,
+    inputs: WindowViewInputs<'_>,
+) {
+    if let Some(data) = window_data.filter(|data| needs_multi_view(&data.passes)) {
+        // The indirect batch belongs to the full batch of one view;
+        // per-camera filtering invalidates its compacted list.
+        fs.renderer.disarm_indirect_batch();
+        draw_window_views_plain(fs, data, inputs);
+        return;
+    }
+    let all_customs = custom_draw_items(inputs.customs, inputs.instance_count);
+    // renderer + frame3d from the same Mutex<GpuFrameState>.
+    // Raw pointers avoid double &mut borrow of disjoint fields through
+    // a single MutexGuard (safe: different fields).
+    let renderer = &fs.renderer as *const Renderer3D;
+    let frame3d = &mut fs.frame3d as *mut RenderFrame3D;
+    // SAFETY: both pointers derive from `fs`, whose MutexGuard is
+    // held for the whole block; they target disjoint fields
+    // (`renderer` is only used through `&`-methods with interior
+    // mutability, `frame3d` only written), so no aliasing `&mut`
+    // exists, and neither pointer escapes the block.
+    unsafe {
+        // Slice 2c selection: compact the staged batch when the
+        // opt-in flag armed it (a no-op resetting to direct
+        // otherwise); the gbuffer node submits the armed batch
+        // indirectly, shadows stay direct, and a
+        // `CapacityExceeded` compact falls back to direct.
+        // The mesh's LOD levels (#126) let the compaction
+        // sort the batch by level when a selection is on.
+        (*renderer).prepare_indirect_batch(
+            inputs.device,
+            inputs.queue,
+            crate::gpu_culling::LevelRanges::of(inputs.mesh),
+        );
+        // E2: encoder context as frame data — per-pass encoders
+        // land in FrameCommandBuffers; submit + present live in
+        // RenderFlush now.
+        let context = BufferRenderContext {
+            device: inputs.device,
+            queue: inputs.queue,
+            target: inputs.target,
+            renderer: &*renderer,
+            mesh: inputs.mesh,
+            instance_count: inputs.instance_count,
+            buffers: inputs.buffers,
+            customs: &all_customs,
+        };
+        let _ = (*frame3d).render_to_buffers(context);
     }
 }
 
@@ -2257,40 +1933,6 @@ mod tests {
     use ornis_core::Engine;
 
     fn assert_send_sync<T: Send + Sync>() {}
-
-    /// The single full-window camera keeps the unchanged fast path; any
-    /// region, layer mask or extra camera takes the per-pass loop.
-    #[test]
-    fn one_full_window_camera_keeps_the_fast_path() {
-        let pass = |viewport, layers| WindowCamera {
-            viewport,
-            layers,
-            order: 0,
-            view_proj: glam::Mat4::IDENTITY,
-            eye: Vec3::ZERO,
-            entity_index: 0,
-            primary: true,
-        };
-        let data = |passes| WindowFrameData {
-            passes,
-            ..WindowFrameData::default()
-        };
-        let region = ornis_assets::scene::ViewportRect {
-            x: 0,
-            y: 0,
-            width: 8,
-            height: 8,
-        };
-        let multi = |passes| needs_multi_view(&data(passes).passes);
-        assert!(!multi(Vec::new()), "no camera is one view");
-        assert!(!multi(vec![pass(None, u16::MAX)]));
-        assert!(multi(vec![pass(Some(region), u16::MAX)]));
-        assert!(multi(vec![pass(None, 0b1)]));
-        assert!(
-            multi(vec![pass(None, u16::MAX), pass(None, u16::MAX)]),
-            "two cameras are two views even when both fill the window"
-        );
-    }
 
     /// Surface configuration the headless textured gates render against.
     pub(crate) fn surface_config(size: u32) -> wgpu::SurfaceConfiguration {
@@ -2550,3 +2192,7 @@ mod textured_tests;
 #[cfg(test)]
 #[path = "gpu_resources_camera_tests.rs"]
 mod camera_tests;
+
+#[cfg(test)]
+#[path = "gpu_resources_window_camera_tests.rs"]
+mod window_camera_tests;

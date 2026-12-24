@@ -389,6 +389,9 @@ pub fn window_cameras(
     surface: (u32, u32),
     orbit: &CameraView,
 ) -> Vec<WindowCamera> {
+    if surface.0 == 0 || surface.1 == 0 {
+        return Vec::new();
+    }
     let primary_entity = cameras
         .iter()
         .find(|(_, desc)| desc.active && desc.output.is_window())
@@ -576,6 +579,10 @@ mod tests {
                 &orbit_view
             )
             .is_empty()
+        );
+        assert!(
+            window_cameras(&[(0, window_desc(0.0, 0, true, None))], (0, 0), &orbit_view).is_empty(),
+            "a zero-sized surface draws no window camera"
         );
     }
 

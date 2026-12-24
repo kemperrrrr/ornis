@@ -82,4 +82,26 @@ impl Renderer3D {
             pass.set_scissor_rect(viewport.x, viewport.y, viewport.width, viewport.height);
         }
     }
+
+    /// Runs `f` with the window view temporarily reset to the full target
+    /// (cleared), restoring the previous view afterwards.
+    ///
+    /// Anti-aliasing plans composite into an intermediate `LdrLayer` before
+    /// the final pass writes the presented target: the intermediate pass must
+    /// fill `LdrLayer` instead of confining it twice.
+    pub(crate) fn with_full_target<R>(&self, f: impl FnOnce() -> R) -> R {
+        let saved = self.window_view();
+        if saved.viewport.is_none() && !saved.load {
+            return f();
+        }
+        struct Restore<'a>(&'a Renderer3D, WindowView);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set_window_view(self.1.viewport, self.1.load);
+            }
+        }
+        self.set_window_view(None, false);
+        let _restore = Restore(self, saved);
+        f()
+    }
 }

@@ -40,6 +40,7 @@ pub mod mesh_views;
 pub mod meshlets;
 /// RON-serializable scene description types (moved from `ornis-render`).
 pub mod scene;
+mod scene_viewport;
 /// Typed asset registry: ids, events and the reload dirty-set.
 pub mod server;
 #[cfg(not(feature = "gltf"))]
