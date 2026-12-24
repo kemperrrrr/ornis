@@ -48,6 +48,9 @@ pub mod flags;
 pub mod frame_exec;
 /// Typed pass implementations wired into the frame plan.
 pub mod frame_passes;
+/// Shared golden-frame helpers of the in-crate 2D pixel gates.
+#[cfg(test)]
+mod golden_test;
 /// GPU frustum culling with `draw_indexed_indirect` submits (CPU
 /// reference compaction, indirect-args layout, compute-shader source,
 /// [`gpu_culling::Culler`] buffer owner). The gbuffer pass exposes an
@@ -122,6 +125,9 @@ pub mod shaders;
 /// Phase D GPU skinning: joint-palette layout, skinned vertex stage and
 /// palette upload bytes (CPU-skinned extraction stays the fallback).
 pub mod skinning;
+/// 2D sprite rendering: atlas frames, layer-sorted batching, pixel-art
+/// filtering and alpha/additive blending.
+pub mod sprite2d;
 /// Typed plan systems + single declaration registry (d3).
 pub mod system;
 /// Compressed-format selection and material mip-chain upload.
@@ -131,6 +137,8 @@ pub mod textures;
 /// 2D tile maps: layered grids over one tile set with partial updates and
 /// streaming visible-window geometry.
 pub mod tilemap;
+/// Shared inset math of sprite-frame and tile UV rectangles.
+mod uv_inset;
 /// Shared CPU texture representations used by import and rendering.
 pub use ornis_texture::{Ktx2Image, TextureEncoding, TextureImage};
 /// Transient pool — the dynamic half of the dissolved frame-plan shell

@@ -6,9 +6,6 @@
 
 use crate::textures::TextureHandle;
 
-/// Half of a span: centre and half-extent math.
-const HALF: f32 = 0.5;
-
 /// Rejected tile-set geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TileSetError {
@@ -91,16 +88,8 @@ impl TileUv {
     /// Rectangle shrunk by `inset` per side, clamped to half the extent:
     /// a half-texel inset keeps linear sampling inside the tile.
     pub fn inset(self, inset: [f32; 2]) -> Self {
-        let shrink = |lo: f32, hi: f32, amount: f32| {
-            let amount = amount.min((hi - lo) * HALF);
-            (lo + amount, hi - amount)
-        };
-        let (x0, x1) = shrink(self.min[0], self.max[0], inset[0]);
-        let (y0, y1) = shrink(self.min[1], self.max[1], inset[1]);
-        Self {
-            min: [x0, y0],
-            max: [x1, y1],
-        }
+        let (min, max) = crate::uv_inset::inset_rect(self.min, self.max, inset, false);
+        Self { min, max }
     }
 }
 

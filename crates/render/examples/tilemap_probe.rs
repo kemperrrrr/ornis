@@ -327,14 +327,17 @@ mod tests {
     fn atlas_has_four_distinct_tiles() {
         let pixels = atlas_pixels();
         assert_eq!(pixels.len(), (ATLAS_TEXELS * ATLAS_TEXELS * BPP) as usize);
-        let texel = |x: u32, y: u32| {
+        // Top-left texel of each tile of the 2x2 atlas, row-major like TILE_COLORS.
+        let corners = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        for (tile, (column, row)) in corners.into_iter().enumerate() {
+            let (x, y) = (column * TILE_TEXELS, row * TILE_TEXELS);
             let i = ((y * ATLAS_TEXELS + x) * BPP) as usize;
-            pixels[i..i + BPP as usize].to_vec()
-        };
-        assert_eq!(texel(0, 0), TILE_COLORS[0]);
-        assert_eq!(texel(TILE_TEXELS, 0), TILE_COLORS[1]);
-        assert_eq!(texel(0, TILE_TEXELS), TILE_COLORS[2]);
-        assert_eq!(texel(TILE_TEXELS, TILE_TEXELS), TILE_COLORS[3]);
+            assert_eq!(
+                pixels[i..i + BPP as usize],
+                TILE_COLORS[tile],
+                "tile {tile}"
+            );
+        }
     }
 
     #[test]
