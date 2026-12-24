@@ -74,6 +74,19 @@ pub const FLIPBOOK_MODE: u32 = 27;
 pub const ATLAS_COLUMNS: u32 = 28;
 /// Rows of the sprite atlas grid.
 pub const ATLAS_ROWS: u32 = 29;
+/// Owner id of the emitter that spawned the particle.
+///
+/// The spawn kernel stamps the emitter's id; survivors copy it along. An
+/// event written when the particle dies or collides carries it, so a
+/// sub-emitter consumes only its parent's events. The id is stable for the
+/// life of an emitter, not its index in the frame's list: records outlive the
+/// frame, so a list that grows, reorders or loses an emitter must not move an
+/// old particle's attribution to another emitter. Sub-emitter children are
+/// stamped with an id in a separate high range, above every parent id, so a
+/// child's events never re-trigger a parent (the chain cannot loop).
+/// The word holds the id as an exact `f32` integer (ids stay below `2^24`; a
+/// bitcast would make the low ids subnormals a GPU may flush to zero).
+pub const OWNER: u32 = ATLAS_ROWS + 1;
 /// Interior keys the look curve packs into one record.
 ///
 /// A particle's look curve is the 2-key linear pair [`SIZE_START`]/
@@ -84,7 +97,7 @@ pub const MAX_CURVE_KEYS: u32 = 4;
 /// Words of one interior curve key: time, size and linear RGBA.
 pub const CURVE_KEY_WORDS: u32 = 6;
 /// Interior key count (`0..=MAX_CURVE_KEYS`).
-pub const CURVE_COUNT: u32 = ATLAS_ROWS + 1;
+pub const CURVE_COUNT: u32 = OWNER + 1;
 /// First word of the interior keys ([`CURVE_KEY_WORDS`] each, ordered by
 /// time).
 pub const CURVE_KEYS: u32 = CURVE_COUNT + 1;
@@ -121,10 +134,11 @@ pub const TRAIL_BASE: u32 = TRAIL_HEAD + 1;
 ///
 /// The record is fully self-contained: spawn state, the size/colour curve
 /// (two endpoints plus interior keys), the flipbook playback settings (so the
-/// shared simulate pass never needs per-emitter data), the trail history ring
-/// and the values the sort and the draw need. Survivors and spawns append to
-/// a compact list without a side table; the history travels with the record
-/// through compaction and sorting, so it needs no identity mapping of its own.
+/// shared simulate pass never needs per-emitter data), the owner id that
+/// attributes an event to its emitter, the trail history ring and the values
+/// the sort and the draw need. Survivors and spawns append to a compact list
+/// without a side table; the history travels with the record through
+/// compaction and sorting, so it needs no identity mapping of its own.
 pub const RECORD_WORDS: u32 = TRAIL_BASE + TRAIL_WORDS;
 
 /// Flipbook mode that wraps to the first frame after the last.
@@ -145,7 +159,7 @@ pub const STYLE_ALL: f32 = -1.0;
 /// the shader unpacks with `vec4_lane`, so the WGSL uniform layout (16-byte
 /// aligned vectors) and the plain `[[f32; 4]; N]` host struct agree by
 /// construction.
-pub const PARAM_COLUMNS: usize = COL_TRAIL + 1;
+pub const PARAM_COLUMNS: usize = COL_EVENT_CHILD + 1;
 /// `(dt, spawn_count, first_birth, seed)`.
 pub const COL_FRAME: usize = 0;
 /// `(capacity, counter_write, sort_k_shift, sort_j_shift)`.
@@ -213,14 +227,15 @@ pub const COL_FIELD_PARAMS: usize = 25;
 /// The spawn samples the particle's rotation speed uniformly from the range;
 /// lanes 2 and 3 are reserved and zero.
 pub const COL_ANGULAR: usize = 26;
-/// `(spawn_offset, total_spawns, reserved, reserved)`.
+/// `(spawn_offset, total_spawns, owner, reserved)`.
 ///
 /// `spawn_offset` is the cumulative spawn count of the emitters before this
-/// one in the frame; `total_spawns` is the frame's whole spawn reservation.
-/// Both travel as bitcast `u32` (`f32::from_bits` on the host, `f32::to_bits`
-/// in the kernel) so counts past `2^24` stay exact. The spawn kernel places a
-/// particle at `base + spawn_offset + id`, where `base` is the survivor count
-/// the simulate dispatch left in the counter, and the args kernel publishes
+/// one in the frame; `total_spawns` is the frame's whole spawn reservation;
+/// `owner` is the emitter's owner id (see [`OWNER`]). The first two travel as
+/// bitcast `u32` (`f32::from_bits` on the host, `f32::to_bits` in the kernel)
+/// so counts past `2^24` stay exact. The spawn kernel places a particle at
+/// `base + spawn_offset + id`, where `base` is the survivor count the
+/// simulate dispatch left in the counter, and the args kernel publishes
 /// `min(base + total_spawns, capacity)`; spawns therefore never contend with
 /// the counter and a saturated list keeps the first slots in (survivor, then
 /// spawn) order.
@@ -260,6 +275,65 @@ pub const CURVE_COLUMNS: usize = 1 + MAX_CURVE_KEYS as usize * CURVE_KEY_COLUMNS
 /// `trail_length` is the emitter's history length in points, clamped to
 /// [`MAX_TRAIL_POINTS`] by the host; the spawn copies it into the record.
 pub const COL_TRAIL: usize = COL_CURVE + CURVE_COLUMNS;
+/// `(parent owner, event kind mask, children per event, event capacity)`.
+///
+/// The frame block carries the ring capacity in lane 3 (`0` disables event
+/// recording, so a frame without sub-emitters writes no event); a
+/// sub-emitter block carries the owner id of its parent, the mask of event
+/// kinds it consumes (bit `n` selects [`EVENT_DEATH`] + `n`, so death is bit
+/// 0 and collision bit 1) and how many children one event spawns.
+pub const COL_EVENT: usize = COL_TRAIL + 1;
+/// `(child owner, reserved, reserved, reserved)`.
+///
+/// The owner id stamped on the children a sub-emitter spawns: in the child
+/// range above every top-level emitter id, so their own events never
+/// re-trigger the parent (or any other parent).
+pub const COL_EVENT_CHILD: usize = COL_EVENT + 1;
+
+/// `f32` words of one event ring entry.
+pub const EVENT_WORDS: u32 = 8;
+/// Word of the event kind: [`EVENT_DEATH`] or [`EVENT_COLLISION`].
+pub const EVENT_KIND: u32 = 0;
+/// Word of the birth id of the particle that produced the event (bitcast
+/// `u32`).
+pub const EVENT_BIRTH: u32 = 1;
+/// Word of the owner id of the particle's emitter (an exact `f32` integer,
+/// see [`OWNER`]).
+pub const EVENT_OWNER: u32 = 2;
+/// First word of the world-space position of the event (`vec3`).
+pub const EVENT_POSITION: u32 = 3;
+/// Word of the particle's age at the event, as an `f32`.
+///
+/// The sub-emitter hashes it into the child birth and seed: the repeated
+/// events of one particle (a bounce that survives records a collision every
+/// frame) stay distinct, so a child never reuses the ids of a live sibling.
+pub const EVENT_AGE: u32 = 6;
+/// Last reserved word of the entry; zero.
+pub const EVENT_RESERVED: u32 = 7;
+
+/// Event kind of a particle that died: its lifetime ran out.
+pub const EVENT_DEATH: u32 = 0;
+/// Event kind of a particle that hit the scene depth (killed or bounced).
+pub const EVENT_COLLISION: u32 = 1;
+
+/// Entries the event ring holds per frame.
+///
+/// The ring is bounded by design: a frame that produces more events keeps the
+/// first capacity and counts the rest in [`EVENT_DROPS`] instead of silently
+/// overwriting an unread entry. Order within the ring is not deterministic
+/// (the entries are reserved atomically), but the count and the dropped count
+/// are.
+///
+/// One ring serves every sub-emitter of the frame, so a parent that produces
+/// more events than the ring holds can fill it and starve another parent's
+/// events; the drop counter makes that visible but does not prevent it.
+pub const EVENT_CAPACITY: u32 = 256;
+
+/// Counter word of the event ring's write cursor: every produced event
+/// reserves one, written or dropped.
+pub const EVENT_HEAD: u32 = 2;
+/// Counter word of the events dropped past the ring capacity.
+pub const EVENT_DROPS: u32 = 3;
 
 /// Field kind that adds no acceleration.
 pub const FIELD_NONE: u32 = 0;
@@ -378,12 +452,14 @@ pub const ARGS_TRAIL_FIRST_VERTEX: u32 = ARGS_TRAIL + 2;
 /// Word of the first trail instance.
 pub const ARGS_TRAIL_FIRST_INSTANCE: u32 = ARGS_TRAIL + 3;
 
-/// `u32` words of the ping-pong counters.
+/// `u32` words of the ping-pong counters and the event ring.
 ///
 /// Word `0` and word `1` alternate as the source and destination list counts:
 /// a frame reads one and clears/writes the other, so two lists can live in the
 /// same buffer pair without a CPU-side reset racing the recorded dispatches.
-pub const COUNTER_WORDS: u32 = 2;
+/// Words [`EVENT_HEAD`] and [`EVENT_DROPS`] are the event ring's write cursor
+/// and dropped count, reset by the same clear.
+pub const COUNTER_WORDS: u32 = 4;
 
 /// Threads per compute workgroup of the particle kernels.
 pub const WORKGROUP_SIZE: u32 = 64;

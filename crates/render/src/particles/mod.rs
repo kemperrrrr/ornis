@@ -103,10 +103,30 @@
 //! mirrors the response in [`reference::collide`] for a known surface depth and
 //! normal.
 //!
+//! # Events and sub-emitters
+//!
+//! The simulate kernel appends every particle death and depth hit to a
+//! bounded event ring (kind, birth id, emitter owner id, position, age); a
+//! frame without sub-emitters records no event at all. [`SubEmitter`] (an
+//! optional field of [`ParticleEmitter`]) consumes its parent's events in the
+//! same frame and spawns children at the event position with a seed mixed from
+//! the parent event. The ring counts the events it cannot keep in a drop
+//! counter instead of overwriting them silently; [`reference::EventRing`]
+//! mirrors the accounting on the CPU. One ring serves every sub-emitter of the
+//! frame, so a busy parent can starve a quiet one (the drops make it visible,
+//! not impossible).
+//!
+//! Owner ids are stable per emitter, not frame-list indices: a record outlives
+//! the frame, so growing, reordering or disabling the emitter list must not
+//! hand an old particle's events to another emitter. Children are stamped in a
+//! separate high id range, so their events never re-trigger a parent.
+//!
 //! # Off mode
 //!
 //! With no emitters (or all disabled) the pass records nothing: the frame is
 //! bit-identical to a build without the particle pass, which the tests pin.
+//! An emitter without a [`SubEmitter`] records no event either, so adding the
+//! feature leaves its frame unchanged.
 
 pub mod params;
 pub mod reference;
@@ -128,6 +148,7 @@ pub use reference::simulate;
 pub use reference::soft_fade;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use glam::Quat;
 use glam::Vec3;
@@ -159,6 +180,15 @@ pub const MAX_PARTICLES_LIMIT: u32 = 65_536;
 
 /// Smallest GPU list capacity; the sort pads to a power of two at least this.
 pub const MIN_CAPACITY: u32 = 64;
+
+/// First owner id of a sub-emitter child.
+///
+/// Top-level emitters get dense owner ids below it and a child's id is
+/// `SUB_EMITTER_OWNER_BASE + parent owner`, so a child's events never match a
+/// parent (the owner chain cannot loop). Both ranges stay below `2^24`, the
+/// largest integer an `f32` represents exactly (the owner word is stored
+/// numerically, not bitcast).
+pub(crate) const SUB_EMITTER_OWNER_BASE: u32 = 1 << 23;
 
 /// Shortest lifetime the simulation accepts, in seconds.
 const MIN_LIFETIME: f32 = 1.0e-3;
@@ -490,6 +520,76 @@ impl ParticleFlipbook {
     }
 }
 
+/// Largest number of children one event spawns, a bound on the per-event loop.
+pub const MAX_SUB_EMITTER_CHILDREN: u32 = 16;
+
+/// Parent event a [`SubEmitter`] reacts to.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SubEmitterEvent {
+    /// The parent particle died: its lifetime ran out.
+    #[default]
+    Death = 0,
+    /// The parent particle hit the scene depth (killed or bounced).
+    Collision = 1,
+}
+
+impl SubEmitterEvent {
+    /// Kind id the shader stores in the event entry.
+    pub fn kernel_id(self) -> u32 {
+        self as u32
+    }
+
+    /// Bit of the shader's event-kind mask that selects this event.
+    pub fn mask(self) -> u32 {
+        1 << self.kernel_id()
+    }
+}
+
+/// A child emitter driven by its parent's events.
+///
+/// When a particle of the parent emitter dies (or collides, per [`Self::on`])
+/// the GPU event ring records the event, and the sub-emitter spawn kernel
+/// spawns [`Self::count`] children of [`Self::emitter`] at the event position.
+/// The child birth and seed are hashed from the event (parent birth, child
+/// owner, kind and age), so a child never reproduces its parent's randomness
+/// and the repeated events of one particle never reuse a live child's ids.
+///
+/// Only the event-driven spawns run: the child emitter's
+/// [`ParticleEmitter::spawn_rate`] and [`ParticleEmitter::burst`] are ignored,
+/// and its [`ParticleEmitter::max_particles`] only contributes to the GPU list
+/// capacity - it is not a live per-emitter cap, exactly like a top-level
+/// emitter's limit (the shared list is the only bound).
+///
+/// One level is expanded: the child emitter's own `sub_emitter` is sanitized
+/// but not run (its events carry an owner id outside every parent range).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubEmitter {
+    /// Parent event that spawns the children.
+    pub on: SubEmitterEvent,
+    /// Children spawned per event (`0` disables, capped at
+    /// [`MAX_SUB_EMITTER_CHILDREN`]).
+    pub count: u32,
+    /// The child emitter, placed at the event position.
+    pub emitter: Box<ParticleEmitter>,
+}
+
+impl SubEmitter {
+    /// A copy with the count capped and the child emitter sanitized.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            on: self.on,
+            count: self.count.min(MAX_SUB_EMITTER_CHILDREN),
+            emitter: Box::new(self.emitter.sanitized()),
+        }
+    }
+
+    /// The number of children one event spawns (0 disables the sub-emitter).
+    pub fn children(&self) -> u32 {
+        self.count.min(MAX_SUB_EMITTER_CHILDREN)
+    }
+}
+
 /// One key of a particle's size/colour curve, at an age fraction.
 ///
 /// The curve is the piecewise linear profile through the emitter's start
@@ -626,6 +726,10 @@ pub struct ParticleEmitter {
     /// Sprite-sheet animation of the particle texture.
     #[serde(default)]
     pub flipbook: ParticleFlipbook,
+    /// Child emitter spawned on this emitter's particle events; `None` (the
+    /// default) spawns nothing and leaves the frame unchanged.
+    #[serde(default)]
+    pub sub_emitter: Option<SubEmitter>,
     /// Trail length in history points: `0` (the default) draws the point
     /// sprite only, a value draws a ribbon through the last `n` recorded
     /// positions as well, clamped to
@@ -664,6 +768,7 @@ impl Default for ParticleEmitter {
             blend: ParticleBlend::Additive,
             style: ParticleStyle::Billboard,
             flipbook: ParticleFlipbook::default(),
+            sub_emitter: None,
             trail_length: 0,
             seed: 0,
             max_particles: DEFAULT_MAX_PARTICLES,
@@ -693,6 +798,7 @@ impl ParticleEmitter {
         copy.color_end = finite_vec4(copy.color_end, Vec4::new(1.0, 1.0, 1.0, 0.0));
         copy.curve = sanitize_curve_keys(&copy.curve);
         copy.flipbook = copy.flipbook.sanitized();
+        copy.sub_emitter = copy.sub_emitter.as_ref().map(SubEmitter::sanitized);
         copy.trail_length = copy.trail_length.min(MAX_TRAIL_POINTS);
         copy.max_particles = if copy.max_particles == 0 {
             DEFAULT_MAX_PARTICLES
@@ -874,6 +980,8 @@ pub struct EmitterInstance {
     pub origin: Vec3,
     /// World-space emission direction (the entity rotation applied).
     pub direction: Vec3,
+    /// World rotation of the entity: a sub-emitter places its child with it.
+    pub rotation: Quat,
 }
 
 impl EmitterInstance {
@@ -887,6 +995,7 @@ impl EmitterInstance {
             emitter,
             origin,
             direction,
+            rotation,
         }
     }
 
@@ -909,7 +1018,7 @@ pub struct SpawnBatch {
 }
 
 /// Per-emitter CPU state that survives frames: the fractional spawn carry,
-/// the next birth id and the last reserved burst.
+/// the next birth id, the last reserved burst and the stable owner id.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EmitterRuntime {
     /// Fractional particle carried into the next frame.
@@ -918,6 +1027,9 @@ pub struct EmitterRuntime {
     next_birth: u32,
     /// Authored burst value the last reservation consumed.
     last_burst: u32,
+    /// Stable owner id stamped into the emitter's records (see
+    /// [`EmitterRuntimes::entry`]).
+    pub(crate) owner: u32,
 }
 
 impl EmitterRuntime {
@@ -956,15 +1068,35 @@ impl EmitterRuntime {
 
 /// Runtime state of every emitter of the scene, keyed by entity and slot
 /// (see [`EmitterInstance::slot`]).
+///
+/// A runtime also carries the emitter's stable owner id, assigned once from a
+/// monotonic counter when the `(entity, slot)` first appears: an emitter keeps
+/// its id across frames however the frame's list grows, reorders or disables
+/// entries. A removed emitter's id is retired (never reissued until the
+/// counter wraps), so records it left behind cannot attribute their events to
+/// a later emitter.
 #[derive(Debug, Default)]
 pub struct EmitterRuntimes {
     entries: HashMap<(Entity, u32), EmitterRuntime>,
+    /// Next owner id to hand out; wrapped into the parent range.
+    next_owner: u32,
 }
 
 impl EmitterRuntimes {
-    /// Runtime of `(entity, slot)`, created at zero on first use.
+    /// Runtime of `(entity, slot)`, created on first use with the next stable
+    /// owner id (below `SUB_EMITTER_OWNER_BASE`).
     pub fn entry(&mut self, entity: Entity, slot: u32) -> &mut EmitterRuntime {
-        self.entries.entry((entity, slot)).or_default()
+        let owner = self.next_owner % SUB_EMITTER_OWNER_BASE;
+        match self.entries.entry((entity, slot)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                self.next_owner = self.next_owner.wrapping_add(1);
+                entry.insert(EmitterRuntime {
+                    owner,
+                    ..EmitterRuntime::default()
+                })
+            }
+        }
     }
 
     /// Runtime of `(entity, slot)` if it ran before.

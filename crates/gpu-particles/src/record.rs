@@ -33,6 +33,7 @@ use ornis_gpu_abi::particles::LANE_W;
 /// Alpha lane of a colour as a record word offset.
 const ALPHA_LANE: u32 = LANE_W as u32;
 use ornis_gpu_abi::particles::LIFETIME;
+use ornis_gpu_abi::particles::OWNER;
 use ornis_gpu_abi::particles::POSITION;
 use ornis_gpu_abi::particles::RECORD_WORDS;
 use ornis_gpu_abi::particles::SIZE_END;
@@ -115,6 +116,7 @@ pub fn load_src(list: SrcList, base: u32) -> Particle {
             columns: list.load(base + ATLAS_COLUMNS),
             rows: list.load(base + ATLAS_ROWS),
         },
+        owner: list.load(base + OWNER) as u32,
         curve: load_curve_src(list, base),
         trail_length: list.load(base + TRAIL_LENGTH) as u32,
         trail_count: list.load(base + TRAIL_COUNT) as u32,
@@ -185,6 +187,9 @@ pub fn store_dst(list: DstList, base: u32, particle: Particle) {
     list.store(base + FLIPBOOK_MODE, particle.flipbook.mode);
     list.store(base + ATLAS_COLUMNS, particle.flipbook.columns);
     list.store(base + ATLAS_ROWS, particle.flipbook.rows);
+    // Owner ids are small: a numeric conversion avoids the denormal bit
+    // patterns of the low ids (a bitcast `1` is a subnormal a GPU may flush).
+    list.store(base + OWNER, particle.owner as f32);
     store_curve_dst(list, base, particle.curve);
     list.store(base + TRAIL_LENGTH, particle.trail_length as f32);
     list.store(base + TRAIL_COUNT, particle.trail_count as f32);
@@ -264,6 +269,7 @@ pub fn load_draw(list: DrawList, base: u32) -> Particle {
             columns: list.load(base + ATLAS_COLUMNS),
             rows: list.load(base + ATLAS_ROWS),
         },
+        owner: list.load(base + OWNER) as u32,
         curve: load_curve_draw(list, base),
         trail_length: list.load(base + TRAIL_LENGTH) as u32,
         trail_count: list.load(base + TRAIL_COUNT) as u32,

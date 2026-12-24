@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=325) reason: "one kernel crate root: the parameter struct, the shared vector helpers and the spawn/integrate/trail math the host reference calls"
+// qual:allow(srp, file_length=330) reason: "one kernel crate root: the parameter struct, the shared vector helpers and the spawn/integrate/trail math the host reference calls"
 //! GPU particle system kernels for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One ping-pong list of self-contained particle records is advanced every
@@ -9,6 +9,12 @@
 //! for premultiplied-alpha blending, and the args kernel publishes the live
 //! count as a draw-indirect record. The billboard vertex/fragment pair draws
 //! that list and fades each sprite against the scene depth (soft particles).
+//!
+//! The simulate pass also appends a particle death or depth hit to a bounded
+//! event ring ([`events`]), and the sub-emitter pass consumes it in the same
+//! frame: a child emitter spawns at the event position with a seed mixed from
+//! its parent's. The ring counts what it cannot keep instead of losing it
+//! silently.
 //!
 //! The kernel crate is also the CPU reference: [`rng`], [`spawn_particle`] and
 //! [`integrate_particle`] are plain safe functions over scalar data, so the
@@ -45,6 +51,7 @@ use ornis_gpu_shader::mix;
 use ornis_gpu_shader::normalize_lane;
 
 pub mod draw;
+pub mod events;
 mod particle;
 pub mod record;
 pub mod rng;
@@ -219,6 +226,8 @@ pub struct SpawnDesc {
     pub camera: Vec3,
     /// Camera forward axis, for the initial sort key.
     pub forward: Vec3,
+    /// Owner id of the emitter, stamped into the record.
+    pub owner: u32,
 }
 
 /// One deterministic spawn: the particle of `birth`, hashed from the
@@ -283,6 +292,7 @@ pub fn spawn_particle(desc: SpawnDesc, birth: u32) -> Particle {
             columns: desc.atlas_columns,
             rows: desc.atlas_rows,
         },
+        owner: desc.owner,
         curve: desc.curve,
         trail_length: desc.trail_length,
         trail_count: if desc.trail_length > 0 { 1 } else { 0 },
@@ -383,6 +393,7 @@ pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
         angle: wrap_angle(particle.angle + particle.angular_speed * step.dt),
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook.at(age, particle.birth),
+        owner: particle.owner,
         curve: particle.curve,
         trail_length: particle.trail_length,
         trail_count: particle.trail_count,
@@ -439,6 +450,7 @@ pub fn push_trail(particle: Particle) -> Particle {
         angle: particle.angle,
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook,
+        owner: particle.owner,
         curve: particle.curve,
         trail_length: particle.trail_length,
         trail_count,

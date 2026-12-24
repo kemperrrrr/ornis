@@ -243,6 +243,9 @@ pub struct Particle {
     pub angular_speed: f32,
     /// Flipbook playback state of the sprite atlas.
     pub flipbook: Flipbook,
+    /// Owner id of the emitter that spawned the particle: the tag an event
+    /// carries so a sub-emitter consumes only its parent's events.
+    pub owner: u32,
     /// Interior keys of the size/colour curve.
     pub curve: Curve,
     /// Trail length in history points (`0` keeps the point sprite).
