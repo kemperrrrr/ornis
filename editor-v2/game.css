@@ -1,0 +1,113 @@
+/* Game HUD overlay (issues #496, #497): Dioxus components over the 3D viewport.
+   Only Blitz-compatible properties (see ornis-ui-web::style): no backdrop
+   filters, blend modes or animations. Everything the HUD does not draw stays
+   transparent, so a native viewport under the webview shows through. */
+
+.game-root {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  background: transparent;
+}
+.game-root .viewport { flex: 1; }
+
+/* The native shell draws the scene *under* the webview, so a game page must
+   be see-through. `:has` is progressive: a host without it keeps the editor
+   background, and in the browser the WebGPU canvas covers the viewport
+   anyway. */
+body:has(.game-root),
+body:has(.game-root) #main {
+  background: transparent;
+}
+
+/* Full-screen HUD layer. Only widgets opt back into pointer events, so a
+   press on empty overlay space reaches the scene underneath. */
+.ui-overlay {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+  color: #ffffff;
+  font-family: "Inter", system-ui, sans-serif;
+  font-size: 13px;
+}
+
+.ui-status { display: flex; flex-direction: column; max-width: 420px; }
+.ui-widgets { display: flex; flex-direction: column; align-items: flex-start; margin-top: 8px; }
+
+.ui-text { font-family: "Inter", system-ui, sans-serif; }
+.ui-paragraph { margin: 0; line-height: 1.4; }
+.ui-paragraph.ui-wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ui-paragraph:not(.ui-wrap) { white-space: pre; }
+
+/* 9-patch frame comes from the inline border-image; the CSS only owns the
+   inner layout. */
+.ui-panel {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 220px;
+  padding: 10px;
+  background-color: rgba(18, 18, 24, 0.85);
+}
+.ui-panel-title { color: #e8a33d; font-weight: 700; margin-bottom: 6px; }
+.ui-panel-body { display: flex; flex-direction: column; }
+
+.ui-button {
+  pointer-events: auto;
+  margin: 2px 0;
+  padding: 4px 10px;
+  color: #ffffff;
+  background-color: #232326;
+  border: 1px solid #39393e;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+}
+.ui-button:hover { background-color: #39393e; }
+.ui-button:disabled { color: #929294; cursor: default; }
+
+.ui-checkbox { pointer-events: auto; display: flex; align-items: center; margin: 2px 0; }
+.ui-checkbox input { margin-right: 6px; }
+
+.ui-image { display: block; }
+
+.ui-scroll { pointer-events: auto; display: flex; margin-top: 8px; }
+.ui-scroll-viewport { overflow: hidden; width: 320px; }
+.ui-scroll-content { display: flex; flex-direction: column; }
+.ui-scroll-controls { display: flex; flex-direction: column; margin-left: 4px; }
+.ui-scroll-controls button { width: 22px; height: 22px; padding: 0; }
+
+/* Modal backdrop: captures every press while the window is open. */
+.ui-window-backdrop {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+}
+.ui-window-backdrop .ui-panel { min-width: 320px; max-width: 420px; max-height: 70%; }
+.ui-window-body { display: flex; flex-direction: column; }
+.ui-window-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+
+/* Docking inside the overlay; offsets are screen-space, so camera scale and
+   pan cannot move the HUD. */
+.ui-anchor-top-left { position: absolute; top: 12px; left: 12px; }
+.ui-anchor-top-right { position: absolute; top: 12px; right: 12px; }
+.ui-anchor-bottom-left { position: absolute; bottom: 12px; left: 12px; }
+.ui-anchor-bottom-right { position: absolute; bottom: 12px; right: 12px; }
+/* Center on the element's own box (2D translate is supported by browsers and Blitz). */
+.ui-anchor-center { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); }

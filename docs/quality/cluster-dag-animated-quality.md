@@ -84,3 +84,52 @@ this fixture and the exact edge-pairing method, **not** proof that arbitrary
 seams or unseen poses are safe. Full per-scene results are emitted as CI
 annotations. The overall run was not green: dependency freshness and
 structural quality checks failed separately from this successful test job.
+
+## Cluster boundaries and split-edge candidates
+
+The extended CPU probe preserves the selected DAG cluster ID for each cut
+triangle. Among exact opposite-oriented edge pairs, it additionally reports
+pairs whose triangles have different cluster IDs within a primitive, their
+count above `1e-4`, and the maximum posed endpoint gap. A pair across
+primitives remains a material pair, even if numeric cluster IDs coincide.
+The source has no DAG cluster ownership. Matching is still greedy and based on
+posed endpoint distance, so coincident/non-manifold occurrences can be paired
+with the wrong neighbour or hide a boundary.
+
+A second diagnostic looks only at occurrences left unmatched by that exact
+pairing. It searches opposing, approximately collinear raw edges: both
+endpoints of the candidate edge must be within `1e-5` object units of the
+other edge's line, and an endpoint must lie strictly inside that other edge
+by more than `1e-5` object units. It interpolates the posed longer edge at the
+raw projection parameter and measures its distance to the posed endpoint.
+The report counts **occurrence-pair candidates**, gaps above `1e-4`, and
+maximum gaps separately for different clusters within a material and for
+different materials. The source's cross-material candidate count and gap are
+reported as a baseline; it has no cluster baseline. An endpoint shared by two
+short segments can produce two candidates; these are not independent cracks.
+
+Both tolerances are fixed fixture-scale choices, not robust geometric predicates
+or pixel thresholds. Source geometry can contain legitimate openings and
+unrelated coincident lines; candidates can therefore be false positives. Exact
+pairing may consume an edge before this search, and the search misses edges
+with different winding, bent/non-collinear splits, near endpoints outside the
+fixed tolerance, unobserved poses, intersections and partial overlaps with no
+interior endpoint. It tests only selected static cuts, not transitions or a
+pose-aware policy. A zero count or gap is **not** proof of watertightness;
+a positive gap is a diagnostic to inspect, not a confirmed visible crack.
+Synthetic tests cover a closed and an opened split, material classification,
+non-collinearity and winding. The accelerated axis-sorted search can degrade
+on densely overlapping coordinates and is intended only as a research probe.
+
+### Observed extended probe
+
+In [Quality run 51405233544, test job](https://github.com/kemperrrrr/ornis/actions/runs/51405233544/job/158835061941),
+the four poses each reported 1,110 / 308 / 25 / 738 exact cross-cluster
+pairs for near / middle / far / mixed-material cuts, respectively. None of
+those pairs exceeded the `1e-4` posed endpoint-gap threshold. Each cut and the
+source had zero unmatched raw edge occurrences, so the split-edge search had
+**no eligible edges** and returned zero candidates. This is not an empirical
+validation of split-edge handling on the mannequin: that behavior is exercised
+by synthetic tests, not by the selected cuts. Other poses, boundaries, assets,
+and T-junction types remain untested. The overall run's macOS job was cancelled
+because a hosted runner could not be allocated; the cited Linux test job passed.

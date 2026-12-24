@@ -43,8 +43,18 @@ ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = t
 # The frame culler's parallel linear scan (`SphereLanes::scan_parallel`).
 # Off wasm only, like the ECS executor's rayon levels: wasm32 scans the
 # chunks on the calling thread.
+#
+# Video recording (#493): the H.264 encoder (Cisco OpenH264, BSD-2-Clause,
+# C source built by the crate) and the MP4 muxer. Native only: the browser
+# encodes through WebCodecs instead (see `recording` docs), so wasm never
+# pulls a C video codec.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 rayon = "1.12"
+openh264 = "0.9"
+mp4 = "0.14"
+# MP4 samples carry their payload as `bytes::Bytes` (the mp4 crate's public
+# field type), so the sink names the same type.
+bytes = "1"
 
 [features]
 # Headless GPU-gate helpers (`try_headless_device`, `read_bytes_back`,

@@ -15,6 +15,19 @@ use ornis_core::{ComponentChanges, Entity};
 
 const RECORD_BYTES: usize = std::mem::size_of::<PerObjectGpu>();
 
+/// A [`Rig`] of `slots`, or a loud skip (and return) on an adapter-less host.
+macro_rules! rig_or_skip {
+    ($slots:expr, $name:literal) => {
+        match Rig::new($slots) {
+            Some(rig) => rig,
+            None => {
+                eprintln!("SKIPPED ({}): no wgpu adapter", $name);
+                return;
+            }
+        }
+    };
+}
+
 fn run(start: u32, count: u32) -> DirtyRange {
     DirtyRange { start, count }
 }
@@ -246,9 +259,7 @@ impl Rig {
 /// (both rebuild), growth (new buffer, full write), and a shrunk list.
 #[test]
 fn dirty_uploads_match_the_cache_and_a_full_rebuild() {
-    let Some(mut rig) = Rig::new(4096) else {
-        return;
-    };
+    let mut rig = rig_or_skip!(4096, "dirty_uploads_match_the_cache_and_a_full_rebuild");
     assert_eq!(rig.upload_moved(&[], true).len(), 4096, "first frame");
     rig.assert_resident("first frame");
     let _ = rig.upload_moved(&[], false);
@@ -280,15 +291,45 @@ fn dirty_uploads_match_the_cache_and_a_full_rebuild() {
     rig.assert_resident("shrunk list");
 }
 
+/// A publication pins the staged order: a second publication without a
+/// reorder keeps the snapshot (only the generation moves), while a reorder
+/// republishes the new entity list.
+#[test]
+fn publications_keep_a_same_order_snapshot_and_replace_a_reorder() {
+    let mut rig = rig_or_skip!(
+        4,
+        "publications_keep_a_same_order_snapshot_and_replace_a_reorder"
+    );
+    rig.upload_moved(&[], true);
+    rig.renderer.publish_history_for_test();
+    let first = rig.renderer.published_history_for_test();
+    assert_eq!(first.0, first.1, "the publication installs its generation");
+    rig.renderer.publish_history_for_test();
+    let second = rig.renderer.published_history_for_test();
+    assert_eq!(
+        second.0,
+        first.0 + 1,
+        "every publication bumps the generation"
+    );
+    assert_eq!(second.1, second.0);
+    assert_eq!(second.2, first.2, "the same order keeps the snapshot");
+    rig.entities.swap(0, 1);
+    rig.upload_moved(&[], false);
+    rig.renderer.publish_history_for_test();
+    let reordered = rig.renderer.published_history_for_test();
+    assert_eq!(
+        reordered.2, rig.entities,
+        "a reorder republishes the new order"
+    );
+}
+
 /// The history source follows the publication, not the previous build: an
 /// upload only claims the dense order when the history was published for it
 /// (the generation matches), and a reorder maps entities instead of
 /// dropping the history.
 #[test]
 fn history_source_tracks_the_published_order() {
-    let Some(mut rig) = Rig::new(4) else {
-        return;
-    };
+    let mut rig = rig_or_skip!(4, "history_source_tracks_the_published_order");
     rig.upload_moved(&[0], true);
     assert_eq!(
         rig.history_source()[..2],
@@ -359,9 +400,7 @@ fn history_source_tracks_the_published_order() {
 /// frame does not name.
 #[test]
 fn history_mapping_never_borrows_for_unnamed_tail_slots() {
-    let Some(mut rig) = Rig::new(4) else {
-        return;
-    };
+    let mut rig = rig_or_skip!(4, "history_mapping_never_borrows_for_unnamed_tail_slots");
     rig.upload_moved(&[], true);
     rig.renderer.publish_history_for_test();
     rig.entities.truncate(2);
@@ -380,13 +419,14 @@ fn history_mapping_never_borrows_for_unnamed_tail_slots() {
 }
 
 /// A buffer growth recreates the history empty: every upload before the next
-/// publish falls back to the CPU previous model, not only the one that
-/// consumed the reset flag.
+/// publish falls back to the CPU previous model, not only the upload that saw
+/// the growth.
 #[test]
 fn history_growth_keeps_the_fallback_for_every_upload_before_a_publish() {
-    let Some(mut rig) = Rig::new(4) else {
-        return;
-    };
+    let mut rig = rig_or_skip!(
+        4,
+        "history_growth_keeps_the_fallback_for_every_upload_before_a_publish"
+    );
     rig.upload_moved(&[], true);
     rig.renderer.publish_history_for_test();
     rig.resize(9000);
@@ -413,9 +453,7 @@ fn history_growth_keeps_the_fallback_for_every_upload_before_a_publish() {
 /// alone, both ways.
 #[test]
 fn validity_flips_rebuild_their_record() {
-    let Some(mut rig) = Rig::new(512) else {
-        return;
-    };
+    let mut rig = rig_or_skip!(512, "validity_flips_rebuild_their_record");
     let _ = rig.upload_moved(&[], true);
     let _ = rig.upload_moved(&[], false);
     rig.motion_valid[500] = MotionValidity::Invalid;
@@ -430,9 +468,7 @@ fn validity_flips_rebuild_their_record() {
 /// cache stays overwritten), and the reference switch writes the frame.
 #[test]
 fn static_frames_write_nothing_until_forced() {
-    let Some(mut rig) = Rig::new(1024) else {
-        return;
-    };
+    let mut rig = rig_or_skip!(1024, "static_frames_write_nothing_until_forced");
     let _ = rig.upload_moved(&[], true);
     let _ = rig.upload_moved(&[], false);
     rig.corrupt(7);
@@ -461,9 +497,7 @@ fn static_frames_write_nothing_until_forced() {
 /// build already took into the cache).
 #[test]
 fn staging_hooks_owe_their_write() {
-    let Some(mut rig) = Rig::new(512) else {
-        return;
-    };
+    let mut rig = rig_or_skip!(512, "staging_hooks_owe_their_write");
     rig.stage_moved(&[], true);
     rig.renderer.write_instance_records(&rig.queue);
     rig.assert_resident("hook first frame");
@@ -497,9 +531,7 @@ fn staging_hooks_owe_their_write() {
 #[test]
 fn write_tally_counts_the_runs_of_every_upload() {
     let len = 4096;
-    let Some(mut rig) = Rig::new(len) else {
-        return;
-    };
+    let mut rig = rig_or_skip!(len, "write_tally_counts_the_runs_of_every_upload");
     let tally = |rig: &Rig| {
         let tally = read_lock(&rig.renderer.record_cache).test_writes.tally;
         (tally.calls, tally.bytes)

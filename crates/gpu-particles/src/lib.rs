@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=412) reason: "one kernel library: the shared record type, the spawn hash and the integration step the host reference mirrors"
+// qual:allow(srp, file_length=335) reason: "one kernel crate root: the parameter struct, the shared vector helpers and the spawn/integrate/trail math the host reference calls"
 //! GPU particle system kernels for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One ping-pong list of self-contained particle records is advanced every
@@ -9,6 +9,12 @@
 //! for premultiplied-alpha blending, and the args kernel publishes the live
 //! count as a draw-indirect record. The billboard vertex/fragment pair draws
 //! that list and fades each sprite against the scene depth (soft particles).
+//!
+//! The simulate pass also appends a particle death or depth hit to a bounded
+//! event ring ([`events`]), and the sub-emitter pass consumes it in the same
+//! frame: a child emitter spawns at the event position with a seed mixed from
+//! its parent's. The ring counts what it cannot keep instead of losing it
+//! silently.
 //!
 //! The kernel crate is also the CPU reference: [`rng`], [`spawn_particle`] and
 //! [`integrate_particle`] are plain safe functions over scalar data, so the
@@ -21,13 +27,11 @@
 #![no_std]
 #![warn(missing_docs)]
 
-use ornis_gpu_abi::particles::FLIPBOOK_LOOP;
-use ornis_gpu_abi::particles::FLIPBOOK_ONCE;
+use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
 use ornis_gpu_abi::particles::MIN_JITTER_LEN2;
 use ornis_gpu_abi::particles::PARAM_COLUMNS;
 use ornis_gpu_abi::particles::STREAM_ANGLE;
 use ornis_gpu_abi::particles::STREAM_ANGULAR_SPEED;
-use ornis_gpu_abi::particles::STREAM_FLIPBOOK;
 use ornis_gpu_abi::particles::STREAM_LIFETIME;
 use ornis_gpu_abi::particles::STREAM_SHAPE_X;
 use ornis_gpu_abi::particles::STREAM_SHAPE_Y;
@@ -35,24 +39,34 @@ use ornis_gpu_abi::particles::STREAM_SHAPE_Z;
 use ornis_gpu_abi::particles::STREAM_SPEED;
 use ornis_gpu_abi::particles::STREAMS_PER_BIRTH;
 use ornis_gpu_abi::particles::TAU;
+use ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT;
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::TYPE_TAG_VEC4;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::Vec3;
-use ornis_gpu_shader::clamp;
 use ornis_gpu_shader::cross_lane;
 use ornis_gpu_shader::dot3;
-use ornis_gpu_shader::floor;
 use ornis_gpu_shader::fract;
 use ornis_gpu_shader::mix;
 use ornis_gpu_shader::normalize_lane;
 
 pub mod collide;
 pub mod draw;
+pub mod events;
+mod particle;
 pub mod record;
 pub mod rng;
 pub mod simulate;
 pub mod sort;
+
+pub use particle::Curve;
+pub use particle::CurveKey;
+pub use particle::Flipbook;
+pub use particle::Particle;
+pub use particle::flipbook_frame;
+pub use particle::flipbook_phase;
+
+use particle::initial_trail;
 
 /// The zero vector: `Vec3` has no constant of its own.
 pub const ZERO: Vec3 = Vec3::new(0.0, 0.0, 0.0);
@@ -84,234 +98,6 @@ pub fn column<const C: usize>(params: Params) -> (f32, f32, f32, f32) {
         params.vec4_lane::<C, 2>(),
         params.vec4_lane::<C, 3>(),
     )
-}
-
-/// Flipbook playback state of one particle.
-///
-/// The record carries the whole state, so the shared simulate pass can advance
-/// the frame without the emitter's uniform: the settings are copied in at
-/// spawn and the selected frame is re-derived from the age every step.
-#[derive(Clone, Copy)]
-pub struct Flipbook {
-    /// Current frame index the draw samples.
-    pub frame: f32,
-    /// Playback rate, frames per second.
-    pub rate: f32,
-    /// Frames in the sprite atlas.
-    pub count: f32,
-    /// Mode: [`FLIPBOOK_LOOP`] or
-    /// [`FLIPBOOK_ONCE`].
-    pub mode: f32,
-    /// Atlas grid columns.
-    pub columns: f32,
-    /// Atlas grid rows.
-    pub rows: f32,
-}
-
-impl Flipbook {
-    /// The empty playback state, used as the padding value of the sort.
-    pub const EMPTY: Self = Self {
-        frame: 0.0,
-        rate: 0.0,
-        count: 1.0,
-        mode: FLIPBOOK_LOOP,
-        columns: 1.0,
-        rows: 1.0,
-    };
-
-    /// The playback state at `age`: the frame selected from the age and the
-    /// particle's random phase, the settings kept.
-    ///
-    /// A single-frame flipbook returns unchanged (no hash, frame stays `0`),
-    /// so the default 1x1 path is the identity.
-    #[inline(always)]
-    pub fn at(self, age: f32, birth: u32) -> Self {
-        if self.count <= 1.0 {
-            return self;
-        }
-        Self {
-            frame: flipbook_frame(age, self.rate, self.count, self.mode, flipbook_phase(birth)),
-            rate: self.rate,
-            count: self.count,
-            mode: self.mode,
-            columns: self.columns,
-            rows: self.rows,
-        }
-    }
-}
-
-/// The frame index of a flipbook at `age`, in `[0, count)`.
-///
-/// The cursor is `age · rate + phase` in frames (the phase, in `[0, 1)`,
-/// offsets the start so equal-age particles do not animate in lockstep).
-/// [`FLIPBOOK_ONCE`] clamps on the
-/// last frame; the loop mode wraps through `fract`, which stays exact for any
-/// age instead of a cursor that grows without bound. `count <= 1` is always
-/// frame `0`.
-#[inline(always)]
-pub fn flipbook_frame(age: f32, rate: f32, count: f32, mode: f32, phase: f32) -> f32 {
-    if count <= 1.0 {
-        return 0.0;
-    }
-    let cursor = age * rate + phase;
-    if mode == FLIPBOOK_ONCE {
-        return f32::min(floor(cursor), count - 1.0);
-    }
-    let local = fract(cursor / count) * count;
-    f32::min(floor(local), count - 1.0)
-}
-
-/// Random start phase of `birth`, in `[0, 1)`.
-#[inline(always)]
-pub fn flipbook_phase(birth: u32) -> f32 {
-    crate::rng::hash_unit(birth, STREAM_FLIPBOOK)
-}
-
-/// One particle, as the record stores it (see [`ornis_gpu_abi::particles`]).
-///
-/// A plain value type: the simulation helpers take and return it by value, so
-/// the same functions run in the shader and in the host reference.
-#[derive(Clone, Copy)]
-pub struct Particle {
-    /// World-space position.
-    pub position: Vec3,
-    /// World-space velocity.
-    pub velocity: Vec3,
-    /// Age in seconds.
-    pub age: f32,
-    /// Lifetime in seconds.
-    pub lifetime: f32,
-    /// Billboard size at birth.
-    pub size_start: f32,
-    /// Billboard size at death.
-    pub size_end: f32,
-    /// Red lane of the colour at birth.
-    pub start_red: f32,
-    /// Green lane of the colour at birth.
-    pub start_green: f32,
-    /// Blue lane of the colour at birth.
-    pub start_blue: f32,
-    /// Alpha lane of the colour at birth.
-    pub start_alpha: f32,
-    /// Red lane of the colour at death.
-    pub end_red: f32,
-    /// Green lane of the colour at death.
-    pub end_green: f32,
-    /// Blue lane of the colour at death.
-    pub end_blue: f32,
-    /// Alpha lane of the colour at death.
-    pub end_alpha: f32,
-    /// Monotonic id of the spawn that created the particle.
-    pub birth: u32,
-    /// Sort key: negated view-space depth (ascending sorts far to near).
-    pub key: f32,
-    /// `1.0` for premultiplied-alpha blending, `0.0` for pure additive.
-    pub blend: f32,
-    /// Draw style: [`STYLE_BILLBOARD`](ornis_gpu_abi::particles::STYLE_BILLBOARD)
-    /// or [`STYLE_MESH`](ornis_gpu_abi::particles::STYLE_MESH).
-    pub style: f32,
-    /// Rotation around the view axis, in radians.
-    pub angle: f32,
-    /// Rotation speed, in radians per second.
-    pub angular_speed: f32,
-    /// Flipbook playback state of the sprite atlas.
-    pub flipbook: Flipbook,
-}
-
-impl Particle {
-    /// An empty record, used as the padding value of the sort.
-    pub const EMPTY: Self = Self {
-        position: ZERO,
-        velocity: ZERO,
-        age: 0.0,
-        lifetime: 0.0,
-        size_start: 0.0,
-        size_end: 0.0,
-        start_red: 0.0,
-        start_green: 0.0,
-        start_blue: 0.0,
-        start_alpha: 0.0,
-        end_red: 0.0,
-        end_green: 0.0,
-        end_blue: 0.0,
-        end_alpha: 0.0,
-        birth: 0,
-        key: 0.0,
-        blend: 0.0,
-        style: 0.0,
-        angle: 0.0,
-        angular_speed: 0.0,
-        flipbook: Flipbook::EMPTY,
-    };
-
-    /// The record with the sentinel key the sort pads with.
-    pub fn sentinel() -> Self {
-        let mut sentinel = Self::EMPTY;
-        sentinel.key = ornis_gpu_abi::particles::SENTINEL_KEY;
-        sentinel.birth = ornis_gpu_abi::particles::SENTINEL_BIRTH as u32;
-        sentinel
-    }
-
-    /// Age fraction in `[0, 1]`, the curve parameter of colour and size.
-    #[must_use]
-    pub fn age_fraction(&self) -> f32 {
-        if self.lifetime > 0.0 {
-            clamp(self.age / self.lifetime, 0.0, 1.0)
-        } else {
-            1.0
-        }
-    }
-
-    /// The record with a replaced motion state (`position`, `velocity`, the
-    /// sort key and the lifetime); the curves, the rotation and the id are
-    /// kept. The collision paths use it after resolving a contact.
-    #[must_use]
-    pub fn with_motion(self, position: Vec3, velocity: Vec3, lifetime: f32, key: f32) -> Self {
-        Self {
-            position,
-            velocity,
-            age: self.age,
-            lifetime,
-            size_start: self.size_start,
-            size_end: self.size_end,
-            start_red: self.start_red,
-            start_green: self.start_green,
-            start_blue: self.start_blue,
-            start_alpha: self.start_alpha,
-            end_red: self.end_red,
-            end_green: self.end_green,
-            end_blue: self.end_blue,
-            end_alpha: self.end_alpha,
-            birth: self.birth,
-            key,
-            blend: self.blend,
-            style: self.style,
-            angle: self.angle,
-            angular_speed: self.angular_speed,
-            flipbook: self.flipbook,
-        }
-    }
-
-    /// Billboard size at the current age.
-    #[must_use]
-    pub fn size(&self) -> f32 {
-        mix(self.size_start, self.size_end, self.age_fraction())
-    }
-
-    /// Colour lane `LANE` at the current age.
-    #[must_use]
-    pub fn color_lane<const LANE: usize>(&self) -> f32 {
-        let fraction = self.age_fraction();
-        if LANE == 0 {
-            mix(self.start_red, self.end_red, fraction)
-        } else if LANE == 1 {
-            mix(self.start_green, self.end_green, fraction)
-        } else if LANE == 2 {
-            mix(self.start_blue, self.end_blue, fraction)
-        } else {
-            mix(self.start_alpha, self.end_alpha, fraction)
-        }
-    }
 }
 
 /// Add two vectors lane by lane.
@@ -352,6 +138,13 @@ pub fn vec_cross(a: Vec3, b: Vec3) -> Vec3 {
 /// Unit vector of `a`, or zero for a degenerate input.
 #[inline(always)]
 pub fn vec_normalize(a: Vec3) -> Vec3 {
+    vec_unit_or(a, ZERO)
+}
+
+/// Unit vector of `a`, or `fallback` when `a` is degenerate.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+pub fn vec_unit_or(a: Vec3, fallback: Vec3) -> Vec3 {
     let length2 = a.x * a.x + a.y * a.y + a.z * a.z;
     if length2 > MIN_JITTER_LEN2 {
         Vec3::new(
@@ -360,7 +153,7 @@ pub fn vec_normalize(a: Vec3) -> Vec3 {
             normalize_lane::<2>(a.x, a.y, a.z),
         )
     } else {
-        ZERO
+        fallback
     }
 }
 
@@ -424,10 +217,16 @@ pub struct SpawnDesc {
     pub atlas_columns: f32,
     /// Atlas grid rows.
     pub atlas_rows: f32,
+    /// Interior keys of the size/colour curve.
+    pub curve: Curve,
+    /// Trail length in history points (`0` keeps the point sprite).
+    pub trail_length: u32,
     /// Camera eye, for the initial sort key.
     pub camera: Vec3,
     /// Camera forward axis, for the initial sort key.
     pub forward: Vec3,
+    /// Owner id of the emitter, stamped into the record.
+    pub owner: u32,
 }
 
 /// One deterministic spawn: the particle of `birth`, hashed from the
@@ -492,6 +291,14 @@ pub fn spawn_particle(desc: SpawnDesc, birth: u32) -> Particle {
             columns: desc.atlas_columns,
             rows: desc.atlas_rows,
         },
+        owner: desc.owner,
+        curve: desc.curve,
+        trail_length: desc.trail_length,
+        trail_count: if desc.trail_length > 0 { 1 } else { 0 },
+        trail_head: 0,
+        // Entry 0 is the spawn point at age 0; the ring only advances while
+        // the particle has a trail.
+        trail: initial_trail(position),
     }
 }
 
@@ -547,7 +354,10 @@ pub struct StepDesc {
 /// with the new velocity, then age, the refreshed sort key and the flipbook
 /// frame selected from the new age.
 ///
-/// The same function runs in the simulate kernel and in the host reference.
+/// The history ring is not advanced here: the simulate kernel calls
+/// [`push_trail`] after the collision response, so the newest entry is the
+/// position the particle is drawn at. The same function runs in the simulate
+/// kernel and in the host reference.
 #[must_use]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
@@ -582,6 +392,69 @@ pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
         angle: wrap_angle(particle.angle + particle.angular_speed * step.dt),
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook.at(age, particle.birth),
+        owner: particle.owner,
+        curve: particle.curve,
+        trail_length: particle.trail_length,
+        trail_count: particle.trail_count,
+        trail_head: particle.trail_head,
+        trail: particle.trail,
+    }
+}
+
+/// Appends the particle's current position and age to its history ring.
+///
+/// Called after the collision response (so the newest entry is the drawn
+/// position), no-op without a trail. The ring wraps at [`MAX_TRAIL_POINTS`]
+/// and the count saturates at the trail length: a particle keeps at most
+/// `trail_length` points whatever its lifetime.
+#[must_use]
+pub fn push_trail(particle: Particle) -> Particle {
+    let mut trail = particle.trail;
+    let mut trail_count = particle.trail_count;
+    let mut trail_head = particle.trail_head;
+    if particle.trail_length > 0 {
+        trail_head = if trail_head + 1 < MAX_TRAIL_POINTS {
+            trail_head + 1
+        } else {
+            0
+        };
+        let slot = trail_head * TRAIL_WORDS_PER_POINT;
+        trail[slot as usize] = particle.position.x;
+        trail[slot as usize + 1] = particle.position.y;
+        trail[slot as usize + 2] = particle.position.z;
+        trail[slot as usize + 3] = particle.age;
+        if trail_count < particle.trail_length {
+            trail_count += 1;
+        }
+    }
+    Particle {
+        position: particle.position,
+        velocity: particle.velocity,
+        age: particle.age,
+        lifetime: particle.lifetime,
+        size_start: particle.size_start,
+        size_end: particle.size_end,
+        start_red: particle.start_red,
+        start_green: particle.start_green,
+        start_blue: particle.start_blue,
+        start_alpha: particle.start_alpha,
+        end_red: particle.end_red,
+        end_green: particle.end_green,
+        end_blue: particle.end_blue,
+        end_alpha: particle.end_alpha,
+        birth: particle.birth,
+        key: particle.key,
+        blend: particle.blend,
+        style: particle.style,
+        angle: particle.angle,
+        angular_speed: particle.angular_speed,
+        flipbook: particle.flipbook,
+        owner: particle.owner,
+        curve: particle.curve,
+        trail_length: particle.trail_length,
+        trail_count,
+        trail_head,
+        trail,
     }
 }
 

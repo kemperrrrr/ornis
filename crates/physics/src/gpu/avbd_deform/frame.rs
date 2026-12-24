@@ -105,4 +105,9 @@ pub struct AvbdDeformScene<'a> {
     pub poses: &'a [GpuAvbdPose],
     /// Packed contact pairs and points.
     pub scene: &'a GpuContactScene,
+    /// Per-vertex pair CSR exactly as the device systems carry it. `None`
+    /// derives it from the pair endpoints (the legacy two-endpoint form);
+    /// weighted contacts need the explicit list because one record is shared
+    /// by several participants.
+    pub pair_ranges: Option<&'a [(u32, u32)]>,
 }

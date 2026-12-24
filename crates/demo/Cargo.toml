@@ -1,0 +1,19 @@
+[package]
+name = "ornis-demo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Session demos: binary and text recording, replay with per-tick digest verification"
+
+[dependencies]
+ornis-core = { path = "../core", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Text demo form: the same RON family the scene format uses (`docs/scene-format.md`).
+ron = "0.12"
+thiserror = "2.0"
+
+[lints]
+workspace = true

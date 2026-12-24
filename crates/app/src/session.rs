@@ -1377,25 +1377,6 @@ impl EditorSession {
         // Saves always write the current format, even if the source file was
         // legacy; ids and component payloads were assigned on load.
         scene.promote_to_current();
-        // Last line of defense for the active-camera invariant: several
-        // cameras are fine, several *active* ones are not (the loader would
-        // reject the file). Whatever path set them, it must not reach disk.
-        let active = scene
-            .entities
-            .iter()
-            .filter(|entity| {
-                entity
-                    .components
-                    .get("Camera")
-                    .and_then(|value| serde_json::from_value::<CameraDesc>(value.clone()).ok())
-                    .is_some_and(|camera| camera.active)
-            })
-            .count();
-        if active > 1 {
-            return Err(SceneFileError::Serialize(format!(
-                "{active} Camera components are marked active; only one can be"
-            )));
-        }
         let ron = scene
             .to_ron()
             .map_err(|e| SceneFileError::Serialize(e.to_string()))?;
@@ -2987,8 +2968,8 @@ fn reload_particle_effect(world: &mut EditorSession, entity: Entity) {
 /// `Light`/`Camera`/`Ambient` are ordinary components of entities in
 /// `alive`, so a despawn simply stops contributing: there is no root list to
 /// resurrect. Lights and cameras keep entity order; the marked camera wins
-/// over the first one (several marks are ambiguous: the first marked is used
-/// and the conflict is reported, the save path rejects it).
+/// over the first one (several active cameras are legitimate since #490: all
+/// of them render, the first marked one drives the interactive view).
 fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDesc {
     let lights_lane = store.read_lane::<LightDesc>();
     let camera_lane = store.read_lane::<CameraDesc>();
@@ -6178,7 +6159,7 @@ mod tests {
         }
         assert!(
             error_events(&ev_rx).is_empty(),
-            "several cameras are allowed; only several *active* ones are not"
+            "several cameras are allowed, active or not (#490)"
         );
         let store = world.store().expect("store");
         assert!(
@@ -7015,7 +6996,8 @@ mod tests {
     }
 
     #[test]
-    fn save_rejects_two_active_cameras() {
+    fn save_keeps_two_active_cameras_and_their_viewports() {
+        use ornis_assets::scene::CameraViewport;
         let (mut world, dir) = sandboxed_session("two-cameras-save");
         let path = world.scene_path("editor/scene.ron").expect("sandboxed");
         let first = world.spawn(Some("Main".into()));
@@ -7027,20 +7009,34 @@ mod tests {
         }
         // Two inactive cameras save fine (the loader picks the first).
         world.save_scene_file(&path).expect("two inactive cameras");
+        let left = CameraViewport::relative(0.0, 0.0, 0.5, 1.0).expect("valid");
+        let right = CameraViewport::relative(0.5, 0.0, 0.5, 1.0).expect("valid");
         {
             let store = world.world_mut().store_mut().expect("store");
             let mut lane = store.write_lane::<CameraDesc>().expect("lane");
             if let Some(camera) = lane.get_mut(first) {
                 camera.active = true;
+                camera.viewport = Some(left);
             }
             if let Some(camera) = lane.get_mut(second) {
                 camera.active = true;
+                camera.order = 1;
+                camera.viewport = Some(right);
             }
         }
-        let error = world
-            .save_scene_file(&path)
-            .expect_err("two active cameras");
-        assert!(error.to_string().contains("active"), "{error}");
+        // #490: several active cameras are a valid scene, not a conflict.
+        world.save_scene_file(&path).expect("two active cameras");
+        // A fresh session reloads both cameras with their regions and order.
+        let mut reloaded = EditorSession::new();
+        reloaded.load_scene_file(&path).expect("reload");
+        let store = reloaded.store().expect("store");
+        let lane = store.read_lane::<CameraDesc>().expect("camera lane");
+        let cameras: Vec<CameraDesc> = lane.iter().cloned().collect();
+        assert_eq!(cameras.len(), 2);
+        assert!(cameras.iter().all(|camera| camera.active));
+        assert_eq!(cameras[0].viewport, Some(left));
+        assert_eq!(cameras[1].viewport, Some(right));
+        assert_eq!(cameras[1].order, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

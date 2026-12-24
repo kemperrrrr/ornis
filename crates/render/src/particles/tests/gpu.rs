@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=2036) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
+// qual:allow(srp, file_length=3500) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate, curves, trail coverage/history, depth windows, sub-emitter events and analytic physics colliders)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -23,6 +23,8 @@ use super::ParticleFlipbook;
 use super::ParticleSettings;
 use super::ParticleState;
 use super::ParticleStyle;
+use super::SubEmitter;
+use super::SubEmitterEvent;
 use crate::particles::ParticleLayer;
 use crate::particles::gpu::ParticleCamera;
 use crate::particles::reference;
@@ -372,6 +374,48 @@ fn draw_covering_frame(
     read_target(device, queue, &target)
 }
 
+/// Two frames of `emitter` at `dt`: the first spawns one particle, the second
+/// steps it to age `dt`; the target is cleared between them, so the readback
+/// holds only the stepped particle.
+fn draw_stepped_frame(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    emitter: ParticleEmitter,
+    dt: f32,
+) -> Vec<u16> {
+    let (target, target_view) = target_texture(device);
+    let (_depth, depth_view) = depth_texture(device);
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
+    let placed = instance(emitter);
+    let settings = ParticleSettings {
+        dt,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    state.update(std::slice::from_ref(&placed), settings);
+    submit_frame(
+        device,
+        queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+    );
+    clear_target(device, queue, &target_view);
+    state.update(std::slice::from_ref(&placed), settings);
+    submit_frame(
+        device,
+        queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+    );
+    read_target(device, queue, &target)
+}
+
 /// View depth of the surface a raw depth of `raw` stands for, at the centre
 /// pixel.
 fn surface_depth(uniform: &CameraUniform, raw: f32) -> f32 {
@@ -428,6 +472,65 @@ fn read_list(device: &wgpu::Device, queue: &wgpu::Queue, state: &ParticleState) 
     (words.to_vec(), count)
 }
 
+/// One live record decoded as `(birth, position, size, colour)` at its age
+/// fraction: the size/colour curve is read from the record's own words and
+/// evaluated with the reference mirror, exactly as the draw stage does.
+fn record_look(record: &[f32]) -> (u32, Vec3, f32, Vec4) {
+    let age = record[abi::AGE as usize];
+    let lifetime = record[abi::LIFETIME as usize];
+    let fraction = if lifetime > 0.0 {
+        (age / lifetime).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let key_count = record[abi::CURVE_COUNT as usize] as u32;
+    let keys: Vec<super::ParticleCurveKey> = (0..key_count as usize)
+        .map(|key| {
+            let base = abi::CURVE_KEYS as usize + key * abi::CURVE_KEY_WORDS as usize;
+            let color = abi::CURVE_KEY_COLOR as usize;
+            super::ParticleCurveKey {
+                time: record[base + abi::CURVE_KEY_TIME as usize],
+                size: record[base + abi::CURVE_KEY_SIZE as usize],
+                color: Vec4::new(
+                    record[base + color],
+                    record[base + color + 1],
+                    record[base + color + 2],
+                    record[base + color + 3],
+                ),
+            }
+        })
+        .collect();
+    let word = |base: u32, lane: usize| record[base as usize + lane];
+    let (size, color) = reference::evaluate_look(
+        fraction,
+        (
+            record[abi::SIZE_START as usize],
+            record[abi::SIZE_END as usize],
+        ),
+        (
+            Vec4::new(
+                word(abi::COLOR_START, 0),
+                word(abi::COLOR_START, 1),
+                word(abi::COLOR_START, 2),
+                word(abi::COLOR_START, 3),
+            ),
+            Vec4::new(
+                word(abi::COLOR_END, 0),
+                word(abi::COLOR_END, 1),
+                word(abi::COLOR_END, 2),
+                word(abi::COLOR_END, 3),
+            ),
+        ),
+        &keys,
+    );
+    (
+        record[abi::BIRTH as usize].to_bits(),
+        Vec3::new(record[0], record[1], record[2]),
+        size,
+        color,
+    )
+}
+
 /// Runs `frames` frames of `placed` with `settings` and submits each one.
 // qual:allow(srp, max_parameters=9) reason: "one argument per frame input: device, queue, state, camera, depth, target, emitter, settings and the frame count"
 #[allow(clippy::too_many_arguments)]
@@ -459,6 +562,29 @@ fn unrecorded_generations_keep_the_list_parity() {
     state.update(std::slice::from_ref(&placed), ParticleSettings::default());
     state.update(std::slice::from_ref(&placed), ParticleSettings::default());
     assert_eq!(state.written_list(), initial);
+}
+
+#[test]
+fn trail_draw_stays_on_after_the_emitter_stops_asking() {
+    // The live list keeps its history in the record: a disabled emitter or a
+    // reset trail_length must not cut ribbons of particles still drawing.
+    let trail = instance(ParticleEmitter {
+        trail_length: 4,
+        ..Default::default()
+    });
+    let mut state = ParticleState::default();
+    state.update(std::slice::from_ref(&trail), ParticleSettings::default());
+    assert!(state.draws_trail());
+    let off = instance(ParticleEmitter {
+        trail_length: 0,
+        ..Default::default()
+    });
+    state.update(std::slice::from_ref(&off), ParticleSettings::default());
+    assert!(state.draws_trail(), "the ribbon draw is sticky");
+    // A state that never saw a trail records none.
+    let mut fresh = ParticleState::default();
+    fresh.update(std::slice::from_ref(&off), ParticleSettings::default());
+    assert!(!fresh.draws_trail());
 }
 
 #[test]
@@ -525,7 +651,6 @@ fn gpu_capacity_change_migrates_the_live_list() {
 }
 
 #[test]
-// qual:allow(complexity, max_function_lines=130) reason: "one parity test: the frame loop, the record decode and the per-lane comparison"
 fn gpu_parity_particles_match_the_cpu_reference() {
     let Some((device, queue)) = crate::try_headless_device() else {
         return;
@@ -535,6 +660,19 @@ fn gpu_parity_particles_match_the_cpu_reference() {
         lifetime: [5.0, 5.0],
         speed: [0.5, 0.5],
         size: [0.1, 0.1],
+        // Unsorted on purpose: the emitter sanitizes the keys before packing.
+        curve: vec![
+            super::ParticleCurveKey {
+                time: 0.7,
+                size: 0.2,
+                color: Vec4::new(0.0, 0.0, 1.0, 0.25),
+            },
+            super::ParticleCurveKey {
+                time: 0.25,
+                size: 0.4,
+                color: Vec4::new(1.0, 0.0, 0.0, 0.75),
+            },
+        ],
         max_particles: 256,
         seed: 11,
         ..Default::default()
@@ -579,35 +717,11 @@ fn gpu_parity_particles_match_the_cpu_reference() {
     )
     .expect("list readback");
     let words: &[f32] = bytemuck::cast_slice(&list_bytes);
-    // (birth, position, size at the age fraction, colour at the age fraction):
-    // the size/colour curves are evaluated from the record's own endpoints,
-    // exactly as the draw stage does.
+    // (birth, position, size at the age fraction, colour at the age fraction)
     let mut records: Vec<(u32, Vec3, f32, Vec4)> = (0..count as usize)
         .map(|index| {
             let base = index * abi::RECORD_WORDS as usize;
-            let record = &words[base..base + abi::RECORD_WORDS as usize];
-            let age = record[abi::AGE as usize];
-            let lifetime = record[abi::LIFETIME as usize];
-            let fraction = if lifetime > 0.0 {
-                (age / lifetime).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let lerp = |start: f32, end: f32| start + (end - start) * fraction;
-            let size_start = record[abi::SIZE_START as usize];
-            let size_end = record[abi::SIZE_END as usize];
-            let color = |lane: usize| {
-                lerp(
-                    record[abi::COLOR_START as usize + lane],
-                    record[abi::COLOR_END as usize + lane],
-                )
-            };
-            (
-                record[abi::BIRTH as usize].to_bits(),
-                Vec3::new(record[0], record[1], record[2]),
-                lerp(size_start, size_end),
-                Vec4::new(color(0), color(1), color(2), color(3)),
-            )
+            record_look(&words[base..base + abi::RECORD_WORDS as usize])
         })
         .collect();
     records.sort_by_key(|record| record.0);
@@ -655,7 +769,6 @@ fn gpu_parity_particles_match_the_cpu_reference() {
 
 #[test]
 fn gpu_parity_particles_follow_an_attractor() {
-    // qual:allow(dry, fragment) reason: "the parity harness repeats the neighbouring test's frame loop; extracting it would hide the linear GPU sequence"
     let Some((device, queue)) = crate::try_headless_device() else {
         return;
     };
@@ -929,6 +1042,12 @@ fn gpu_parity_particle_sort_orders_the_list() {
     let args: &[u32] = bytemuck::cast_slice(&args_bytes);
     assert_eq!(args[abi::ARGS_VERTEX_COUNT as usize], 4);
     assert_eq!(args[abi::ARGS_INSTANCE_COUNT as usize], count);
+    assert_eq!(
+        args[abi::ARGS_TRAIL_VERTEX_COUNT as usize],
+        abi::TRAIL_VERTEX_COUNT,
+        "the ribbon strip has two vertices per history point"
+    );
+    assert_eq!(args[abi::ARGS_TRAIL_INSTANCE_COUNT as usize], count);
     assert_eq!(
         args[abi::ARGS_INDEX_COUNT as usize],
         0,
@@ -1415,6 +1534,7 @@ fn reference_flat_collision(
     for _ in 0..frames {
         reference::integrate(&mut particle, &env);
         reference::collide(&mut particle, surface, normal, settings.collision);
+        reference::push_trail(&mut particle);
     }
     particle
 }
@@ -1622,6 +1742,135 @@ fn gpu_parity_flipbook_advances_the_atlas_cell() {
 }
 
 #[test]
+fn gpu_parity_colour_curve_follows_an_interior_key() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    // Two frames of dt 0.25 on a lifetime of 0.5 put the particle at age
+    // fraction 0.5, exactly the interior key: the profile is green there
+    // while the linear white endpoint pair would still be white.
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [0.5, 0.5],
+        speed: [0.0, 0.0],
+        size: [screen_cover(), screen_cover()],
+        color_start: Vec4::ONE,
+        color_end: Vec4::ONE,
+        curve: vec![super::ParticleCurveKey {
+            time: 0.5,
+            size: screen_cover(),
+            color: Vec4::new(0.0, 1.0, 0.0, 1.0),
+        }],
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        ..Default::default()
+    };
+    let words = draw_stepped_frame(&device, &queue, emitter, 0.25);
+    let red = target_lane(&words, 32, 32, 0);
+    let green = target_lane(&words, 32, 32, 1);
+    assert!(green > 0.9, "the interior key colours the sprite: {green}");
+    assert!(red < 0.1, "the linear endpoint pair is overridden: {red}");
+}
+
+#[test]
+fn gpu_parity_colour_curve_interpolates_between_keys() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    // Age fraction 0.5 lies strictly between the keys at 0.25 and 0.75: the
+    // draw must run the interpolation branch, not land on a key. The CPU
+    // reference evaluates the same piecewise-linear profile; the endpoint
+    // pair alone would give white.
+    let start = Vec4::ONE;
+    let end = Vec4::ONE;
+    let red = super::ParticleCurveKey {
+        time: 0.25,
+        size: screen_cover(),
+        color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+    };
+    let blue = super::ParticleCurveKey {
+        time: 0.75,
+        color: Vec4::new(0.0, 0.0, 1.0, 1.0),
+        ..red
+    };
+    let keys = [red, blue];
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [0.5, 0.5],
+        speed: [0.0, 0.0],
+        size: [screen_cover(), screen_cover()],
+        color_start: start,
+        color_end: end,
+        curve: keys.to_vec(),
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        ..Default::default()
+    };
+    let words = draw_stepped_frame(&device, &queue, emitter, 0.25);
+    let (_, expected) =
+        reference::evaluate_look(0.5, (screen_cover(), screen_cover()), (start, end), &keys);
+    // The centre pixel has full coverage (radial mask ~ 1, no depth fade), so
+    // each lane is the curve value up to half-float rounding.
+    for lane in 0..3 {
+        let got = target_lane(&words, 32, 32, lane);
+        assert!(
+            (got - expected[lane]).abs() < 1.0e-2,
+            "lane {lane} between keys: {got} vs {}",
+            expected[lane]
+        );
+    }
+}
+
+#[test]
+fn gpu_parity_size_curve_follows_an_interior_key() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    // Same timing: the interior key collapses the quad at age fraction 0.5,
+    // where the covering endpoint pair would fill the target.
+    let covering = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [0.5, 0.5],
+        speed: [0.0, 0.0],
+        size: [screen_cover(), screen_cover()],
+        color_start: Vec4::ONE,
+        color_end: Vec4::ONE,
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        ..Default::default()
+    };
+    let linear = draw_stepped_frame(&device, &queue, covering.clone(), 0.25);
+    assert!(
+        target_alpha(&linear, 32, 32) > 0.9,
+        "the covering endpoints fill the target"
+    );
+    let curved = draw_stepped_frame(
+        &device,
+        &queue,
+        ParticleEmitter {
+            curve: vec![super::ParticleCurveKey {
+                time: 0.5,
+                size: 0.0,
+                color: Vec4::ONE,
+            }],
+            ..covering
+        },
+        0.25,
+    );
+    let curved_alpha = target_alpha(&curved, 32, 32);
+    assert!(
+        curved_alpha < 1.0e-3,
+        "the interior key collapses the sprite: {curved_alpha}"
+    );
+}
+
+#[test]
 fn gpu_parity_particle_without_texture_draws_the_disc() {
     let Some((device, queue)) = crate::try_headless_device() else {
         return;
@@ -1710,6 +1959,385 @@ fn gpu_parity_mesh_style_draws_the_shared_mesh() {
         mesh.num_indices,
         "the mesh index count round-trips through the bitcast"
     );
+}
+
+/// Frames the trail tests run: one spawn plus eight pushes, so the ninth
+/// frame wraps the ring head from the last slot back to `0`.
+const TRAIL_FRAMES: u32 = 9;
+/// Frame step of the trail tests.
+const TRAIL_DT: f32 = 0.05;
+
+/// One particle moving along +X, spawned on the first frame; `trail` is the
+/// emitter's history length in points.
+fn trail_emitter(trail: u32) -> ParticleEmitter {
+    ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [10.0, 10.0],
+        speed: [2.0, 2.0],
+        direction: Vec3::X,
+        spread_degrees: 0.0,
+        size: [0.05, 0.05],
+        color_start: Vec4::ONE,
+        color_end: Vec4::ONE,
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        trail_length: trail,
+        ..Default::default()
+    }
+}
+
+/// Frame settings of the trail tests: no gravity, a fixed step.
+fn trail_settings() -> ParticleSettings {
+    ParticleSettings {
+        dt: TRAIL_DT,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    }
+}
+
+/// Number of target texels with a non-zero alpha.
+fn lit_pixels(words: &[u16]) -> usize {
+    words
+        .chunks_exact(4)
+        .filter(|texel| half_to_f32(texel[3]) > 0.0)
+        .count()
+}
+
+/// Leftmost lit column of the target (`TARGET_SIDE` when nothing drew).
+fn leftmost_lit(words: &[u16]) -> usize {
+    let mut left = TARGET_SIDE;
+    for y in 0..TARGET_SIDE {
+        for x in 0..TARGET_SIDE {
+            if half_to_f32(words[(y * TARGET_SIDE + x) * 4 + 3]) > 0.0 && x < left {
+                left = x;
+            }
+        }
+    }
+    left
+}
+
+/// Alpha-weighted mean column of the target.
+fn centroid_x(words: &[u16]) -> f32 {
+    let mut weight = 0.0;
+    let mut sum = 0.0;
+    for y in 0..TARGET_SIDE {
+        for x in 0..TARGET_SIDE {
+            let alpha = half_to_f32(words[(y * TARGET_SIDE + x) * 4 + 3]);
+            weight += alpha;
+            sum += alpha * x as f32;
+        }
+    }
+    if weight > 0.0 { sum / weight } else { 0.0 }
+}
+
+#[test]
+fn gpu_parity_trail_covers_more_pixels_along_the_path() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    // The history needs several frames, but only the last frame is drawn into
+    // a cleared target: earlier frames would stack the same head sprite along
+    // the path and hide what the ribbon adds.
+    let render = |trail: u32| -> Vec<u16> {
+        let (target, target_view) = target_texture(&device);
+        let placed = instance(trail_emitter(trail));
+        let mut state = ParticleState::default();
+        for _ in 0..TRAIL_FRAMES - 1 {
+            state.update(std::slice::from_ref(&placed), trail_settings());
+            submit_frame(
+                &device,
+                &queue,
+                &mut state,
+                &camera,
+                &depth_view,
+                &target_view,
+            );
+        }
+        clear_target(&device, &queue, &target_view);
+        state.update(std::slice::from_ref(&placed), trail_settings());
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        read_target(&device, &queue, &target)
+    };
+    let plain = render(0);
+    let trailed = render(abi::MAX_TRAIL_POINTS);
+    assert!(lit_pixels(&plain) > 0, "the head sprite draws");
+    assert!(
+        lit_pixels(&trailed) > lit_pixels(&plain),
+        "the ribbon covers more than the head: {} vs {}",
+        lit_pixels(&trailed),
+        lit_pixels(&plain)
+    );
+    // The particle moves +X (screen right) from the origin, so the history
+    // extends left of the head sprite and pulls the centroid back.
+    assert!(
+        leftmost_lit(&trailed) + 6 < leftmost_lit(&plain),
+        "the trail reaches back to the spawn: {} vs {}",
+        leftmost_lit(&trailed),
+        leftmost_lit(&plain)
+    );
+    assert!(
+        centroid_x(&trailed) < centroid_x(&plain),
+        "the lit pixels follow the trajectory: {} vs {}",
+        centroid_x(&trailed),
+        centroid_x(&plain)
+    );
+}
+
+#[test]
+fn gpu_parity_trail_history_matches_the_cpu_reference() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let placed = instance(trail_emitter(abi::MAX_TRAIL_POINTS));
+    let settings = trail_settings();
+    let mut state = ParticleState::default();
+    run_frames(
+        &device,
+        &queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+        &placed,
+        settings,
+        TRAIL_FRAMES,
+    );
+    let capacity = state.gpu().expect("particle gpu resources").capacity();
+    let (words, count) = read_list(&device, &queue, &state);
+    assert_eq!(count, 1, "one burst particle");
+    let mut expected = simulate(
+        &placed.emitter,
+        placed.origin,
+        placed.direction,
+        settings,
+        camera.position,
+        camera.forward,
+        capacity,
+        TRAIL_FRAMES,
+    );
+    assert_eq!(expected.len(), 1, "the reference spawned one particle");
+    let particle = expected.swap_remove(0);
+    let record = &words[..abi::RECORD_WORDS as usize];
+    assert_eq!(
+        record[abi::TRAIL_LENGTH as usize] as u32,
+        particle.trail_length
+    );
+    assert_eq!(
+        record[abi::TRAIL_COUNT as usize] as u32,
+        particle.trail_count,
+        "both sides recorded the same history length"
+    );
+    assert_eq!(
+        record[abi::TRAIL_HEAD as usize] as u32,
+        particle.trail_head,
+        "both sides wrapped the ring at the same entry"
+    );
+    assert_eq!(
+        particle.trail_head, 0,
+        "nine frames wrap the head from the last slot to 0"
+    );
+    assert_eq!(particle.trail_count, abi::MAX_TRAIL_POINTS);
+    for word in 0..abi::TRAIL_WORDS as usize {
+        let gpu = record[abi::TRAIL_BASE as usize + word];
+        let cpu = particle.trail[word];
+        assert!(
+            (gpu - cpu).abs() < 2.0e-3,
+            "trail word {word}: {gpu} vs {cpu}"
+        );
+    }
+}
+
+/// Probe column of the depth-order tests: on the ribbon, away from the head.
+const ORDER_PROBE: usize = 38;
+
+/// The four half-float lanes of target pixel `(x, y)`.
+fn target_texel(words: &[u16], x: usize, y: usize) -> (f32, f32, f32, f32) {
+    let base = (y * TARGET_SIDE + x) * 4;
+    (
+        half_to_f32(words[base]),
+        half_to_f32(words[base + 1]),
+        half_to_f32(words[base + 2]),
+        half_to_f32(words[base + 3]),
+    )
+}
+
+#[test]
+fn gpu_parity_trail_and_sprite_composite_in_depth_order() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
+    let green = Vec4::new(0.0, 1.0, 0.0, 1.0);
+    let trail = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [10.0, 10.0],
+        speed: [2.0, 2.0],
+        direction: Vec3::X,
+        spread_degrees: 0.0,
+        size: [0.05, 0.05],
+        color_start: red,
+        color_end: red,
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        trail_length: abi::MAX_TRAIL_POINTS,
+        ..Default::default()
+    };
+    let sprite = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [10.0, 10.0],
+        speed: [0.0, 0.0],
+        size: [0.8, 0.8],
+        color_start: green,
+        color_end: green,
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 6,
+        ..Default::default()
+    };
+    let settings = trail_settings();
+    // Runs the history frames, then clears and draws one frame so the target
+    // holds exactly the final draw (the head sprites of earlier frames would
+    // otherwise cover the probe along the path).
+    let render = |trail_at: Vec3, sprite_at: Vec3| -> Vec<u16> {
+        let (target, target_view) = target_texture(&device);
+        let emitters = [
+            EmitterInstance::placed(Entity::new(1), trail.clone(), trail_at, Quat::IDENTITY),
+            EmitterInstance::placed(Entity::new(2), sprite.clone(), sprite_at, Quat::IDENTITY),
+        ];
+        let mut state = ParticleState::default();
+        for _ in 0..TRAIL_FRAMES - 1 {
+            state.update(&emitters, settings);
+            submit_frame(
+                &device,
+                &queue,
+                &mut state,
+                &camera,
+                &depth_view,
+                &target_view,
+            );
+        }
+        clear_target(&device, &queue, &target_view);
+        state.update(&emitters, settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        read_target(&device, &queue, &target)
+    };
+    // Near trail over a far sprite: the ribbon must win the probe.
+    let words = render(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+    let (red_lane, green_lane, _, alpha) = target_texel(&words, ORDER_PROBE, 32);
+    assert!(alpha > 0.5, "the probe is covered: {alpha}");
+    assert!(
+        red_lane > green_lane,
+        "the near ribbon composites over the far sprite: red {red_lane} vs green {green_lane}"
+    );
+    // Far trail under a near sprite: the sprite must win the probe.
+    let words = render(Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO);
+    let (red_lane, green_lane, _, alpha) = target_texel(&words, ORDER_PROBE, 32);
+    assert!(alpha > 0.5, "the probe is covered: {alpha}");
+    assert!(
+        green_lane > red_lane,
+        "the near sprite composites over the far ribbon: green {green_lane} vs red {red_lane}"
+    );
+}
+
+#[test]
+fn gpu_parity_args_windows_partition_the_list() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    // An alpha trail emitter: the billboard and ribbon records interleave.
+    let placed = instance(ParticleEmitter {
+        spawn_rate: 400.0,
+        lifetime: [10.0, 10.0],
+        speed: [0.2, 0.2],
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 128,
+        seed: 7,
+        trail_length: abi::MAX_TRAIL_POINTS,
+        ..Default::default()
+    });
+    let settings = trail_settings();
+    let mut state = ParticleState::default();
+    for _ in 0..4 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+    }
+    let args_bytes = crate::read_bytes_back(
+        &device,
+        &queue,
+        state.gpu().expect("particle gpu resources").args(),
+        abi::ARGS_WORDS as u64 * 4,
+    )
+    .expect("args readback");
+    let args: &[u32] = bytemuck::cast_slice(&args_bytes);
+    let live: u32 = (0..abi::DRAW_WINDOWS)
+        .map(|window| {
+            let base = (window * abi::ARGS_WINDOW_WORDS) as usize;
+            args[base + abi::ARGS_INSTANCE_COUNT as usize]
+        })
+        .sum();
+    assert!(live > 0, "the emitter spawned");
+    let bucket = live.div_ceil(abi::DRAW_WINDOWS);
+    let mut total = 0;
+    for window in 0..abi::DRAW_WINDOWS {
+        let base = (window * abi::ARGS_WINDOW_WORDS) as usize;
+        let start = args[base + abi::ARGS_FIRST_INSTANCE as usize];
+        let count = args[base + abi::ARGS_INSTANCE_COUNT as usize];
+        assert_eq!(
+            args[base + abi::ARGS_TRAIL_INSTANCE_COUNT as usize],
+            count,
+            "window {window}: the ribbon covers the sprite's ranks"
+        );
+        assert_eq!(
+            args[base + abi::ARGS_INDEX_INSTANCE_COUNT as usize],
+            count,
+            "window {window}: the mesh covers the sprite's ranks"
+        );
+        assert_eq!(start, window * bucket, "window {window} starts at its rank");
+        let expected = live.saturating_sub(start).min(bucket);
+        assert_eq!(count, expected, "window {window} holds its ranks");
+        total += count;
+    }
+    assert_eq!(total, live, "the windows partition the live list");
 }
 
 /// Near and far half-alpha colours of the cross-style order tests: the near
@@ -1875,7 +2503,8 @@ fn gpu_parity_mixed_styles_publish_depth_windows() {
     }
 }
 
-/// The whole counter buffer: ping-pong list counts and the collider query word.
+/// The counter words of the last recording: both list counts and the event
+/// ring cursor/drops.
 fn read_counters(device: &wgpu::Device, queue: &wgpu::Queue, state: &ParticleState) -> Vec<u32> {
     let gpu = state.gpu().expect("particle gpu resources");
     let bytes =
@@ -1885,6 +2514,660 @@ fn read_counters(device: &wgpu::Device, queue: &wgpu::Queue, state: &ParticleSta
         .chunks_exact(4)
         .map(|word| u32::from_le_bytes(word.try_into().expect("one word")))
         .collect()
+}
+
+/// The event entry at `slot` of the last recording: `(kind, birth, owner,
+/// position, age)`.
+fn read_event(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    state: &ParticleState,
+    slot: u32,
+) -> (u32, u32, u32, Vec3, f32) {
+    let gpu = state.gpu().expect("particle gpu resources");
+    let bytes = crate::read_bytes_back(
+        device,
+        queue,
+        gpu.events(),
+        abi::EVENT_CAPACITY as u64 * abi::EVENT_WORDS as u64 * 4,
+    )
+    .expect("event readback");
+    let words: &[f32] = bytemuck::cast_slice(&bytes);
+    let base = (slot * abi::EVENT_WORDS) as usize;
+    (
+        words[base + abi::EVENT_KIND as usize] as u32,
+        words[base + abi::EVENT_BIRTH as usize].to_bits(),
+        words[base + abi::EVENT_OWNER as usize] as u32,
+        Vec3::new(
+            words[base + abi::EVENT_POSITION as usize],
+            words[base + abi::EVENT_POSITION as usize + 1],
+            words[base + abi::EVENT_POSITION as usize + 2],
+        ),
+        words[base + abi::EVENT_AGE as usize],
+    )
+}
+
+/// The parent emitter of the sub-emitter tests: one particle, killed by age.
+fn dying_parent(sub: SubEmitter) -> ParticleEmitter {
+    ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [0.05, 0.05],
+        speed: [0.0, 0.0],
+        max_particles: 16,
+        seed: 5,
+        sub_emitter: Some(sub),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn gpu_parity_without_sub_emitter_records_no_events() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    let placed = instance(ParticleEmitter {
+        spawn_rate: 120.0,
+        lifetime: [0.02, 0.02],
+        max_particles: 32,
+        ..Default::default()
+    });
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    run_frames(
+        &device,
+        &queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+        &placed,
+        settings,
+        4,
+    );
+    let counters = read_counters(&device, &queue, &state);
+    assert_eq!(
+        counters[abi::EVENT_HEAD as usize],
+        0,
+        "a frame without sub-emitters writes no event"
+    );
+    assert_eq!(counters[abi::EVENT_DROPS as usize], 0);
+}
+
+#[test]
+fn gpu_parity_sub_emitter_spawns_children_on_death() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let child = ParticleEmitter {
+        spawn_rate: 0.0,
+        lifetime: [10.0, 10.0],
+        speed: [1.0, 1.0],
+        spread_degrees: 180.0,
+        size: [0.1, 0.1],
+        max_particles: 16,
+        seed: 9,
+        ..Default::default()
+    };
+    // Off the world origin: the child must spawn at the event position, not
+    // at a zero origin the parent's placement could hide.
+    let origin = Vec3::new(1.5, -2.0, 0.5);
+    let placed = EmitterInstance::placed(
+        Entity::new(1),
+        dying_parent(SubEmitter {
+            on: SubEmitterEvent::Death,
+            count: 3,
+            emitter: Box::new(child.clone()),
+        }),
+        origin,
+        Quat::IDENTITY,
+    );
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    let mut measured: Option<(Vec<f32>, u32)> = None;
+    for _ in 0..8 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        let (words, live) = read_list(&device, &queue, &state);
+        if live >= 3 {
+            measured = Some((words, live));
+            break;
+        }
+    }
+    let (words, count) = measured.expect("the dying parent spawned children");
+    assert_eq!(count, 3, "three children of one death");
+    let (kind, event_birth, event_owner, event_position, event_age) =
+        read_event(&device, &queue, &state, 0);
+    assert_eq!(kind, abi::EVENT_DEATH);
+    assert_eq!(event_birth, 0);
+    assert_eq!(event_owner, 0, "the event belongs to the parent emitter");
+    assert!(
+        (event_position - origin).length() < 1.0e-5,
+        "the event sits at the parent ({event_position:?}), not the world origin"
+    );
+    // One parent emitter: its child owner id starts at the child base.
+    let child_owner = super::SUB_EMITTER_OWNER_BASE;
+    let first_birth = reference::sub_emitter_birth(event_birth, child_owner, kind, event_age, 0);
+    let child_seed =
+        reference::sub_emitter_seed(child.seed, event_birth, child_owner, kind, event_age);
+    assert_ne!(
+        child_seed, child.seed,
+        "the event tag mixes into the child seed even from birth 0"
+    );
+    let child_input = reference::SpawnInput {
+        seed: child_seed,
+        ..reference::SpawnInput::new(
+            &child,
+            event_position,
+            Vec3::Y,
+            camera.position,
+            camera.forward,
+        )
+    };
+    assert_death_children(&words, count, &child_input, first_birth, child_owner);
+    // The same child fields and birth under the parent's seed hash differently:
+    // the child seed is not the parent's.
+    let parent_seeded = reference::SpawnInput {
+        seed: placed.emitter.seed,
+        ..child_input
+    };
+    let as_parent = reference::spawn(&parent_seeded, first_birth);
+    let as_child = reference::spawn(&child_input, first_birth);
+    assert_ne!(
+        as_parent.velocity, as_child.velocity,
+        "a child does not reuse its parent's seed"
+    );
+}
+
+/// Checks the children of one death event against the reference: sorted by
+/// birth, the birth sequence starts at the event tag, each record is the
+/// spawn of its birth under the event-mixed seed, and every owner is the
+/// child id.
+fn assert_death_children(
+    words: &[f32],
+    count: u32,
+    child_input: &reference::SpawnInput,
+    first_birth: u32,
+    child_owner: u32,
+) {
+    // The ring order is not deterministic, so the list slots are not in birth
+    // order: compare the records sorted by birth id.
+    let mut records: Vec<(u32, Vec3, Vec3, u32)> = (0..count as usize)
+        .map(|index| {
+            let base = index * abi::RECORD_WORDS as usize;
+            (
+                words[base + abi::BIRTH as usize].to_bits(),
+                Vec3::new(words[base], words[base + 1], words[base + 2]),
+                Vec3::new(
+                    words[base + abi::VELOCITY as usize],
+                    words[base + abi::VELOCITY as usize + 1],
+                    words[base + abi::VELOCITY as usize + 2],
+                ),
+                words[base + abi::OWNER as usize] as u32,
+            )
+        })
+        .collect();
+    records.sort_by_key(|record| record.0);
+    let mut births = Vec::new();
+    for (index, (birth, position, velocity, owner)) in records.iter().enumerate() {
+        births.push(*birth);
+        let expected_birth = first_birth.wrapping_add(index as u32);
+        assert_eq!(
+            *birth, expected_birth,
+            "the child birth is hashed from the event"
+        );
+        let expected = reference::spawn(child_input, *birth);
+        assert!(
+            (*position - expected.position).length() < 1.0e-5,
+            "child {index} spawns at the event position: {position:?} vs {:?}",
+            expected.position
+        );
+        assert!(
+            (*velocity - expected.velocity).length() < 1.0e-5,
+            "child {index} has the child seed: {velocity:?} vs {:?}",
+            expected.velocity
+        );
+        assert_eq!(
+            *owner, child_owner,
+            "the child owner id is outside the parent range"
+        );
+    }
+    births.sort_unstable();
+    births.dedup();
+    assert_eq!(births.len(), count as usize, "the children are distinct");
+}
+
+#[test]
+fn gpu_parity_sub_emitter_spawns_on_collision() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, COLLISION_DEPTH);
+    let placed = instance(dying_parent(SubEmitter {
+        on: SubEmitterEvent::Collision,
+        count: 2,
+        emitter: Box::new(ParticleEmitter {
+            spawn_rate: 0.0,
+            lifetime: [10.0, 10.0],
+            max_particles: 16,
+            seed: 9,
+            ..Default::default()
+        }),
+    }));
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        collision: ParticleCollision::Kill,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    let mut measured: Option<u32> = None;
+    for _ in 0..4 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        let (_, live) = read_list(&device, &queue, &state);
+        if live >= 2 {
+            measured = Some(live);
+            break;
+        }
+    }
+    assert_eq!(
+        measured,
+        Some(2),
+        "the particle killed by the depth surface spawned two children"
+    );
+    let (kind, _, owner, _, _) = read_event(&device, &queue, &state, 0);
+    assert_eq!(
+        kind,
+        abi::EVENT_COLLISION,
+        "a depth kill records a collision event"
+    );
+    assert_eq!(owner, 0, "the event belongs to the parent emitter");
+}
+
+#[test]
+fn gpu_parity_event_ring_counts_drops() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    // 400 spawns per frame, all dead the next frame: more events than the ring.
+    let placed = instance(ParticleEmitter {
+        spawn_rate: 24_000.0,
+        lifetime: [0.001, 0.001],
+        speed: [0.0, 0.0],
+        max_particles: 400,
+        seed: 1,
+        sub_emitter: Some(SubEmitter {
+            on: SubEmitterEvent::Death,
+            count: 1,
+            emitter: Box::new(ParticleEmitter {
+                spawn_rate: 0.0,
+                lifetime: [10.0, 10.0],
+                max_particles: 16,
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    });
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    for _ in 0..2 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+    }
+    let counters = read_counters(&device, &queue, &state);
+    let head = counters[abi::EVENT_HEAD as usize];
+    let drops = counters[abi::EVENT_DROPS as usize];
+    assert!(
+        head > abi::EVENT_CAPACITY,
+        "the frame produced more events than the ring holds: {head}"
+    );
+    assert_eq!(
+        drops,
+        head - abi::EVENT_CAPACITY,
+        "every event past the capacity is counted exactly once"
+    );
+    let (kind, birth, owner, position, age) = read_event(&device, &queue, &state, 0);
+    assert_eq!(kind, abi::EVENT_DEATH);
+    assert!(birth < 400, "a spawned parent's birth: {birth}");
+    assert_eq!(owner, 0);
+    assert_eq!(position, Vec3::ZERO, "the parents die where they spawned");
+    assert!(age > 0.0, "the event carries the parent age: {age}");
+}
+
+/// The owner word of record `index` in a list readback.
+fn record_owner(words: &[f32], index: usize) -> u32 {
+    words[index * abi::RECORD_WORDS as usize + abi::OWNER as usize] as u32
+}
+
+#[test]
+fn gpu_parity_mesh_sub_emitter_children_draw() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let mesh = crate::mesh::create_sphere(&device, 0.5, 16, 12);
+    // The parent is a billboard that dies; the child is a mesh. The mesh
+    // pipeline is only recorded when a drawn style is a mesh, and a gate that
+    // looks at top-level emitters alone misses the child.
+    let placed = instance(dying_parent(SubEmitter {
+        on: SubEmitterEvent::Death,
+        count: 1,
+        emitter: Box::new(ParticleEmitter {
+            spawn_rate: 0.0,
+            lifetime: [10.0, 10.0],
+            speed: [0.0, 0.0],
+            size: [1.0, 1.0],
+            color_start: Vec4::ONE,
+            color_end: Vec4::ONE,
+            blend: super::ParticleBlend::Alpha,
+            style: ParticleStyle::Mesh,
+            max_particles: 16,
+            seed: 9,
+            ..Default::default()
+        }),
+    }));
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    let mut words = Vec::new();
+    for _ in 0..8 {
+        clear_target(&device, &queue, &target_view);
+        state.update(std::slice::from_ref(&placed), settings);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        state.record(
+            &device,
+            &queue,
+            &mut encoder,
+            &camera,
+            &depth_view,
+            &target_view,
+            1,
+            ParticleLayer::Deferred,
+            Some(&mesh),
+        );
+        queue.submit([encoder.finish()]);
+        let (list, count) = read_list(&device, &queue, &state);
+        let has_child = (0..count as usize)
+            .any(|index| record_owner(&list, index) >= super::SUB_EMITTER_OWNER_BASE);
+        if has_child {
+            words = read_target(&device, &queue, &target);
+            break;
+        }
+    }
+    assert!(!words.is_empty(), "the dying parent spawned a mesh child");
+    let brightest = words
+        .chunks_exact(4)
+        .map(|texel| half_to_f32(texel[3]))
+        .fold(0.0f32, f32::max);
+    assert!(
+        brightest > 0.1,
+        "the mesh child draws, brightest alpha {brightest}"
+    );
+}
+
+#[test]
+fn gpu_parity_owner_ids_stay_with_the_emitter_across_reordering() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let emitter = |burst| ParticleEmitter {
+        spawn_rate: 0.0,
+        burst,
+        lifetime: [10.0, 10.0],
+        speed: [0.0, 0.0],
+        max_particles: 16,
+        seed: 1,
+        ..Default::default()
+    };
+    let left =
+        |burst| EmitterInstance::placed(Entity::new(1), emitter(burst), Vec3::ZERO, Quat::IDENTITY);
+    let right = |burst| {
+        EmitterInstance::placed(
+            Entity::new(2),
+            emitter(burst),
+            Vec3::new(5.0, 0.0, 0.0),
+            Quat::IDENTITY,
+        )
+    };
+    let mut state = ParticleState::default();
+    state.update(&[left(1), right(1)], settings);
+    submit_frame(
+        &device,
+        &queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+    );
+    // The list order flips and both bursts re-arm: the new records must keep
+    // the owner id assigned in the first frame, not the current index.
+    state.update(&[right(2), left(2)], settings);
+    submit_frame(
+        &device,
+        &queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+    );
+    let (words, count) = read_list(&device, &queue, &state);
+    assert_eq!(count, 4, "two per emitter");
+    for index in 0..count as usize {
+        let x = words[index * abi::RECORD_WORDS as usize];
+        let owner = record_owner(&words, index);
+        if x < 2.5 {
+            assert_eq!(owner, 0, "the left emitter keeps its id");
+        } else {
+            assert_eq!(owner, 1, "the right emitter keeps its id");
+        }
+    }
+}
+
+#[test]
+fn gpu_parity_repeated_events_get_distinct_child_births() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, COLLISION_DEPTH);
+    let placed = instance(ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [10.0, 10.0],
+        speed: [0.0, 0.0],
+        max_particles: 16,
+        seed: 5,
+        sub_emitter: Some(SubEmitter {
+            on: SubEmitterEvent::Collision,
+            count: 1,
+            emitter: Box::new(ParticleEmitter {
+                spawn_rate: 0.0,
+                lifetime: [10.0, 10.0],
+                speed: [0.0, 0.0],
+                max_particles: 16,
+                seed: 9,
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    });
+    // The wind keeps pushing the bouncing parent back into the surface, so
+    // the same parent records a collision on frame after frame.
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        wind: Vec3::new(0.0, 0.0, -10.0),
+        collision: ParticleCollision::Bounce {
+            restitution: 0.0,
+            friction: 0.5,
+        },
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    let mut all = Vec::new();
+    for _ in 0..20 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+        let (words, count) = read_list(&device, &queue, &state);
+        // The list holds every child spawned so far: a repeated event reusing
+        // a live child's birth shows up as a duplicate within one frame.
+        let mut births: Vec<u32> = (0..count as usize)
+            .filter(|index| record_owner(&words, *index) >= super::SUB_EMITTER_OWNER_BASE)
+            .map(|index| words[index * abi::RECORD_WORDS as usize + abi::BIRTH as usize].to_bits())
+            .collect();
+        let mut unique = births.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            births.len(),
+            "one frame's live children have distinct births: {births:?}"
+        );
+        births.sort_unstable();
+        all.extend(births);
+    }
+    all.sort_unstable();
+    all.dedup();
+    assert!(
+        all.len() >= 2,
+        "the parent collided on several frames: {all:?}"
+    );
+}
+
+#[test]
+fn gpu_parity_age_expiry_after_a_bounce_records_a_death() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let uniform = camera_uniform();
+    let camera = ParticleCamera::from_uniform(&uniform);
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    // A surface in front of the emitter: the particle is behind it from birth.
+    clear_depth(&device, &queue, &depth_view, raw_for_depth(&uniform, 0.5));
+    let dt = 1.0 / 60.0;
+    let placed = instance(ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [dt * 1.5, dt * 1.5],
+        speed: [0.0, 0.0],
+        max_particles: 16,
+        seed: 5,
+        sub_emitter: Some(SubEmitter {
+            on: SubEmitterEvent::Death,
+            count: 1,
+            emitter: Box::new(ParticleEmitter {
+                spawn_rate: 0.0,
+                lifetime: [10.0, 10.0],
+                max_particles: 16,
+                seed: 9,
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    });
+    let settings = ParticleSettings {
+        dt,
+        gravity: Vec3::ZERO,
+        wind: Vec3::new(0.0, 0.0, -10.0),
+        collision: ParticleCollision::Bounce {
+            restitution: 0.0,
+            friction: 1.0,
+        },
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    // Frame 1: the parent spawns behind the surface; frame 2 integrates it
+    // once (bounce, still alive); frame 3 hits again and its lifetime runs out
+    // in the same step. The event must be a death (lifetime first), not a
+    // collision.
+    for _ in 0..3 {
+        state.update(std::slice::from_ref(&placed), settings);
+        submit_frame(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+    }
+    let (kind, _, _, _, _) = read_event(&device, &queue, &state, 0);
+    assert_eq!(kind, abi::EVENT_DEATH, "expiry wins over the bounce");
+    let (_, count) = read_list(&device, &queue, &state);
+    assert_eq!(count, 1, "the death spawned one child");
 }
 
 #[test]

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=810) reason: "one staging module: the chain words, the partial uploads of the no-readback path, the solver and its device gate share one record contract"
+// qual:allow(srp, file_length=830) reason: "one staging module: the chain words, the partial uploads of the no-readback path, the solver and its device gate share one record contract"
 // qual:allow(srp, max_independent_clusters=5) reason: "staging, the device solver, the pose records and the round-trip tests are the groups of one contract"
 //! GPU ragdoll chain step: staging of one Featherstone chain and the device
 //! solver over `ornis_gpu_avbd::aba`'s `cs_main_chain`.
@@ -167,7 +167,6 @@ const TETHER_LANES: std::ops::Range<u32> = C_TETHER_P..C_DRIVE_AXIS;
 
 impl GpuAbaChain {
     /// Stages `engine`'s chain plus the drive inputs of one tick.
-    // qual:test_helper
     pub fn capture(engine: &FeatherstoneEngine, drive: &GpuDriveTick<'_>) -> Self {
         let links = engine.links_view();
         let link_count = links.len();
@@ -203,7 +202,6 @@ impl GpuAbaChain {
     /// Replaces the per-tick drive input (animated local rotations and live
     /// weights) without touching the simulated state: the next upload carries
     /// the new tick, the chain stays where it is.
-    // qual:test_helper
     // qual:allow(complexity, magic_numbers) reason: "the quaternion lanes of the anim record"
     pub fn set_drive(&mut self, drive: &GpuDriveTick<'_>) {
         for index in 0..self.link_count {
@@ -235,7 +233,6 @@ impl GpuAbaChain {
     /// When a binding names a joint slot outside `pose.joints`, a parent
     /// outside the chain, or the parent references form a self loop or a
     /// cycle (the kernel walks them as a forest).
-    // qual:test_helper
     pub fn set_pose(&mut self, pose: &GpuPoseInput<'_>) {
         assert!(
             pose.bindings
@@ -307,7 +304,13 @@ impl GpuAbaChain {
             return false;
         }
         let base = link * C_WORDS as usize;
-        if self.constants[base + C_KIND as usize] != KIND_FLOATING {
+        // The CPU tether exists only on a floating *root*: kind floating and
+        // no parent joint frame (`FeatherstoneEngine` requires
+        // `Floating && parent.is_none()`). A floating link below a parent
+        // would stage a target the kernel never reads.
+        if self.constants[base + C_KIND as usize] != KIND_FLOATING
+            || self.constants[base + C_PARENT as usize] != NONE
+        {
             return false;
         }
         for (lane, value) in [position.x, position.y, position.z].into_iter().enumerate() {
@@ -676,9 +679,6 @@ impl WgpuAbaSolver {
     /// # Panics
     /// When the device exposes fewer than [`REQUIRED_STORAGE_BUFFERS`]
     /// storage buffers per compute stage.
-    // qual:allow(complexity, max_function_lines=110) reason: "pipeline, bind group and the four chain buffers: one device object's construction"
-    // qual:allow(dry, boilerplate) reason: "the wgpu descriptor constructors are the API's shape, not copy-paste"
-    // qual:allow(complexity, magic_numbers) reason: "word and byte strides of the record layout"
     pub fn new(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
@@ -883,7 +883,6 @@ impl WgpuAbaSolver {
     /// # Panics
     /// When the chain exceeds [`Self::max_links`] or its state records miss
     /// their word stride.
-    // qual:test_helper
     pub fn upload_drive(&self, chain: &GpuAbaChain) {
         Self::assert_state_records(chain, self.max_links);
         self.write_record_lanes(&self.state_buf, &chain.state, S_WORDS, DRIVE_LANES);
@@ -894,6 +893,10 @@ impl WgpuAbaSolver {
     /// dispatch after the upload, so keeping them staged would apply them
     /// twice on the next full [`Self::upload`]. The rest of the device state
     /// is untouched.
+    ///
+    /// A full [`Self::upload`] before that dispatch overwrites the state
+    /// buffer with the cleared host record and the not-yet-consumed impulse
+    /// is lost (the device state it would have joined is replaced too).
     ///
     /// # Panics
     /// When the chain exceeds [`Self::max_links`] or its state records miss
@@ -1024,6 +1027,25 @@ impl WgpuAbaSolver {
         cpass.dispatch_workgroups(1, 1, 1);
     }
 
+    /// Records one fixed chain step of `dt` and submits it without waiting:
+    /// queue order makes every later submission (the frame's IK pass and its
+    /// pose hand-off) observe the step, while the host never blocks on it.
+    /// Like [`Self::record`], it steps the uploaded chain: stage host changes
+    /// (state, drive, impulses) with the partial uploads first.
+    ///
+    /// # Panics
+    /// On a non-finite or non-positive `dt` (the CPU step is a no-op there;
+    /// the caller checks first).
+    pub fn submit(&self, dt: f32) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("physics_aba_chain_submit"),
+            });
+        self.record(&mut encoder, dt);
+        self.queue.submit([encoder.finish()]);
+    }
+
     /// Dispatches one fixed chain step of `dt` and waits for it. The state
     /// buffer is updated in place; nothing is read back. Like
     /// [`Self::record`], it steps the uploaded chain: stage host changes
@@ -1078,8 +1100,6 @@ impl WgpuAbaSolver {
     /// stops stepping (mode `Animated`) leaves its last pose weights behind,
     /// so a consumer either dispatches every tick it reads them or zeroes the
     /// weight lane on the mode change.
-    // qual:api — GPU→GPU pose hand-off seam for the render pass; the device
-    // pose parity test is its first in-tree reader.
     pub fn pose_buffer(&self) -> &wgpu::Buffer {
         &self.pose_buf
     }
@@ -1114,8 +1134,12 @@ impl WgpuAbaSolver {
             "pose copy offset must be 4-byte aligned"
         );
         let size = (joints * POSE_WORDS as usize) as u64 * WORD_BYTES;
+        // `checked_add`: a wrapping sum would let an oversized offset pass
+        // the capacity assert and record an out-of-bounds copy.
         assert!(
-            dst_offset + size <= dst.size(),
+            dst_offset
+                .checked_add(size)
+                .is_some_and(|end| end <= dst.size()),
             "pose copy does not fit the destination buffer"
         );
         encoder.copy_buffer_to_buffer(&self.pose_buf, 0, dst, dst_offset, size);
@@ -1162,7 +1186,6 @@ fn clear_impulse_lanes(state: &mut [u32]) {
 /// Copies `size` bytes of `source` into `readback` on the device, waits and
 /// returns the mapped words. The readback buffer must be `MAP_READ` and at
 /// least `size` bytes; the caller sizes both.
-// qual:allow(test_quality, untested) reason: "the shared body of the two test/tooling readbacks, exercised through them"
 fn read_back(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1476,6 +1499,12 @@ mod tests {
         assert!(!staged.set_tether_pose(staged.link_count, position, orientation));
         assert!(!staged.set_tether_pose(0, Vec3::NAN, orientation));
         assert!(!staged.set_tether_pose(0, position, Quat::from_xyzw(0.0, 0.0, 0.0, f32::NAN)));
+        // Floating kind alone is not enough: the CPU tether needs the root
+        // (`Floating && parent.is_none()`), so a floating-kind record below a
+        // parent is refused too.
+        staged.constants[C_WORDS as usize + C_KIND as usize] = KIND_FLOATING;
+        assert!(!staged.set_tether_pose(1, position, orientation));
+        staged.constants[C_WORDS as usize + C_KIND as usize] = KIND_REVOLUTE;
         assert_eq!(staged.constants, before);
     }
 

@@ -42,8 +42,8 @@ use crate::view_key;
 /// Fourth lane of a packed `vec4` group of words.
 const LANE_W: u32 = 3;
 
-/// Collider buffer of the simulate kernel (group 0, binding 9).
-pub type ColliderList = Storage<f32, 0, 9, ReadOnly>;
+/// Collider buffer of the simulate kernel (group 0, binding 10).
+pub type ColliderList = Storage<f32, 0, 10, ReadOnly>;
 
 /// World rotation quaternion of a box collider.
 #[derive(Clone, Copy)]
@@ -297,10 +297,10 @@ pub fn collide_bodies(
     count: u32,
     collision: CollisionDesc,
     view: ViewDesc,
-) -> Particle {
+) -> BodyCollision {
     // Without a response mode the collider walk is pure work: skip it.
     if collision.mode == COLLISION_NONE {
-        return particle;
+        return BodyCollision { particle, hit: 0.0 };
     }
     // The uniform count is host data: never walk past the uploaded budget.
     let bounded = if count < MAX_COLLIDERS {
@@ -311,12 +311,14 @@ pub fn collide_bodies(
     let mut position = particle.position;
     let mut velocity = particle.velocity;
     let mut lifetime = particle.lifetime;
+    let mut hit = 0.0;
     let radius = particle.size();
     let mut index = 0u32;
     while index < bounded {
         let collider = load_collider(colliders, index);
         let contact = collider_contact(collider, position, radius);
         if contact.hit > 0.0 {
+            hit = 1.0;
             if collision.mode == COLLISION_KILL {
                 lifetime = particle.age;
             }
@@ -337,10 +339,22 @@ pub fn collide_bodies(
         }
         index += 1;
     }
-    particle.with_motion(
-        position,
-        velocity,
-        lifetime,
-        view_key(position, view.camera, view.forward),
-    )
+    BodyCollision {
+        particle: particle.with_motion(
+            position,
+            velocity,
+            lifetime,
+            view_key(position, view.camera, view.forward),
+        ),
+        hit,
+    }
+}
+
+/// Result of testing one particle against the frame's analytic colliders.
+#[derive(Clone, Copy)]
+pub struct BodyCollision {
+    /// Particle after every contact response.
+    pub particle: Particle,
+    /// `1.0` when at least one collider was hit, `0.0` otherwise.
+    pub hit: f32,
 }
