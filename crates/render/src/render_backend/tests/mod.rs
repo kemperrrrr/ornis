@@ -423,6 +423,20 @@ fn present_mode_defaults_to_vsync_and_env_opts_out() {
 }
 
 #[test]
+fn surface_usage_requests_copy_src_only_when_available() {
+    use crate::render_backend::surface_usage;
+    assert_eq!(
+        surface_usage(wgpu::TextureUsages::RENDER_ATTACHMENT),
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        "recording is unavailable, the surface still renders"
+    );
+    assert_eq!(
+        surface_usage(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC),
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+}
+
+#[test]
 fn frame_culling_defaults_auto_and_env_names_every_mode() {
     use crate::FrameCulling;
     use crate::render_backend::{FRAME_CULLING_ENV, frame_culling_for, frame_culling_from_env};

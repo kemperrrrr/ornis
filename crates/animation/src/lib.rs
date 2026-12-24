@@ -74,7 +74,13 @@ pub use blend::{
 
 mod events;
 pub use events::{AnimEvent, AnimEventOut, AnimEventQueue, ClipEvents};
+
+mod movie_clip;
+pub use movie_clip::{ClipError, ClipEvent, Frame, FrameSample, MovieClip, MoviePlayer, PlayState};
+
+mod tween;
 use events::{CursorStep, emit_step};
+pub use tween::{Easing, Lerp, SpriteTransform, Tween, TweenError, TweenStep};
 
 mod ik;
 use ik::apply_ik_stack;

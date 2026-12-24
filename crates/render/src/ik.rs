@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=580) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass and the attach motion history are the whole contract"
+// qual:allow(srp, file_length=405) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass, the ragdoll hand-off and the attach motion history are the whole contract"
 //! GPU IK → FK → joint palette on the render path (issue #381).
 //!
 //! The CPU reference is [`ornis_animation`]'s `apply_ik_stack` →
@@ -8,7 +8,8 @@
 //! `ornis-gpu-ik` writes: `IK → FK → SkinJoint` straight into the palette
 //! storage slot the skinned vertex stage reads at binding 3, then an attach
 //! pass that composes skinned attached objects' node deltas into their
-//! palettes after every solve. An active
+//! palettes after every solve, and a per-object model history that keeps
+//! motion vectors off the CPU reference. An active
 //! ragdoll is blended between IK and FK when the root opts into
 //! [`RagdollCompute::Gpu`](ornis_animation::RagdollCompute): its physical
 //! pose is uploaded, never read back.
@@ -30,10 +31,27 @@
 //! GPU result. The extraction decides, this module only stages what it was
 //! given.
 
-use ornis_animation::{
-    IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_RAGDOLL_JOINT_WORDS,
-    IK_ROOT_META_WORDS, IK_SKELETON_JOINT_WORDS,
+mod attach;
+mod entry;
+mod history;
+mod pose;
+mod stage;
+
+pub use attach::{
+    AttachPalette, AttachStage, copy_attach_previous_models, copy_attach_previous_palettes,
+    publish_attach_models, publish_attach_palettes,
 };
+pub use entry::IkEntry;
+use entry::stage_roots;
+pub(crate) use history::HistoryAlignment;
+pub use history::{
+    HISTORY_MODELS_BINDING, HISTORY_SLOT_NONE, HISTORY_SOURCE_BINDING, HISTORY_SOURCE_COUNT,
+    HISTORY_SOURCE_GENERATION, HISTORY_SOURCE_MAPPING, HISTORY_SOURCE_ORDER_KEPT,
+    HISTORY_SOURCE_WORDS,
+};
+pub use pose::RagdollPoseSource;
+pub use stage::{IkBuffers, IkStage};
+use stage::{StagedWords, patched_nodes};
 
 /// Entry point of the translated IK kernel (`ornis-gpu-ik`).
 pub const IK_ENTRY: &str = "cs_main";
@@ -58,7 +76,7 @@ pub const SCRATCH_AIM_WORDS: u32 = 16;
 const WORKGROUP: u32 = 64;
 
 /// Bytes per storage word.
-const WORD_BYTES: u64 = 4;
+pub(crate) const WORD_BYTES: u64 = 4;
 
 /// Word of the palette slot inside a root record (`IkRootMeta::palette_slot`).
 pub const META_PALETTE_SLOT: u32 = 22;
@@ -99,10 +117,12 @@ pub const META_JOINT_COUNT: u32 = 21;
 
 /// Words per per-object record (mirrors `PerObjectGpu`: model, normal,
 /// previous model, material id, motion flag, padding).
+// qual:api reason: the record geometry is the contract shared with the kernel
 pub const PER_OBJECT_WORDS: u32 = 52;
 /// Word of the model matrix inside a per-object record.
 pub const PER_OBJECT_MODEL: u32 = 0;
 /// Word of the normal matrix inside a per-object record.
+// qual:api reason: the field offset is the contract shared with the kernel
 pub const PER_OBJECT_NORMAL: u32 = 16;
 /// Word of the previous-model matrix inside a per-object record.
 pub const PER_OBJECT_PREVIOUS_MODEL: u32 = 32;
@@ -117,17 +137,8 @@ pub const PER_OBJECT_PREVIOUS_MODEL_BYTES: u64 =
     std::mem::offset_of!(crate::renderer::PerObjectGpu, previous_model) as u64;
 
 const _: () = {
-    // The record widths come from the animation contract; the kernel crate
-    // repeats them in its own layout module and the parity test compares the
-    // two WGSL-visible sides.
-    assert!(IK_JOINT_LOCAL_WORDS == 12);
-    assert!(IK_RAGDOLL_JOINT_WORDS == 12);
-    assert!(IK_EFFECTOR_WORDS == 16);
-    assert!(IK_SKELETON_JOINT_WORDS == 20);
-    assert!(IK_ROOT_META_WORDS == 32);
-    assert!(IK_BASE_PULL_WORDS == 4);
-    assert!(ornis_animation::IK_NODE_WORDS == 36);
-    assert!(ornis_animation::IK_ATTACH_WORDS == 20);
+    // The per-object record is the one the kernel patches: its matrix offsets
+    // are the staging contract both sides address.
     assert!(PER_OBJECT_PREVIOUS_MODEL as u64 * WORD_BYTES == PER_OBJECT_PREVIOUS_MODEL_BYTES);
     assert!(PER_OBJECT_MODEL as u64 * WORD_BYTES == PER_OBJECT_MODEL_BYTES);
     // The attach record's palette fields are the staging contract the
@@ -145,211 +156,6 @@ const _: () = {
 /// The translated IK compute module (checked in, `--check`ed in CI).
 pub fn wgsl_source() -> String {
     include_str!("shaders/ik_generated.wgsl").to_string()
-}
-
-/// One root's packed GPU-IK inputs, staged by the extraction.
-///
-/// Word layouts are the records of `ornis_animation::ik_gpu`; every block
-/// is concatenated in root order and addressed by the offsets in its
-/// [`IkRootMeta`](ornis_animation::IkRootMeta) record.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IkEntry {
-    /// Per-root dispatch records ([`IK_ROOT_META_WORDS`] words each).
-    pub roots: Vec<u32>,
-    /// Pre-IK local pose records ([`IK_JOINT_LOCAL_WORDS`] words each).
-    pub locals: Vec<u32>,
-    /// Skeleton topology records ([`IK_SKELETON_JOINT_WORDS`] words each).
-    pub skeleton: Vec<u32>,
-    /// Packed effector records ([`IK_EFFECTOR_WORDS`] words each).
-    pub effectors: Vec<u32>,
-    /// Ragdoll blend records ([`IK_RAGDOLL_JOINT_WORDS`]
-    /// words each, indexed by joint): staged only when the root opts into
-    /// [`RagdollCompute::Gpu`](ornis_animation::RagdollCompute) and the blend
-    /// is packable. Empty otherwise; the root record's
-    /// [`META_RAGDOLL_ENABLED`] flag then stays `0`.
-    ///
-    /// They ride the side-data buffer after the palette slot list (binding 6),
-    /// so the per-object buffer keeps binding 7 for the attach patch.
-    pub ragdoll: Vec<u32>,
-    /// Node and attachment records appended to the solver scratch
-    /// ([`IK_NODE_WORDS`](ornis_animation::IK_NODE_WORDS) /
-    /// [`IK_ATTACH_WORDS`](ornis_animation::IK_ATTACH_WORDS) each): the
-    /// pre-solved node inputs, the kernel's node global-TRS output and the
-    /// attached objects' records.
-    pub nodes: Vec<u32>,
-    /// Hierarchy node of each node record, in record order (parent records
-    /// precede their children). Extraction-only: the kernel addresses records
-    /// by index.
-    pub node_entities: Vec<ornis_core::Entity>,
-    /// Entity each attachment record places, parallel to the attachment
-    /// records in [`Self::nodes`] (in record order). Staging resolves them to
-    /// their final per-object slot, which the extraction can only predict.
-    pub attach_targets: Vec<ornis_core::Entity>,
-    /// Solver scratch words the records address.
-    pub scratch_words: u32,
-    /// Number of root records (the dispatch size).
-    pub root_count: u32,
-    /// Skeleton root the record belongs to: the per-root buffer cache key and
-    /// the grouping identity across a root's meshes.
-    pub root: ornis_core::Entity,
-}
-
-impl IkEntry {
-    /// The node/attachment words with every attachment slot resolved through
-    /// `slots` (entity → final per-object slot).
-    ///
-    /// The extraction can only predict the custom slots (they follow the
-    /// sphere instances in staged order); staging knows which entries were
-    /// actually drawn, so it patches the records here. Attachments whose
-    /// target did not stage are dropped (their node record counts shrink), so
-    /// the pass never writes a slot that belongs to another object.
-    pub fn nodes_with_slots(
-        &self,
-        slots: &std::collections::HashMap<ornis_core::Entity, u32>,
-    ) -> Vec<u32> {
-        use ornis_animation::{
-            IK_ATTACH_SLOT, IK_ATTACH_WORDS, IK_NODE_ATTACH_COUNT, IK_NODE_ATTACH_OFFSET,
-            IK_NODE_WORDS,
-        };
-        let node_count = self
-            .roots
-            .get(META_NODE_COUNT as usize)
-            .copied()
-            .unwrap_or(0) as usize;
-        if node_count == 0 || self.attach_targets.is_empty() {
-            return self.nodes.clone();
-        }
-        let node_words = node_count * IK_NODE_WORDS as usize;
-        if self.nodes.len() < node_words {
-            return self.nodes.clone();
-        }
-        let node_offset = self
-            .roots
-            .get(META_NODE_OFFSET as usize)
-            .copied()
-            .unwrap_or(0);
-        let mut out: Vec<u32> = self.nodes[..node_words].to_vec();
-        let mut target = 0usize;
-        for node in 0..node_count {
-            let record = node * IK_NODE_WORDS as usize;
-            // The record stores the absolute scratch offset; the words here
-            // start at the node block.
-            let offset = (self.nodes[record + IK_NODE_ATTACH_OFFSET as usize] as usize)
-                .saturating_sub(node_offset as usize);
-            let count = self.nodes[record + IK_NODE_ATTACH_COUNT as usize] as usize;
-            let first = out.len();
-            for attach in 0..count {
-                let source = offset + attach * IK_ATTACH_WORDS as usize;
-                let resolved = self
-                    .attach_targets
-                    .get(target)
-                    .and_then(|entity| slots.get(entity))
-                    .copied();
-                target += 1;
-                let Some(slot) = resolved else {
-                    continue;
-                };
-                let start = source.min(self.nodes.len());
-                let end = (source + IK_ATTACH_WORDS as usize).min(self.nodes.len());
-                let mut words = self.nodes[start..end].to_vec();
-                words.resize(IK_ATTACH_WORDS as usize, 0);
-                words[IK_ATTACH_SLOT as usize] = slot;
-                out.extend_from_slice(&words);
-            }
-            let kept = (out.len() - first) / IK_ATTACH_WORDS as usize;
-            out[record + IK_NODE_ATTACH_OFFSET as usize] = node_offset + first as u32;
-            out[record + IK_NODE_ATTACH_COUNT as usize] = kept as u32;
-        }
-        out
-    }
-}
-
-impl Default for IkEntry {
-    fn default() -> Self {
-        Self {
-            roots: Vec::new(),
-            locals: Vec::new(),
-            skeleton: Vec::new(),
-            effectors: Vec::new(),
-            ragdoll: Vec::new(),
-            nodes: Vec::new(),
-            node_entities: Vec::new(),
-            attach_targets: Vec::new(),
-            scratch_words: 0,
-            root_count: 0,
-            root: ornis_core::Entity::new(0),
-        }
-    }
-}
-
-/// GPU storage buffers of one root, kept across frames and rewritten in
-/// place: the local pose changes every frame, the allocations should not.
-pub struct IkBuffers {
-    roots: wgpu::Buffer,
-    locals: wgpu::Buffer,
-    skeleton: wgpu::Buffer,
-    effectors: wgpu::Buffer,
-    scratch: wgpu::Buffer,
-    slots: wgpu::Buffer,
-}
-
-impl IkBuffers {
-    /// Smallest allocation of the data buffers, so a tiny skeleton never asks
-    /// for a zero-sized buffer (wgpu rejects those). The roots binding is the
-    /// exception: its length is the dispatch count (`arrayLength / meta`), so
-    /// it must be exactly the record block.
-    const MIN_BYTES: u64 = 256;
-
-    /// Set sized for `bytes` (roots exact, the rest at least the minimum).
-    fn with_sizes(device: &wgpu::Device, bytes: &[u64; 6]) -> Self {
-        let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let input = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        Self {
-            roots: buffer("ik root records", bytes[0], input),
-            locals: buffer("ik local pose", bytes[1].max(Self::MIN_BYTES), input),
-            skeleton: buffer("ik skeleton topology", bytes[2].max(Self::MIN_BYTES), input),
-            effectors: buffer("ik effectors", bytes[3].max(Self::MIN_BYTES), input),
-            // `COPY_SRC` lets a gate read the node stage's output back; the
-            // node poses live only in the scratch.
-            scratch: buffer(
-                "ik solver scratch",
-                bytes[4].max(Self::MIN_BYTES),
-                input | wgpu::BufferUsages::COPY_SRC,
-            ),
-            // Palette slot list, then the ragdoll records (side data).
-            slots: buffer(
-                "ik palette slots and ragdoll",
-                bytes[5].max(Self::MIN_BYTES),
-                input,
-            ),
-        }
-    }
-
-    /// The solver scratch buffer: per joint the working pose and FK frames,
-    /// then the aim words and the node/attachment records (see
-    /// [`IkEntry::nodes`]). The node stage writes its global TRS here, so a
-    /// reader can inspect it without a readback pass.
-    pub fn scratch(&self) -> &wgpu::Buffer {
-        &self.scratch
-    }
-
-    /// Whether every buffer is big enough for `bytes` and the roots binding is
-    /// exactly `bytes[0]` (a larger one would inflate the root count).
-    fn fits(&self, bytes: &[u64; 6]) -> bool {
-        self.roots.size() == bytes[0]
-            && self.locals.size() >= bytes[1]
-            && self.skeleton.size() >= bytes[2]
-            && self.effectors.size() >= bytes[3]
-            && self.scratch.size() >= bytes[4]
-            && self.slots.size() >= bytes[5]
-    }
 }
 
 /// Per-root buffer cache of the IK pre-pass: one [`IkBuffers`] per skeleton
@@ -417,26 +223,48 @@ impl IkBufferCache {
             history,
             attach_targets,
         } = stage;
-        let mut roots = entry.roots.clone();
-        if let Some(first) = slots.first() {
-            // The slot list lives in its own binding, so its offset is zero.
-            if let Some(count) = roots.get_mut(META_SLOT_COUNT as usize) {
-                *count = slots.len() as u32;
-            }
-            if let Some(offset) = roots.get_mut(META_SLOT_LIST_OFFSET as usize) {
-                *offset = 0;
-            }
-            if let Some(slot) = roots.get_mut(META_PALETTE_SLOT as usize) {
-                *slot = *first;
-            }
+        let roots = stage_roots(entry, slots);
+        let nodes = patched_nodes(nodes, &roots, &attach_targets);
+        let buffers = self.upload(
+            device,
+            queue,
+            entry,
+            StagedWords {
+                roots: &roots,
+                nodes: &nodes,
+                slots,
+            },
+        );
+        IkDraw {
+            buffers,
+            root_count: entry.root_count,
+            palette_slots: slots.to_vec(),
+            ragdoll_words: entry.ragdoll.len() as u64,
+            ragdoll_pose: entry.ragdoll_pose.clone(),
+            history,
+            attach_targets: attach_targets.iter().map(|target| target.entity).collect(),
+            attach_palette_slots: attach_targets
+                .iter()
+                .filter_map(|target| target.palette.map(|palette| (target.entity, palette.slot)))
+                .collect(),
+            palette_attaches: attach_targets.iter().any(|target| target.palette.is_some()),
         }
-        // The attach records follow the node block in record order, and the
-        // stage list is filtered the same way `nodes_with_slots` dropped
-        // unresolved targets, so entry `i` of the list is record `i` of the
-        // block. Skinned targets carry the palette the attach pass patches.
-        let mut nodes = nodes.to_vec();
-        let node_count = roots.get(META_NODE_COUNT as usize).copied().unwrap_or(0) as usize;
-        patch_attach_palettes(&mut nodes, node_count, &attach_targets);
+    }
+
+    /// Uploads one staged group's word blocks into the root's buffers,
+    /// growing them when the records no longer fit.
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entry: &IkEntry,
+        words: StagedWords<'_>,
+    ) -> crate::ik::Shared<IkBuffers> {
+        let StagedWords {
+            roots,
+            nodes,
+            slots,
+        } = words;
         let bytes = [
             (roots.len() as u64) * WORD_BYTES,
             (entry.locals.len() as u64) * WORD_BYTES,
@@ -461,7 +289,7 @@ impl IkBufferCache {
                 queue.write_buffer(buffer, 0, bytemuck::cast_slice(words));
             }
         };
-        write(&buffers.roots, &roots);
+        write(&buffers.roots, roots);
         write(&buffers.locals, &entry.locals);
         write(&buffers.skeleton, &entry.skeleton);
         write(&buffers.effectors, &entry.effectors);
@@ -477,81 +305,9 @@ impl IkBufferCache {
                 + roots.get(META_NODE_OFFSET as usize).copied().unwrap_or(0))
                 as u64
                 * WORD_BYTES;
-            queue.write_buffer(&buffers.scratch, at, bytemuck::cast_slice(&nodes));
+            queue.write_buffer(&buffers.scratch, at, bytemuck::cast_slice(nodes));
         }
-        IkDraw {
-            buffers,
-            root_count: entry.root_count,
-            palette_slots: slots.to_vec(),
-            history,
-            attach_targets: attach_targets.iter().map(|target| target.entity).collect(),
-            palette_attaches: attach_targets.iter().any(|target| target.palette.is_some()),
-        }
-    }
-}
-
-/// One root group's staging inputs of the IK pre-pass: the packed record,
-/// its node/attachment words already patched with the final per-object
-/// slots, the palette slots the solve writes, and the motion history the
-/// pass rotates.
-pub struct IkStage<'a> {
-    /// The root's packed GPU-IK record.
-    pub entry: &'a IkEntry,
-    /// Node and attachment words with resolved per-object slots.
-    pub nodes: &'a [u32],
-    /// Palette slots the solve writes, in slot order.
-    pub slots: &'a [u32],
-    /// Palette history copies `(previous, current)` per slot.
-    pub history: Vec<(u32, u32)>,
-    /// Attached objects the node stage patches (or, when skinned, whose
-    /// palettes the attach pass patches), in record order.
-    pub attach_targets: Vec<AttachStage>,
-}
-
-/// One attached object staged into the node pass: where its instance record
-/// lives and, for a skinned target drawing through a palette, which palette
-/// the attach pass composes its node delta into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttachStage {
-    /// Attached object.
-    pub entity: ornis_core::Entity,
-    /// Final per-object record slot (keys the attach motion history).
-    pub instance_slot: u32,
-    /// Palette target when the object draws skinned on the GPU; `None`
-    /// keeps the per-object patch.
-    pub palette: Option<AttachPalette>,
-}
-
-/// Palette a skinned attached object draws through: the slot and the joint
-/// count the attach pass transforms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttachPalette {
-    /// Palette slot of the target entry.
-    pub slot: u32,
-    /// Joints written into the slot (the attach pass transforms exactly
-    /// these, never the unused tail).
-    pub joints: u32,
-}
-
-/// Writes the palette fields of the kept attach records in `nodes`:
-/// `node_count` node records come first, the kept attach records follow
-/// contiguously and `targets` names them in the same order.
-fn patch_attach_palettes(nodes: &mut [u32], node_count: usize, targets: &[AttachStage]) {
-    let attach_words = ornis_animation::IK_ATTACH_WORDS as usize;
-    let base = node_count * ornis_animation::IK_NODE_WORDS as usize;
-    for (index, target) in targets.iter().enumerate() {
-        let Some(palette) = target.palette else {
-            continue;
-        };
-        let at = base + index * attach_words;
-        // Targets are the kept records in node order (the caller stages them
-        // that way): a mismatch is a staging bug, not a frame to skip.
-        debug_assert!(at + attach_words <= nodes.len());
-        if at + attach_words > nodes.len() {
-            return;
-        }
-        nodes[at + ornis_animation::IK_ATTACH_PALETTE as usize] = palette.slot;
-        nodes[at + ornis_animation::IK_ATTACH_JOINTS as usize] = palette.joints;
+        buffers
     }
 }
 
@@ -563,6 +319,14 @@ pub struct IkDraw {
     pub root_count: u32,
     /// Palette slots the solve writes, in slot order.
     pub palette_slots: Vec<u32>,
+    /// Ragdoll pose words staged in the side-data buffer
+    /// (`IkEntry::ragdoll.len()`): the region [`Self::record_ragdoll_pose`]
+    /// can fill from the device.
+    pub ragdoll_words: u64,
+    /// Device pose of the root's GPU ragdoll chain, when its owner staged one
+    /// ([`RagdollPoseSource`]): [`Self::record_ragdoll_pose`] overwrites the
+    /// CPU-packed region with it before the solve.
+    pub ragdoll_pose: Option<RagdollPoseSource>,
     /// Motion-vector history copies `(previous, current)` per slot: the
     /// palette lives only on the GPU, so the previous bytes come from the
     /// history buffer instead of a host rebuild. A first-seen slot has no
@@ -572,68 +336,22 @@ pub struct IkDraw {
     /// per-object slots key the attach motion history, and a skinned target's
     /// palette is patched by [`IkDraw::palette_attaches`].
     pub attach_targets: Vec<ornis_core::Entity>,
+    /// Palette slot of every skinned attached object, with its entity: the
+    /// attach pass patches these slots after the solve, so their history is
+    /// published here and copied back next frame keyed by entity (#563).
+    pub attach_palette_slots: Vec<(ornis_core::Entity, u32)>,
     /// Whether any attachment of the group targets a palette: the attach
     /// pass is dispatched only then.
     pub palette_attaches: bool,
 }
 
-/// Records the previous-model copies of `pairs` `(previous, current)` from
-/// the GPU attach history into their per-object records.
-///
-/// Runs before the solve overwrites the model: the record's `previous_model`
-/// becomes the model the attached object was drawn with last frame, without a
-/// readback of the pose to the host (the history never leaves the GPU).
-pub fn copy_attach_previous_models(
-    encoder: &mut wgpu::CommandEncoder,
-    per_object: &wgpu::Buffer,
-    history: &wgpu::Buffer,
-    pairs: &[(u32, u32)],
-) {
-    let record_bytes = std::mem::size_of::<crate::renderer::PerObjectGpu>() as u64;
-    for (from, to) in pairs {
-        copy_attach_matrix(
-            encoder,
-            (history, u64::from(*from) * MATRIX_BYTES),
-            (
-                per_object,
-                u64::from(*to) * record_bytes + PER_OBJECT_PREVIOUS_MODEL_BYTES,
-            ),
-        );
+impl IkDraw {
+    /// Byte offset of the ragdoll records inside the side-data buffer: the
+    /// palette slot list comes first. Consumers of the GPU→GPU hand-off
+    /// ([`Self::record_ragdoll_pose`]) address the region here.
+    pub fn ragdoll_offset(&self) -> u64 {
+        self.palette_slots.len() as u64 * WORD_BYTES
     }
-}
-
-/// Publishes the solved models at `slots` into the attach history for the
-/// next frame's [`copy_attach_previous_models`].
-///
-/// Runs after the solve wrote the model: the history slot of each attached
-/// object keeps the matrix it was drawn with this frame.
-pub fn publish_attach_models(
-    encoder: &mut wgpu::CommandEncoder,
-    per_object: &wgpu::Buffer,
-    history: &wgpu::Buffer,
-    slots: &[u32],
-) {
-    let record_bytes = std::mem::size_of::<crate::renderer::PerObjectGpu>() as u64;
-    for slot in slots {
-        copy_attach_matrix(
-            encoder,
-            (
-                per_object,
-                u64::from(*slot) * record_bytes + PER_OBJECT_MODEL_BYTES,
-            ),
-            (history, u64::from(*slot) * MATRIX_BYTES),
-        );
-    }
-}
-
-/// Copies one model matrix between a per-object record and the attach
-/// history: `source` and `target` are buffer plus byte offset.
-fn copy_attach_matrix(
-    encoder: &mut wgpu::CommandEncoder,
-    source: (&wgpu::Buffer, u64),
-    target: (&wgpu::Buffer, u64),
-) {
-    encoder.copy_buffer_to_buffer(source.0, source.1, target.0, target.1, MATRIX_BYTES);
 }
 
 /// Storage-buffer binding type of the pass.
@@ -660,6 +378,8 @@ pub struct IkCompute {
     /// The attach pass (`cs_main_attach`): composes the skinned attached objects'
     /// node deltas into their palettes after every solve (#563).
     attach_pipeline: wgpu::ComputePipeline,
+    /// The per-object model history pass (`cs_main_history_*`, #563).
+    history: history::HistoryCompute,
     layout: wgpu::BindGroupLayout,
 }
 
@@ -709,6 +429,7 @@ impl IkCompute {
         Self {
             pipeline,
             attach_pipeline,
+            history: history::HistoryCompute::new(device, &shader),
             layout,
         }
     }
@@ -753,6 +474,57 @@ impl IkCompute {
         }
         let bind = self.bind_group(device, draw, palette, per_object);
         dispatch(encoder, &self.attach_pipeline, &bind, draw.root_count);
+    }
+
+    /// Copies the per-object model history into the records' previous model,
+    /// before the solve overwrites the model (#563). `source` carries the slot
+    /// count and the order flag: an order that changed since the history was
+    /// published skips the copy, because a slot may then hold another
+    /// entity's matrix.
+    // qual:allow(srp, max_parameters=6) reason: "the device, the encoder, the history source, the records, the history and the slot count: one dispatch's whole input"
+    pub fn record_history_previous(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
+        history: &wgpu::Buffer,
+        slots: u32,
+    ) {
+        self.history.record_previous(
+            device,
+            encoder,
+            history::HistoryBuffers {
+                source,
+                per_object,
+                history,
+            },
+            slots,
+        );
+    }
+
+    /// Publishes this frame's solved per-object models as next frame's
+    /// history, after the attach pass (#563).
+    // qual:allow(srp, max_parameters=6) reason: "the device, the encoder, the history source, the records, the history and the slot count: one dispatch's whole input"
+    pub fn record_history_publish(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
+        history: &wgpu::Buffer,
+        slots: u32,
+    ) {
+        self.history.record_publish(
+            device,
+            encoder,
+            history::HistoryBuffers {
+                source,
+                per_object,
+                history,
+            },
+            slots,
+        );
     }
 
     /// The bind group of both entries: every binding of the shared layout, so
@@ -804,359 +576,4 @@ fn dispatch(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::skinning::{PALETTE_BYTE_SIZE, SkinJoint};
-
-    fn assert_valid_wgsl(name: &str, source: &str) {
-        let module = naga::front::wgsl::parse_str(source)
-            .unwrap_or_else(|e| panic!("{name} must parse: {e}"));
-        let mut validator = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        );
-        validator
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{name} must validate: {e}"));
-    }
-
-    #[test]
-    fn the_kernel_validates_with_naga() {
-        assert_valid_wgsl("ik", &wgsl_source());
-    }
-
-    #[test]
-    fn the_module_declares_every_binding() {
-        use crate::shaders::declared_bindings;
-        let module = naga::front::wgsl::parse_str(&wgsl_source()).expect("ik module");
-        let bindings = declared_bindings(&module);
-        for binding in [
-            ROOTS_BINDING,
-            LOCALS_BINDING,
-            SKELETON_BINDING,
-            EFFECTORS_BINDING,
-            SCRATCH_BINDING,
-            PALETTES_BINDING,
-            SLOTS_BINDING,
-            PER_OBJECTS_BINDING,
-        ] {
-            assert!(
-                bindings.contains(&(0, binding)),
-                "missing binding {binding}"
-            );
-        }
-        assert!(wgsl_source().contains(&format!("fn {IK_ENTRY}(")));
-    }
-
-    #[test]
-    fn attachment_slots_patch_and_unresolved_ones_drop() {
-        use ornis_animation::{
-            IK_ATTACH_SLOT, IK_ATTACH_WORDS, IK_NODE_ATTACH_COUNT, IK_NODE_ATTACH_OFFSET,
-            IK_NODE_WORDS,
-        };
-        use ornis_core::Entity;
-        let node_offset = 8u32;
-        let kept = Entity::new(3);
-        let dropped = Entity::new(4);
-        let mut nodes = vec![0u32; (IK_NODE_WORDS + 2 * IK_ATTACH_WORDS) as usize];
-        nodes[IK_NODE_ATTACH_OFFSET as usize] = node_offset + IK_NODE_WORDS;
-        nodes[IK_NODE_ATTACH_COUNT as usize] = 2;
-        nodes[IK_NODE_WORDS as usize + IK_ATTACH_SLOT as usize] = 5;
-        nodes[(IK_NODE_WORDS + IK_ATTACH_WORDS) as usize + IK_ATTACH_SLOT as usize] = 6;
-        let mut roots = vec![0u32; IK_ROOT_META_WORDS as usize];
-        roots[META_NODE_OFFSET as usize] = node_offset;
-        roots[META_NODE_COUNT as usize] = 1;
-        let entry = IkEntry {
-            roots,
-            nodes,
-            attach_targets: vec![kept, dropped],
-            ..Default::default()
-        };
-        let mut slots = std::collections::HashMap::new();
-        slots.insert(kept, 7u32);
-        let patched = entry.nodes_with_slots(&slots);
-        assert_eq!(
-            patched[IK_NODE_ATTACH_COUNT as usize], 1,
-            "only the resolved attachment survives"
-        );
-        assert_eq!(
-            patched[IK_NODE_ATTACH_OFFSET as usize],
-            node_offset + IK_NODE_WORDS,
-            "the kept record moves to the attachment block"
-        );
-        assert_eq!(
-            patched[(IK_NODE_WORDS + IK_ATTACH_SLOT) as usize],
-            7,
-            "the slot is the staged one, not the extracted guess"
-        );
-    }
-
-    #[test]
-    fn attach_history_rotates_on_the_gpu() {
-        use crate::renderer::PerObjectGpu;
-        use ornis_core::Entity;
-        let Ok((device, queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
-            eprintln!("SKIPPED (attach_history_rotates_on_the_gpu): no wgpu adapter");
-            return;
-        };
-        let record_bytes = std::mem::size_of::<PerObjectGpu>() as u64;
-        let records: usize = 4;
-        let per_object = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("attach history per-object"),
-            size: record_bytes * records as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let history = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("attach history"),
-            size: MATRIX_BYTES * records as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let initial: Vec<PerObjectGpu> = (0..records)
-            .map(|slot| {
-                let mut record: PerObjectGpu = bytemuck::Zeroable::zeroed();
-                record.model = glam::Mat4::from_translation(glam::Vec3::new(slot as f32, 0.0, 0.0))
-                    .to_cols_array_2d();
-                record
-            })
-            .collect();
-        queue.write_buffer(&per_object, 0, bytemuck::cast_slice(&initial));
-        // The entity was drawn at slot 1 last frame.
-        let previous_matrix = glam::Mat4::from_translation(glam::Vec3::new(41.0, 0.0, 0.0));
-        queue.write_buffer(
-            &history,
-            MATRIX_BYTES,
-            bytemuck::cast_slice(&previous_matrix.to_cols_array()),
-        );
-        let entity = Entity::new(7);
-        let previous = std::collections::HashMap::from([(entity, 1u32)]);
-        let current = std::collections::HashMap::from([(entity, 3u32)]);
-        // The solve's output at the new slot (written by the IK compute in a
-        // real frame; a queue write here).
-        let solved = glam::Mat4::from_translation(glam::Vec3::new(99.0, 0.0, 0.0));
-        queue.write_buffer(
-            &per_object,
-            record_bytes * 3 + PER_OBJECT_MODEL_BYTES,
-            bytemuck::cast_slice(&solved.to_cols_array()),
-        );
-        let pairs: Vec<(u32, u32)> = previous
-            .iter()
-            .filter_map(|(entity, from)| current.get(entity).map(|to| (*from, *to)))
-            .collect();
-        let slots: Vec<u32> = current.values().copied().collect();
-        let mut encoder = device.create_command_encoder(&Default::default());
-        copy_attach_previous_models(&mut encoder, &per_object, &history, &pairs);
-        publish_attach_models(&mut encoder, &per_object, &history, &slots);
-        queue.submit(Some(encoder.finish()));
-
-        let record =
-            crate::read_bytes_back(&device, &queue, &per_object, record_bytes * records as u64)
-                .expect("per-object readback");
-        let record: &[PerObjectGpu] = bytemuck::cast_slice(&record);
-        assert_eq!(
-            glam::Mat4::from_cols_array_2d(&record[3].previous_model),
-            previous_matrix,
-            "the record reprojects from last frame's GPU model"
-        );
-        assert_eq!(
-            glam::Mat4::from_cols_array_2d(&record[1].previous_model),
-            glam::Mat4::ZERO,
-            "another slot's record is untouched"
-        );
-        let history_bytes =
-            crate::read_bytes_back(&device, &queue, &history, MATRIX_BYTES * records as u64)
-                .expect("history readback");
-        let history_models: &[[[f32; 4]; 4]] = bytemuck::cast_slice(&history_bytes);
-        assert_eq!(
-            glam::Mat4::from_cols_array_2d(&history_models[3]),
-            solved,
-            "the solved model becomes the next frame's history"
-        );
-    }
-
-    /// The palette fields land on the kept attach records only, in the
-    /// list's order: a non-skinned record keeps its zero target and the
-    /// node block is untouched.
-    #[test]
-    fn patch_attach_palettes_writes_the_kept_records_in_order() {
-        use ornis_animation::{
-            IK_ATTACH_JOINTS, IK_ATTACH_PALETTE, IK_ATTACH_WORDS, IK_NODE_WORDS,
-        };
-        let node_count = 1usize;
-        let mut nodes =
-            vec![0u32; node_count * IK_NODE_WORDS as usize + 2 * IK_ATTACH_WORDS as usize];
-        let attach_at =
-            |index: usize| node_count * IK_NODE_WORDS as usize + index * IK_ATTACH_WORDS as usize;
-        let targets = [
-            AttachStage {
-                entity: ornis_core::Entity::new(1),
-                instance_slot: 4,
-                palette: Some(AttachPalette { slot: 7, joints: 3 }),
-            },
-            AttachStage {
-                entity: ornis_core::Entity::new(2),
-                instance_slot: 5,
-                palette: None,
-            },
-        ];
-        patch_attach_palettes(&mut nodes, node_count, &targets);
-        assert_eq!(nodes[attach_at(0) + IK_ATTACH_PALETTE as usize], 7);
-        assert_eq!(nodes[attach_at(0) + IK_ATTACH_JOINTS as usize], 3);
-        assert_eq!(
-            nodes[attach_at(1) + IK_ATTACH_PALETTE as usize],
-            0,
-            "a non-skinned target keeps the per-object patch"
-        );
-        assert_eq!(nodes[attach_at(1) + IK_ATTACH_JOINTS as usize], 0);
-        assert!(
-            nodes[..node_count * IK_NODE_WORDS as usize]
-                .iter()
-                .all(|word| *word == 0),
-            "the node block is not touched"
-        );
-    }
-
-    #[test]
-    fn attach_pass_composes_the_node_delta_into_the_palette() {
-        use ornis_animation::{
-            IK_ATTACH_LOCAL, IK_ATTACH_WORDS, IK_NODE_ATTACH_COUNT, IK_NODE_ATTACH_OFFSET,
-            IK_NODE_WORDS, IK_ROOT_META_WORDS,
-        };
-        use ornis_core::Entity;
-        let Ok((device, queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
-            eprintln!(
-                "SKIPPED (attach_pass_composes_the_node_delta_into_the_palette): no wgpu adapter"
-            );
-            return;
-        };
-        // One root, one node, one attached object drawing through palette
-        // slot 0 with two joints. The attach local is the correction; the
-        // main pass would have stored `node_global · correction` there.
-        let mut roots = vec![0u32; IK_ROOT_META_WORDS as usize];
-        roots[META_MODELS_OFFSET as usize] = 0;
-        roots[META_NODE_OFFSET as usize] = 0;
-        roots[META_NODE_COUNT as usize] = 1;
-        let attach_at = IK_NODE_WORDS as usize;
-        let mut nodes = vec![0u32; (IK_NODE_WORDS + IK_ATTACH_WORDS) as usize];
-        nodes[IK_NODE_ATTACH_OFFSET as usize] = IK_NODE_WORDS;
-        nodes[IK_NODE_ATTACH_COUNT as usize] = 1;
-        let delta = glam::Mat4::from_rotation_translation(
-            glam::Quat::from_rotation_z(0.3),
-            glam::Vec3::new(1.0, 2.0, 3.0),
-        );
-        for (word, value) in delta.to_cols_array().iter().enumerate() {
-            nodes[attach_at + IK_ATTACH_LOCAL as usize + word] = value.to_bits();
-        }
-        let entry = IkEntry {
-            roots,
-            nodes,
-            scratch_words: IK_NODE_WORDS + IK_ATTACH_WORDS,
-            root_count: 1,
-            root: Entity::new(1),
-            ..Default::default()
-        };
-        let targets = vec![AttachStage {
-            entity: Entity::new(2),
-            instance_slot: 0,
-            palette: Some(AttachPalette { slot: 0, joints: 2 }),
-        }];
-        let mut cache = IkBufferCache::default();
-        let draw = cache.stage_group(
-            &device,
-            &queue,
-            IkStage {
-                entry: &entry,
-                nodes: &entry.nodes,
-                slots: &[0],
-                history: Vec::new(),
-                attach_targets: targets,
-            },
-        );
-        assert_eq!(
-            draw.attach_targets,
-            vec![Entity::new(2)],
-            "the draw keeps the attached entity for the motion history"
-        );
-        let initial = [
-            glam::Mat4::from_translation(glam::Vec3::X),
-            glam::Mat4::from_scale(glam::Vec3::splat(2.0)),
-        ];
-        let palette = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("attach pass palette"),
-            size: PALETTE_BYTE_SIZE as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut bytes = vec![0u8; PALETTE_BYTE_SIZE];
-        for (index, matrix) in initial.iter().enumerate() {
-            let at = index * std::mem::size_of::<SkinJoint>();
-            bytes[at..at + MATRIX_BYTES as usize]
-                .copy_from_slice(bytemuck::cast_slice(&matrix.to_cols_array()));
-        }
-        queue.write_buffer(&palette, 0, &bytes);
-        let per_object = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("attach pass per-object"),
-            size: std::mem::size_of::<crate::renderer::PerObjectGpu>() as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let compute = IkCompute::new(&device);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        compute.record_attach(&device, &mut encoder, &draw, &palette, &per_object);
-        queue.submit(Some(encoder.finish()));
-        let raw = crate::read_bytes_back(&device, &queue, &palette, PALETTE_BYTE_SIZE as u64)
-            .expect("palette readback");
-        let joints: &[SkinJoint] = bytemuck::cast_slice(&raw);
-        for (index, matrix) in initial.iter().enumerate() {
-            let expected = delta * *matrix;
-            let got = glam::Mat4::from_cols_array_2d(&joints[index].matrix);
-            assert!(
-                got.abs_diff_eq(expected, ornis_animation::CPU_GPU_TOLERANCE),
-                "joint {index} drifts\n gpu {got:?}\n cpu {expected:?}"
-            );
-            let normal = glam::Mat4::from_cols_array_2d(&joints[index].normal_matrix);
-            let expected_normal = ornis_animation::joint_normal_matrix(&expected);
-            assert!(
-                normal.abs_diff_eq(expected_normal, ornis_animation::CPU_GPU_TOLERANCE),
-                "joint {index} normal drifts\n gpu {normal:?}\n cpu {expected_normal:?}"
-            );
-        }
-        assert_eq!(
-            joints[2].matrix, [[0.0; 4]; 4],
-            "joints past the target count stay untouched"
-        );
-    }
-
-    #[test]
-    // qual:allow(test_quality, no_sut) reason: "the constants are the subject: the test asserts the documented palette geometry"
-    fn palette_words_match_the_skin_joint_layout() {
-        // The kernel writes one `SkinJoint` per joint: matrix then normal
-        // matrix, 32 words, 128 joints per 16 KiB slot.
-        assert_eq!(
-            PALETTE_JOINT_WORDS * 4,
-            std::mem::size_of::<SkinJoint>() as u32
-        );
-        assert_eq!(PALETTE_SLOT_WORDS * 4, PALETTE_BYTE_SIZE as u32);
-        assert_eq!(PALETTE_JOINT_WORDS * 128, PALETTE_SLOT_WORDS);
-        // The scratch stride holds the working local, the FK frame and the
-        // model matrix; per root the aim follows.
-        const { assert!(SCRATCH_JOINT_WORDS >= 20 + 16) };
-        const { assert!(SCRATCH_AIM_WORDS >= 16) };
-        // The per-object record the node stage patches is the renderer's.
-        assert_eq!(
-            PER_OBJECT_WORDS as usize * 4,
-            std::mem::size_of::<crate::renderer::PerObjectGpu>()
-        );
-        assert_eq!(
-            std::mem::offset_of!(crate::renderer::PerObjectGpu, normal_matrix) as u32 / 4,
-            PER_OBJECT_NORMAL
-        );
-    }
-}
+mod tests;

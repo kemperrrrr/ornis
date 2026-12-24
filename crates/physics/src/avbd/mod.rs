@@ -122,11 +122,13 @@ mod assembly;
 mod deform;
 mod joints_ext;
 mod pair_csr;
+mod parity;
 mod rows;
 mod sleep;
 
 pub use deform::{ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc};
 use deform::{ContactCsr, SoftContact};
+pub use parity::{ParityChannel, ParityError, ParityLimits, ParityViolation};
 
 #[cfg(test)]
 mod contact_tests;
@@ -485,11 +487,13 @@ struct SweepRollback {
     particles: Vec<Vec3>,
 }
 
-/// One staged colour: per-body systems and flattened compatibility rows.
+/// One staged colour: per-body systems, flattened compatibility rows and the
+/// compacted vertex index list (#350 M4; empty = identity dispatch).
 #[cfg(feature = "gpu")]
 type StagedColour = (
     Vec<crate::gpu::GpuAvbdMultiSystem>,
     Vec<crate::gpu::GpuAvbdRow>,
+    Vec<u32>,
 );
 
 /// Device tail of one joint record that only a gear fills: coordinated joint
@@ -1114,7 +1118,9 @@ impl AvbdEngine {
             let staged = self.gpu_stage_colours(&solver, &coloring, &pair_ranges, &joint_ranges)?;
             let colors: Vec<_> = staged
                 .iter()
-                .map(|(systems, rows)| crate::gpu::GpuAvbdColorInput::new(systems, rows))
+                .map(|(systems, rows, indices)| {
+                    crate::gpu::GpuAvbdColorInput::with_indices(systems, rows, indices)
+                })
                 .collect();
             let host_staging = started.elapsed();
             let scene = if profiling {
@@ -1207,7 +1213,14 @@ impl AvbdEngine {
                 ));
             }
             attach_scene_ranges(&mut systems, pair_ranges, joint_ranges, Some(&in_color));
-            staged.push((systems, rows));
+            // Compaction list: exactly the vertices of this colour, ascending.
+            let indices: Vec<u32> = in_color
+                .iter()
+                .enumerate()
+                .filter(|(_, member)| **member)
+                .map(|(vertex, _)| vertex as u32)
+                .collect();
+            staged.push((systems, rows, indices));
         }
         if staged.is_empty() {
             return Err((
@@ -1457,6 +1470,15 @@ impl AvbdEngine {
             .ok_or_else(|| "device dual scene joint length overflow".to_owned())?;
         let expected_elements = self.gpu_element_count();
         let expected_element_incidence = self.gpu_element_incidence_entries();
+        let expected_sides_off = expected_elements_off;
+        let expected_sides = self.gpu_soft_contact_side_entries();
+        let expected_elements_off = expected_sides_off
+            .checked_add(
+                expected_sides
+                    .checked_mul(ornis_gpu_avbd::SCENE_SIDE_WORDS as usize)
+                    .ok_or_else(|| "device dual scene side length overflow".to_owned())?,
+            )
+            .ok_or_else(|| "device dual scene side length overflow".to_owned())?;
         let expected_element_incidence_off = expected_elements
             .checked_mul(crate::gpu::ELEMENT_WORDS)
             .and_then(|words| expected_elements_off.checked_add(words))
@@ -1464,32 +1486,36 @@ impl AvbdEngine {
         let expected_total_words = expected_element_incidence_off
             .checked_add(expected_element_incidence)
             .ok_or_else(|| "device dual scene element length overflow".to_owned())?;
+        let expected_pairs = GPU_PAIR_INCIDENCES * self.pairs.len() + self.gpu_soft_pair_records();
         if scene.points != expected_points
             || scene.joints_off != expected_words
             || scene.joints != self.joints.len()
             || scene.joint_incidence_off != expected_incidence_off
+            || scene.sides_off != expected_sides_off
+            || scene.sides != expected_sides
             || scene.elements_off != expected_elements_off
             || scene.elements != expected_elements
             || scene.element_incidence_off != expected_element_incidence_off
             || scene.element_incidence != expected_element_incidence
             || scene.words.len() != expected_total_words
-            || scene.pairs != GPU_PAIR_INCIDENCES * (self.pairs.len() + self.soft_contacts.len())
+            || scene.pairs != expected_pairs
         {
             return Err(format!(
-                "device dual scene mismatch: {} points/{expected_points} expected, {} joints/{} expected, joints_off {}/{expected_words} expected, incidence_off {}/{expected_incidence_off} expected, {} incidence/{expected_incidence} expected, elements_off {}/{expected_elements_off} expected, {} elements/{expected_elements} expected, element incidence_off {}/{expected_element_incidence_off} expected, {} element incidence/{expected_element_incidence} expected, {} words/{expected_total_words} expected, {} pair records/{} expected",
+                "device dual scene mismatch: {} points/{expected_points} expected, {} joints/{} expected, joints_off {}/{expected_words} expected, incidence_off {}/{expected_incidence_off} expected, {} incidence/{expected_incidence} expected, sides_off {}/{expected_sides_off} expected, {} sides/{expected_sides} expected, elements_off {}/{expected_elements_off} expected, {} elements/{expected_elements} expected, element incidence_off {}/{expected_element_incidence_off} expected, {} element incidence/{expected_element_incidence} expected, {} words/{expected_total_words} expected, {} pair records/{expected_pairs} expected",
                 scene.points,
                 scene.joints,
                 self.joints.len(),
                 scene.joints_off,
                 scene.joint_incidence_off,
                 scene.joint_incidence,
+                scene.sides_off,
+                scene.sides,
                 scene.elements_off,
                 scene.elements,
                 scene.element_incidence_off,
                 scene.element_incidence,
                 scene.words.len(),
                 scene.pairs,
-                GPU_PAIR_INCIDENCES * (self.pairs.len() + self.soft_contacts.len()),
             ));
         }
         self.gpu_validate_contact_dual_anchors(scene)?;
@@ -1893,6 +1919,46 @@ impl AvbdEngine {
         }
         #[cfg(not(feature = "gpu"))]
         self.cpu_iterations();
+        // Hard equality rows are projected after the penalty race: an
+        // anchored SixDof lock with exactly one free angular axis (the planar
+        // plane lock) is a hard kinematic constraint, but its penalty rows
+        // leave a residual swing whose BDF1 read is a nonzero off-normal spin
+        // that no stiffness removes (measured: 1.34e-3 rad/s at pen 1e5 vs
+        // 1.00e-3 at 1e6, 1.5e-2 at an impact step). The final pose is swung
+        // exactly onto the manifold `qrel = R(e_k, theta) * q_ref`, keeping
+        // the free-axis twist (the SI path projects the same manifold in its
+        // position pass). Only anchored joints (exactly one dynamic side):
+        // with two dynamic bodies the correction has to be split by inertia,
+        // the general joint-projection problem this pass does not open.
+        for j in &self.joints {
+            if j.kind != AvbdJointKind::SixDof {
+                continue;
+            }
+            let Some(k) = crate::joint::sixdof_swing_axis(&j.six_ang) else {
+                continue;
+            };
+            if j.six_ang[k] != AxisConfig::Free {
+                continue;
+            }
+            let a_dynamic = self.bodies[j.a].body_type == BodyType::Dynamic;
+            let b_dynamic = self.bodies[j.b].body_type == BodyType::Dynamic;
+            if a_dynamic == b_dynamic {
+                continue;
+            }
+            let e = SIXDOF_FRAME[k];
+            let qa = self.bodies[j.a].orientation;
+            let qb = self.bodies[j.b].orientation;
+            let qrel = qa.conjugate() * qb;
+            // `qrel * q_ref^-1` is a rotation about the free axis when the
+            // lock is satisfied; keep only its twist and rebuild the rest.
+            let twist = crate::engine::joints::quat_twist(qrel * j.q_ref.conjugate(), e);
+            let qrel_target = Quat::from_axis_angle(e, twist) * j.q_ref;
+            if b_dynamic {
+                self.bodies[j.b].orientation = (qa * qrel_target).normalize();
+            } else {
+                self.bodies[j.a].orientation = (qb * qrel_target.conjugate()).normalize();
+            }
+        }
         // BDF1 velocities + orientation renormalization (deviation from the
         // demo, which never renormalizes: prevents long-term quat drift).
         for h in 0..n {
@@ -2551,7 +2617,7 @@ impl AvbdEngine {
     pub fn gpu_contact_scene(
         &self,
     ) -> Result<GpuContactSceneStaging, crate::gpu::GpuContactSceneError> {
-        use crate::gpu::{GpuContactPair, GpuContactPoint};
+        use crate::gpu::{GpuContactPair, GpuContactPoint, GpuPairSides};
 
         let mut points = Vec::new();
         let mut pairs = Vec::with_capacity(self.pairs.len());
@@ -2610,27 +2676,103 @@ impl AvbdEngine {
         let joints = self.gpu_joint_scene()?;
 
         // Soft contacts share the pair/point regions (#350): one pair record
-        // per contact, appended after the rigid pairs so every rigid index is
-        // unchanged. The unified adjacency then indexes both rosters.
-        let (soft_pairs, soft_points) = self.gpu_soft_scene_records()?;
-        pairs.extend(soft_pairs);
+        // per contact in the legacy form (duplicated per endpoint by the
+        // adjacency ordering below), appended after the rigid pairs so every
+        // rigid index is unchanged.
+        let (soft_pairs, soft_points, soft_pair_sides, soft_sides) =
+            self.gpu_soft_scene_records()?;
         points.extend(soft_points);
-
-        let edges: Vec<_> = pairs.iter().map(|pair| (pair.a, pair.b)).collect();
-        let (order, ranges) =
-            ornis_wgpu_backend::endpoint_adjacency(self.gpu_vertex_count(), &edges)?.into_parts();
-        let ordered: Vec<_> = order
-            .into_iter()
-            .map(|index| pairs[index as usize])
-            .collect();
-        let ranges = ranges
-            .into_iter()
-            .map(|range| (range.start, range.count))
-            .collect();
+        // Weighted soft contacts (#350 M4) list every participant on their
+        // sides; each of them must find the pair in its CSR range. The rigid
+        // prefix keeps its exact legacy record order and ranges; the weighted
+        // records follow, duplicated per record like the legacy pairs (the
+        // primal stamps only the dual owner), and the per-vertex incidence list
+        // is rebuilt so a vertex sees its rigid records then its soft ones.
+        let weighted = soft_pair_sides
+            .iter()
+            .any(|range| range.a_count + range.b_count > 0);
+        let (ordered, ranges, pair_sides) = if weighted {
+            // Both record kinds are duplicated per participant (as the legacy
+            // adjacency does for every pair) so the dual-owner invariant keeps
+            // one point-range writer. The records are then reordered by the
+            // per-vertex incidence list; with no soft incidences that order is
+            // exactly the legacy one, and the rigid prefix keeps its relative
+            // order when soft ones are appended.
+            let mut records: Vec<crate::gpu::GpuContactPair> = pairs.clone();
+            let mut record_sides = vec![GpuPairSides::default(); records.len()];
+            let mut incidences: Vec<(u32, u32)> = Vec::new();
+            for (index, pair) in records.iter().enumerate() {
+                incidences.push((pair.a, index as u32));
+                incidences.push((pair.b, index as u32));
+            }
+            for (contact, record) in soft_pairs.iter().enumerate() {
+                let range = soft_pair_sides[contact];
+                if range.a_count + range.b_count == 0 {
+                    // One legacy record with one incidence per endpoint: the
+                    // adjacency duplicates it into each endpoint's range, so
+                    // each endpoint stamps it once (the CPU sweep shape).
+                    let index = records.len() as u32;
+                    records.push(*record);
+                    record_sides.push(range);
+                    incidences.push((record.a, index));
+                    incidences.push((record.b, index));
+                    continue;
+                }
+                let mut participants = Vec::new();
+                for (start, count) in [
+                    (range.a_start, range.a_count),
+                    (range.b_start, range.b_count),
+                ] {
+                    for entry in 0..count {
+                        participants.push(soft_sides[(start + entry) as usize].vertex);
+                    }
+                }
+                participants.sort_unstable();
+                participants.dedup();
+                for vertex in participants {
+                    let index = records.len() as u32;
+                    records.push(*record);
+                    record_sides.push(range);
+                    incidences.push((vertex, index));
+                }
+            }
+            let (order, ranges) =
+                ornis_wgpu_backend::payload_adjacency(self.gpu_vertex_count(), &incidences)?
+                    .into_parts();
+            let ranges = ranges
+                .into_iter()
+                .map(|range| (range.start, range.count))
+                .collect();
+            let ordered: Vec<_> = order.iter().map(|&index| records[index as usize]).collect();
+            let pair_sides: Vec<_> = order
+                .iter()
+                .map(|&index| record_sides[index as usize])
+                .collect();
+            (ordered, ranges, pair_sides)
+        } else {
+            pairs.extend(soft_pairs);
+            let edges: Vec<_> = pairs.iter().map(|pair| (pair.a, pair.b)).collect();
+            let (order, ranges) =
+                ornis_wgpu_backend::endpoint_adjacency(self.gpu_vertex_count(), &edges)?
+                    .into_parts();
+            let ordered: Vec<_> = order
+                .into_iter()
+                .map(|index| pairs[index as usize])
+                .collect();
+            let ranges = ranges
+                .into_iter()
+                .map(|range| (range.start, range.count))
+                .collect();
+            let pair_sides = vec![GpuPairSides::default(); ordered.len()];
+            (ordered, ranges, pair_sides)
+        };
 
         let mut scene = crate::gpu::GpuContactScene::pack_with_joints(&ordered, &points, &joints)?;
         let joint_ranges = scene.attach_joint_incidence(self.bodies.len(), &joints)?;
-        // Elements are the scene tail after the joint incidence list (#350).
+        // Weighted participants sit between the joint incidence list and the
+        // element region (#350 M4).
+        scene.attach_sides(&pair_sides, &soft_sides)?;
+        // Elements are the scene tail after the side list (#350).
         // The per-vertex ranges they return must be exactly the ranges already
         // staged in the particle system records, or a particle would read a
         // neighbour's element slice.
@@ -4386,6 +4528,8 @@ mod contact_scene_tests {
         // a truncated scene must describe its tail consistently.
         scene.words.truncate(scene.joint_incidence_off);
         scene.joint_incidence = 0;
+        scene.sides_off = scene.words.len();
+        scene.sides = 0;
         scene.elements_off = scene.words.len();
         scene.element_incidence_off = scene.words.len();
         engine
