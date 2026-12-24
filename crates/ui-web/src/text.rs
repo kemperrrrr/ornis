@@ -26,8 +26,7 @@ const WEIGHT_BOLD: &str = "700";
 
 /// Font size in CSS pixels; zero is clamped to one pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(from = "u16", into = "u16")]
-pub struct FontSize(u16);
+pub struct FontSize(#[serde(deserialize_with = "deserialize_font_size")] u16);
 
 impl FontSize {
     /// Constructs a size, clamping `0` to the smallest visible size.
@@ -41,16 +40,11 @@ impl FontSize {
     }
 }
 
-impl From<u16> for FontSize {
-    fn from(px: u16) -> Self {
-        Self::px(px)
-    }
-}
-
-impl From<FontSize> for u16 {
-    fn from(size: FontSize) -> Self {
-        size.0
-    }
+fn deserialize_font_size<'de, D>(deserializer: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(u16::deserialize(deserializer)?.max(MIN_FONT_PX))
 }
 
 impl Default for FontSize {
