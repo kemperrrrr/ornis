@@ -69,7 +69,15 @@ sampled surface distances; for Sprint, source→cut / cut→source were
 0.195442 / 0.258048 for primitive 0 and 0.103862 / 0.119372 for primitive 1,
 versus sampled maxima of 0.055548 / 0.033800 and 0.052936 / 0.050779.
 These comparisons do not measure the true maximum or prove the f64 estimate
-is rounded upward. The 1% budget was added after this run; it is reported by
-the next CI run and is not part of the observations above. The overall run
-was red due to a Clippy lint separately from the successful test job; the
-lint was subsequently fixed.
+is rounded upward. The initial overall run was red due to a separate Clippy
+lint; the lint was subsequently fixed.
+
+In the [next test job 159231092711](https://github.com/kemperrrrr/ornis/actions/runs/51523006136/job/159231092711),
+the probe emitted results for the added 1% budget (0.019445 object units):
+primitive 0 chose near in all four poses; primitive 1 chose near at rest and
+Idle but Source at Dance and Sprint. This demonstrates a pose-dependent
+choice on this fixture, not its visual correctness or a certified bound.
+That job failed separately when the `ornis-llvm2gpu` e2e process received
+SIGSEGV; the pose probe's results were emitted before the failure. A retry was
+cancelled after the job's 25-minute timeout. Neither failure establishes a
+cause or invalidates the need for a complete passing test run.
