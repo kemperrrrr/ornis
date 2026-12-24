@@ -11,8 +11,9 @@
 //! vertical stack of boxes per column), `ORNIS_AVBD_STEPS` the timed steps per
 //! run, `ORNIS_AVBD_SETTLE_STEPS` the settle steps before timing,
 //! `ORNIS_AVBD_WARMUP_STEPS` the untimed steps per run, `ORNIS_AVBD_RUNS` the
-//! timed repetitions and `ORNIS_AVBD_PARITY_STEPS` the horizon of the
-//! correctness gate. Large scenes (4k-10k bodies) need small values, e.g.
+//! timed repetitions and `ORNIS_AVBD_PARITY_STEPS` the horizon of the parity
+//! run (per-step local gate + long drift report). Large scenes (4k-10k bodies)
+//! need small values, e.g.
 //! `ORNIS_AVBD_STACKS=1000 ORNIS_AVBD_PER_STACK=4 ORNIS_AVBD_STEPS=20
 //! ORNIS_AVBD_SETTLE_STEPS=20 ORNIS_AVBD_RUNS=3 ORNIS_AVBD_PARITY_STEPS=20`.
 //!
@@ -25,15 +26,24 @@
 //! median/min/max timing, exact fallback counts and final trajectory drift.
 //! Micro-sweep and batched-dispatch numbers are secondary submission-cost
 //! diagnostics.
+//!
+//! Correctness has two horizons. Every parity step also runs once from the
+//! *same* state on both paths and aggregates that one-step difference into a
+//! per-channel RMS norm over all bodies ([`ornis_physics::avbd::ParityError`]).
+//! That local norm is hard-gated on every scene size, because it measures the
+//! solver disagreement before chaos amplifies it. The long-horizon drift keeps
+//! its unchanged limits on small scenes and is only reported on large ones,
+//! where it is dominated by exponential divergence rather than solver error
+//! (issue #524).
 
-// qual:allow(srp, file_length=456) reason: "one benchmark binary keeps scene construction, timing and the human-readable parity report together; no production API is added"
+// qual:allow(srp, file_length=521) reason: "one benchmark binary keeps scene construction, timing and the human-readable parity report together; no production API is added"
 fn main() {
     work::entry();
 }
 
 mod work {
     use glam::Vec3;
-    use ornis_physics::avbd::AvbdEngine;
+    use ornis_physics::avbd::{AvbdEngine, ParityError, ParityLimits};
     use ornis_physics::gpu::{GpuAvbdPose, GpuStepProfile, WgpuAvbdMultiSolver};
     use ornis_physics::{PhysicsEngine, RigidBody};
     use std::sync::Arc;
@@ -47,8 +57,9 @@ mod work {
     const GROUND_HALF: f32 = 0.5;
     /// Stack pitch along x: wider than a box so neighbours do not touch.
     const STACK_PITCH: f32 = 1.2;
-    /// Ground box extent.
-    const GROUND: Vec3 = Vec3::new(8.0, GROUND_HALF, 8.0);
+    /// Minimum ground half-extent along x/z. The ground grows with the stack
+    /// row so large scenes still stand on it instead of free-falling.
+    const GROUND_HALF_EXTENT: f32 = 8.0;
     const GRAVITY_Y: f32 = -9.81;
     const DT: f32 = 1.0 / 60.0;
     const DEFAULT_STEPS: usize = 120;
@@ -75,13 +86,20 @@ mod work {
     // (position 0.0303 -> 0.05, quaternion 0.0102 -> 0.02, linear velocity
     // 0.0369 -> 0.05, angular velocity 0.0302 -> 0.1). A box stack is chaotic,
     // so this gate can flicker on a Mesa or reduction-order change without a
-    // code change; the one-step local error below is printed to separate
-    // solver disagreement from accumulated chaos.
+    // code change; the one-step local norm is the gate that separates solver
+    // disagreement from accumulated chaos (#524), and these drift limits gate
+    // only the small scenes where they were calibrated.
     const DEFAULT_PARITY_STEPS: usize = 180;
     const POSITION_LIMIT: f32 = 0.05;
     const ORIENTATION_LIMIT: f32 = 0.02;
     const LINEAR_VELOCITY_LIMIT: f32 = 0.05;
     const ANGULAR_VELOCITY_LIMIT: f32 = 0.1;
+    /// Above this body count the long-horizon drift is chaos-dominated and is
+    /// reported, not gated (issue #524 measured 0.206 m of 180-step drift at
+    /// 1k bodies against a 2.4e-4 m one-step local error). The limits above
+    /// are unchanged wherever they still gate; the one-step local norm is the
+    /// correctness gate for every scene size.
+    const DRIFT_GATE_MAX_BODIES: usize = 64;
 
     /// One benchmark configuration: scene shape plus the run lengths.
     ///
@@ -118,6 +136,17 @@ mod work {
             1 + self.stacks * self.per_stack
         }
 
+        /// Whether the unchanged long-horizon drift limits still gate.
+        ///
+        /// They were calibrated on the committed small stack; on a larger
+        /// scene the drift is dominated by chaos and is reported instead
+        /// (issue #524 reserves the informational drift for large scenes, so
+        /// the horizon length does not switch the gate off). The local
+        /// one-step norm is the gate in every configuration.
+        fn drift_gated(self) -> bool {
+            self.bodies() <= DRIFT_GATE_MAX_BODIES
+        }
+
         /// Steps the engine measurement runs in total (untimed + timed).
         fn total_steps(self) -> usize {
             self.warmup_steps + self.runs * self.steps
@@ -141,9 +170,12 @@ mod work {
 
     fn build(stacks: usize, per_stack: usize) -> AvbdEngine {
         let mut e = AvbdEngine::new(Vec3::new(0.0, GRAVITY_Y, 0.0));
+        // The default 4-stack row stays inside the 8 m floor, so its scene is
+        // unchanged; a wide row gets a floor that reaches its outermost column.
+        let ground_half = GROUND_HALF_EXTENT.max(stacks as f32 * (STACK_PITCH / 2.0) + STACK_PITCH);
         e.add_body(RigidBody::new_box(
             Vec3::new(0.0, -GROUND_HALF, 0.0),
-            GROUND,
+            Vec3::new(ground_half, GROUND_HALF, ground_half),
             0.0,
         ));
         for s in 0..stacks {
@@ -285,29 +317,52 @@ mod work {
         (sweep_ms, two_submit, batch_ms)
     }
 
+    /// One parity horizon: the long-horizon drift plus the per-step local
+    /// norm, which is measured on every step from the same input state.
+    struct ParityRun {
+        /// Accumulated trajectory drift after the whole horizon.
+        drift: TrajectoryDrift,
+        /// Worst per-channel local norm over the horizon.
+        local: ParityError,
+        /// 1-based step of the worst position RMS (report context).
+        worst_step: usize,
+    }
+
     /// Short-horizon correctness gate, independent of the longer timing runs.
-    // qual:allow(complexity,error_handling) reason: "benchmark-only parity setup: a device failure invalidates the measurement and must stop the run"
-    fn measure_parity(
+    ///
+    /// Each step runs twice from the *same* state: once on the CPU and once on
+    /// the device. That difference is the local solver error, which chaos has
+    /// not amplified yet. The two long trajectories then continue from their
+    /// own states, so their final drift measures accumulation separately.
+    fn measure_parity_run(
         initial: &AvbdEngine,
-        device: Arc<wgpu::Device>,
-        queue: Arc<wgpu::Queue>,
-        capacities: (usize, usize),
+        solver: Arc<WgpuAvbdMultiSolver>,
         steps: usize,
-    ) -> TrajectoryDrift {
-        let (max_rows, scene_words) = capacities;
-        let n = initial.body_count();
-        let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
-            device,
-            queue,
-            n.next_power_of_two().max(MIN_CAP),
-            max_rows,
-            scene_words,
-        )
-        .expect("parity multi solver");
+    ) -> ParityRun {
         let mut cpu = initial.clone();
         let mut gpu = initial.clone();
-        gpu.set_gpu_multi_solver(Some(Arc::new(solver)));
-        for _ in 0..steps {
+        gpu.set_gpu_multi_solver(Some(solver.clone()));
+        let mut local = ParityError::default();
+        let mut worst_step = 0;
+        for step in 1..=steps {
+            let mut cpu_once = cpu.clone();
+            let mut gpu_once = cpu.clone();
+            gpu_once.set_gpu_multi_solver(Some(solver.clone()));
+            cpu_once.step(DT);
+            gpu_once.step(DT);
+            assert_eq!(
+                gpu_once.gpu_fallback_steps(),
+                0,
+                "local parity step {step} must use device: {:?} {:?}",
+                gpu_once.gpu_last_fallback_reason(),
+                gpu_once.gpu_last_fallback_error()
+            );
+            let error = ParityError::between_engines(&cpu_once, &gpu_once);
+            if error.position_rms > local.position_rms {
+                worst_step = step;
+            }
+            local = local.worst(error);
+            // The long trajectories keep their own accumulated states.
             cpu.step(DT);
             gpu.step(DT);
         }
@@ -318,29 +373,11 @@ mod work {
             gpu.gpu_last_fallback_reason(),
             gpu.gpu_last_fallback_error()
         );
-        trajectory_drift(&cpu, &gpu)
-    }
-
-    /// Long-horizon parity plus the one-step local error from the same input.
-    ///
-    /// The local figure separates solver disagreement from the chaotic
-    /// accumulation the long horizon measures.
-    fn parity_pair(
-        initial: &AvbdEngine,
-        device: Arc<wgpu::Device>,
-        queue: Arc<wgpu::Queue>,
-        capacities: (usize, usize),
-        config: Config,
-    ) -> (TrajectoryDrift, TrajectoryDrift) {
-        let parity = measure_parity(
-            initial,
-            device.clone(),
-            queue.clone(),
-            capacities,
-            config.parity_steps,
-        );
-        let local = measure_parity(initial, device, queue, capacities, 1);
-        (parity, local)
+        ParityRun {
+            drift: trajectory_drift(&cpu, &gpu),
+            local,
+            worst_step,
+        }
     }
 
     /// End-to-end: unified colour assembly, both dual domains, one pose
@@ -372,57 +409,72 @@ mod work {
         (ms, engine.gpu_fallback_steps(), engine, profile)
     }
 
+    /// One settled scene plus the staged capacities derived from it.
+    ///
+    /// Both full-step measurements and the micro-sweep diagnostics start from
+    /// this same snapshot, never from different scene phases.
+    struct Prepared {
+        initial: AvbdEngine,
+        n_bodies: usize,
+        rows: usize,
+        max_rows: usize,
+        scene_words: usize,
+    }
+
+    fn prepare(config: Config) -> Result<Prepared, ornis_physics::gpu::GpuContactSceneError> {
+        let mut initial = build(config.stacks, config.per_stack);
+        for _ in 0..config.settle_steps {
+            initial.step(DT);
+        }
+        let (systems, rows, packed) = initial.gpu_avbd_multi_scene_systems(DT)?;
+        assert_eq!(systems.len(), config.bodies(), "one system per body");
+        Ok(Prepared {
+            initial,
+            n_bodies: config.bodies(),
+            rows: rows.len(),
+            // Joint rows and packed pair/point words are independent budgets.
+            max_rows: (rows.len() * 4).max(MIN_CAP),
+            scene_words: (packed.words.len() * 2).max(MIN_CAP),
+        })
+    }
+
     // qual:allow(complexity,error_handling) reason: "benchmark entry: GPU setup and scene generation are prerequisites, not recoverable measurement inputs"
     // qual:allow(iosp) reason: "benchmark entry: setup, one measurement sequence and the report; the calls are the stages"
     pub fn entry() {
         let config = Config::from_env();
-        let (stacks, per_stack) = (config.stacks, config.per_stack);
         let Some((device, queue, adapter)) = create_device() else {
             return;
         };
-
-        let n_bodies = config.bodies();
-        // Both full-step measurements and the micro-sweep diagnostics start
-        // from this same settled snapshot, never from different scene phases.
-        let mut initial = build(stacks, per_stack);
-        for _ in 0..config.settle_steps {
-            initial.step(DT);
-        }
-        let (systems, rows, packed) = initial
-            .gpu_avbd_multi_scene_systems(DT)
-            .expect("device scene");
-        // Joint rows and packed pair/point words are independent budgets.
-        let max_rows = (rows.len() * 4).max(MIN_CAP);
-        let scene_words = (packed.words.len() * 2).max(MIN_CAP);
-        let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
-            device.clone(),
-            queue.clone(),
-            n_bodies.next_power_of_two().max(MIN_CAP),
-            max_rows,
-            scene_words,
-        )
-        .expect("benchmark multi solver");
-        assert!(solver.runs_on_device(), "multi solver must dispatch");
-        assert_eq!(systems.len(), n_bodies, "one system per body");
-        let (sweep_ms, two_submit_ms, batch_ms) =
-            measure_sweep(config, &initial, &solver, n_bodies);
-        let (parity, local_parity) = parity_pair(
-            &initial,
-            device.clone(),
-            queue.clone(),
-            (max_rows, scene_words),
-            config,
+        let prepared = prepare(config).expect("device scene");
+        let n_bodies = prepared.n_bodies;
+        let solver = Arc::new(
+            WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device.clone(),
+                queue.clone(),
+                n_bodies.next_power_of_two().max(MIN_CAP),
+                prepared.max_rows,
+                prepared.scene_words,
+            )
+            .expect("benchmark multi solver"),
         );
-        let (cpu_ms, cpu_engine) = measure_cpu(config, initial.clone());
-        let (engine_ms, fallbacks, gpu_engine, profile) =
-            measure_engine(config, initial, device, queue, (max_rows, scene_words));
+        assert!(solver.runs_on_device(), "multi solver must dispatch");
+        let (sweep_ms, two_submit_ms, batch_ms) =
+            measure_sweep(config, &prepared.initial, &solver, n_bodies);
+        let parity = measure_parity_run(&prepared.initial, solver, config.parity_steps);
+        let (cpu_ms, cpu_engine) = measure_cpu(config, prepared.initial.clone());
+        let (engine_ms, fallbacks, gpu_engine, profile) = measure_engine(
+            config,
+            prepared.initial,
+            device,
+            queue,
+            (prepared.max_rows, prepared.scene_words),
+        );
         let drift = trajectory_drift(&cpu_engine, &gpu_engine);
-
         report(
             &adapter,
             config,
             n_bodies,
-            rows.len(),
+            prepared.rows,
             cpu_ms,
             sweep_ms,
             two_submit_ms,
@@ -430,28 +482,45 @@ mod work {
             engine_ms,
             fallbacks,
             drift,
-            parity,
-            local_parity,
+            &parity,
             profile,
         );
         assert_eq!(fallbacks, 0, "the full-step measurement must run on device");
-        assert!(parity.position <= POSITION_LIMIT, "parity {parity:?}");
+        gate_parity(config, &parity);
+    }
+
+    /// Enforce the hard local limits on every scene and the unchanged drift
+    /// limits on the small scenes they were calibrated on.
+    fn gate_parity(config: Config, parity: &ParityRun) {
+        let local = ParityLimits::LOCAL_STEP.check(parity.local);
+        assert_eq!(local, Ok(()), "local one-step parity gate");
+        if !config.drift_gated() {
+            return;
+        }
         assert!(
-            parity.orientation <= ORIENTATION_LIMIT,
-            "orientation parity {parity:?}"
+            parity.drift.position <= POSITION_LIMIT,
+            "parity {:?}",
+            parity.drift
         );
         assert!(
-            parity.linear_velocity <= LINEAR_VELOCITY_LIMIT,
-            "linear velocity parity {parity:?}"
+            parity.drift.orientation <= ORIENTATION_LIMIT,
+            "orientation parity {:?}",
+            parity.drift
         );
         assert!(
-            parity.angular_velocity <= ANGULAR_VELOCITY_LIMIT,
-            "angular velocity parity {parity:?}"
+            parity.drift.linear_velocity <= LINEAR_VELOCITY_LIMIT,
+            "linear velocity parity {:?}",
+            parity.drift
+        );
+        assert!(
+            parity.drift.angular_velocity <= ANGULAR_VELOCITY_LIMIT,
+            "angular velocity parity {:?}",
+            parity.drift
         );
     }
 
     /// Print the measured shapes, each labelled with what it actually measures.
-    // qual:allow(srp, max_parameters=14) reason: "one report prints the adapter, four timing distributions, fallback count, every parity field and the step profile without hiding measurement context"
+    // qual:allow(srp, max_parameters=13) reason: "one report prints the adapter, four timing distributions, fallback count, every parity field and the step profile without hiding measurement context"
     #[allow(clippy::too_many_arguments)]
     fn report(
         adapter: &str,
@@ -465,8 +534,7 @@ mod work {
         engine_ms: Sample,
         fallbacks: u64,
         drift: TrajectoryDrift,
-        parity: TrajectoryDrift,
-        local_parity: TrajectoryDrift,
+        parity: &ParityRun,
         profile: Option<GpuStepProfile>,
     ) {
         println!("adapter: {adapter}");
@@ -517,28 +585,64 @@ mod work {
             "final velocity drift: linear {:.6} m/s, angular {:.6} rad/s",
             drift.linear_velocity, drift.angular_velocity
         );
-        println!(
-            "{}-step parity drift: position {:.6} m, max quaternion lane {:.6}",
-            config.parity_steps, parity.position, parity.orientation
-        );
-        println!(
-            "{}-step parity velocity drift: linear {:.6} m/s, angular {:.6} rad/s",
-            config.parity_steps, parity.linear_velocity, parity.angular_velocity
-        );
-        println!(
-            "one-step local parity drift: position {:.6} m, max quaternion lane {:.6}, linear {:.6} m/s, angular {:.6} rad/s",
-            local_parity.position,
-            local_parity.orientation,
-            local_parity.linear_velocity,
-            local_parity.angular_velocity
-        );
+        print_parity(config, parity);
         print_profile(profile, config);
         println!(
-            "parity limits: position {POSITION_LIMIT}, quaternion {ORIENTATION_LIMIT}, linear {LINEAR_VELOCITY_LIMIT}, angular {ANGULAR_VELOCITY_LIMIT}"
+            "drift limits (small scenes only, unchanged): position {POSITION_LIMIT}, quaternion {ORIENTATION_LIMIT}, linear {LINEAR_VELOCITY_LIMIT}, angular {ANGULAR_VELOCITY_LIMIT}"
         );
         println!(
             "(each line: median [min..max] over {} runs of {} steps)",
             config.runs, config.steps
+        );
+    }
+
+    /// Print the long-horizon drift and the gated one-step local norm.
+    fn print_parity(config: Config, parity: &ParityRun) {
+        let drift = parity.drift;
+        let informational = !config.drift_gated();
+        println!(
+            "{}-step parity drift{}: position {:.6} m, max quaternion lane {:.6}",
+            config.parity_steps,
+            if informational {
+                " (informational at this size)"
+            } else {
+                ""
+            },
+            drift.position,
+            drift.orientation
+        );
+        println!(
+            "{}-step parity velocity drift: linear {:.6} m/s, angular {:.6} rad/s",
+            config.parity_steps, drift.linear_velocity, drift.angular_velocity
+        );
+        let local = parity.local;
+        println!(
+            "local one-step parity norm (worst of {} steps, worst position at step {}):",
+            config.parity_steps, parity.worst_step
+        );
+        println!(
+            "  position rms {:.6} m (max {:.6}), rotation rms {:.6} rad (max {:.6})",
+            local.position_rms, local.position_max, local.rotation_rms, local.rotation_max
+        );
+        println!(
+            "  linear rms {:.6} m/s (max {:.6}), angular rms {:.6} rad/s (max {:.6})",
+            local.linear_velocity_rms,
+            local.linear_velocity_max,
+            local.angular_velocity_rms,
+            local.angular_velocity_max
+        );
+        let limits = ParityLimits::LOCAL_STEP;
+        println!(
+            "  gate: worst/limit {:.3} (hard limit 1.0) — limits position {} m, rotation {} rad, linear {} m/s, angular {} rad/s",
+            limits.worst_ratio(local),
+            limits.position_rms,
+            limits.rotation_rms,
+            limits.linear_velocity_rms,
+            limits.angular_velocity_rms
+        );
+        println!(
+            "  drift / local amplification: position {:.0}x (drift m / local rms m), rotation not compared (drift is a max quaternion lane, local norm is rad) (horizon accumulation)",
+            drift.position / local.position_rms.max(1e-12),
         );
     }
 
