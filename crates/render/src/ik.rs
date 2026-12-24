@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=450) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass, the ragdoll hand-off and the attach motion history are the whole contract"
+// qual:allow(srp, file_length=405) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass, the ragdoll hand-off and the attach motion history are the whole contract"
 //! GPU IK → FK → joint palette on the render path (issue #381).
 //!
 //! The CPU reference is [`ornis_animation`]'s `apply_ik_stack` →
@@ -35,8 +35,8 @@ mod attach;
 mod entry;
 mod history;
 mod pose;
+mod stage;
 
-use attach::patch_attach_palettes;
 pub use attach::{
     AttachPalette, AttachStage, copy_attach_previous_models, copy_attach_previous_palettes,
     publish_attach_models, publish_attach_palettes,
@@ -50,6 +50,8 @@ pub use history::{
     HISTORY_SOURCE_WORDS,
 };
 pub use pose::RagdollPoseSource;
+pub use stage::{IkBuffers, IkStage};
+use stage::{StagedWords, patched_nodes};
 
 /// Entry point of the translated IK kernel (`ornis-gpu-ik`).
 pub const IK_ENTRY: &str = "cs_main";
@@ -156,78 +158,6 @@ pub fn wgsl_source() -> String {
     include_str!("shaders/ik_generated.wgsl").to_string()
 }
 
-/// GPU storage buffers of one root, kept across frames and rewritten in
-/// place: the local pose changes every frame, the allocations should not.
-pub struct IkBuffers {
-    roots: wgpu::Buffer,
-    locals: wgpu::Buffer,
-    skeleton: wgpu::Buffer,
-    effectors: wgpu::Buffer,
-    scratch: wgpu::Buffer,
-    slots: wgpu::Buffer,
-}
-
-impl IkBuffers {
-    /// Smallest allocation of the data buffers, so a tiny skeleton never asks
-    /// for a zero-sized buffer (wgpu rejects those). The roots binding is the
-    /// exception: its length is the dispatch count (`arrayLength / meta`), so
-    /// it must be exactly the record block.
-    const MIN_BYTES: u64 = 256;
-
-    /// Set sized for `bytes` (roots exact, the rest at least the minimum).
-    fn with_sizes(device: &wgpu::Device, bytes: &[u64; 6]) -> Self {
-        let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let input = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        Self {
-            roots: buffer("ik root records", bytes[0], input),
-            locals: buffer("ik local pose", bytes[1].max(Self::MIN_BYTES), input),
-            skeleton: buffer("ik skeleton topology", bytes[2].max(Self::MIN_BYTES), input),
-            effectors: buffer("ik effectors", bytes[3].max(Self::MIN_BYTES), input),
-            // `COPY_SRC` lets a gate read the node stage's output back; the
-            // node poses live only in the scratch.
-            scratch: buffer(
-                "ik solver scratch",
-                bytes[4].max(Self::MIN_BYTES),
-                input | wgpu::BufferUsages::COPY_SRC,
-            ),
-            // Palette slot list, then the ragdoll records (side data).
-            // `COPY_SRC` lets a gate read the device-side ragdoll hand-off
-            // back (`IkDraw::record_ragdoll_pose`).
-            slots: buffer(
-                "ik palette slots and ragdoll",
-                bytes[5].max(Self::MIN_BYTES),
-                input | wgpu::BufferUsages::COPY_SRC,
-            ),
-        }
-    }
-
-    /// The solver scratch buffer: per joint the working pose and FK frames,
-    /// then the aim words and the node/attachment records (see
-    /// [`IkEntry::nodes`]). The node stage writes its global TRS here, so a
-    /// reader can inspect it without a readback pass.
-    pub fn scratch(&self) -> &wgpu::Buffer {
-        &self.scratch
-    }
-
-    /// Whether every buffer is big enough for `bytes` and the roots binding is
-    /// exactly `bytes[0]` (a larger one would inflate the root count).
-    fn fits(&self, bytes: &[u64; 6]) -> bool {
-        self.roots.size() == bytes[0]
-            && self.locals.size() >= bytes[1]
-            && self.skeleton.size() >= bytes[2]
-            && self.effectors.size() >= bytes[3]
-            && self.scratch.size() >= bytes[4]
-            && self.slots.size() >= bytes[5]
-    }
-}
-
 /// Per-root buffer cache of the IK pre-pass: one [`IkBuffers`] per skeleton
 /// root, reused while the frame's data fits.
 #[derive(Default)]
@@ -294,13 +224,47 @@ impl IkBufferCache {
             attach_targets,
         } = stage;
         let roots = stage_roots(entry, slots);
-        // The attach records follow the node block in record order, and the
-        // stage list is filtered the same way `nodes_with_slots` dropped
-        // unresolved targets, so entry `i` of the list is record `i` of the
-        // block. Skinned targets carry the palette the attach pass patches.
-        let mut nodes = nodes.to_vec();
-        let node_count = roots.get(META_NODE_COUNT as usize).copied().unwrap_or(0) as usize;
-        patch_attach_palettes(&mut nodes, node_count, &attach_targets);
+        let nodes = patched_nodes(nodes, &roots, &attach_targets);
+        let buffers = self.upload(
+            device,
+            queue,
+            entry,
+            StagedWords {
+                roots: &roots,
+                nodes: &nodes,
+                slots,
+            },
+        );
+        IkDraw {
+            buffers,
+            root_count: entry.root_count,
+            palette_slots: slots.to_vec(),
+            ragdoll_words: entry.ragdoll.len() as u64,
+            ragdoll_pose: entry.ragdoll_pose.clone(),
+            history,
+            attach_targets: attach_targets.iter().map(|target| target.entity).collect(),
+            attach_palette_slots: attach_targets
+                .iter()
+                .filter_map(|target| target.palette.map(|palette| (target.entity, palette.slot)))
+                .collect(),
+            palette_attaches: attach_targets.iter().any(|target| target.palette.is_some()),
+        }
+    }
+
+    /// Uploads one staged group's word blocks into the root's buffers,
+    /// growing them when the records no longer fit.
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entry: &IkEntry,
+        words: StagedWords<'_>,
+    ) -> crate::ik::Shared<IkBuffers> {
+        let StagedWords {
+            roots,
+            nodes,
+            slots,
+        } = words;
         let bytes = [
             (roots.len() as u64) * WORD_BYTES,
             (entry.locals.len() as u64) * WORD_BYTES,
@@ -325,7 +289,7 @@ impl IkBufferCache {
                 queue.write_buffer(buffer, 0, bytemuck::cast_slice(words));
             }
         };
-        write(&buffers.roots, &roots);
+        write(&buffers.roots, roots);
         write(&buffers.locals, &entry.locals);
         write(&buffers.skeleton, &entry.skeleton);
         write(&buffers.effectors, &entry.effectors);
@@ -341,41 +305,10 @@ impl IkBufferCache {
                 + roots.get(META_NODE_OFFSET as usize).copied().unwrap_or(0))
                 as u64
                 * WORD_BYTES;
-            queue.write_buffer(&buffers.scratch, at, bytemuck::cast_slice(&nodes));
+            queue.write_buffer(&buffers.scratch, at, bytemuck::cast_slice(nodes));
         }
-        IkDraw {
-            buffers,
-            root_count: entry.root_count,
-            palette_slots: slots.to_vec(),
-            ragdoll_words: entry.ragdoll.len() as u64,
-            ragdoll_pose: entry.ragdoll_pose.clone(),
-            history,
-            attach_targets: attach_targets.iter().map(|target| target.entity).collect(),
-            attach_palette_slots: attach_targets
-                .iter()
-                .filter_map(|target| target.palette.map(|palette| (target.entity, palette.slot)))
-                .collect(),
-            palette_attaches: attach_targets.iter().any(|target| target.palette.is_some()),
-        }
+        buffers
     }
-}
-
-/// One root group's staging inputs of the IK pre-pass: the packed record,
-/// its node/attachment words already patched with the final per-object
-/// slots, the palette slots the solve writes, and the motion history the
-/// pass rotates.
-pub struct IkStage<'a> {
-    /// The root's packed GPU-IK record.
-    pub entry: &'a IkEntry,
-    /// Node and attachment words with resolved per-object slots.
-    pub nodes: &'a [u32],
-    /// Palette slots the solve writes, in slot order.
-    pub slots: &'a [u32],
-    /// Palette history copies `(previous, current)` per slot.
-    pub history: Vec<(u32, u32)>,
-    /// Attached objects the node stage patches (or, when skinned, whose
-    /// palettes the attach pass patches), in record order.
-    pub attach_targets: Vec<AttachStage>,
 }
 
 /// Uploaded GPU buffers of one entry's IK pass.

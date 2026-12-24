@@ -529,12 +529,13 @@ impl Renderer3D {
         // writes the history buffers; taking it after any of them would invert
         // that order. It needs only the slot count, and the next upload cannot
         // observe the snapshot before this frame's commands are submitted (the
-        // frame state is serialized). Camera passes never publish.
+        // frame state is serialized).
         match role {
             PrepassRole::Main => self.publish_history_alignment(
                 self.history_slots
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
+            // A camera pass never publishes: it only reads the shared history.
             PrepassRole::Camera => {}
         }
         let palette = read_lock(&self.palette_buffer);
