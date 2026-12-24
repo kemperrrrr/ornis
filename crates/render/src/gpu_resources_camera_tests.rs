@@ -92,6 +92,15 @@ fn render_cameras(
     let frame_state = resources.get::<Mutex<GpuFrameState>>().unwrap();
     let mut fs = frame_state.lock().unwrap();
     let buffers = resources.get::<FrameCommandBuffers>().unwrap();
+    // A window frame published these entries; a camera pass draws a filtered
+    // subset of the frame and must not replace them with its own.
+    let sentinel = ornis_core::Entity::new(0xDEAD);
+    fs.renderer.seed_attach_history_for_test(sentinel, 3, 5);
+    fs.renderer.publish_history_for_test();
+    let published = fs.renderer.published_history_for_test();
+    let palette_history = fs.renderer.palette_history_for_test();
+    let pattern = [0xA5u8; 64];
+    queue.write_buffer(&palette_history, 0, &pattern);
     let orders: Vec<&str> = state
         .camera_passes
         .iter()
@@ -99,6 +108,23 @@ fn render_cameras(
         .collect();
     assert_eq!(orders, ["included", "excluded"], "lower order draws first");
     render_camera_passes(device, queue, &mut fs, &mesh, &customs, &mut state, buffers);
+    assert_eq!(
+        fs.renderer.attach_history_for_test(sentinel),
+        (Some(3), Some(5)),
+        "camera passes keep the window frame's attach history"
+    );
+    assert_eq!(
+        fs.renderer.published_history_for_test(),
+        published,
+        "camera passes keep the window frame's dense order and generation"
+    );
+    let palette_history_after =
+        crate::read_bytes_back(device, queue, &palette_history, pattern.len() as u64)
+            .expect("palette history readback");
+    assert_eq!(
+        palette_history_after, pattern,
+        "camera passes keep the palette history"
+    );
     let read = |name: &str| {
         let handle = state
             .cameras
@@ -179,6 +205,7 @@ fn example_engine(device: &wgpu::Device, queue: &wgpu::Queue) -> (Engine, ornis_
     engine.world_mut().insert(GpuSurfaceState {
         size: (64, 64),
         format: config.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
     });
     engine
         .world_mut()

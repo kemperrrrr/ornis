@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <!-- 9-patch HUD frame (issues #496/#497). Sliced with 12px borders:
+       the rounded corners keep their size, the straight edges stretch. -->
+  <rect x="1.5" y="1.5" width="33" height="33" rx="9" ry="9"
+        fill="#121218" fill-opacity="0.88"
+        stroke="#e8a33d" stroke-opacity="0.85" stroke-width="3"/>
+</svg>

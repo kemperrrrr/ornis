@@ -1,5 +1,5 @@
-// qual:allow(srp, file_length=490) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
-// qual:allow(srp, max_independent_clusters=8) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers are separate small formulas"
+// qual:allow(srp, file_length=560) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
+// qual:allow(srp, max_independent_clusters=9) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers and the curve unpack are separate small formulas"
 //! Spawn and simulate kernels.
 //!
 //! The simulate dispatch integrates the source list and appends the survivors
@@ -25,6 +25,8 @@ use ornis_gpu_abi::particles::COL_CAMERA;
 use ornis_gpu_abi::particles::COL_COLLISION;
 use ornis_gpu_abi::particles::COL_COLOR_END;
 use ornis_gpu_abi::particles::COL_COLOR_START;
+use ornis_gpu_abi::particles::COL_CURVE;
+use ornis_gpu_abi::particles::COL_CURVE_KEY;
 use ornis_gpu_abi::particles::COL_EMIT;
 use ornis_gpu_abi::particles::COL_FIELD;
 use ornis_gpu_abi::particles::COL_FIELD_PARAMS;
@@ -45,6 +47,7 @@ use ornis_gpu_abi::particles::COL_VIEW_PROJ;
 use ornis_gpu_abi::particles::COL_WIND;
 use ornis_gpu_abi::particles::COLLISION_KILL;
 use ornis_gpu_abi::particles::COLLISION_NONE;
+use ornis_gpu_abi::particles::CURVE_KEY_COLUMNS;
 use ornis_gpu_abi::particles::DEPTH_CLEAR;
 use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
 use ornis_gpu_abi::particles::FIELD_TURBULENCE;
@@ -63,6 +66,8 @@ use ornis_gpu_shader::gpu_entry;
 use ornis_gpu_shader::sin;
 use ornis_gpu_shader::sqrt;
 
+use crate::Curve;
+use crate::CurveKey;
 use crate::Params;
 use crate::Particle;
 use crate::ParticleParams;
@@ -443,6 +448,7 @@ fn with_motion(
         angle: particle.angle,
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook,
+        curve: particle.curve,
     }
 }
 
@@ -575,6 +581,65 @@ pub fn cs_main_simulate(
     }
 }
 
+/// Column offset of the second interior curve key from [`COL_CURVE_KEY`].
+const KEY1_COLUMN: usize = CURVE_KEY_COLUMNS;
+/// Column offset of the third interior curve key from [`COL_CURVE_KEY`].
+const KEY2_COLUMN: usize = KEY1_COLUMN + CURVE_KEY_COLUMNS;
+/// Column offset of the fourth interior curve key from [`COL_CURVE_KEY`].
+const KEY3_COLUMN: usize = KEY2_COLUMN + CURVE_KEY_COLUMNS;
+
+/// The interior curve keys of a spawn block: the count and the four keys, two
+/// `vec4` columns each (`(time, size, red, green)`, `(blue, alpha, ·, ·)`).
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+// qual:allow(dry, boilerplate) reason: "the key columns are a fixed unrolled sequence: the translator has no arrays or generics to loop over them"
+fn curve_from_params(params: Params) -> Curve {
+    let (count, _, _, _) = column::<{ COL_CURVE }>(params);
+    let (k0_time, k0_size, k0_red, k0_green) = column::<{ COL_CURVE_KEY }>(params);
+    let (k0_blue, k0_alpha, _, _) = column::<{ COL_CURVE_KEY + 1 }>(params);
+    let (k1_time, k1_size, k1_red, k1_green) = column::<{ COL_CURVE_KEY + KEY1_COLUMN }>(params);
+    let (k1_blue, k1_alpha, _, _) = column::<{ COL_CURVE_KEY + KEY1_COLUMN + 1 }>(params);
+    let (k2_time, k2_size, k2_red, k2_green) = column::<{ COL_CURVE_KEY + KEY2_COLUMN }>(params);
+    let (k2_blue, k2_alpha, _, _) = column::<{ COL_CURVE_KEY + KEY2_COLUMN + 1 }>(params);
+    let (k3_time, k3_size, k3_red, k3_green) = column::<{ COL_CURVE_KEY + KEY3_COLUMN }>(params);
+    let (k3_blue, k3_alpha, _, _) = column::<{ COL_CURVE_KEY + KEY3_COLUMN + 1 }>(params);
+    Curve {
+        count,
+        key0: CurveKey {
+            time: k0_time,
+            size: k0_size,
+            red: k0_red,
+            green: k0_green,
+            blue: k0_blue,
+            alpha: k0_alpha,
+        },
+        key1: CurveKey {
+            time: k1_time,
+            size: k1_size,
+            red: k1_red,
+            green: k1_green,
+            blue: k1_blue,
+            alpha: k1_alpha,
+        },
+        key2: CurveKey {
+            time: k2_time,
+            size: k2_size,
+            red: k2_red,
+            green: k2_green,
+            blue: k2_blue,
+            alpha: k2_alpha,
+        },
+        key3: CurveKey {
+            time: k3_time,
+            size: k3_size,
+            red: k3_red,
+            green: k3_green,
+            blue: k3_blue,
+            alpha: k3_alpha,
+        },
+    }
+}
+
 /// Initializes the spawns of this frame: `spawn_count` particles starting at
 /// `first_birth`, placed after the simulated survivors.
 ///
@@ -639,6 +704,7 @@ pub fn cs_main_spawn(
                 frame_mode,
                 atlas_columns,
                 atlas_rows,
+                curve: curve_from_params(params),
                 camera,
                 forward,
             };
