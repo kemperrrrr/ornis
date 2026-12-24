@@ -83,11 +83,19 @@ impl HudModel {
             return None;
         }
         match action {
-            UiAction::Pressed { id, action } if action == CLOSE_ACTION => {
-                self.modal = None;
-                Some(ToEngine::Dismissed { id })
+            UiAction::Pressed { action, .. } if action == CLOSE_ACTION => {
+                let modal = self.modal.take()?;
+                Some(ToEngine::Dismissed { id: modal.id })
             }
-            UiAction::Pressed { id, action } => Some(ToEngine::Pressed { id, action }),
+            UiAction::Pressed { id, action } => {
+                if matches!(
+                    self.find(&id),
+                    Some(UiWidget::Button { enabled: false, .. })
+                ) {
+                    return None;
+                }
+                Some(ToEngine::Pressed { id, action })
+            }
             UiAction::Toggled { id, checked } => {
                 self.set_checked(&id, checked);
                 Some(ToEngine::Toggled { id, checked })
@@ -130,43 +138,37 @@ impl HudModel {
         };
         let following = *offset >= *max_offset;
         children.push(UiWidget::Label { line: entry.line });
-        if children.len() > LOG_CAP {
-            children.remove(0);
+        let removed = children.len().saturating_sub(LOG_CAP);
+        if removed > 0 {
+            children.drain(..removed);
         }
         *max_offset = (children.len() as u32).saturating_sub(*rows);
         *offset = if following {
             *max_offset
         } else {
-            (*offset).min(*max_offset)
+            let shift = u32::try_from(removed).unwrap_or(u32::MAX);
+            (*offset).saturating_sub(shift).min(*max_offset)
         };
     }
 
-    /// Finds a node in the widget tree or the modal body.
+    /// Finds a node in the modal body first, then in the widget tree.
     fn find(&self, id: &WidgetId) -> Option<&UiWidget> {
-        self.widgets
-            .iter()
-            .find_map(|widget| widget.find(id))
-            .or_else(|| {
-                self.modal
-                    .as_ref()?
-                    .body
-                    .iter()
-                    .find_map(|widget| widget.find(id))
-            })
+        self.modal
+            .as_ref()
+            .and_then(|modal| modal.body.iter().find_map(|widget| widget.find(id)))
+            .or_else(|| self.widgets.iter().find_map(|widget| widget.find(id)))
     }
 
-    /// Finds a node in the widget tree or the modal body, mutably.
+    /// Finds a node in the modal body first, then in the widget tree, mutably.
     fn find_mut(&mut self, id: &WidgetId) -> Option<&mut UiWidget> {
         if let Some(found) = self
-            .widgets
-            .iter_mut()
-            .find_map(|widget| widget.find_mut(id))
+            .modal
+            .as_mut()
+            .and_then(|modal| modal.body.iter_mut().find_map(|widget| widget.find_mut(id)))
         {
             return Some(found);
         }
-        self.modal
-            .as_mut()?
-            .body
+        self.widgets
             .iter_mut()
             .find_map(|widget| widget.find_mut(id))
     }
@@ -413,5 +415,81 @@ mod tests {
         let json = serde_json::to_string(&hud).expect("model serializes");
         let back: HudModel = serde_json::from_str(&json).expect("model parses");
         assert_eq!(back, hud);
+    }
+
+    #[test]
+    fn close_without_modal_and_disabled_buttons_produce_no_message() {
+        let mut hud = HudModel::default();
+        hud.apply(ToUi::Widgets {
+            widgets: vec![UiWidget::Button {
+                id: "locked".into(),
+                label: RichLine::plain("Locked"),
+                action: "unlock".into(),
+                enabled: false,
+            }],
+        });
+        assert_eq!(
+            hud.interact(press("inv", CLOSE_ACTION)),
+            None,
+            "closing when no modal is open must not emit Dismissed"
+        );
+        assert_eq!(
+            hud.interact(press("locked", "unlock")),
+            None,
+            "disabled buttons must not emit Pressed"
+        );
+    }
+
+    #[test]
+    fn modal_widgets_take_precedence_in_find_and_log_shifts_offset_on_cap() {
+        let mut hud = HudModel::default();
+        hud.apply(ToUi::Widgets {
+            widgets: vec![
+                UiWidget::Checkbox {
+                    id: "dup".into(),
+                    label: RichLine::plain("Bg"),
+                    checked: false,
+                },
+                scroll(0, 0),
+            ],
+        });
+        hud.apply(ToUi::Open {
+            id: "dlg".into(),
+            title: RichLine::plain("Dialog"),
+            body: vec![UiWidget::Checkbox {
+                id: "dup".into(),
+                label: RichLine::plain("Modal"),
+                checked: true,
+            }],
+        });
+        assert_eq!(hud.checked(&WidgetId::new("dup")), Some(true));
+        hud.apply(ToUi::Close);
+
+        for index in 0..LOG_CAP {
+            hud.apply(ToUi::Log {
+                scroll: "log".into(),
+                entry: LogEntry {
+                    line: RichLine::plain(format!("entry {index}")),
+                },
+            });
+        }
+        hud.interact(UiAction::Scrolled {
+            id: "log".into(),
+            offset: 5,
+        });
+        hud.apply(ToUi::Log {
+            scroll: "log".into(),
+            entry: LogEntry {
+                line: RichLine::plain("overflow"),
+            },
+        });
+        assert_eq!(
+            hud.find(&WidgetId::new("log")).and_then(|w| match w {
+                UiWidget::Scroll { offset, .. } => Some(*offset),
+                _ => None,
+            }),
+            Some(4),
+            "scrolled-up reader shifts offset when oldest entry is evicted"
+        );
     }
 }

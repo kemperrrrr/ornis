@@ -140,7 +140,8 @@ pub enum BridgeError {
     Closed,
 }
 
-/// In-process pair of HUD endpoints over crossbeam channels.
+/// In-process pair of HUD endpoints over unbounded crossbeam channels
+/// (intended for tests and in-process demos).
 pub struct Bridge;
 
 impl Bridge {

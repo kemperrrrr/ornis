@@ -55,7 +55,9 @@ impl UiAction {
 /// handler of the scroll area both go through it, so a drag can never leave
 /// the content range.
 pub fn clamp_offset(offset: u32, delta: i64, max: u32) -> u32 {
-    (i64::from(offset) + delta).clamp(0, i64::from(max)) as u32
+    i64::from(offset)
+        .saturating_add(delta)
+        .clamp(0, i64::from(max)) as u32
 }
 
 /// One node of the HUD tree.

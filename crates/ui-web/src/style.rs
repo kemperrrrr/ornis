@@ -12,6 +12,8 @@
 //!
 //! Everything here is plain data → string: no browser API, unit-testable.
 
+use std::fmt::Write as _;
+
 use crate::text::FontWeight;
 
 /// Height of one log row in CSS pixels (scroll math).
@@ -72,19 +74,78 @@ impl FontFace {
     }
 
     /// The `@font-face` block, ready for a `<style>` element.
+    ///
+    /// Unsafe source URLs (such as `javascript:`, quotes or control
+    /// characters) are dropped; family, URL and format strings are CSS-escaped.
     pub fn css(&self) -> String {
         let sources: Vec<String> = self
             .sources
             .iter()
-            .map(|source| format!("url(\"{}\") format(\"{}\")", source.url, source.format))
+            .filter(|source| is_safe_asset_url(&source.url))
+            .map(|source| {
+                format!(
+                    "url(\"{}\") format(\"{}\")",
+                    escape_css_string(&source.url),
+                    escape_css_string(&source.format)
+                )
+            })
             .collect();
+        if sources.is_empty() {
+            return String::new();
+        }
         format!(
             "@font-face {{ font-family: \"{}\"; font-weight: {}; src: {}; }}",
-            self.family,
+            escape_css_string(&self.family),
             self.weight.css_value(),
             sources.join(", ")
         )
     }
+}
+
+/// Whether `url` is a safe relative asset path or `http(s)://` URL.
+///
+/// Rejects empty strings, leading/trailing whitespace, control characters,
+/// quotes, angle brackets, backslashes, protocol-relative `//` URLs and any
+/// non-HTTP(S) scheme (such as `javascript:` or `data:`).
+pub(crate) fn is_safe_asset_url(url: &str) -> bool {
+    if url.is_empty() || url.trim() != url {
+        return false;
+    }
+    if url
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '"' | '\'' | '<' | '>' | '\\'))
+    {
+        return false;
+    }
+    let scheme_end = url.find([':', '/', '?', '#']);
+    if let Some(colon) = scheme_end
+        && url.as_bytes()[colon] == b':'
+    {
+        let scheme = &url[..colon];
+        let rest = &url[colon + 1..];
+        return (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && rest.starts_with("//");
+    }
+    !url.starts_with("//")
+}
+
+/// Escapes a string for safe inclusion inside CSS double quotes in a `<style>`
+/// block.
+fn escape_css_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\0' => out.push_str("\\fffd "),
+            '<' => out.push_str("\\3c "),
+            ch if ch.is_control() => {
+                let _ = write!(out, "\\{:x} ", u32::from(ch));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 /// 9-patch panel: one image whose corners keep their size while the edges
@@ -202,5 +263,37 @@ mod tests {
         unique.dedup();
         assert_eq!(unique.len(), classes.len(), "one class per anchor");
         assert_eq!(Anchor::Center.class(), "ui-anchor-center");
+    }
+
+    #[test]
+    fn font_face_escapes_css_strings_and_rejects_unsafe_urls() {
+        let face = FontFace::new("Inter\"; }</style><script>\n\r\0\\")
+            .with_source(FontSource::woff2("javascript:alert(1)"))
+            .with_source(FontSource::woff2("JAVASCRIPT:alert(1)"))
+            .with_source(FontSource::woff2("data:text/html,<script>"))
+            .with_source(FontSource::woff2("bad\";url(x)"))
+            .with_source(FontSource::woff2("bad\nline.woff2"))
+            .with_source(FontSource {
+                url: "/fonts/Inter.woff2".into(),
+                format: "woff2\"</style>".into(),
+            });
+        let css = face.css();
+        assert!(!css.contains("javascript:"), "js scheme dropped: {css}");
+        assert!(!css.contains("data:"), "data scheme dropped: {css}");
+        assert!(!css.contains("</style>"), "tag breakout escaped: {css}");
+        assert!(!css.contains('\n'), "newline escaped: {css}");
+        assert!(!css.contains('\r'), "cr escaped: {css}");
+        assert!(!css.contains('\0'), "nul escaped: {css}");
+        assert!(
+            css.contains("/fonts/Inter.woff2"),
+            "valid source kept: {css}"
+        );
+        assert!(css.contains("\\3c /style>"), "angle bracket escaped: {css}");
+
+        let only_bad = FontFace::new("Inter").with_source(FontSource::woff2("javascript:alert(1)"));
+        assert!(
+            only_bad.css().is_empty(),
+            "face with no safe sources emits nothing"
+        );
     }
 }

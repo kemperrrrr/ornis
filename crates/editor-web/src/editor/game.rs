@@ -28,6 +28,8 @@ const INVENTORY_ROWS: u32 = 8;
 const LOG_ID: &str = "log";
 /// Identity of the statistics checkbox.
 const STATS_ID: &str = "stats";
+/// Identity of the background button that opens the inventory window.
+const OPEN_INVENTORY_ID: &str = "open-inventory";
 /// Identity of the inventory window.
 const INVENTORY_ID: &str = "inventory";
 /// Button action prefix that selects an entity by key.
@@ -186,7 +188,7 @@ fn hud_widgets(state: &EditorState) -> Vec<UiWidget> {
                     enabled: true,
                 },
                 UiWidget::Button {
-                    id: WidgetId::new("inventory"),
+                    id: WidgetId::new(OPEN_INVENTORY_ID),
                     label: RichLine::plain("Inventory"),
                     action: "open_inventory".into(),
                     enabled: true,
@@ -369,6 +371,10 @@ mod tests {
                 assert_eq!(children.len(), 5, "logo, play, spawn, inventory, stats");
                 assert!(
                     matches!(&children[1], UiWidget::Button { label, .. } if label.plain_text() == "Play")
+                );
+                assert!(
+                    matches!(&children[3], UiWidget::Button { id, action, .. } if id.as_str() == OPEN_INVENTORY_ID && action == "open_inventory"),
+                    "inventory launcher has a distinct id from the modal window"
                 );
             }
             other => panic!("unexpected widget: {other:?}"),

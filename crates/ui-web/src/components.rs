@@ -15,7 +15,7 @@ use dioxus::prelude::*;
 
 use crate::hud::{HudModel, Modal};
 use crate::message::WidgetId;
-use crate::style::{Anchor, FontFace, HUD_PATCH, LOG_ROW_PX, NinePatch};
+use crate::style::{Anchor, FontFace, HUD_PATCH, LOG_ROW_PX, NinePatch, is_safe_asset_url};
 use crate::text::RichLine;
 use crate::widget::{UiAction, UiWidget, clamp_offset};
 
@@ -126,13 +126,19 @@ pub fn UiCheckbox(
     }
 }
 
+/// Returns `src` when it is a safe asset URL, or an empty string otherwise.
+fn safe_image_src(src: &str) -> &str {
+    if is_safe_asset_url(src) { src } else { "" }
+}
+
 /// Image from the page's asset root.
 #[component]
 pub fn UiImage(src: String, alt: String, #[props(default)] width: Option<u32>) -> Element {
+    let safe_src = safe_image_src(&src).to_owned();
     rsx! {
         img {
             class: "ui-image",
-            src,
+            src: safe_src,
             alt,
             style: width.map(|px| format!("width:{px}px")).unwrap_or_default(),
         }
@@ -151,8 +157,8 @@ pub fn ScrollArea(
     onaction: EventHandler<UiAction>,
     children: Element,
 ) -> Element {
-    let shift = offset.min(max_offset) * LOG_ROW_PX;
-    let height = rows.max(1) * LOG_ROW_PX;
+    let shift = offset.min(max_offset).saturating_mul(LOG_ROW_PX);
+    let height = rows.max(1).saturating_mul(LOG_ROW_PX);
     let wheel_id = id.clone();
     let up_id = id.clone();
     let down_id = id;
@@ -162,13 +168,23 @@ pub fn ScrollArea(
                 class: "ui-scroll-viewport",
                 style: "height:{height}px",
                 onwheel: move |event| {
+                    event.stop_propagation();
                     let delta = event.delta().strip_units().y;
                     // One row per wheel notch; the sign picks the direction.
-                    let rows = if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 };
-                    onaction.call(UiAction::Scrolled {
-                        id: wheel_id.clone(),
-                        offset: clamp_offset(offset, rows, max_offset),
-                    });
+                    let rows = if delta > 0.0 {
+                        1
+                    } else if delta < 0.0 {
+                        -1
+                    } else {
+                        0
+                    };
+                    if rows != 0 {
+                        event.prevent_default();
+                        onaction.call(UiAction::Scrolled {
+                            id: wheel_id.clone(),
+                            offset: clamp_offset(offset, rows, max_offset),
+                        });
+                    }
                 },
                 div {
                     class: "ui-scroll-content",
@@ -334,5 +350,19 @@ mod tests {
         assert!(model.modal.is_some());
         assert!(model.modal_covers(&WidgetId::new("slot")));
         assert!(!model.modal_covers(&WidgetId::new("outside")));
+    }
+
+    #[test]
+    fn image_src_rejects_unsafe_schemes() {
+        assert_eq!(
+            safe_image_src("/assets/ornis-bird.svg"),
+            "/assets/ornis-bird.svg"
+        );
+        assert_eq!(
+            safe_image_src("https://example.com/icon.png"),
+            "https://example.com/icon.png"
+        );
+        assert_eq!(safe_image_src("javascript:alert(1)"), "");
+        assert_eq!(safe_image_src("data:text/html,<script>"), "");
     }
 }

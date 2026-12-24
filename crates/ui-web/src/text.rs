@@ -26,7 +26,7 @@ const WEIGHT_BOLD: &str = "700";
 
 /// Font size in CSS pixels; zero is clamped to one pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(from = "u16", into = "u16")]
 pub struct FontSize(u16);
 
 impl FontSize {
@@ -38,6 +38,18 @@ impl FontSize {
     /// The size in pixels.
     pub fn get(self) -> u16 {
         self.0
+    }
+}
+
+impl From<u16> for FontSize {
+    fn from(px: u16) -> Self {
+        Self::px(px)
+    }
+}
+
+impl From<FontSize> for u16 {
+    fn from(size: FontSize) -> Self {
+        size.0
     }
 }
 
@@ -210,7 +222,7 @@ impl RichLine {
             let from = range.start.clamp(start, end) - start;
             let to = range.end.clamp(start, end) - start;
             if from >= to {
-                self.spans.push(span);
+                self.push(span.text, span.style);
                 continue;
             }
             let (head, rest) = split_at_chars(&span.text, from);
@@ -283,7 +295,7 @@ impl RichLine {
             if !line.is_empty()
                 && let Some(style) = pending_space.take()
             {
-                if line.len() + 1 >= max {
+                if line.len().saturating_add(1).saturating_add(rest.len()) > max {
                     lines.push(Self::from_chars(line));
                     line.clear();
                 } else {
@@ -387,6 +399,11 @@ mod tests {
             vec!["alpha beta", "gamma"],
             "a word that does not fit moves to the next line"
         );
+        assert_eq!(
+            texts(&line.wrap(13)),
+            vec!["alpha beta", "gamma"],
+            "a word that partially fits still moves whole to the next line"
+        );
         assert_eq!(texts(&line.wrap(5)), vec!["alpha", "beta", "gamma"]);
         // Zero behaves like one: every character sits on its own line.
         let one_per_line = texts(&line.wrap(0));
@@ -403,7 +420,7 @@ mod tests {
         let line = RichLine::plain("Привет мир");
         assert_eq!(texts(&line.wrap(6)), vec!["Привет", "мир"]);
         assert_eq!(texts(&line.wrap(7)), vec!["Привет", "мир"]);
-        assert_eq!(texts(&line.wrap(9)), vec!["Привет ми", "р"]);
+        assert_eq!(texts(&line.wrap(9)), vec!["Привет", "мир"]);
     }
 
     #[test]
@@ -431,6 +448,8 @@ mod tests {
     fn wrap_hard_breaks_long_words_and_honours_newlines() {
         let line = RichLine::plain("abcdefgh");
         assert_eq!(texts(&line.wrap(3)), vec!["abc", "def", "gh"]);
+        let line = RichLine::plain("a abcdef");
+        assert_eq!(texts(&line.wrap(4)), vec!["a", "abcd", "ef"]);
         let line = RichLine::plain("one\ntwo\n\nthree");
         assert_eq!(texts(&line.wrap(80)), vec!["one", "two", "", "three"]);
     }
@@ -452,6 +471,12 @@ mod tests {
         assert_eq!(TextStyle::default().css(), "color:#ffffff");
         assert_eq!(FontSize::px(0).get(), 1, "zero clamps to one pixel");
         assert_eq!(FontSize::default().get(), DEFAULT_FONT_PX);
+        let parsed: FontSize = serde_json::from_str("0").expect("font size parses");
+        assert_eq!(parsed, FontSize::px(1), "deserialized zero clamps to one");
+        assert_eq!(
+            serde_json::to_string(&parsed).expect("font size serializes"),
+            "1"
+        );
     }
 
     #[test]
