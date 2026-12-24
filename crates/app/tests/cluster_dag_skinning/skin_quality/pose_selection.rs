@@ -98,7 +98,7 @@ fn supported(mesh: &LoadedMesh, palette: &[Mat4]) -> bool {
             .iter()
             .any(|p| !Vec3::from_array(*p).is_finite())
         || mesh.indices.is_empty()
-        || mesh.indices.len() % 3 != 0
+        || !mesh.indices.len().is_multiple_of(3)
         || mesh
             .indices
             .iter()
@@ -156,7 +156,7 @@ fn report_fixture(
         )
         .unwrap();
     }
-    for fraction in [0.005, 0.02, 0.05] {
+    for fraction in [0.005, 0.01, 0.02, 0.05] {
         let budget = f64::from(extent) * fraction;
         write!(
             detail,

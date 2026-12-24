@@ -7,7 +7,7 @@ selected *statically* for near, middle and far views, for each mannequin
 primitive and each of rest, Idle, Dance and Sprint at 0.37 clip duration.
 Their pose-dependent error is evaluated **after** CPU skinning, and the
 prototype chooses the candidate with fewest triangles whose error estimate
-fits an object-space budget. Budgets are 0.5%, 2%, and 5% of the combined raw
+fits an object-space budget. Budgets are 0.5%, 1%, 2%, and 5% of the combined raw
 mesh extent. These values are experimental, not screen-space pixel errors.
 Cuts are chosen independently per material; this is not shared group traversal,
 not a runtime mixed-LOD policy and not a guarantee of crack-free boundaries.
@@ -57,3 +57,19 @@ Synthetic tests check interior witness interpolation, a known displacement,
 both directions, asymmetric surfaces, candidate ranking, and invalid-input
 fallback. The full fixture test checks sample maxima against witness estimates
 with `1e-4` tolerance. These checks are not a formal floating-point proof.
+
+## Observed CPU run
+
+[Linux test job 159223304586](https://github.com/kemperrrrr/ornis/actions/runs/51520616761/job/159223304586)
+passed for both primitives and four poses. Combined raw extent was 1.944454
+object units. With budgets 0.009722 / 0.038889 / 0.097223 (0.5% / 2% /
+5%), both primitives chose Source / near / middle respectively in all four
+poses. At the far cut, the witness estimates were much larger than the
+sampled surface distances; for Sprint, source→cut / cut→source were
+0.195442 / 0.258048 for primitive 0 and 0.103862 / 0.119372 for primitive 1,
+versus sampled maxima of 0.055548 / 0.033800 and 0.052936 / 0.050779.
+These comparisons do not measure the true maximum or prove the f64 estimate
+is rounded upward. The 1% budget was added after this run; it is reported by
+the next CI run and is not part of the observations above. The overall run
+was red due to a Clippy lint separately from the successful test job; the
+lint was subsequently fixed.
