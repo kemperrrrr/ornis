@@ -31,9 +31,12 @@ pub struct ReplayReport {
 /// Replays `demo` on `engine`.
 ///
 /// The caller reconstructs the starting state first (for example by loading
-/// the scene the header references); with verification on, a mismatch of
-/// that state against the recorded start digest is an error before any tick
-/// runs.
+/// the scene the header references and configuring `engine`'s
+/// [`FixedTime`](ornis_core::FixedTime) step to match
+/// `demo.header.tick_rate`; `tick_rate` is informational here because
+/// `DemoHeader::default` leaves it at `0` and `Engine` steps whatever fixed
+/// delta was configured). With verification on, a mismatch of the starting
+/// state against the recorded start digest is an error before any tick runs.
 ///
 /// # Errors
 /// [`DemoError::UnknownVersion`] for an in-memory document of another
@@ -51,14 +54,18 @@ pub fn replay(
 ) -> Result<ReplayReport, DemoError> {
     demo.validate_version()?;
     let store = engine.world().store().ok_or(DemoError::MissingStore)?;
-    let initial_digest = digest_world(store, registry);
-    if options.verify && initial_digest != demo.header.start_digest {
+    let mut final_digest = if options.verify || demo.frames.is_empty() {
+        digest_world(store, registry)
+    } else {
+        0
+    };
+    if options.verify && final_digest != demo.header.start_digest {
         return Err(DemoError::StartStateMismatch {
             expected: demo.header.start_digest,
-            actual: initial_digest,
+            actual: final_digest,
         });
     }
-    let mut final_digest = initial_digest;
+    let last_index = demo.frames.len().saturating_sub(1);
     for (index, frame) in demo.frames.iter().enumerate() {
         let input = engine
             .world_mut()
@@ -74,16 +81,18 @@ pub fn replay(
                 actual: tick.get(),
             });
         }
-        let store = engine.world().store().ok_or(DemoError::MissingStore)?;
-        let digest = digest_tick(store, registry, tick.get(), &frame.input);
-        if options.verify && digest != frame.digest {
-            return Err(DemoError::DigestMismatch {
-                tick: tick.get(),
-                expected: frame.digest,
-                actual: digest,
-            });
+        if options.verify || index == last_index {
+            let store = engine.world().store().ok_or(DemoError::MissingStore)?;
+            let digest = digest_tick(store, registry, tick.get(), &frame.input);
+            if options.verify && digest != frame.digest {
+                return Err(DemoError::DigestMismatch {
+                    tick: tick.get(),
+                    expected: frame.digest,
+                    actual: digest,
+                });
+            }
+            final_digest = digest;
         }
-        final_digest = digest;
     }
     if options.verify {
         verify_footer(demo, final_digest)?;

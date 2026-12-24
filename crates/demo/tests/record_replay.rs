@@ -2,8 +2,8 @@
 
 mod common;
 
-use ornis_core::InputState;
-use ornis_demo::{Demo, DemoError, ReplayOptions, replay};
+use ornis_core::{FixedTime, InputState, SmartStore};
+use ornis_demo::{Demo, DemoError, DemoHeader, DemoRecorder, ReplayOptions, replay};
 
 use common::{Counter, record_ticks, set_input, world};
 
@@ -84,10 +84,10 @@ fn tick_mismatch_is_reported_for_a_journal_that_starts_late() {
 }
 
 #[test]
-fn footer_mismatch_is_reported_after_the_run() {
-    let mut demo = record_ticks(3);
-    demo.footer.tick_count = 99;
-    let error = replay_fresh(&demo, true).expect_err("bad footer must fail");
+fn footer_mismatch_is_reported_for_tick_count_and_final_digest() {
+    let mut bad_count = record_ticks(3);
+    bad_count.footer.tick_count = 99;
+    let error = replay_fresh(&bad_count, true).expect_err("bad tick_count must fail");
     assert!(matches!(
         error,
         DemoError::FooterMismatch {
@@ -95,6 +95,74 @@ fn footer_mismatch_is_reported_after_the_run() {
             expected: 99,
             actual: 3
         }
+    ));
+
+    let mut bad_digest = record_ticks(3);
+    let actual_digest = bad_digest.footer.final_digest;
+    bad_digest.footer.final_digest ^= 1;
+    let error = replay_fresh(&bad_digest, true).expect_err("bad final_digest must fail");
+    assert!(matches!(
+        error,
+        DemoError::FooterMismatch {
+            field: "final_digest",
+            expected,
+            actual
+        } if expected == (actual_digest ^ 1) && actual == actual_digest
+    ));
+}
+
+#[test]
+fn missing_store_and_missing_input_are_reported_without_stepping() {
+    let demo = record_ticks(2);
+
+    // record_step with MissingStore does not advance FixedTime.
+    let (mut engine, registry, _) = world();
+    let store = engine.world().store().expect("store");
+    let mut recorder = DemoRecorder::start(DemoHeader::default(), store, &registry);
+    let _ = engine.world_mut().remove::<SmartStore>();
+    assert!(matches!(
+        recorder.record_step(&mut engine, &registry),
+        Err(DemoError::MissingStore)
+    ));
+    let tick_after = engine
+        .world()
+        .resources()
+        .get::<FixedTime>()
+        .expect("fixed time")
+        .tick();
+    assert_eq!(
+        tick_after, 0,
+        "record_step must not step when store is missing"
+    );
+
+    // replay with MissingStore.
+    assert!(matches!(
+        replay(
+            &demo,
+            &mut engine,
+            &registry,
+            ReplayOptions { verify: true }
+        ),
+        Err(DemoError::MissingStore)
+    ));
+
+    // record_step and replay with MissingInput.
+    let (mut engine_no_input, registry, _) = world();
+    let store = engine_no_input.world().store().expect("store");
+    let mut recorder = DemoRecorder::start(DemoHeader::default(), store, &registry);
+    let _ = engine_no_input.world_mut().remove::<InputState>();
+    assert!(matches!(
+        recorder.record_step(&mut engine_no_input, &registry),
+        Err(DemoError::MissingInput)
+    ));
+    assert!(matches!(
+        replay(
+            &demo,
+            &mut engine_no_input,
+            &registry,
+            ReplayOptions { verify: true }
+        ),
+        Err(DemoError::MissingInput)
     ));
 }
 
@@ -118,8 +186,7 @@ fn empty_demo_replays_zero_ticks() {
 fn recording_captures_the_input_the_fixed_plan_saw() {
     let (mut engine, registry, _) = world();
     let store = engine.world().store().expect("store");
-    let mut recorder =
-        ornis_demo::DemoRecorder::start(ornis_demo::DemoHeader::default(), store, &registry);
+    let mut recorder = DemoRecorder::start(DemoHeader::default(), store, &registry);
     set_input(&mut engine, &[7], 0.0);
     recorder
         .record_step(&mut engine, &registry)

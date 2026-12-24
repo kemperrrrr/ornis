@@ -22,22 +22,24 @@ impl Demo {
     ///
     /// # Errors
     /// [`DemoError::UnknownVersion`] when the document is not this build's
-    /// version.
+    /// version, and [`DemoError::Malformed`] when a length prefix exceeds
+    /// `u32::MAX` or an input bundle contains a non-finite `f32`.
     pub fn to_binary(&self) -> Result<Vec<u8>, DemoError> {
         self.validate_version()?;
         let mut out = Vec::new();
         out.extend_from_slice(&DEMO_MAGIC);
         out.extend_from_slice(&DEMO_FORMAT_VERSION.to_le_bytes());
-        put_string(&mut out, &self.header.engine_version);
-        put_option_string(&mut out, self.header.scene.as_deref());
+        put_string(&mut out, &self.header.engine_version)?;
+        put_option_string(&mut out, self.header.scene.as_deref())?;
         out.extend_from_slice(&self.header.seed.to_le_bytes());
         out.extend_from_slice(&self.header.tick_rate.to_le_bytes());
-        put_u32_vec(&mut out, &self.header.peers);
+        put_u32_vec(&mut out, &self.header.peers)?;
         out.extend_from_slice(&self.header.input_delay.to_le_bytes());
         out.extend_from_slice(&self.header.start_digest.to_le_bytes());
-        out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
+        let frame_count = checked_len(self.frames.len(), out.len(), "frame count fits in u32")?;
+        out.extend_from_slice(&frame_count.to_le_bytes());
         for frame in &self.frames {
-            put_frame(&mut out, frame);
+            put_frame(&mut out, frame)?;
         }
         out.extend_from_slice(&self.footer.final_digest.to_le_bytes());
         out.extend_from_slice(&self.footer.tick_count.to_le_bytes());
@@ -51,7 +53,8 @@ impl Demo {
     /// [`DemoError::UnknownVersion`] when the version is not this build's,
     /// [`DemoError::Truncated`] on a short stream,
     /// [`DemoError::InvalidUtf8`] on a malformed string and
-    /// [`DemoError::Malformed`] on trailing bytes.
+    /// [`DemoError::Malformed`] on invalid tags, non-finite floats or
+    /// trailing bytes.
     pub fn from_binary(bytes: &[u8]) -> Result<Self, DemoError> {
         let mut reader = read_preamble(bytes)?;
         let header = read_header(&mut reader)?;
@@ -97,7 +100,7 @@ impl Demo {
 /// Validates magic and version, and positions a reader after them.
 fn read_preamble(bytes: &[u8]) -> Result<Reader<'_>, DemoError> {
     ensure_magic(bytes)?;
-    let mut reader = Reader::new(magic_body(bytes));
+    let mut reader = Reader::new(bytes, DEMO_MAGIC.len());
     let format = reader.u32()?;
     ensure_version(format)?;
     Ok(reader)
@@ -110,11 +113,6 @@ fn ensure_magic(bytes: &[u8]) -> Result<(), DemoError> {
     } else {
         Err(DemoError::BadMagic)
     }
-}
-
-/// The stream after the magic.
-fn magic_body(bytes: &[u8]) -> &[u8] {
-    &bytes[DEMO_MAGIC.len()..]
 }
 
 /// Refuses a format version this build does not read.
@@ -163,36 +161,65 @@ fn ensure_exhausted(reader: &Reader<'_>) -> Result<(), DemoError> {
     }
 }
 
+/// Converts a slice length to a wire `u32` without silent truncation.
+fn checked_len(len: usize, offset: usize, what: &'static str) -> Result<u32, DemoError> {
+    u32::try_from(len).map_err(|_| DemoError::Malformed { offset, what })
+}
+
 /// Writes a length-prefixed UTF-8 string.
-fn put_string(out: &mut Vec<u8>, value: &str) {
-    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+fn put_string(out: &mut Vec<u8>, value: &str) -> Result<(), DemoError> {
+    let len = checked_len(value.len(), out.len(), "string length fits in u32")?;
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(value.as_bytes());
+    Ok(())
 }
 
 /// Writes an optional string as a presence byte plus payload.
-fn put_option_string(out: &mut Vec<u8>, value: Option<&str>) {
+fn put_option_string(out: &mut Vec<u8>, value: Option<&str>) -> Result<(), DemoError> {
     match value {
         Some(value) => {
             out.push(1);
-            put_string(out, value);
+            put_string(out, value)
         }
-        None => out.push(0),
+        None => {
+            out.push(0);
+            Ok(())
+        }
     }
 }
 
 /// Writes a length-prefixed `u32` vector.
-fn put_u32_vec(out: &mut Vec<u8>, values: &[u32]) {
-    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+fn put_u32_vec(out: &mut Vec<u8>, values: &[u32]) -> Result<(), DemoError> {
+    let len = checked_len(values.len(), out.len(), "u32 vector length fits in u32")?;
+    out.extend_from_slice(&len.to_le_bytes());
     for value in values {
         out.extend_from_slice(&value.to_le_bytes());
     }
+    Ok(())
+}
+
+/// Writes one finite `f32` by its little-endian bits.
+fn put_f32(out: &mut Vec<u8>, value: f32) -> Result<(), DemoError> {
+    if !value.is_finite() {
+        return Err(DemoError::Malformed {
+            offset: out.len(),
+            what: "finite f32 in input bundle",
+        });
+    }
+    out.extend_from_slice(&value.to_le_bytes());
+    Ok(())
 }
 
 /// Writes one frame: tick, input bundle and state digest.
-fn put_frame(out: &mut Vec<u8>, frame: &DemoFrame) {
+fn put_frame(out: &mut Vec<u8>, frame: &DemoFrame) -> Result<(), DemoError> {
     out.extend_from_slice(&frame.tick.get().to_le_bytes());
-    put_u32_vec(out, &frame.input.keys);
-    out.extend_from_slice(&(frame.input.mouse_buttons.len() as u32).to_le_bytes());
+    put_u32_vec(out, &frame.input.keys)?;
+    let buttons_len = checked_len(
+        frame.input.mouse_buttons.len(),
+        out.len(),
+        "mouse_buttons length fits in u32",
+    )?;
+    out.extend_from_slice(&buttons_len.to_le_bytes());
     out.extend_from_slice(&frame.input.mouse_buttons);
     for value in frame
         .input
@@ -200,22 +227,24 @@ fn put_frame(out: &mut Vec<u8>, frame: &DemoFrame) {
         .iter()
         .chain(frame.input.pointer_delta.iter())
     {
-        out.extend_from_slice(&value.to_le_bytes());
+        put_f32(out, *value)?;
     }
-    out.extend_from_slice(&frame.input.wheel_delta.to_le_bytes());
+    put_f32(out, frame.input.wheel_delta)?;
     out.extend_from_slice(&frame.digest.to_le_bytes());
+    Ok(())
 }
 
-/// Bounds-checked little-endian reader.
+/// Bounds-checked little-endian reader whose `offset` tracks the true byte
+/// position in the original demo stream.
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
 
 impl<'a> Reader<'a> {
-    /// Starts reading at the beginning of `bytes`.
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
+    /// Starts reading `bytes` at `offset`.
+    fn new(bytes: &'a [u8], offset: usize) -> Self {
+        Self { bytes, offset }
     }
 
     /// Bytes not consumed yet.
@@ -259,9 +288,17 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(array))
     }
 
-    /// Reads an `f32` by its bits.
+    /// Reads a finite `f32` by its bits.
     fn f32(&mut self) -> Result<f32, DemoError> {
-        Ok(f32::from_bits(self.u32()?))
+        let offset = self.offset;
+        let value = f32::from_bits(self.u32()?);
+        if !value.is_finite() {
+            return Err(DemoError::Malformed {
+                offset,
+                what: "finite f32 in input bundle",
+            });
+        }
+        Ok(value)
     }
 
     /// Reads a length-prefixed UTF-8 string.

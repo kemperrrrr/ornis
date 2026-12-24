@@ -45,12 +45,16 @@ impl DemoRecorder {
     /// # Errors
     /// [`DemoError::MissingStore`] when the engine's world has no component
     /// store and [`DemoError::MissingInput`] when it has no input resource.
+    /// Both preconditions are checked before stepping the engine.
     // qual:api — host entry point; in-tree callers are the integration tests.
     pub fn record_step(
         &mut self,
         engine: &mut Engine,
         registry: &ComponentRegistry,
     ) -> Result<Tick, DemoError> {
+        if engine.world().store().is_none() {
+            return Err(DemoError::MissingStore);
+        }
         let input = engine
             .world()
             .resources()

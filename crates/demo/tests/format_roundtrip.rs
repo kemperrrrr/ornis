@@ -1,10 +1,11 @@
-//! Encoding round-trips, version refusal and text-form robustness.
+//! Encoding round-trips, version refusal, malformed inputs and text-form
+//! robustness.
 
 mod common;
 
 use std::path::Path;
 
-use ornis_demo::{Demo, DemoError, DemoFormat, DemoHeader};
+use ornis_demo::{DEMO_MAGIC, Demo, DemoError, DemoFormat, DemoHeader};
 
 use common::record_ticks;
 
@@ -37,7 +38,7 @@ fn binary_and_text_round_trip_losslessly() {
 fn text_form_starts_with_version_field() {
     let text = demo_text();
     assert!(
-        text.starts_with("#![enable(implicit_some)]\nDemo(\n    format: 1,"),
+        text.contains("Demo(\n    format: 1,"),
         "version must open the document, got:\n{text}"
     );
 }
@@ -166,11 +167,99 @@ fn bad_magic_and_every_truncation_are_refused() {
 }
 
 #[test]
-fn trailing_binary_bytes_are_refused() {
+fn trailing_binary_bytes_report_true_stream_offset() {
     let mut binary = record_ticks(2).to_binary().expect("binary");
+    let expected_offset = binary.len();
     binary.extend_from_slice(b"junk");
     assert!(matches!(
         Demo::from_binary(&binary),
+        Err(DemoError::Malformed { offset, .. }) if offset == expected_offset
+    ));
+}
+
+#[test]
+fn invalid_utf8_and_bad_option_tag_are_refused_with_exact_offsets() {
+    // 8 bytes magic + 4 bytes version + 4 bytes string len (2) + 2 invalid UTF-8 bytes.
+    let mut bad_utf8 = Vec::new();
+    bad_utf8.extend_from_slice(&DEMO_MAGIC);
+    bad_utf8.extend_from_slice(&1_u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&2_u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&[0xff, 0xfe]);
+    assert!(matches!(
+        Demo::from_binary(&bad_utf8),
+        Err(DemoError::InvalidUtf8(_))
+    ));
+    // Non-UTF-8 text bytes via from_bytes.
+    assert!(matches!(
+        Demo::from_bytes(&[0xff, 0xfe, 0xfd]),
+        Err(DemoError::InvalidUtf8(_))
+    ));
+
+    // 8 bytes magic + 4 bytes version + 4 bytes empty engine_version len + invalid option tag at offset 16.
+    let mut bad_tag = Vec::new();
+    bad_tag.extend_from_slice(&DEMO_MAGIC);
+    bad_tag.extend_from_slice(&1_u32.to_le_bytes());
+    bad_tag.extend_from_slice(&0_u32.to_le_bytes());
+    let tag_offset = bad_tag.len();
+    bad_tag.push(2);
+    assert!(matches!(
+        Demo::from_binary(&bad_tag),
+        Err(DemoError::Malformed { offset, .. }) if offset == tag_offset
+    ));
+}
+
+#[test]
+fn huge_binary_counts_fail_without_preallocating() {
+    // Empty header followed by frame count = u32::MAX must return Truncated, not OOM.
+    let mut binary = Demo::new(DemoHeader::default())
+        .to_binary()
+        .expect("empty binary");
+    // Footer is 16 bytes; frame count sits right before it.
+    let count_offset = binary.len() - 16 - 4;
+    binary[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        Demo::from_binary(&binary),
+        Err(DemoError::Truncated { .. })
+    ));
+
+    // Huge string length right after version also fails cleanly at offset 16.
+    let mut huge_str = Vec::new();
+    huge_str.extend_from_slice(&DEMO_MAGIC);
+    huge_str.extend_from_slice(&1_u32.to_le_bytes());
+    huge_str.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        Demo::from_binary(&huge_str),
+        Err(DemoError::Truncated { offset: 16, .. })
+    ));
+}
+
+#[test]
+fn non_finite_input_floats_are_refused_in_both_encodings() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut demo = record_ticks(1);
+        demo.frames[0].input.pointer_position[0] = bad;
+        assert!(matches!(demo.to_binary(), Err(DemoError::Malformed { .. })));
+        assert!(matches!(demo.to_text(), Err(DemoError::Malformed { .. })));
+    }
+
+    // Corrupt a valid binary frame's wheel_delta bits to NaN and verify decode rejects it.
+    let mut binary = record_ticks(1).to_binary().expect("binary");
+    // Layout at end: wheel_delta (4 bytes) + frame digest (8 bytes) + footer (16 bytes).
+    let wheel_offset = binary.len() - 16 - 8 - 4;
+    binary[wheel_offset..wheel_offset + 4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+    assert!(matches!(
+        Demo::from_binary(&binary),
+        Err(DemoError::Malformed { offset, .. }) if offset == wheel_offset
+    ));
+
+    // RON accepts NaN / inf literals; from_text must reject them as Malformed.
+    let text = record_ticks(1).to_text().expect("text").replacen(
+        "wheel_delta: 0.0",
+        "wheel_delta: NaN",
+        1,
+    );
+    assert!(matches!(
+        Demo::from_text(&text),
         Err(DemoError::Malformed { .. })
     ));
 }

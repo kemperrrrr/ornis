@@ -50,6 +50,23 @@ impl InputBundle {
         );
     }
 
+    /// Checks that every floating-point input field is finite (neither `NaN`
+    /// nor `±inf`).
+    pub(crate) fn validate_finite(&self) -> Result<(), &'static str> {
+        let floats = [
+            self.pointer_position[0],
+            self.pointer_position[1],
+            self.pointer_delta[0],
+            self.pointer_delta[1],
+            self.wheel_delta,
+        ];
+        if floats.into_iter().all(f32::is_finite) {
+            Ok(())
+        } else {
+            Err("finite f32 in input bundle")
+        }
+    }
+
     /// Feeds the bundle into a digest exactly as it would be applied:
     /// keys/buttons sorted and deduplicated, `-0.0` folded to `+0.0`, a
     /// non-finite wheel delta as `0.0` (what

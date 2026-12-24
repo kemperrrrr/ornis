@@ -22,8 +22,6 @@
 //! reproduces the original bytes (the encoders are canonical) and
 //! text → binary → text reproduces the canonical text, with the parsed
 //! [`Demo`] equal at every hop.
-//!
-//! [`Engine::run_fixed_step`]: ornis_core::Engine::run_fixed_step
 #![warn(missing_docs)]
 
 mod binary;

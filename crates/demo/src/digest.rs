@@ -3,15 +3,17 @@
 //! The stream is little-endian and fixed by this module, not by
 //! `std::hash`: `DefaultHasher` is explicitly not a stable format
 //! (`docs/networking-design.md` §4.2). Every entity is visited once in
-//! `(id, generation)` order and every registered component contributes its
-//! presence, its registry name and its canonical payload:
+//! `(id, generation)` order and every registered component present on that
+//! entity contributes its registry name and canonical payload in sorted
+//! component-name order (so registration order and unused registered
+//! components do not change the digest):
 //!
 //! * components with a JSON form write their compact `serde_json` bytes
 //!   (object keys sorted, floats shortest-round-trip);
 //! * components registered with a hand-written field surface write each
 //!   addressable field's JSON value instead, so solver state is covered
 //!   without inventing a second reflection model;
-//! * a component that yields neither contributes presence and name only.
+//! * a component that yields neither contributes its name only.
 //!
 //! Not covered (documented limits, not silent): singleton resources, the
 //! entity allocator table, and entities that carry no registered component.
@@ -36,10 +38,6 @@ const PAYLOAD_NONE: u8 = 1;
 const PAYLOAD_FIELDS: u8 = 2;
 /// Stream marker: the payload could not be hashed.
 const PAYLOAD_UNHASHABLE: u8 = 3;
-/// Presence flag: the entity carries the component.
-const PRESENT: u8 = 1;
-/// Presence flag: the entity does not carry the component.
-const ABSENT: u8 = 0;
 
 /// Streaming FNV-1a 64 hasher over an explicit little-endian byte stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,10 +131,14 @@ pub fn digest_tick(
     hasher.finish()
 }
 
-/// Hashes every registered component of every reachable entity.
+/// Hashes every present registered component of every reachable entity in
+/// canonical `(entity, component_name)` order.
 fn hash_world(hasher: &mut Fnv1a64, store: &SmartStore, registry: &ComponentRegistry) {
+    let mut metas: Vec<&ComponentMeta> = registry.iter().collect();
+    metas.sort_unstable_by_key(|meta| meta.name());
+
     let mut entities = Vec::new();
-    for meta in registry.iter() {
+    for meta in &metas {
         meta.visit_entities(store, &mut |entity| entities.push(entity));
     }
     entities.sort_unstable();
@@ -145,19 +147,20 @@ fn hash_world(hasher: &mut Fnv1a64, store: &SmartStore, registry: &ComponentRegi
     for entity in entities {
         hasher.write_u32(entity.id());
         hasher.write_u32(entity.generation());
-        for meta in registry.iter() {
+        let present: Vec<&ComponentMeta> = metas
+            .iter()
+            .copied()
+            .filter(|meta| meta.contains(store, entity))
+            .collect();
+        hasher.write_len(present.len());
+        for meta in present {
             hash_component(hasher, meta, store, entity);
         }
     }
 }
 
-/// Hashes one component slot: presence flag, name and payload.
+/// Hashes one present component: registry name and payload.
 fn hash_component(hasher: &mut Fnv1a64, meta: &ComponentMeta, store: &SmartStore, entity: Entity) {
-    if !meta.contains(store, entity) {
-        hasher.write_u8(ABSENT);
-        return;
-    }
-    hasher.write_u8(PRESENT);
     hasher.write_str(meta.name());
     match meta.get_json(store, entity) {
         Ok(Some(value)) => hash_json(hasher, &value),
