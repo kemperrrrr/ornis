@@ -56,7 +56,6 @@ use glam::Vec3;
 use ornis_core::{ComponentChanges, Resources, SmartStore, System, SystemAccess};
 
 use crate::antialias::MotionValidity;
-use crate::camera::camera_view_projection;
 use crate::color_grading::ColorGrading;
 use crate::extraction::{
     ExtractionStats, FrameUpload, RenderLights, cull_and_cap_decals, extract_render_data,
@@ -136,6 +135,15 @@ impl FrameCommandBuffers {
 /// resources: systems run against `&Resources`.
 #[derive(Debug, Default)]
 pub struct FramePresentTarget(pub Mutex<Option<wgpu::SurfaceTexture>>);
+
+#[path = "gpu_resources_window_views.rs"]
+mod window_views;
+
+pub use window_views::WindowFrame;
+use window_views::{
+    WindowBatchRef, WindowViewInputs, draw_window_views_plain, draw_window_views_textured,
+    frame_cameras, needs_multi_view, publish_window_frame,
+};
 
 /// Registers [`FrameCommandBuffers`] in the engine world (stage 1 handover).
 ///
@@ -692,22 +700,31 @@ fn mixed_draws<'a>(
     (customs, textured)
 }
 
+/// `Camera` lane entries as `(entity index, description)` in lane order.
+fn camera_entries(store: &SmartStore) -> Vec<(u32, CameraDesc)> {
+    store
+        .read_lane::<CameraDesc>()
+        .map(|lane| {
+            lane.entities
+                .iter()
+                .zip(lane.iter())
+                .enumerate()
+                .map(|(index, (_, desc))| (index as u32, desc.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Texture-target cameras of the scene, in draw order, plus their distinct
 /// output textures in first-use order.
 ///
-/// Window cameras produce no pass here: the window view stays the orbit
-/// camera (multi-window/multi-viewport cameras are #490/#491).
-fn texture_cameras(store: &SmartStore) -> (Vec<CameraPass>, Vec<CameraTextureDesc>) {
-    let Some(cameras) = store.read_lane::<CameraDesc>() else {
-        return (Vec::new(), Vec::new());
-    };
+/// Window cameras produce no pass here: they draw the presented target
+/// directly ([`window_cameras`], #490).
+fn texture_cameras(cameras: &[(u32, CameraDesc)]) -> (Vec<CameraPass>, Vec<CameraTextureDesc>) {
     let passes = ordered(
         cameras
-            .entities
             .iter()
-            .zip(cameras.iter())
-            .enumerate()
-            .filter_map(|(index, (_, desc))| CameraPass::from_desc(desc, index as u32))
+            .filter_map(|(index, desc)| CameraPass::from_desc(desc, *index))
             .collect(),
     );
     let mut textures: Vec<CameraTextureDesc> = Vec::new();
@@ -955,6 +972,7 @@ pub fn install_gpu_resources(
     let _ = engine.world_mut().insert(Mutex::new(frame_state));
     let _ = engine.world_mut().insert(GpuCustomMeshes::default());
     let _ = engine.world_mut().insert(FramePresentTarget::default());
+    let _ = engine.world_mut().insert(WindowFrame::default());
     install_render_mesh(engine, mesh);
     engine.schedule_mut().add_system(RenderSubmit);
     engine.schedule_mut().add_system(RenderPresent);
@@ -1223,6 +1241,34 @@ fn extract_frame(
     extract_textured_cached(store, cache)
 }
 
+/// Slot index of every per-object record, in upload order.
+fn slot_indices(entities: &[ornis_core::Entity]) -> Vec<(ornis_core::Entity, u32)> {
+    entities
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| (*entity, index as u32))
+        .collect()
+}
+
+/// Marks the motion of attached objects invalid in `motion`.
+///
+/// Attached objects are patched on the GPU after the upload: without an
+/// attach-history entry for their entity the previous model is not
+/// recoverable, so the motion drops to invalid (the flag never rises here:
+/// the palette/instance history of the record still gates it). The staging
+/// decided the attach half from slot bookkeeping, no pose readback.
+fn invalidate_attach_motion(
+    attach_motion: &HashMap<ornis_core::Entity, MotionValidity>,
+    entities: &[ornis_core::Entity],
+    motion: &mut [MotionValidity],
+) {
+    for (entity, validity) in entities.iter().zip(motion.iter_mut()) {
+        if attach_motion.get(entity) == Some(&MotionValidity::Invalid) {
+            *validity = MotionValidity::Invalid;
+        }
+    }
+}
+
 /// Why the textured frame cannot run on this host, if it cannot.
 fn textured_compatibility_error(fs: &GpuFrameState) -> Option<String> {
     if !textured_host_compatible(fs) {
@@ -1307,6 +1353,7 @@ impl System for RenderSubmit {
             .writes::<Mutex<GpuFrameState>>()
             .writes::<GpuCustomMeshes>()
             .writes::<GpuTexturedMaterials>()
+            .writes::<WindowFrame>()
             .reads::<GpuDevice>()
             .reads::<GpuQueue>()
             .reads::<GpuSurfaceState>();
@@ -1318,7 +1365,7 @@ impl System for RenderSubmit {
         access
     }
 
-    // qual:allow(complexity, max_cognitive=26) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_cognitive=22) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
     // qual:allow(complexity, max_function_lines=244) reason: "the submit orchestrates extract, textured table, uploads and staging in frame order; splitting would hide that order"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {
@@ -1350,11 +1397,14 @@ impl System for RenderSubmit {
         };
         let fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
 
-        // The frame view-projection is needed before the upload: decals are
-        // culled and capped against it, so an off-screen decal cannot evict
-        // a visible one.
-        let view = orbit.view_parameters();
-        let (view_proj, cam_pos) = camera_view_projection(&view, surface_state.size);
+        // Cameras of the frame: texture cameras render first into their
+        // textures, window cameras draw the presented target afterwards
+        // (#490). The frame view-projection is needed before the upload:
+        // decals are culled and capped against it, so an off-screen decal
+        // cannot evict a visible one.
+        let cameras = frame_cameras(store, &orbit, surface_state.size);
+        let view = cameras.orbit;
+        let (view_proj, cam_pos) = cameras.main;
 
         // X1/X4: direct lane read through the shared canon — no snapshot.
         // The change feed rides along: the record build rebuilds only the
@@ -1379,10 +1429,6 @@ impl System for RenderSubmit {
         }
         let mut degrade_line = None;
         let mut skip_textured_frame = false;
-        // Texture-target cameras of the scene, in draw order. They render
-        // into their own textures before the window camera, and materials
-        // sample those textures by name.
-        let (camera_passes, camera_textures) = texture_cameras(store);
         if let Some(textured) = textured {
             let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cache) = geometry_cache.take() {
@@ -1410,7 +1456,7 @@ impl System for RenderSubmit {
                 &device.0,
                 &queue.0,
                 &extracted.material_images,
-                &camera_textures,
+                &cameras.textures,
             ) {
                 set_textured_error(&mut state, Some(error));
                 skip_textured_frame = true;
@@ -1497,12 +1543,7 @@ impl System for RenderSubmit {
         // Sphere instances occupy `0..instances.len()`; the GPU-IK node
         // stage resolves attached objects' slots against that prefix plus
         // the staged customs.
-        let known_slots: Vec<(ornis_core::Entity, u32)> = extracted
-            .instance_entities
-            .iter()
-            .enumerate()
-            .map(|(index, entity)| (*entity, index as u32))
-            .collect();
+        let known_slots = slot_indices(&extracted.instance_entities);
         let custom_base = extracted.instances.len() as u32;
         let mut staged = fs.renderer.stage_custom_meshes_at(
             &device.0,
@@ -1520,18 +1561,8 @@ impl System for RenderSubmit {
         motion_valid.extend(staged.iter().map(|entry| entry.motion_valid));
         let mut instance_entities = extracted.instance_entities;
         instance_entities.extend(staged.iter().map(|entry| entry.entity));
-        // Attached objects are patched on the GPU after this upload: without
-        // an attach-history entry for their entity the previous model is not
-        // recoverable, so the motion drops to invalid (the flag never rises
-        // here: the palette/instance history of the record still gates it).
-        // The staging decided the attach half from slot bookkeeping, no pose
-        // readback.
         let attach_motion = fs.renderer.attach_motion();
-        for (entity, validity) in instance_entities.iter().zip(motion_valid.iter_mut()) {
-            if attach_motion.get(entity) == Some(&MotionValidity::Invalid) {
-                *validity = MotionValidity::Invalid;
-            }
-        }
+        invalidate_attach_motion(&attach_motion, &instance_entities, &mut motion_valid);
         // Convert once: the merged records feed the per-object buffer, and
         // the indirect culler reads their sphere prefix in place from there
         // (#127; custom meshes follow it and never indirect).
@@ -1551,9 +1582,20 @@ impl System for RenderSubmit {
         // The present system re-renders the texture cameras from this batch
         // and restores it afterwards; a frame without texture cameras keeps
         // the batch untouched and takes no extra path.
+        publish_window_frame(
+            resources.get::<WindowFrame>(),
+            &cameras.window,
+            WindowBatchRef {
+                instances: &instances,
+                entities: &instance_entities,
+                motion: &motion_valid,
+                sphere_count: custom_base,
+            },
+            store,
+        );
         publish_camera_frame(
             textured,
-            camera_passes,
+            cameras.texture,
             (view_proj, cam_pos),
             store,
             instances,
@@ -1662,6 +1704,7 @@ impl System for RenderPresent {
             .reads::<Mutex<GpuMesh>>()
             .reads::<GpuCustomMeshes>()
             .reads::<GpuTexturedMaterials>()
+            .reads::<WindowFrame>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<FrameCommandBuffers>()
             .writes::<FramePresentTarget>();
@@ -1674,85 +1717,42 @@ impl System for RenderPresent {
     }
 
     fn run(&self, resources: &Resources) {
-        let Some(device) = resources.get::<GpuDevice>() else {
-            return;
-        };
-        let Some(queue) = resources.get::<GpuQueue>() else {
-            return;
-        };
-        let Some(surface_state) = resources.get::<GpuSurfaceState>().cloned() else {
-            return;
-        };
-        let Some(surface) = resources.get::<GpuSurface>() else {
-            return;
-        };
-        let Some(store) = resources.get::<SmartStore>() else {
-            return;
-        };
-        let Some(frame_state) = resources.get::<Mutex<GpuFrameState>>() else {
-            return;
-        };
-        let Some(mesh_resource) = resources.get::<Mutex<GpuMesh>>() else {
-            return;
-        };
-        let Some(custom_meshes) = resources.get::<GpuCustomMeshes>() else {
-            return;
-        };
-        let Some(buffers) = resources.get::<FrameCommandBuffers>() else {
-            return;
-        };
-        let Some(present_target) = resources.get::<FramePresentTarget>() else {
+        let (
+            Some(device),
+            Some(queue),
+            Some(surface_state),
+            Some(surface),
+            Some(store),
+            Some(frame_state),
+            Some(mesh_resource),
+            Some(custom_meshes),
+            Some(buffers),
+            Some(present_target),
+        ) = (
+            resources.get::<GpuDevice>(),
+            resources.get::<GpuQueue>(),
+            resources.get::<GpuSurfaceState>(),
+            resources.get::<GpuSurface>(),
+            resources.get::<SmartStore>(),
+            resources.get::<Mutex<GpuFrameState>>(),
+            resources.get::<Mutex<GpuMesh>>(),
+            resources.get::<GpuCustomMeshes>(),
+            resources.get::<FrameCommandBuffers>(),
+            resources.get::<FramePresentTarget>(),
+        )
+        else {
             return;
         };
         let textured = resources.get::<GpuTexturedMaterials>();
         if textured.is_some_and(|state| state.last_error().is_some()) {
             return;
         }
-
-        // Acquire swapchain texture. Hold the Surface lock only for the acquire
-        // and for an optional reconfigure on Outdated/Lost.
-        let frame = {
-            let guard = surface.0.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    drop(guard);
-                    // Reconfigure with the last known size/format and default
-                    // present parameters (matches GameApp::initialize).
-                    let guard = surface.0.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.configure(
-                        &device.0,
-                        &wgpu::SurfaceConfiguration {
-                            usage: surface_state.usage,
-                            format: surface_state.format,
-                            width: surface_state.size.0.max(1),
-                            height: surface_state.size.1.max(1),
-                            present_mode: crate::render_backend::surface_present_mode(),
-                            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-                            view_formats: vec![],
-                            desired_maximum_frame_latency: 2,
-                            color_space: wgpu::SurfaceColorSpace::Auto,
-                        },
-                    );
-                    return;
-                }
-                wgpu::CurrentSurfaceTexture::Occluded
-                | wgpu::CurrentSurfaceTexture::Timeout
-                | wgpu::CurrentSurfaceTexture::Validation => {
-                    return;
-                }
-            }
-        };
-
-        let Some(frame) = frame else {
+        let Some(frame) = acquire_surface_frame(&device.0, surface, surface_state) else {
             return;
         };
-
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-
         // X4: instance count straight from the lane canon — no snapshot.
         let instance_count = textured.map_or_else(
             || extract_render_data(store).instances.len() as u32,
@@ -1764,7 +1764,6 @@ impl System for RenderPresent {
                     .instance_count
             },
         );
-
         {
             // X2: the mesh is its own resource — lock order mesh before
             // frame state (RenderMesh holds only the mesh lock).
@@ -1775,110 +1774,33 @@ impl System for RenderPresent {
                 .0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Custom instances were uploaded contiguously above the sphere
-            // slots, so each item draws its single-instance range.
             let mut fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
+            let window_data = resources
+                .get::<WindowFrame>()
+                .map(|wf| wf.0.lock().unwrap_or_else(|e| e.into_inner()));
+            let window_inputs = WindowViewInputs {
+                device: &device.0,
+                queue: &queue.0,
+                target: &frame_view,
+                buffers,
+                customs: &customs_state,
+                mesh: &mesh_state.mesh,
+                instance_count,
+            };
             if let Some(textured_state) = textured {
                 let mut state = textured_state.0.lock().unwrap_or_else(|e| e.into_inner());
-                if !textured_host_compatible(&fs)
-                    || fs.renderer.indirect_draw()
-                    || fs.frame3d.parallel_recording()
-                {
-                    note_present_error(
-                        &mut state,
-                        "textured frames require Off or MSAA, matching samples, direct draws and sequential recording",
-                    );
-                    return;
-                }
-                // Texture cameras draw first, each into its own texture;
-                // the window camera below samples those textures through
-                // the material table, so it must run after them.
-                render_camera_passes(
-                    &device.0,
-                    &queue.0,
+                if !present_textured_frame(
                     &mut fs,
-                    &mesh_state.mesh,
-                    &customs_state,
                     &mut state,
-                    buffers,
-                );
-                let (customs, textured_draws) =
-                    mixed_draws(&customs_state, instance_count, &state, &|_| true);
-                let GpuFrameState { renderer, frame3d } = &mut *fs;
-                let mut encoder =
-                    device
-                        .0
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("native textured frame"),
-                        });
-                renderer.clear_textured_draw_error();
-                let result = frame3d.render_textured(
-                    crate::render_backend::RenderContext {
-                        device: &device.0,
-                        queue: &queue.0,
-                        encoder: &mut encoder,
-                        target: &frame_view,
-                    },
-                    renderer,
-                    &mesh_state.mesh,
-                    instance_count,
-                    &customs,
-                    &textured_draws,
-                );
-                renderer.finish_textured_draw_present();
-                if let Err(error) = result {
-                    note_present_error(&mut state, &error.to_string());
+                    window_data.as_deref(),
+                    window_inputs,
+                ) {
                     return;
                 }
-                state.present_error = None;
-                buffers
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(encoder.finish());
             } else {
-                let all_customs = custom_draw_items(&customs_state, instance_count);
-                // renderer + frame3d from the same Mutex<GpuFrameState>.
-                // Raw pointers avoid double &mut borrow of disjoint fields through
-                // a single MutexGuard (safe: different fields).
-                let renderer = &fs.renderer as *const Renderer3D;
-                let frame3d = &mut fs.frame3d as *mut RenderFrame3D;
-                // SAFETY: both pointers derive from `fs`, whose MutexGuard is
-                // held for the whole block; they target disjoint fields
-                // (`renderer` is only used through `&`-methods with interior
-                // mutability, `frame3d` only written), so no aliasing `&mut`
-                // exists, and neither pointer escapes the block.
-                unsafe {
-                    // Slice 2c selection: compact the staged batch when the
-                    // opt-in flag armed it (a no-op resetting to direct
-                    // otherwise); the gbuffer node submits the armed batch
-                    // indirectly, shadows stay direct, and a
-                    // `CapacityExceeded` compact falls back to direct.
-                    // The mesh's LOD levels (#126) let the compaction
-                    // sort the batch by level when a selection is on.
-                    (*renderer).prepare_indirect_batch(
-                        &device.0,
-                        &queue.0,
-                        crate::gpu_culling::LevelRanges::of(&mesh_state.mesh),
-                    );
-                    // E2: encoder context as frame data — per-pass encoders
-                    // land in FrameCommandBuffers; submit + present live in
-                    // RenderFlush now.
-                    let context = BufferRenderContext {
-                        device: &device.0,
-                        queue: &queue.0,
-                        target: &frame_view,
-                        renderer: &*renderer,
-                        mesh: &mesh_state.mesh,
-                        instance_count,
-                        buffers,
-                        customs: &all_customs,
-                    };
-                    let _ = (*frame3d).render_to_buffers(context);
-                }
+                present_plain_frame(&mut fs, window_data.as_deref(), window_inputs);
             }
         }
-
         // Hand the acquired frame over: recording and the ordered
         // submit + present now compose inside one schedule.
         let mut slot = present_target
@@ -1886,6 +1808,171 @@ impl System for RenderPresent {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = Some(frame);
+    }
+}
+
+/// Acquires the next swapchain texture, reconfiguring on Outdated/Lost.
+fn acquire_surface_frame(
+    device: &wgpu::Device,
+    surface: &GpuSurface,
+    surface_state: &GpuSurfaceState,
+) -> Option<wgpu::SurfaceTexture> {
+    let guard = surface.0.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(frame)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+        wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            drop(guard);
+            // Reconfigure with the last known size/format and default
+            // present parameters (matches GameApp::initialize).
+            let guard = surface.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.configure(
+                device,
+                &wgpu::SurfaceConfiguration {
+                    usage: surface_state.usage,
+                    format: surface_state.format,
+                    width: surface_state.size.0.max(1),
+                    height: surface_state.size.1.max(1),
+                    present_mode: crate::render_backend::surface_present_mode(),
+                    alpha_mode: wgpu::CompositeAlphaMode::Auto,
+                    view_formats: vec![],
+                    desired_maximum_frame_latency: 2,
+                    color_space: wgpu::SurfaceColorSpace::Auto,
+                },
+            );
+            None
+        }
+        wgpu::CurrentSurfaceTexture::Occluded
+        | wgpu::CurrentSurfaceTexture::Timeout
+        | wgpu::CurrentSurfaceTexture::Validation => None,
+    }
+}
+
+/// Records the textured frame (texture cameras first, then either multi-view
+/// window passes or the single interactive view). Returns `false` if the
+/// frame was skipped due to an incompatibility or render error.
+fn present_textured_frame(
+    fs: &mut GpuFrameState,
+    state: &mut TexturedMaterials,
+    window_data: Option<&window_views::WindowFrameData>,
+    inputs: WindowViewInputs<'_>,
+) -> bool {
+    if !textured_host_compatible(fs)
+        || fs.renderer.indirect_draw()
+        || fs.frame3d.parallel_recording()
+    {
+        note_present_error(
+            state,
+            "textured frames require Off or MSAA, matching samples, direct draws and sequential recording",
+        );
+        return false;
+    }
+    // Texture cameras draw first, each into its own texture; the window
+    // camera below samples those textures through the material table, so it
+    // must run after them.
+    render_camera_passes(
+        inputs.device,
+        inputs.queue,
+        fs,
+        inputs.mesh,
+        inputs.customs,
+        state,
+        inputs.buffers,
+    );
+    if let Some(data) = window_data.filter(|data| needs_multi_view(&data.passes)) {
+        draw_window_views_textured(fs, state, data, inputs);
+        state.present_error = None;
+        return true;
+    }
+    let (customs, textured_draws) =
+        mixed_draws(inputs.customs, inputs.instance_count, state, &|_| true);
+    let GpuFrameState { renderer, frame3d } = fs;
+    let mut encoder = inputs
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("textured frame"),
+        });
+    renderer.clear_textured_draw_error();
+    let result = frame3d.render_textured(
+        crate::render_backend::RenderContext {
+            device: inputs.device,
+            queue: inputs.queue,
+            encoder: &mut encoder,
+            target: inputs.target,
+        },
+        renderer,
+        inputs.mesh,
+        inputs.instance_count,
+        &customs,
+        &textured_draws,
+    );
+    renderer.finish_textured_draw_present();
+    if let Err(error) = result {
+        note_present_error(state, &error.to_string());
+        return false;
+    }
+    state.present_error = None;
+    inputs
+        .buffers
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(encoder.finish());
+    true
+}
+
+/// Records the plain (untextured) frame: either the multi-view window loop
+/// or the single interactive view with optional GPU indirect compaction.
+fn present_plain_frame(
+    fs: &mut GpuFrameState,
+    window_data: Option<&window_views::WindowFrameData>,
+    inputs: WindowViewInputs<'_>,
+) {
+    if let Some(data) = window_data.filter(|data| needs_multi_view(&data.passes)) {
+        // The indirect batch belongs to the full batch of one view;
+        // per-camera filtering invalidates its compacted list.
+        fs.renderer.disarm_indirect_batch();
+        draw_window_views_plain(fs, data, inputs);
+        return;
+    }
+    let all_customs = custom_draw_items(inputs.customs, inputs.instance_count);
+    // renderer + frame3d from the same Mutex<GpuFrameState>.
+    // Raw pointers avoid double &mut borrow of disjoint fields through
+    // a single MutexGuard (safe: different fields).
+    let renderer = &fs.renderer as *const Renderer3D;
+    let frame3d = &mut fs.frame3d as *mut RenderFrame3D;
+    // SAFETY: both pointers derive from `fs`, whose MutexGuard is
+    // held for the whole block; they target disjoint fields
+    // (`renderer` is only used through `&`-methods with interior
+    // mutability, `frame3d` only written), so no aliasing `&mut`
+    // exists, and neither pointer escapes the block.
+    unsafe {
+        // Slice 2c selection: compact the staged batch when the
+        // opt-in flag armed it (a no-op resetting to direct
+        // otherwise); the gbuffer node submits the armed batch
+        // indirectly, shadows stay direct, and a
+        // `CapacityExceeded` compact falls back to direct.
+        // The mesh's LOD levels (#126) let the compaction
+        // sort the batch by level when a selection is on.
+        (*renderer).prepare_indirect_batch(
+            inputs.device,
+            inputs.queue,
+            crate::gpu_culling::LevelRanges::of(inputs.mesh),
+        );
+        // E2: encoder context as frame data — per-pass encoders
+        // land in FrameCommandBuffers; submit + present live in
+        // RenderFlush now.
+        let context = BufferRenderContext {
+            device: inputs.device,
+            queue: inputs.queue,
+            target: inputs.target,
+            renderer: &*renderer,
+            mesh: inputs.mesh,
+            instance_count: inputs.instance_count,
+            buffers: inputs.buffers,
+            customs: &all_customs,
+        };
+        let _ = (*frame3d).render_to_buffers(context);
     }
 }
 
@@ -2003,7 +2090,7 @@ mod tests {
         store.insert(first, desc(64, 64, 0));
         let second = store.create_entity();
         store.insert(second, desc(32, 32, 1));
-        let (passes, textures) = texture_cameras(&store);
+        let (passes, textures) = texture_cameras(&camera_entries(&store));
         assert_eq!(passes.len(), 2);
         assert_eq!(
             textures,
@@ -2139,24 +2226,27 @@ mod tests {
         assert_eq!(mesh.writes, vec![TypeId::of::<Mutex<GpuMesh>>()]);
         assert!(mesh.reads.contains(&TypeId::of::<GpuDevice>()));
 
-        // RenderSubmit writes the frame slot plus the staged custom meshes
-        // (X1/X3: lanes and lights in, no snapshot).
+        // RenderSubmit writes the frame slot, the staged custom meshes and
+        // the window camera passes (X1/X3: lanes and lights in, no snapshot).
         let submit = RenderSubmit.access();
         assert_eq!(
             submit.writes,
             vec![
                 TypeId::of::<Mutex<GpuFrameState>>(),
                 TypeId::of::<GpuCustomMeshes>(),
-                TypeId::of::<GpuTexturedMaterials>()
+                TypeId::of::<GpuTexturedMaterials>(),
+                TypeId::of::<WindowFrame>()
             ]
         );
         assert!(submit.reads.contains(&TypeId::of::<RenderLights>()));
 
         // RenderPresent bridges into both handover resources (E2) and reads
-        // the staged custom meshes (RaW after RenderSubmit).
+        // the staged custom meshes and window camera passes (RaW after
+        // RenderSubmit).
         let present = RenderPresent.access();
         assert!(present.reads.contains(&TypeId::of::<Mutex<GpuMesh>>()));
         assert!(present.reads.contains(&TypeId::of::<GpuCustomMeshes>()));
+        assert!(present.reads.contains(&TypeId::of::<WindowFrame>()));
         assert!(
             present
                 .writes
@@ -2221,6 +2311,11 @@ mod textured_tests;
 #[cfg(test)]
 #[path = "gpu_resources_camera_tests.rs"]
 mod camera_tests;
+
 #[cfg(test)]
 #[path = "gpu_resources_dynamic_tests.rs"]
 mod dynamic_tests;
+
+#[cfg(test)]
+#[path = "gpu_resources_window_camera_tests.rs"]
+mod window_camera_tests;

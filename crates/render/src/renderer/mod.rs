@@ -58,6 +58,7 @@ mod shadows;
 #[cfg(test)]
 pub(crate) mod test_util;
 mod triangle_cull;
+mod window_view;
 
 pub(crate) use aa::{AaPipelines, AaState, AaUniform};
 /// Anti-aliasing pass inputs (re-exported for pass authors; see
@@ -457,6 +458,10 @@ pub struct Renderer3D {
     /// Format override of the next composite output (camera render targets,
     /// see [`Renderer3D::set_output_format`]); `None` means [`Self::format`].
     output_format: std::sync::RwLock<Option<wgpu::TextureFormat>>,
+    /// Region and load policy of the next presented-target write (several
+    /// window cameras per frame, see [`Renderer3D::set_window_view`]);
+    /// default is the whole target, cleared.
+    window_view: std::sync::RwLock<window_view::WindowView>,
     width: u32,
     height: u32,
     gbuffer: GBufferTextures,
