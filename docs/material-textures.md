@@ -125,6 +125,15 @@ target wins over a CPU image in the same slot).
 - Texture cameras render before the window view, ordered by
   `CameraDesc::order`; each pass submits before the next one because all
   passes share one camera uniform buffer.
+- `CameraDesc::viewport` confines a window camera to a region of the window
+  (`Relative { x, y, width, height }` fractions or `Pixels { .. }`, top-left
+  origin, clamped into the surface). Every active window camera draws, in
+  `order`: the first one clears the window, later ones load it, so an
+  overlapping view never erases an earlier one outside its region. Each
+  camera's projection uses its region's aspect ratio, not the window's, and
+  a camera without a viewport keeps the whole window (the single-camera frame
+  is unchanged). TAA keeps one history for the whole window, so it is meant
+  for the single-view frame: several views share the primary's history.
 - `CameraDesc::layers` is a visibility bitmask over the entity's
   `RenderLayer` component (default: every layer). The screen object that
   samples a camera's texture is kept out of that camera's view by giving it

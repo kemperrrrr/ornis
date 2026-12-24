@@ -14,7 +14,7 @@ use ornis_core::Engine;
 
 /// Headless device, or a loud skip on adapter-less hosts (same contract as
 /// the textured gates: CI provides lavapipe).
-fn device_or_skip() -> Option<(wgpu::Device, wgpu::Queue)> {
+pub(super) fn device_or_skip() -> Option<(wgpu::Device, wgpu::Queue)> {
     let device = crate::try_headless_device();
     if device.is_none() {
         assert_ne!(
