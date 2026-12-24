@@ -1152,7 +1152,7 @@ impl System for RenderSubmit {
     }
 
     fn access(&self) -> SystemAccess {
-        SystemAccess::new()
+        let access = SystemAccess::new()
             .reads::<SmartStore>()
             .reads_lane::<TransformDesc>()
             .reads_lane::<ornis_core::GlobalTransform>()
@@ -1185,7 +1185,13 @@ impl System for RenderSubmit {
             .writes::<GpuTexturedMaterials>()
             .reads::<GpuDevice>()
             .reads::<GpuQueue>()
-            .reads::<GpuSurfaceState>()
+            .reads::<GpuSurfaceState>();
+        // The extraction attaches the device pose of a GPU ragdoll chain to
+        // its IK entry. Native-only: wgpu handles are `!Send` on wasm, so the
+        // lane cannot be declared there (and is never read there either).
+        #[cfg(not(target_arch = "wasm32"))]
+        let access = access.reads_lane::<crate::ik::RagdollPoseSource>();
+        access
     }
 
     // qual:allow(complexity, max_cognitive=26) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"

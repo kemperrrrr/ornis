@@ -993,6 +993,10 @@ impl Renderer3D {
                 ik_slots.push((entries[*entry_index].entity, slot.get()));
             }
         }
+        // The window staging owns this map: it is the only caller of
+        // `stage_ik_groups`, and a texture-camera pass reuses the staged draws
+        // rather than re-staging, so it never replaces the full set with its
+        // filtered subset.
         if !ik_slots.is_empty() || !read_lock(&self.previous_ik_slots).is_empty() {
             let slots: std::collections::HashMap<Entity, u32> = ik_slots.into_iter().collect();
             *write_lock(&self.previous_ik_slots) = slots;

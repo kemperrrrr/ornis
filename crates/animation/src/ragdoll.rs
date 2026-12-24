@@ -127,9 +127,12 @@ pub enum RagdollMode {
 ///   the drive targets ([`RagdollBlend::anim_rotations`]) are still recorded
 ///   by the sample stage, because the hinge servos live in the CPU chain.
 ///
-/// The physical pose itself is still solved by the CPU Featherstone chain
-/// (the ABA step of §5) and uploaded, not read back: the mode moves the
-/// blend, not the chain solve.
+/// The physical pose is solved by the CPU Featherstone chain (the ABA step
+/// of §5) and uploaded, never read back. A host may additionally own a
+/// device-resident chain for this root (`ornis-app`'s opt-in `gpu` feature,
+/// `docs/ragdoll-design.md` §8.7): its pose buffer then overwrites the
+/// uploaded records GPU→GPU before the pass, so the mode moves the blend and
+/// the chain solve can move to the device with it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RagdollCompute {
     /// Host-side blend in the sample stage (the reference).

@@ -524,13 +524,29 @@ impl Renderer3D {
         customs: &[CustomGbufferDraw<'_>],
         role: PrepassRole,
     ) {
+        // Host bookkeeping before any buffer lock: `publish_history_alignment`
+        // takes the record cache, which an upload holds while it grows and
+        // writes the history buffers; taking it after any of them would invert
+        // that order. It needs only the slot count, and the next upload cannot
+        // observe the snapshot before this frame's commands are submitted (the
+        // frame state is serialized). Camera passes never publish.
+        if role == PrepassRole::Main {
+            self.publish_history_alignment(
+                self.history_slots
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
         let palette = read_lock(&self.palette_buffer);
         let per_object = read_lock(&self.per_object_buffer);
         let draws = Self::ik_draws(customs);
         self.record_previous_history(device, encoder, &draws, &per_object);
         // Solve every root: the pass also writes the node globals and the
-        // attach records of objects attached to solved nodes.
+        // attach records of objects attached to solved nodes. A root whose
+        // ragdoll chain runs on the device first copies its pose GPU→GPU
+        // into the side-data region, so the solve blends it without a CPU
+        // round-trip.
         for ik in &draws {
+            ik.record_ragdoll_source(encoder);
             self.ik_compute
                 .record(device, encoder, ik, &palette, &per_object);
         }
@@ -642,12 +658,12 @@ impl Renderer3D {
         if role != PrepassRole::Main {
             return;
         }
-        let history = read_lock(&self.palette_history);
-        let attach_history = read_lock(&self.attach_model_history);
-        let history_source = read_lock(&self.history_source);
         let history_slots = self
             .history_slots
             .load(std::sync::atomic::Ordering::Relaxed);
+        let history = read_lock(&self.palette_history);
+        let attach_history = read_lock(&self.attach_model_history);
+        let history_source = read_lock(&self.history_source);
         let previous_attach = read_lock(&self.previous_attach_slots);
         let staged_attach = read_lock(&self.staged_attach_slots);
         // The palettes the solve wrote (and the attach pass patched) become
@@ -682,48 +698,75 @@ impl Renderer3D {
         drop(staged_attach);
         *write_lock(&self.previous_attach_slots) = attach.published;
         *write_lock(&self.previous_attach_palette_slots) = published_attach_palettes;
-        self.publish_history_alignment(history_slots);
     }
 
     /// Records the just-published dense order as the mapping base of the next
     /// upload, pinned to a fresh publication generation: a growth (or a second
     /// upload before a render) bumps the generation without publishing and
     /// thereby invalidates the snapshot.
+    ///
+    /// A frame whose dense order equals the published one (the common case)
+    /// keeps the snapshot: the entity list and its inverse lookup are not
+    /// rebuilt, only the generation moves. A reorder rebuilds both from the
+    /// record cache.
+    ///
+    /// Lock order: `record_cache` (read) before `published_history` (write),
+    /// the same order every upload takes them (`record_cache` write, then the
+    /// history source, then this snapshot). The window IK pre-pass calls it
+    /// before it takes any buffer lock, so no path waits for the record cache
+    /// while holding one.
     fn publish_history_alignment(&self, slots: u32) {
-        let entities: Vec<ornis_core::Entity> = {
-            let cache = read_lock(&self.record_cache);
-            cache
-                .entities()
-                .iter()
-                .take(slots as usize)
-                .copied()
-                .collect()
-        };
-        let generation = self
+        let cache = read_lock(&self.record_cache);
+        let entities = &cache.entities()[..(slots as usize).min(cache.entities().len())];
+        let mut alignment = write_lock(&self.published_history);
+        alignment.generation = self
             .history_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        let index = entities
-            .iter()
-            .enumerate()
-            .map(|(index, entity)| (*entity, index as u32))
-            .collect();
-        *write_lock(&self.published_history) = crate::ik::HistoryAlignment {
-            entities,
-            index,
-            generation,
-        };
+        if alignment.entities.as_slice() == entities {
+            return;
+        }
+        alignment.entities.clear();
+        alignment.entities.extend_from_slice(entities);
+        alignment.index.clear();
+        alignment.index.extend(
+            entities
+                .iter()
+                .enumerate()
+                .map(|(index, entity)| (*entity, index as u32)),
+        );
     }
 
     /// Test seam of the window frame's host bookkeeping: marks the current
-    /// staged order as published, as [`Self::record_solved_history`] does
-    /// after its GPU publish.
+    /// staged order as published, as [`Self::record_solved_history`] does for
+    /// a window frame.
     #[cfg(test)]
     pub(crate) fn publish_history_for_test(&self) {
         self.publish_history_alignment(
             self.history_slots
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
+    }
+
+    /// Test seam: the published alignment's generation and entity list, plus
+    /// the live generation counter, so a camera pass or a redundant
+    /// publication can be checked against it.
+    #[cfg(test)]
+    pub(crate) fn published_history_for_test(&self) -> (u32, u32, Vec<ornis_core::Entity>) {
+        let alignment = read_lock(&self.published_history);
+        (
+            alignment.generation,
+            self.history_generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+            alignment.entities.clone(),
+        )
+    }
+
+    /// Test seam: the GPU palette history buffer, for a content check that a
+    /// camera pass left it alone.
+    #[cfg(test)]
+    pub(crate) fn palette_history_for_test(&self) -> wgpu::Buffer {
+        read_lock(&self.palette_history).clone()
     }
 
     /// Test seam: seeds the attach history maps a window frame would have

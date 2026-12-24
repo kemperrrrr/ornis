@@ -7,14 +7,15 @@
 //! pass the solved model is published as next frame's history. The kernel
 //! (`cs_main_history_previous` / `cs_main_history_publish`, see
 //! `ornis-gpu-ik::history`) reads a small source block: the slot count, an
-//! order flag, the publication generation and a mapping of current dense
-//! slot → dense slot at publication. When the dense slot order did not
+//! order flag and a mapping of current dense slot → dense slot at
+//! publication (a publication-generation word rides along for diagnostics;
+//! the kernel keys off the order flag). When the dense slot order did not
 //! change, history slot `i` belongs to the entity at slot `i` and the copy is
 //! the identity. When it changed, the mapping restores the per-entity
 //! correspondence: slot `i` reprojects from the history of the slot its
-//! entity occupied last frame, and a slot without published history keeps
-//! the CPU-staged previous model. The publish re-aligns the history to the
-//! new order.
+//! entity occupied at the last publication, and a slot without published
+//! history keeps the CPU-staged previous model. The publish re-aligns the
+//! history to the new order.
 
 use super::{WORKGROUP, bind_entry, storage};
 
@@ -41,6 +42,9 @@ pub const HISTORY_SOURCE_COUNT: u32 = 0;
 /// value makes the previous-model copy use it.
 pub const HISTORY_SOURCE_ORDER_KEPT: u32 = 1;
 /// Word of the publication generation the mapping was computed against.
+/// Diagnostic only: the kernel keys the mapping path off the order flag and
+/// never reads this word; the host decides alignment with its own generation
+/// counter and writes the word for readback and tests.
 pub const HISTORY_SOURCE_GENERATION: u32 = 2;
 /// First word of the slot mapping: word `HISTORY_SOURCE_MAPPING + i` holds
 /// the dense index slot `i`'s entity occupied when the history was published,

@@ -52,9 +52,10 @@ pub const HISTORY_SOURCE_COUNT: u32 = 0;
 /// slot `i` belongs to the entity at slot `i` and the mapping is not read;
 /// any other value makes the previous-model copy read the mapping below.
 pub const HISTORY_SOURCE_ORDER_KEPT: u32 = 1;
-/// Word of the publication generation the mapping was computed against: a
-/// build that did not follow the last publication leaves it stale, and the
-/// host then clears the mapping and sets the order flag.
+/// Word of the publication generation the mapping was computed against.
+/// Diagnostic only: the kernel keys the mapping path off the order flag and
+/// never reads this word; the host decides alignment with its own generation
+/// counter and writes the word for readback and tests.
 pub const HISTORY_SOURCE_GENERATION: u32 = 2;
 /// First word of the slot mapping: word `HISTORY_SOURCE_MAPPING + i` holds
 /// the dense index slot `i`'s entity occupied when the history was

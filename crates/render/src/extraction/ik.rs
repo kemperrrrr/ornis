@@ -90,7 +90,7 @@ pub(super) fn gpu_ik_entry(
         if blend.physical.len() != plan.joints as usize {
             return None;
         }
-        if !pack_ik_ragdoll(blend, &mut entry.ragdoll) {
+        if !stage_ragdoll(store, skin.skeleton, plan.joints, blend, &mut entry) {
             return None;
         }
     }
@@ -188,6 +188,36 @@ pub(super) fn gpu_ik_entry(
     entry.root_count = 1;
     entry.root = skin.skeleton;
     Some(entry)
+}
+
+/// Packs one root's CPU ragdoll blend into its IK entry and attaches the
+/// root's device pose source when one fits (`docs/ragdoll-design.md` §8.7):
+/// a chain that publishes its pose overwrites the packed records GPU→GPU
+/// before the solve. Returns `false` when the blend is not packable (the
+/// root stays on the CPU path).
+fn stage_ragdoll(
+    store: &SmartStore,
+    root: Entity,
+    joints: u32,
+    blend: &RagdollBlend,
+    entry: &mut crate::ik::IkEntry,
+) -> bool {
+    if !pack_ik_ragdoll(blend, &mut entry.ragdoll) {
+        return false;
+    }
+    // The source lane is native-only at the store (wgpu handles are `!Send`
+    // on wasm); an out-of-step source stays unattached and the CPU-packed
+    // blend remains the input.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        entry.ragdoll_pose = store
+            .read_lane::<crate::ik::RagdollPoseSource>()
+            .and_then(|lane| lane.get(root).cloned())
+            .filter(|source| source.fits(joints));
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (store, root, joints);
+    true
 }
 
 /// Packs the effector stream of one root in sample order: the authored stack,

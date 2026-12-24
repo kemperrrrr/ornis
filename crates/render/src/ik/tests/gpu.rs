@@ -243,10 +243,19 @@ impl HistoryRig {
         })
     }
 
-    /// Writes the source block: the order flag and the slot mapping.
+    /// Writes the source block: the order flag and the slot mapping. A short
+    /// mapping keeps the sentinel for the slots it does not name (the kernel
+    /// reads one word per record, so the block always covers every slot).
     fn source(&self, order_flag: u32, mapping: &[u32]) {
+        assert!(
+            mapping.len() <= self.records as usize,
+            "the source block holds one mapping word per record"
+        );
         let mut words = vec![self.records, order_flag, 0];
-        words.extend_from_slice(mapping);
+        words.extend(
+            (0..self.records as usize)
+                .map(|slot| mapping.get(slot).copied().unwrap_or(HISTORY_SLOT_NONE)),
+        );
         self.queue
             .write_buffer(&self.source, 0, bytemuck::cast_slice(&words));
     }
@@ -421,4 +430,86 @@ fn per_object_history_reorder_then_identity_next_frame() {
             "slot {slot} reprojects from the re-aligned history"
         );
     }
+}
+
+/// The ragdoll pose hand-off copies device words into the side-data region
+/// after the palette slots, bounded by the staged records: the render-side
+/// destination of a device-resident ragdoll chain, no CPU round-trip.
+#[test]
+fn ragdoll_pose_hands_off_on_the_gpu() {
+    use ornis_animation::{IK_RAGDOLL_JOINT_WORDS, IK_ROOT_META_WORDS};
+    let Ok((device, queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
+        eprintln!("SKIPPED (ragdoll_pose_hands_off_on_the_gpu): no wgpu adapter");
+        return;
+    };
+    let records = 2u32;
+    let words: Vec<u32> = (0..records * IK_RAGDOLL_JOINT_WORDS)
+        .map(|lane| 0xB000_0000 + lane)
+        .collect();
+    let source = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ragdoll pose source"),
+        size: u64::from(records * IK_RAGDOLL_JOINT_WORDS) * WORD_BYTES,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&source, 0, bytemuck::cast_slice(&words));
+    let entry = IkEntry {
+        roots: vec![0u32; IK_ROOT_META_WORDS as usize],
+        ragdoll: words.clone(),
+        ragdoll_pose: Some(RagdollPoseSource {
+            source: source.clone(),
+            source_offset: 0,
+            joints: records,
+        }),
+        ..Default::default()
+    };
+    let slot = 5u32;
+    // The extraction's admission: the source must match the staged joint
+    // count and sit on a word boundary.
+    let mut source_entry = entry.ragdoll_pose.clone().expect("staged source");
+    assert!(source_entry.fits(records));
+    assert!(!source_entry.fits(records + 1), "a joint-count mismatch");
+    source_entry.source_offset = WORD_BYTES + 1;
+    assert!(!source_entry.fits(records), "an unaligned offset");
+    source_entry.source_offset = source.size();
+    assert!(
+        !source_entry.fits(records),
+        "a source range past the buffer is not admitted"
+    );
+    let mut cache = IkBufferCache::default();
+    let draw = cache.stage(&device, &queue, &entry, &[slot], Vec::new());
+    assert_eq!(
+        draw.ragdoll_offset(),
+        WORD_BYTES,
+        "the ragdoll records follow the one slot"
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    // The staged device pose is what the pre-pass hands off.
+    assert!(draw.record_ragdoll_source(&mut encoder));
+    assert!(draw.record_ragdoll_pose(&mut encoder, &source, 0, records));
+    assert!(
+        !draw.record_ragdoll_pose(&mut encoder, &source, 0, records + 1),
+        "a pose past the staged region is refused"
+    );
+    assert!(
+        !draw.record_ragdoll_pose(&mut encoder, &source, u64::MAX - 3, 1),
+        "a wrapping offset is refused instead of passing the bound check"
+    );
+    queue.submit([encoder.finish()]);
+    let bytes = crate::read_bytes_back(
+        &device,
+        &queue,
+        &draw.buffers.slots,
+        u64::from(1 + records * IK_RAGDOLL_JOINT_WORDS) * WORD_BYTES,
+    )
+    .expect("side-data readback");
+    let staged: &[u32] = bytemuck::cast_slice(&bytes);
+    assert_eq!(staged[0], slot, "the slot list stays");
+    assert_eq!(
+        &staged[1..],
+        words.as_slice(),
+        "the pose region is the device source"
+    );
 }

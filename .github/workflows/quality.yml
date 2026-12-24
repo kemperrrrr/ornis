@@ -280,7 +280,7 @@ jobs:
           RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           mkdir -p target
-          cargo xtask quality --ci --only clippy-physics,clippy 2>&1 | tee target/quality-clippy.log
+          cargo xtask quality --ci --only clippy-physics,clippy-app-gpu,clippy 2>&1 | tee target/quality-clippy.log
 
       - name: Upload shard log
         if: always()
@@ -552,7 +552,7 @@ jobs:
           RUSTDOCFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           mkdir -p target
-          cargo xtask quality --ci --only test-physics,test-wasm2gpu,test-render-gpu,smoke 2>&1 | tee target/quality-gpu.log
+          cargo xtask quality --ci --only test-physics,test-app-gpu,test-wasm2gpu,test-render-gpu,smoke 2>&1 | tee target/quality-gpu.log
 
       - name: Upload shard log
         if: always()
