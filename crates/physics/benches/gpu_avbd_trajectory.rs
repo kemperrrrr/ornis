@@ -438,6 +438,7 @@ mod work {
     }
 
     // qual:allow(complexity,error_handling) reason: "benchmark entry: GPU setup and scene generation are prerequisites, not recoverable measurement inputs"
+    // qual:allow(iosp) reason: "benchmark entry: setup, one measurement sequence and the report; the calls are the stages"
     pub fn entry() {
         let config = Config::from_env();
         let Some((device, queue, adapter)) = create_device() else {

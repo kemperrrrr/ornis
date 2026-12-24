@@ -42,6 +42,15 @@ pub(super) fn joint_geometry(
     (norm, [mesh0, mesh1], [dag0, dag1])
 }
 
+/// View matrix and projected unit-sphere size for the forced LOD thresholds.
+pub(super) fn joint_camera(direction: Vec3, distance: f32, fov: f32) -> (Vec3, Mat4, f32) {
+    let eye = direction * distance;
+    let projection =
+        glam::camera::rh::proj::directx::perspective(fov.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+    let vp = projection * glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+    (eye, vp, projection.y_axis.y / distance)
+}
+
 /// Which path submits both parts of the test-only joint frame.
 #[derive(Clone, Copy)]
 pub(super) enum JointMode {
@@ -50,15 +59,14 @@ pub(super) enum JointMode {
     Lod,
 }
 
-/// A source or DAG frame. Both parts depth-test against the same target;
-/// each has its own renderer/culler so GPU state is not overwritten.
-pub(super) fn joint_frame(
+/// Upload and arm each part before recording a joint test frame.
+pub(super) fn stage_joint(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderers: &[Renderer3D; 2],
     meshes: &[Mesh; 2],
     vp: Mat4,
     mode: JointMode,
-) -> Vec<u8> {
+) {
     for (index, renderer) in renderers.iter().enumerate() {
         let instance = InstanceData {
             model_matrix: Mat4::IDENTITY,
@@ -78,24 +86,31 @@ pub(super) fn joint_frame(
             );
         }
     }
-    let pixels = offscreen_frame(device, queue, &renderers[0], |encoder, targets| {
-        if !matches!(mode, JointMode::Source) {
-            renderers[0].render_gbuffer_with_custom(device, encoder, targets, &meshes[0], 1, &[]);
-        } else {
-            renderers[0].render_gbuffer(device, encoder, targets, &meshes[0], 1);
-        }
-        assert!(
-            renderers[1].append_test_batch(
-                device,
-                encoder,
-                targets,
-                &meshes[1],
-                !matches!(mode, JointMode::Source),
-                matches!(mode, JointMode::Dag(_)),
-            ),
-            "part 1: appended draw failed"
-        );
-    });
+}
+
+/// Record the two g-buffer passes on one shared target, including GPU culling.
+pub(super) fn draw_joint(
+    (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
+    targets: &super::GbufferTargets<'_>,
+    (renderers, meshes): (&[Renderer3D; 2], &[Mesh; 2]),
+    mode: JointMode,
+) {
+    if matches!(mode, JointMode::Source) {
+        renderers[0].render_gbuffer(device, encoder, targets, &meshes[0], 1);
+    } else {
+        renderers[0].render_gbuffer_with_custom(device, encoder, targets, &meshes[0], 1, &[]);
+    }
+    assert!(
+        renderers[1].append_test_batch(
+            device,
+            encoder,
+            targets,
+            &meshes[1],
+            !matches!(mode, JointMode::Source),
+            matches!(mode, JointMode::Dag(_)),
+        ),
+        "part 1: appended draw failed"
+    );
     if let JointMode::Dag(walk) = mode {
         for (index, renderer) in renderers.iter().enumerate() {
             assert_eq!(
@@ -110,7 +125,20 @@ pub(super) fn joint_frame(
             );
         }
     }
-    pixels
+}
+
+/// A joint composite image; the timed probe calls stage/draw without readback.
+pub(super) fn joint_frame(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    renderers: &[Renderer3D; 2],
+    meshes: &[Mesh; 2],
+    vp: Mat4,
+    mode: JointMode,
+) -> Vec<u8> {
+    stage_joint((device, queue), renderers, meshes, vp, mode);
+    offscreen_frame(device, queue, &renderers[0], |encoder, targets| {
+        draw_joint((device, encoder), targets, (renderers, meshes), mode);
+    })
 }
 
 /// Classifies a reference pixel against a truly empty frame, not its alpha.

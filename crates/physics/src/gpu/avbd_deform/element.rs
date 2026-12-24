@@ -118,6 +118,10 @@ pub(super) fn element_ranges(
     }
     let mut elements = vec![Vec::new(); systems.len()];
     for (vertex, system) in systems.iter().enumerate() {
+        // A rigid vertex's row words are host scalar rows, not an element CSR.
+        if !system.is_particle() {
+            continue;
+        }
         let start = crate::gpu::avbd_scene::exact_u32(system.row_start)? as usize;
         let count = crate::gpu::avbd_scene::exact_u32(system.row_count)? as usize;
         let end = start
