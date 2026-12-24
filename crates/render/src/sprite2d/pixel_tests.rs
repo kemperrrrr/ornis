@@ -34,8 +34,6 @@ const GOLDEN_BUDGET: usize = 64;
 const OPAQUE: u8 = 255;
 /// Driven frame size of the atlas cases.
 const BLOCK: f32 = 32.0;
-/// RGB channel count before alpha.
-const RGB: usize = 3;
 
 /// Four opaque quadrant colours: red, green, blue, yellow (row-major).
 const QUADRANTS: [[u8; 4]; 4] = [
@@ -442,60 +440,13 @@ fn composite_frame_matches_golden() {
                 },
             );
         });
-        assert_matches_golden("sprite2d_frame.png", &frame);
+        crate::golden_test::assert_matches_golden(
+            "sprite2d_frame.png",
+            &frame,
+            "ORNIS_WRITE_SPRITE_GOLDEN",
+            [W, H],
+            TOL,
+            GOLDEN_BUDGET,
+        );
     });
-}
-
-fn golden_path(name: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/data")
-        .join(name)
-}
-
-fn load_golden(name: &str) -> Vec<u8> {
-    let path = golden_path(name);
-    let bytes = std::fs::read(&path).expect("golden");
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().expect("png header");
-    let mut buf = vec![0u8; reader.output_buffer_size().expect("png size")];
-    let info = reader.next_frame(&mut buf).expect("png frame");
-    assert_eq!((info.width, info.height), (W, H), "{name}");
-    buf[..info.buffer_size()].to_vec()
-}
-
-fn write_golden(name: &str, pixels: &[u8]) {
-    let path = golden_path(name);
-    std::fs::create_dir_all(path.parent().expect("data dir")).expect("mkdir");
-    let file = std::fs::File::create(&path).expect("create golden");
-    let mut encoder = png::Encoder::new(file, W, H);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()
-        .expect("png header")
-        .write_image_data(pixels)
-        .expect("png data");
-    eprintln!("wrote {}", path.display());
-}
-
-fn assert_matches_golden(name: &str, pixels: &[u8]) {
-    if std::env::var_os("ORNIS_WRITE_SPRITE_GOLDEN").is_some() {
-        write_golden(name, pixels);
-        return;
-    }
-    let golden = load_golden(name);
-    assert_eq!(pixels.len(), golden.len(), "{name}");
-    let mut bad = 0usize;
-    let mut worst = 0u8;
-    for (a, b) in pixels.chunks_exact(4).zip(golden.chunks_exact(4)) {
-        let delta = (0..RGB).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
-        worst = worst.max(delta);
-        bad += usize::from(delta > TOL);
-    }
-    eprintln!("{name}: bad={bad} (budget {GOLDEN_BUDGET}) worst={worst}");
-    assert!(
-        bad <= GOLDEN_BUDGET,
-        "{name}: {bad} pixels differ by >{TOL} (budget {GOLDEN_BUDGET}), worst {worst}"
-    );
 }

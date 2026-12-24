@@ -7,9 +7,6 @@
 
 use crate::textures::TextureHandle;
 
-/// Half of a span: centre and half-extent math.
-const HALF: f32 = 0.5;
-
 /// Rejected sprite-sheet geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SheetError {
@@ -111,23 +108,8 @@ impl UvRect {
     /// neighbouring frames in. A flipped rectangle keeps its orientation.
     /// A negative `inset` grows the rectangle instead.
     pub fn inset(self, inset: [f32; 2]) -> Self {
-        let shrink = |a: f32, b: f32, amount: f32| {
-            let flipped = a > b;
-            let (lo, hi) = if flipped { (b, a) } else { (a, b) };
-            let half = (hi - lo) * HALF;
-            let amount = amount.min(half);
-            if flipped {
-                (hi - amount, lo + amount)
-            } else {
-                (lo + amount, hi - amount)
-            }
-        };
-        let (x0, x1) = shrink(self.min[0], self.max[0], inset[0]);
-        let (y0, y1) = shrink(self.min[1], self.max[1], inset[1]);
-        Self {
-            min: [x0, y0],
-            max: [x1, y1],
-        }
+        let (min, max) = crate::uv_inset::inset_rect(self.min, self.max, inset, true);
+        Self { min, max }
     }
 }
 
