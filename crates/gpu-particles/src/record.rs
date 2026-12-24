@@ -38,6 +38,11 @@ use ornis_gpu_abi::particles::RECORD_WORDS;
 use ornis_gpu_abi::particles::SIZE_END;
 use ornis_gpu_abi::particles::SIZE_START;
 use ornis_gpu_abi::particles::STYLE;
+use ornis_gpu_abi::particles::TRAIL_BASE;
+use ornis_gpu_abi::particles::TRAIL_COUNT;
+use ornis_gpu_abi::particles::TRAIL_HEAD;
+use ornis_gpu_abi::particles::TRAIL_LENGTH;
+use ornis_gpu_abi::particles::TRAIL_WORDS;
 use ornis_gpu_abi::particles::VELOCITY;
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::ReadWrite;
@@ -67,6 +72,12 @@ const KEY3: u32 = KEY2 + CURVE_KEY_WORDS;
 #[inline(always)]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn load_src(list: SrcList, base: u32) -> Particle {
+    let mut trail = [0.0; TRAIL_WORDS as usize];
+    let mut word = 0;
+    while word < TRAIL_WORDS {
+        trail[word as usize] = list.load(base + TRAIL_BASE + word);
+        word += 1;
+    }
     Particle {
         position: Vec3::new(
             list.load(base + POSITION),
@@ -105,6 +116,10 @@ pub fn load_src(list: SrcList, base: u32) -> Particle {
             rows: list.load(base + ATLAS_ROWS),
         },
         curve: load_curve_src(list, base),
+        trail_length: list.load(base + TRAIL_LENGTH) as u32,
+        trail_count: list.load(base + TRAIL_COUNT) as u32,
+        trail_head: list.load(base + TRAIL_HEAD) as u32,
+        trail,
     }
 }
 
@@ -171,6 +186,14 @@ pub fn store_dst(list: DstList, base: u32, particle: Particle) {
     list.store(base + ATLAS_COLUMNS, particle.flipbook.columns);
     list.store(base + ATLAS_ROWS, particle.flipbook.rows);
     store_curve_dst(list, base, particle.curve);
+    list.store(base + TRAIL_LENGTH, particle.trail_length as f32);
+    list.store(base + TRAIL_COUNT, particle.trail_count as f32);
+    list.store(base + TRAIL_HEAD, particle.trail_head as f32);
+    let mut word = 0;
+    while word < TRAIL_WORDS {
+        list.store(base + TRAIL_BASE + word, particle.trail[word as usize]);
+        word += 1;
+    }
 }
 
 /// Store one interior curve key at word `base` of the destination list.
@@ -197,6 +220,11 @@ fn store_curve_dst(list: DstList, base: u32, curve: Curve) {
 }
 
 /// Load the record at word `base` of the draw list.
+///
+/// The history ring is left zeroed: only the ribbon stage reads it, and it
+/// loads the ring with [`load_trail`]. Loading it here left an empty
+/// 32-iteration loop in the billboard and mesh stages (the loads were dead
+/// but the loop survived).
 #[inline(always)]
 pub fn load_draw(list: DrawList, base: u32) -> Particle {
     Particle {
@@ -237,6 +265,10 @@ pub fn load_draw(list: DrawList, base: u32) -> Particle {
             rows: list.load(base + ATLAS_ROWS),
         },
         curve: load_curve_draw(list, base),
+        trail_length: list.load(base + TRAIL_LENGTH) as u32,
+        trail_count: list.load(base + TRAIL_COUNT) as u32,
+        trail_head: list.load(base + TRAIL_HEAD) as u32,
+        trail: [0.0; TRAIL_WORDS as usize],
     }
 }
 
@@ -264,6 +296,22 @@ fn load_curve_draw(list: DrawList, base: u32) -> Curve {
         key2: load_key_draw(list, base + CURVE_KEYS + KEY2),
         key3: load_key_draw(list, base + CURVE_KEYS + KEY3),
     }
+}
+
+/// Load the history ring of the record at word `base` of the draw list.
+///
+/// The ribbon stage is the only draw stage that reads the ring; keeping it
+/// out of [`load_draw`] keeps the billboard and mesh stages free of it.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+pub fn load_trail(list: DrawList, base: u32) -> [f32; TRAIL_WORDS as usize] {
+    let mut trail = [0.0; TRAIL_WORDS as usize];
+    let mut word = 0;
+    while word < TRAIL_WORDS {
+        trail[word as usize] = list.load(base + TRAIL_BASE + word);
+        word += 1;
+    }
+    trail
 }
 
 /// Exchange the [`RECORD_WORDS`] words of the records at `first` and

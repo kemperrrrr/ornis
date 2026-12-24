@@ -1,22 +1,24 @@
-// qual:allow(srp, file_length=358) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/mesh vertex stages plus the fragment stage"
-// qual:allow(srp, max_independent_clusters=3) reason: "the atlas UV window is one small mapping beside the view helpers; both vertex stages share it"
+// qual:allow(srp, file_length=470) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/trail/mesh vertex stages plus the fragment stage"
+// qual:allow(srp, max_independent_clusters=3) reason: "the atlas UV window is one small mapping beside the view helpers; all vertex stages share it"
 //! Particle draw: the indirect args kernel plus the vertex/fragment stages.
 //!
-//! The args kernel publishes the indirect records of the live count: one
-//! pair per rank window of the far-to-near list (a single pair over the whole
-//! list when the order is irrelevant), so the host can alternate the
-//! non-indexed billboard record and the indexed mesh record (index count of
-//! the frame's shared mesh) in depth order. The billboard vertex stage
-//! expands one camera-facing quad per live particle record (four vertices,
-//! triangle strip, no vertex buffer); the mesh vertex stage draws the shared
-//! mesh once per particle (`vs_main_mesh`, indexed, the g-buffer vertex
-//! layout), transforming each vertex by the particle's position and size.
-//! Both stages write the same varyings, so the fragment stage runs unchanged
-//! for either: it turns the UV into a radial sprite, modulates it by the
-//! host-provided base-colour texture, fades it against the scene depth (soft
-//! particles: no hard seam where a sprite intersects geometry) and writes
-//! premultiplied colour, so one pipeline serves additive (`alpha = 0`) and
-//! alpha-blended emitters with `ONE / ONE_MINUS_SRC_ALPHA`.
+//! The args kernel publishes the indirect records of the live count: one set
+//! per rank window of the far-to-near list (a single set over the whole list
+//! when the order is irrelevant), holding the non-indexed billboard record,
+//! the trail ribbon record and the indexed mesh record (index count of the
+//! frame's shared mesh) so the host can alternate them in depth order. The
+//! billboard vertex stage expands one camera-facing quad per live particle
+//! record (four vertices, triangle strip, no vertex buffer); the trail vertex
+//! stage expands the record's bounded history into a ribbon strip; the mesh
+//! vertex stage draws the shared mesh once per particle (`vs_main_mesh`,
+//! indexed, the g-buffer vertex layout), transforming each vertex by the
+//! particle's position and size. Every stage writes the same varyings, so the
+//! fragment stage runs unchanged for all of them: it turns the UV into a
+//! radial sprite, modulates it by the host-provided base-colour texture, fades
+//! it against the scene depth (soft particles: no hard seam where a sprite
+//! intersects geometry) and writes premultiplied colour, so one pipeline
+//! serves additive (`alpha = 0`) and alpha-blended emitters with
+//! `ONE / ONE_MINUS_SRC_ALPHA`.
 
 use ornis_gpu_abi::particles::ARGS_BASE_VERTEX;
 use ornis_gpu_abi::particles::ARGS_FIRST_INDEX;
@@ -26,6 +28,10 @@ use ornis_gpu_abi::particles::ARGS_FIRST_VERTEX;
 use ornis_gpu_abi::particles::ARGS_INDEX_COUNT;
 use ornis_gpu_abi::particles::ARGS_INDEX_INSTANCE_COUNT;
 use ornis_gpu_abi::particles::ARGS_INSTANCE_COUNT;
+use ornis_gpu_abi::particles::ARGS_TRAIL_FIRST_INSTANCE;
+use ornis_gpu_abi::particles::ARGS_TRAIL_FIRST_VERTEX;
+use ornis_gpu_abi::particles::ARGS_TRAIL_INSTANCE_COUNT;
+use ornis_gpu_abi::particles::ARGS_TRAIL_VERTEX_COUNT;
 use ornis_gpu_abi::particles::ARGS_VERTEX_COUNT;
 use ornis_gpu_abi::particles::ARGS_WINDOW_WORDS;
 use ornis_gpu_abi::particles::COL_CAMERA;
@@ -39,8 +45,13 @@ use ornis_gpu_abi::particles::COL_SPAWN;
 use ornis_gpu_abi::particles::COL_VIEW;
 use ornis_gpu_abi::particles::COL_VIEW_PROJ;
 use ornis_gpu_abi::particles::DEPTH_CLEAR;
+use ornis_gpu_abi::particles::DRAW_WINDOWS;
+use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
 use ornis_gpu_abi::particles::RECORD_WORDS;
 use ornis_gpu_abi::particles::STYLE_ALL;
+use ornis_gpu_abi::particles::TRAIL_VERTEX_COUNT;
+use ornis_gpu_abi::particles::TRAIL_WORDS;
+use ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT;
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::DepthTexture2d;
 use ornis_gpu_shader::ReadOnly;
@@ -70,6 +81,13 @@ use crate::Particle;
 use crate::ParticleParams;
 use crate::column;
 use crate::record::load_draw;
+use crate::record::load_trail;
+use crate::vec_add;
+use crate::vec_cross;
+use crate::vec_scale;
+use crate::vec_sub;
+use crate::vec_unit_or;
+use crate::view_key;
 use ornis_gpu_shader::Uniform;
 
 /// Interface location of the quad UV (the billboard vertex output and the
@@ -103,6 +121,12 @@ const W_COLUMN: usize = 3;
 const UV_HALF: f32 = 0.5;
 /// Vertices of the billboard triangle strip.
 const QUAD_VERTICES: u32 = 4;
+/// Age lane inside one history entry: an entry is `(x, y, z, age)`.
+const TRAIL_AGE_LANE: u32 = 3;
+/// Bit of `vertex_index` selecting the side of the ribbon.
+const SIDE_BIT: u32 = 1;
+/// Shift from a strip vertex to its history entry (two vertices per entry).
+const ENTRY_SHIFT: u32 = 1;
 /// Lanes of the interpolated colour.
 const COLOR_LANES: u32 = 4;
 /// Alpha lane of the colour.
@@ -139,8 +163,8 @@ fn capacity(params: Params) -> u32 {
 /// The records are the `draw_windows` rank windows of the list
 /// ([`COL_DRAW`]): window `w` covers ranks
 /// `[w · ceil(live / draw_windows), min((w + 1) · ceil(live / draw_windows),
-/// live))` of both the billboard and the mesh record, so the host can
-/// alternate the two style draws over the windows in far-to-near order.
+/// live))` of the billboard, trail ribbon and mesh records, so the host can
+/// alternate all three draws over the windows in far-to-near order.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
 #[gpu_entry(compute(threads(1)))]
 pub fn cs_main_args(
@@ -169,17 +193,17 @@ pub fn cs_main_args(
     // The index count travels as a bitcast `u32`: an `f32` word would round
     // counts past 2^24.
     let indices = f32::to_bits(index_count);
-    args.store(ARGS_VERTEX_COUNT, QUAD_VERTICES);
-    args.store(ARGS_INSTANCE_COUNT, live);
-    args.store(ARGS_FIRST_VERTEX, 0);
-    args.store(ARGS_FIRST_INSTANCE, 0);
-    args.store(ARGS_INDEX_COUNT, indices);
-    args.store(ARGS_INDEX_INSTANCE_COUNT, live);
-    args.store(ARGS_FIRST_INDEX, 0);
-    args.store(ARGS_BASE_VERTEX, 0);
-    args.store(ARGS_FIRST_INDEX_INSTANCE, 0);
     let (windows_lane, _, _, _) = column::<{ COL_DRAW }>(params);
-    let windows = f32::to_bits(windows_lane);
+    // The host always uploads at least one window; the guard keeps a zeroed
+    // frame block from dividing by zero, and the clamp keeps a stray value
+    // inside the args buffer.
+    let requested = f32::to_bits(windows_lane);
+    let at_least_one = if requested > 0 { requested } else { 1 };
+    let windows = if at_least_one < DRAW_WINDOWS {
+        at_least_one
+    } else {
+        DRAW_WINDOWS
+    };
     let bucket = live.div_ceil(windows);
     let mut window = 0;
     while window < windows {
@@ -191,10 +215,18 @@ pub fn cs_main_args(
             0
         };
         let base = window * ARGS_WINDOW_WORDS;
+        // The billboard quad of the window.
         args.store(base + ARGS_VERTEX_COUNT, QUAD_VERTICES);
         args.store(base + ARGS_INSTANCE_COUNT, count);
         args.store(base + ARGS_FIRST_VERTEX, 0);
         args.store(base + ARGS_FIRST_INSTANCE, start);
+        // The ribbon strip: two sides per history point, the same window
+        // (the vertex stage collapses the particles without a trail).
+        args.store(base + ARGS_TRAIL_VERTEX_COUNT, TRAIL_VERTEX_COUNT);
+        args.store(base + ARGS_TRAIL_INSTANCE_COUNT, count);
+        args.store(base + ARGS_TRAIL_FIRST_VERTEX, 0);
+        args.store(base + ARGS_TRAIL_FIRST_INSTANCE, start);
+        // The shared mesh instances of the window.
         args.store(base + ARGS_INDEX_COUNT, indices);
         args.store(base + ARGS_INDEX_INSTANCE_COUNT, count);
         args.store(base + ARGS_FIRST_INDEX, 0);
@@ -392,6 +424,112 @@ pub fn vs_main_mesh(
     vertex_store_2::<{ UV_LOCATION }>(u, v);
     vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
     vertex_store_4::<{ DEPTH_LOCATION }>(-particle.key, particle.blend, 0.0, 0.0);
+}
+
+/// Ring slot of history entry `index` (0 is newest) of a trail record.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn trail_slot(head: u32, index: u32) -> u32 {
+    ((head + MAX_TRAIL_POINTS - index) % MAX_TRAIL_POINTS) * TRAIL_WORDS_PER_POINT
+}
+
+/// Position of history entry `index` of `trail`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn trail_point(trail: &[f32; TRAIL_WORDS as usize], head: u32, index: u32) -> Vec3 {
+    let slot = trail_slot(head, index) as usize;
+    Vec3::new(trail[slot], trail[slot + 1], trail[slot + 2])
+}
+
+/// Age of history entry `index` of `trail`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn trail_age(trail: &[f32; TRAIL_WORDS as usize], head: u32, index: u32) -> f32 {
+    trail[(trail_slot(head, index) + TRAIL_AGE_LANE) as usize]
+}
+
+/// Trail vertex stage: expands one particle's bounded position history into a
+/// camera-facing ribbon (triangle strip, two vertices per history point).
+///
+/// The history travels inside the record, so a particle keeps its trail
+/// through list compaction and sorting without an identity side buffer. Strip
+/// vertex `2k + side` is history entry `k`: the tangent is the chord to the
+/// next older entry, the width and colour are the particle's curves at that
+/// entry's recorded age, so the ribbon narrows and fades toward the tail.
+/// Entries past the recorded history collapse to zero width - the indirect
+/// record counts every live particle, so the stage gates instead of the
+/// dispatch. The whole ribbon shares the particle's sort key (the quads of one
+/// ribbon are not sorted against each other) and the fragment stage is the
+/// sprite one, so premultiplied output keeps additive and alpha blending
+/// identical to the billboard path.
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
+#[gpu_entry(vertex)]
+pub fn vs_main_trail(
+    #[gpu(uniform, group = 0, binding = 0)] params: Uniform<ParticleParams>,
+    #[gpu(storage_buffer, group = 0, binding = 5, read_only)] particles: Storage<f32, ReadOnly>,
+) {
+    let base = instance_index() * RECORD_WORDS;
+    let particle = load_draw(particles, base);
+    let trail = load_trail(particles, base);
+    let corner = vertex_index();
+    let index = corner >> ENTRY_SHIFT;
+    let side = corner & SIDE_BIT;
+    let points = particle.trail_length;
+    let count = if particle.trail_count < points {
+        particle.trail_count
+    } else {
+        points
+    };
+    // A record always keeps its spawn entry; `live` guards a zeroed one.
+    let live = if count > 0 { count } else { 1 };
+    // Clamped in float: an integer `min(index, live - 1)` lowers to a
+    // saturating subtract, which the shader subset does not have.
+    let entry = clamp(index as f32, 0.0, live as f32 - 1.0) as u32;
+    let present = if index < live { 1.0 } else { 0.0 };
+    // Same draw gates as the billboard: one pipeline per style and blend mode.
+    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
+    let style_scale = if style == STYLE_ALL {
+        1.0
+    } else {
+        matched(particle.style, style)
+    };
+    let mode_scale = if mode == STYLE_ALL {
+        1.0
+    } else {
+        matched(particle.blend, mode)
+    };
+    // A particle without a trail length draws no ribbon at all.
+    let trail_scale = if points > 0 { present } else { 0.0 };
+    let gate = style_scale * mode_scale * trail_scale;
+    // The tangent chord is clamped at the end of the history.
+    let older = if entry + 1 < live { entry + 1 } else { entry };
+    let point = trail_point(&trail, particle.trail_head, entry);
+    let behind = trail_point(&trail, particle.trail_head, older);
+    let (right, _, forward) = view_basis(params);
+    let tangent = vec_unit_or(vec_sub(point, behind), forward);
+    let across = vec_unit_or(vec_cross(tangent, forward), right);
+    let age = trail_age(&trail, particle.trail_head, entry);
+    let fraction = particle.curve_fraction(age);
+    // One curve evaluation per vertex feeds both the ribbon width and colour.
+    let (half_width, red, green, blue, alpha) = particle.look_at(fraction);
+    let sign = if side == 0 { -1.0 } else { 1.0 };
+    let world = vec_add(point, vec_scale(across, half_width * sign * gate));
+    vertex_position(
+        clip_lane::<0>(params, world.x, world.y, world.z, 1.0),
+        clip_lane::<1>(params, world.x, world.y, world.z, 1.0),
+        clip_lane::<2>(params, world.x, world.y, world.z, 1.0),
+        clip_lane::<{ W_COLUMN }>(params, world.x, world.y, world.z, 1.0),
+    );
+    let (u, v) = atlas_uv(
+        particle,
+        sign * UV_HALF + UV_HALF,
+        entry as f32 / live as f32,
+    );
+    vertex_store_2::<{ UV_LOCATION }>(u, v);
+    vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
+    let (cx, cy, cz, _) = column::<{ COL_CAMERA }>(params);
+    let depth = -view_key(point, Vec3::new(cx, cy, cz), forward);
+    vertex_store_4::<{ DEPTH_LOCATION }>(depth, particle.blend, sign * gate, 0.0);
 }
 
 /// Lanes of the interpolated depth varying: depth, blend, corner x, corner y.

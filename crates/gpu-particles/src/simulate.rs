@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=560) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
+// qual:allow(srp, file_length=570) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
 // qual:allow(srp, max_independent_clusters=9) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers and the curve unpack are separate small formulas"
 //! Spawn and simulate kernels.
 //!
@@ -42,6 +42,7 @@ use ornis_gpu_abi::particles::COL_SHAPE;
 use ornis_gpu_abi::particles::COL_SPAWN;
 use ornis_gpu_abi::particles::COL_SPEED;
 use ornis_gpu_abi::particles::COL_STEP;
+use ornis_gpu_abi::particles::COL_TRAIL;
 use ornis_gpu_abi::particles::COL_VIEW;
 use ornis_gpu_abi::particles::COL_VIEW_PROJ;
 use ornis_gpu_abi::particles::COL_WIND;
@@ -449,6 +450,10 @@ fn with_motion(
         angular_speed: particle.angular_speed,
         flipbook: particle.flipbook,
         curve: particle.curve,
+        trail_length: particle.trail_length,
+        trail_count: particle.trail_count,
+        trail_head: particle.trail_head,
+        trail: particle.trail,
     }
 }
 
@@ -572,6 +577,9 @@ pub fn cs_main_simulate(
         };
         let next = integrate_particle(previous, step);
         let collided = collide_particle(next, params, depth);
+        // The history records the resolved position: a bounced particle's
+        // newest entry is where it is drawn, not the pre-collision point.
+        let collided = crate::push_trail(collided);
         if collided.age < collided.lifetime {
             let slot = counters.atomic_add(write_word(params), 1);
             if slot < limit {
@@ -669,6 +677,7 @@ pub fn cs_main_spawn(
     let (angular_min, angular_max, _, _) = column::<{ COL_ANGULAR }>(params);
     let (frame_rate, frame_count, atlas_columns, atlas_rows) = column::<{ COL_FLIPBOOK }>(params);
     let (frame_mode, _, _, _) = column::<{ COL_FLIPBOOK_MODE }>(params);
+    let (trail_length, _, _, _) = column::<{ COL_TRAIL }>(params);
     let (camera, forward) = camera_axes(params);
     let spawns = spawn_count as u32;
     if id < spawns {
@@ -705,6 +714,7 @@ pub fn cs_main_spawn(
                 atlas_columns,
                 atlas_rows,
                 curve: curve_from_params(params),
+                trail_length: trail_length as u32,
                 camera,
                 forward,
             };

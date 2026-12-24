@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1177) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
+// qual:allow(srp, file_length=1350) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
 //! Unit + GPU tests of the particle module.
 //!
 //! The pure tests run everywhere; the device tests skip (loudly, through
@@ -28,7 +28,7 @@ fn record_layout_is_one_power_of_two_record() {
         AGE, ANGLE, BIRTH, BLEND, COLOR_END, COLOR_START, KEY, LIFETIME, POSITION, RECORD_WORDS,
         SIZE_END, SIZE_START, STYLE, VELOCITY,
     };
-    assert_eq!(RECORD_WORDS, 55);
+    assert_eq!(RECORD_WORDS, 90);
     assert_eq!(POSITION, 0);
     assert_eq!(VELOCITY, 3);
     assert_eq!(AGE, 6);
@@ -46,10 +46,12 @@ fn record_layout_is_one_power_of_two_record() {
 
 #[test]
 // qual:allow(test_quality, no_sut) reason: "a layout pin: the subject is the shared ABI constants, not a function"
-fn rotation_and_flipbook_words_close_the_record() {
+fn rotation_flipbook_and_trail_words_close_the_record() {
     use ornis_gpu_abi::particles::{
         ANGLE, ANGULAR_SPEED, ATLAS_COLUMNS, ATLAS_ROWS, CURVE_COUNT, CURVE_KEY_WORDS, CURVE_KEYS,
-        FLIPBOOK_COUNT, FLIPBOOK_FRAME, FLIPBOOK_MODE, FLIPBOOK_RATE, MAX_CURVE_KEYS, RECORD_WORDS,
+        FLIPBOOK_COUNT, FLIPBOOK_FRAME, FLIPBOOK_MODE, FLIPBOOK_RATE, MAX_CURVE_KEYS,
+        MAX_TRAIL_POINTS, RECORD_WORDS, TRAIL_BASE, TRAIL_COUNT, TRAIL_HEAD, TRAIL_LENGTH,
+        TRAIL_WORDS, TRAIL_WORDS_PER_POINT,
     };
     assert_eq!(ANGLE, 22);
     assert_eq!(ANGULAR_SPEED, ANGLE + 1);
@@ -61,7 +63,12 @@ fn rotation_and_flipbook_words_close_the_record() {
     assert_eq!(ATLAS_ROWS, ATLAS_COLUMNS + 1);
     assert_eq!(CURVE_COUNT, ATLAS_ROWS + 1);
     assert_eq!(CURVE_KEYS, CURVE_COUNT + 1);
-    assert_eq!(CURVE_KEYS + MAX_CURVE_KEYS * CURVE_KEY_WORDS, RECORD_WORDS);
+    assert_eq!(TRAIL_LENGTH, CURVE_KEYS + MAX_CURVE_KEYS * CURVE_KEY_WORDS);
+    assert_eq!(TRAIL_COUNT, TRAIL_LENGTH + 1);
+    assert_eq!(TRAIL_HEAD, TRAIL_COUNT + 1);
+    assert_eq!(TRAIL_BASE, TRAIL_HEAD + 1);
+    assert_eq!(TRAIL_WORDS, MAX_TRAIL_POINTS * TRAIL_WORDS_PER_POINT);
+    assert_eq!(TRAIL_BASE + TRAIL_WORDS, RECORD_WORDS);
 }
 
 #[test]
@@ -400,6 +407,177 @@ fn integration_advances_and_wraps_the_angle() {
 }
 
 #[test]
+fn trail_length_sanitizes_to_the_maximum() {
+    let clamped = ParticleEmitter {
+        trail_length: u32::MAX,
+        ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(clamped.trail_length, MAX_TRAIL_POINTS);
+    let inside = ParticleEmitter {
+        trail_length: 3,
+        ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(inside.trail_length, 3);
+    assert_eq!(
+        ParticleEmitter::default().trail_length,
+        0,
+        "trails are off by default"
+    );
+}
+
+#[test]
+fn spawn_starts_the_history_with_one_entry() {
+    let emitter = ParticleEmitter {
+        trail_length: 4,
+        ..Default::default()
+    };
+    let input = reference::SpawnInput::new(&emitter, Vec3::ZERO, Vec3::Y, Vec3::ZERO, Vec3::NEG_Z);
+    let particle = reference::spawn(&input, 0);
+    assert_eq!(particle.trail_length, 4);
+    assert_eq!(particle.trail_count, 1);
+    assert_eq!(particle.trail_head, 0);
+    assert_eq!(particle.trail[0], particle.position.x);
+    assert_eq!(particle.trail[1], particle.position.y);
+    assert_eq!(particle.trail[2], particle.position.z);
+    assert_eq!(particle.trail[3], 0.0, "the spawn entry is at age 0");
+}
+
+#[test]
+fn trail_ring_wraps_and_keeps_the_newest_entries() {
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        speed: [1.0, 1.0],
+        direction: Vec3::X,
+        spread_degrees: 0.0,
+        trail_length: 4,
+        ..Default::default()
+    };
+    let input = reference::SpawnInput::new(&emitter, Vec3::ZERO, Vec3::X, Vec3::ZERO, Vec3::NEG_Z);
+    let env = reference::StepEnv::new(
+        ParticleSettings {
+            gravity: Vec3::ZERO,
+            dt: 1.0,
+            ..Default::default()
+        },
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+    );
+    let mut particle = reference::spawn(&input, 0);
+    let mut positions = vec![particle.position];
+    // Six steps with a trail length of 4: the count saturates and the oldest
+    // two entries of the 8-entry ring are overwritten.
+    for _ in 0..6 {
+        reference::integrate(&mut particle, &env);
+        reference::push_trail(&mut particle);
+        positions.push(particle.position);
+    }
+    assert_eq!(particle.trail_count, 4, "the count saturates at the length");
+    let point = ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT as usize;
+    let mut previous_age = f32::INFINITY;
+    for index in 0..4u32 {
+        let slot =
+            ((particle.trail_head + MAX_TRAIL_POINTS - index) % MAX_TRAIL_POINTS) as usize * point;
+        let stored = Vec3::new(
+            particle.trail[slot],
+            particle.trail[slot + 1],
+            particle.trail[slot + 2],
+        );
+        let expected = positions[positions.len() - 1 - index as usize];
+        assert!(
+            (stored - expected).length() < 1.0e-5,
+            "entry {index}: {stored:?} vs {expected:?}"
+        );
+        let age = particle.trail[slot + 3];
+        assert!(age < previous_age, "entries run newest to oldest");
+        previous_age = age;
+    }
+}
+
+#[test]
+fn trail_ring_wraps_the_head_from_the_last_slot_to_zero() {
+    // A full-length trail fills the whole ring: eight pushes put the head on
+    // the last slot and the ninth wraps it to 0, overwriting the oldest point.
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        speed: [1.0, 1.0],
+        direction: Vec3::X,
+        spread_degrees: 0.0,
+        trail_length: MAX_TRAIL_POINTS,
+        ..Default::default()
+    };
+    let input = reference::SpawnInput::new(&emitter, Vec3::ZERO, Vec3::X, Vec3::ZERO, Vec3::NEG_Z);
+    let env = reference::StepEnv::new(
+        ParticleSettings {
+            gravity: Vec3::ZERO,
+            dt: 1.0,
+            ..Default::default()
+        },
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+    );
+    let mut particle = reference::spawn(&input, 0);
+    let mut positions = vec![particle.position];
+    // Seven pushes put the head on the last slot of the ring.
+    for _ in 0..(MAX_TRAIL_POINTS - 1) {
+        reference::integrate(&mut particle, &env);
+        reference::push_trail(&mut particle);
+        positions.push(particle.position);
+    }
+    assert_eq!(particle.trail_head, MAX_TRAIL_POINTS - 1);
+    // The eighth push wraps the head to 0, the ninth overwrites its
+    // neighbour: the oldest point is gone, the newest is entry 0.
+    for _ in 0..2 {
+        reference::integrate(&mut particle, &env);
+        reference::push_trail(&mut particle);
+        positions.push(particle.position);
+    }
+    assert_eq!(
+        particle.trail_head, 1,
+        "the head wrapped past the last slot"
+    );
+    assert_eq!(particle.trail_count, MAX_TRAIL_POINTS);
+    let point = ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT as usize;
+    for index in 0..MAX_TRAIL_POINTS {
+        let slot =
+            ((particle.trail_head + MAX_TRAIL_POINTS - index) % MAX_TRAIL_POINTS) as usize * point;
+        let stored = Vec3::new(
+            particle.trail[slot],
+            particle.trail[slot + 1],
+            particle.trail[slot + 2],
+        );
+        let expected = positions[positions.len() - 1 - index as usize];
+        assert!(
+            (stored - expected).length() < 1.0e-5,
+            "wrapped entry {index}: {stored:?} vs {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn zero_trail_length_keeps_the_history_empty() {
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        speed: [1.0, 1.0],
+        ..Default::default()
+    };
+    let input = reference::SpawnInput::new(&emitter, Vec3::ZERO, Vec3::Y, Vec3::ZERO, Vec3::NEG_Z);
+    let env = reference::StepEnv::new(ParticleSettings::default(), Vec3::ZERO, Vec3::NEG_Z);
+    let mut particle = reference::spawn(&input, 0);
+    for _ in 0..3 {
+        reference::integrate(&mut particle, &env);
+        reference::push_trail(&mut particle);
+    }
+    assert_eq!(particle.trail_length, 0);
+    assert_eq!(particle.trail_count, 0);
+    assert_eq!(
+        particle.trail,
+        [0.0; ornis_gpu_abi::particles::TRAIL_WORDS as usize]
+    );
+}
+
+#[test]
 fn simulate_spawns_a_burst_once() {
     let emitter = ParticleEmitter {
         spawn_rate: 0.0,
@@ -448,6 +626,10 @@ fn integration_matches_one_explicit_step() {
         angular_speed: 0.0,
         flipbook: reference::Flipbook::NONE,
         curve: LookCurve::NONE,
+        trail_length: 0,
+        trail_count: 0,
+        trail_head: 0,
+        trail: [0.0; ornis_gpu_abi::particles::TRAIL_WORDS as usize],
         forward: Vec3::NEG_Z,
     };
     reference::integrate(&mut particle, &env);

@@ -56,6 +56,43 @@
 //!
 //! [`DRAW_WINDOWS`]: ornis_gpu_abi::particles::DRAW_WINDOWS
 //!
+//! # Trails
+//!
+//! [`ParticleEmitter::trail_length`] turns a particle's recent path into a
+//! ribbon: the simulation keeps a ring of the last
+//! [`MAX_TRAIL_POINTS`]
+//! positions (with the age each was recorded at) inside the record, and a
+//! second vertex stage expands it into a triangle strip. The ring lives in the
+//! record on purpose: records travel through compaction and sorting, so the
+//! history needs no identity mapping of its own, and one particle's trail
+//! costs a fixed ring of `MAX_TRAIL_POINTS × 4` words whatever its lifetime
+//! (the list memory is `capacity × RECORD_WORDS`). A long lifetime wraps the
+//! ring instead of growing it, and a trail length past the maximum is clamped.
+//!
+//! `trail_length` counts history points, not segments: `n` points span `n - 1`
+//! ribbon segments, so a full trail is eight points (seven segments).
+//!
+//! The ribbon is one instance per particle, drawn with the particle's sort key
+//! and the same premultiplied fragment stage as the sprite: additive emitters
+//! need no order, alpha emitters are ordered per particle (the quads of one
+//! ribbon are not sorted against each other). The billboard and trail draws
+//! alternate over rank windows of the sorted list, so a particle's ribbon and
+//! sprite composite in far-to-near order (exact while a window holds one
+//! particle, bounded otherwise).
+//!
+//! The ribbon stage draws billboard-style particles only: a mesh-style emitter
+//! instances the frame's shared mesh instead, so its history is recorded but
+//! never drawn as a ribbon. With `trail_length == 0` the ring is never
+//! advanced and the ribbon stage is not recorded, so the frame is
+//! bit-identical to one without trails.
+//!
+//! The ribbon draw is sticky once a trail emitter existed: live particles keep
+//! their history in the record, so disabling the emitter or setting
+//! `trail_length` back to `0` does not cut the ribbons of particles that are
+//! still drawing their sprites (the record decides what a particle draws).
+//! Re-enabling the trail resumes from the kept history; only a fresh
+//! `ParticleState` starts without the ribbon draw.
+//!
 //! # Depth collision
 //!
 //! [`ParticleCollision`] (a [`ParticleForces`] field) resolves particles
@@ -104,6 +141,7 @@ use ornis_gpu_abi::particles::FIELD_NONE;
 use ornis_gpu_abi::particles::FIELD_TURBULENCE;
 use ornis_gpu_abi::particles::MAX_CURVE_KEYS;
 use ornis_gpu_abi::particles::MAX_FIELD_FREQUENCY;
+use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
 use ornis_gpu_abi::particles::MIN_FIELD_FREQUENCY;
 use ornis_gpu_abi::particles::MIN_FIELD_RADIUS;
 use ornis_macros::RegisterComponent;
@@ -588,6 +626,17 @@ pub struct ParticleEmitter {
     /// Sprite-sheet animation of the particle texture.
     #[serde(default)]
     pub flipbook: ParticleFlipbook,
+    /// Trail length in history points: `0` (the default) draws the point
+    /// sprite only, a value draws a ribbon through the last `n` recorded
+    /// positions as well, clamped to
+    /// [`MAX_TRAIL_POINTS`].
+    /// `n` points span `n - 1` ribbon segments.
+    ///
+    /// The history is sampled once per simulation step and lives in the
+    /// particle record (a fixed ring), so one particle's trail memory is
+    /// bounded by the maximum whatever its lifetime.
+    #[serde(default)]
+    pub trail_length: u32,
     /// Hash seed of the spawns.
     pub seed: u32,
     /// Upper bound of live particles of this emitter.
@@ -615,6 +664,7 @@ impl Default for ParticleEmitter {
             blend: ParticleBlend::Additive,
             style: ParticleStyle::Billboard,
             flipbook: ParticleFlipbook::default(),
+            trail_length: 0,
             seed: 0,
             max_particles: DEFAULT_MAX_PARTICLES,
             enabled: true,
@@ -643,6 +693,7 @@ impl ParticleEmitter {
         copy.color_end = finite_vec4(copy.color_end, Vec4::new(1.0, 1.0, 1.0, 0.0));
         copy.curve = sanitize_curve_keys(&copy.curve);
         copy.flipbook = copy.flipbook.sanitized();
+        copy.trail_length = copy.trail_length.min(MAX_TRAIL_POINTS);
         copy.max_particles = if copy.max_particles == 0 {
             DEFAULT_MAX_PARTICLES
         } else {
