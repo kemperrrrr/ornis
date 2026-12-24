@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1210) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
 //! One recording of a frame records five kinds of compute work into the
@@ -16,7 +16,7 @@
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1210) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;
@@ -25,6 +25,7 @@ use wgpu::util::DeviceExt as _;
 
 use super::EmitterInstance;
 use super::EmitterRuntimes;
+use super::LookCurve;
 use super::MIN_CAPACITY;
 use super::ParticleBlend;
 use super::ParticleField;
@@ -43,8 +44,18 @@ use crate::shaders::particles_generated as shader;
 
 /// Bytes between uniform parameter blocks: the wgpu default
 /// `min_uniform_buffer_offset_alignment` (256) rounded up to cover the
-/// parameter block (`PARAM_COLUMNS` `vec4`s).
-const PARAM_STRIDE: u64 = 512;
+/// parameter block (`PARAM_COLUMNS` `vec4`s; the look curve is the widest
+/// part).
+const PARAM_STRIDE: u64 = 768;
+
+/// Uniform offset alignment wgpu guarantees (`min_uniform_buffer_offset_alignment`
+/// limit, 256 on every backend the engine runs).
+const UNIFORM_ALIGN: u64 = 256;
+
+// One parameter block must fit inside a stride (the dynamic offset indexes
+// whole blocks), and a stride must be a multiple of the offset alignment.
+const _: () = assert!(ParticleParams::BYTE_SIZE as u64 <= PARAM_STRIDE);
+const _: () = assert!(PARAM_STRIDE.is_multiple_of(UNIFORM_ALIGN));
 
 /// Parameter blocks one recording needs on top of its emitters: the frame
 /// block (index 0), the deferred billboard block, the mesh block and the
@@ -1013,6 +1024,17 @@ fn emitter_params(instance: &EmitterInstance) -> ParticleParams {
     );
     params.set_column(abi::COL_COLOR_START, emitter.color_start.to_array());
     params.set_column(abi::COL_COLOR_END, emitter.color_end.to_array());
+    let curve = LookCurve::from_keys(&emitter.curve);
+    params.set_lane(abi::COL_CURVE, 0, curve.count as f32);
+    for (index, key) in curve.keys.iter().enumerate() {
+        let column = abi::COL_CURVE_KEY + index * abi::CURVE_KEY_COLUMNS;
+        params.set_lane(column, 0, key.time);
+        params.set_lane(column, 1, key.size);
+        params.set_lane(column, 2, key.color.x);
+        params.set_lane(column, abi::LANE_W, key.color.y);
+        params.set_lane(column + 1, 0, key.color.z);
+        params.set_lane(column + 1, 1, key.color.w);
+    }
     params.set_lane(abi::COL_VIEW, 0, emitter.style.kernel_id() as f32);
     params.set_lane(abi::COL_VIEW, abi::LANE_W, emitter.blend.alpha_flag());
     params
@@ -1044,6 +1066,10 @@ fn merge_emitter(frame: &ParticleParams, emitter: &EmitterFrame) -> ParticlePara
     );
     params.set_column(abi::COL_COLOR_START, overlay.column(abi::COL_COLOR_START));
     params.set_column(abi::COL_COLOR_END, overlay.column(abi::COL_COLOR_END));
+    for offset in 0..abi::CURVE_COLUMNS {
+        let column = abi::COL_CURVE + offset;
+        params.set_column(column, overlay.column(column));
+    }
     params.set_lane(abi::COL_VIEW, 0, overlay.lane(abi::COL_VIEW, 0));
     params.set_lane(
         abi::COL_VIEW,

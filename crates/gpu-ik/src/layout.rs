@@ -3,9 +3,11 @@
 //! `ornis-animation` owns the Rust records (`IkRootMeta`, `IkJointLocal`,
 //! `IkEffectorGpu`, `IkSkeletonJointGpu`, `IkBasePullGpu`) and their
 //! `bool`-free packing; this module is the shader's copy of the same
-//! numbers. Every constant here is asserted against the host structs by
-//! the parity test in `ornis-render`, so a layout change breaks a test
-//! instead of silently reading the wrong words.
+//! numbers. The constants shared with the host render contract (record
+//! widths, field offsets, the history source block) are asserted against
+//! `ornis-render`'s copies by its parity test, so a layout change breaks a
+//! test instead of silently reading the wrong words; the rest are internal
+//! to the kernel.
 //!
 //! Bindings are word-addressed `Storage<u32>`: a kernel sees words, and
 //! the host stages `#[repr(C)]` records. Matrices are column-major, the
@@ -32,23 +34,37 @@ pub const SLOTS: u32 = 6;
 /// Binding 7: per-object records (read-write): the node stage patches the
 /// model/normal matrices of objects attached to solved nodes in place.
 pub const PER_OBJECTS: u32 = 7;
-/// Binding 0 of the history entries: the history source words
-/// ([`HISTORY_SOURCE_WORDS`]): slot count, then the order-kept flag.
+/// Binding 0 of the history entries: the history source block
+/// ([`HISTORY_SOURCE_WORDS`] header words plus one mapping word per slot):
+/// slot count, order flag, publication generation, then the mapping.
 /// Shares the number with [`ROOTS`]; the history entries bind a different
 /// buffer there.
+// qual:api reason: the binding numbers are the GPU contract shared with the render host
 pub const HISTORY_SOURCE: u32 = 0;
 /// Binding 4 of the history entries: one model matrix per per-object slot,
 /// the previous frame's models. Shares the number with [`SCRATCH`].
+// qual:api reason: the binding numbers are the GPU contract shared with the render host
 pub const HISTORY_MODELS: u32 = 4;
 /// Word of the slot count in the history source buffer.
 pub const HISTORY_SOURCE_COUNT: u32 = 0;
 /// Word of the order flag in the history source buffer: `0` means the dense
 /// slot order did not change since the history was published, so history
-/// slot `i` belongs to the entity at slot `i`; any other value skips the
-/// previous-model copy for the frame.
+/// slot `i` belongs to the entity at slot `i` and the mapping is not read;
+/// any other value makes the previous-model copy read the mapping below.
 pub const HISTORY_SOURCE_ORDER_KEPT: u32 = 1;
-/// Words of the history source buffer.
-pub const HISTORY_SOURCE_WORDS: u32 = 2;
+/// Word of the publication generation the mapping was computed against.
+/// Diagnostic only: the kernel keys the mapping path off the order flag and
+/// never reads this word; the host decides alignment with its own generation
+/// counter and writes the word for readback and tests.
+pub const HISTORY_SOURCE_GENERATION: u32 = 2;
+/// First word of the slot mapping: word `HISTORY_SOURCE_MAPPING + i` holds
+/// the dense index slot `i`'s entity occupied when the history was
+/// published, or [`HISTORY_SLOT_NONE`].
+pub const HISTORY_SOURCE_MAPPING: u32 = 3;
+/// Header words of the history source block; the mapping follows.
+pub const HISTORY_SOURCE_WORDS: u32 = HISTORY_SOURCE_MAPPING;
+/// Mapping sentinel: the entity at this slot has no published history.
+pub const HISTORY_SLOT_NONE: u32 = u32::MAX;
 
 // ── Per-root record (mirrors `IkRootMeta`) ───────────────────────────
 
@@ -68,6 +84,8 @@ pub const META_EFFECTOR_OFFSET: u32 = 19;
 pub const META_EFFECTOR_COUNT: u32 = 20;
 /// Word of the joint count.
 pub const META_JOINT_COUNT: u32 = 21;
+/// Word of the palette slot list base (the first slot the root writes).
+pub const META_PALETTE_SLOT: u32 = 22;
 /// Word of the base-pull joint.
 pub const META_BASE_JOINT: u32 = 23;
 /// Word of the base-pull enabled flag.

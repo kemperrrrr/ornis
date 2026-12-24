@@ -105,6 +105,9 @@ pub mod normal_map;
 pub mod particles;
 /// Opt-in per-node GPU timestamps for the frame plan (#162).
 pub mod pass_profiler;
+/// Video recording of the final presented image (#493): GPU readback ring,
+/// constant-rate pacing and the H.264/MP4 sink.
+pub mod recording;
 /// Backend-neutral rendering trait plus its factory.
 pub mod render_backend;
 /// Camera output textures and multi-camera draw order (render to texture).
@@ -141,6 +144,12 @@ pub use ao::{
     linear_view_depth, ssao_sample,
 };
 pub use color_grading::{ColorGrading, Lut3d, LutError, Tonemapper, Vignette, WhiteBalance};
+pub use recording::{
+    CaptureGate, FramePacer, FrameRate, FrameSize, RecordingError, RecordingSettings,
+    RecordingSummary, RgbaFrame, VideoSink,
+};
+#[cfg(not(target_family = "wasm"))]
+pub use recording::{VideoRecorder, VideoRecorderSlot};
 /// Whether GPU-gated tests and benches must fail instead of skipping on
 /// adapter-less hosts: set when `ORNIS_REQUIRE_GPU` is non-empty and not
 /// `"0"` (the CI GPU lane exports it, so a missing adapter surfaces as red

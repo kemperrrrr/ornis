@@ -12,6 +12,7 @@
 
 mod stats;
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -19,8 +20,9 @@ use ornis_app::GameWorld;
 use ornis_app::session::clamp_frame_dt;
 use ornis_core::InputState;
 use ornis_render::{
-    AntiAliasMode, AoMethod, AoSettings, AoWiring, DetailCulling, FrameCulling, LodSelection,
-    PointerDpr,
+    AntiAliasMode, AoMethod, AoSettings, AoWiring, DetailCulling, FrameCulling, FrameRate,
+    FrameSize, LodSelection, PointerDpr, RecordingError, RecordingSettings, RecordingSummary,
+    VideoRecorder, VideoRecorderSlot,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -56,6 +58,9 @@ pub const NATIVE_USAGE: &str = "Native rendering options:\n\
   --detail-culling SPEC          off|DIST|DIST,SIZE camera distance/size culling\n\
   --lod SPEC                     off|A,B,C mesh LOD screen sizes (default: off)\n\
   --cull-debug                   draw what culling dropped (or ORNIS_CULL_DEBUG=1)\n\
+  --record PATH                  record the window to an H.264/MP4 file (F9 toggles)\n\
+  --record-fps N                 recording frame rate (default: 30)\n\
+  --record-size WxH              recording resolution (default: window size)\n\
   --stats                        show frame statistics\n\
   --help, -h                     show these options";
 
@@ -99,7 +104,8 @@ pub type BuildWorld = Box<dyn FnOnce() -> (GameWorld, u32)>;
 
 /// Native run options: window title plus the CLI conventions
 /// (`--remote-editor`, `--frames N`, `--aa MODE`, `--frame-culling MODE`,
-/// `--detail-culling SPEC`, `--lod SPEC`, `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`); see
+/// `--detail-culling SPEC`, `--lod SPEC`, `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`,
+/// `--record PATH`, `--record-fps N`, `--record-size WxH`); see
 /// [`NativeOptions::from_env`].
 pub struct NativeOptions {
     /// Window title.
@@ -133,6 +139,23 @@ pub struct NativeOptions {
     /// Mesh LOD selection of the camera view (#126): `--lod off|A,B,C`,
     /// else [`ornis_render::LOD_ENV`], else off.
     pub lod: LodSelection,
+    /// Video recording (#493): output path from `--record PATH` (started at
+    /// launch), rate from `--record-fps N`, resolution from
+    /// `--record-size WxH`. `F9` starts and stops a recording at runtime.
+    pub record: RecordOptions,
+}
+
+/// Video recording options of the native runner (#493).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecordOptions {
+    /// Output file of the launch recording; `Some` starts one immediately.
+    /// F9 recordings after that always get a timestamped name.
+    pub path: Option<PathBuf>,
+    /// Output frame rate (`--record-fps`, 30 by default).
+    pub fps: FrameRate,
+    /// Output resolution (`--record-size`); `None` records the window size,
+    /// rounded down to even dimensions.
+    pub size: Option<FrameSize>,
 }
 
 impl NativeOptions {
@@ -143,6 +166,9 @@ impl NativeOptions {
     /// opts into deferred material textures with `--aa off` or `msaa`.
     /// `--textured-forward` opts into the opaque forward variant instead.
     /// `--ao off|ssao|gtao` opts into screen AO for textured deferred.
+    /// `--record PATH` records the window to an H.264/MP4 file from launch
+    /// (`--record-fps N`, `--record-size WxH` tune it); `F9` toggles a
+    /// recording at runtime.
     pub fn from_env(title: impl Into<String>) -> Self {
         let argv: Vec<String> = std::env::args().collect();
         let stats_env = std::env::var(stats::STATS_ENV).ok();
@@ -161,6 +187,7 @@ impl NativeOptions {
         let mut textured_materials = false;
         let mut textured_forward = false;
         let mut ambient_occlusion = Ok(None);
+        let mut record = RecordOptions::default();
         let mut show_help = false;
         let mut aa_explicit = false;
         let mut argument_error = None;
@@ -198,6 +225,21 @@ impl NativeOptions {
                     &mut argument_error,
                     next_option_value(&mut args),
                 ),
+                "--record" => assign_record_path(
+                    &mut record.path,
+                    &mut argument_error,
+                    next_option_value(&mut args),
+                ),
+                "--record-fps" => assign_record_fps(
+                    &mut record.fps,
+                    &mut argument_error,
+                    next_option_value(&mut args),
+                ),
+                "--record-size" => assign_record_size(
+                    &mut record.size,
+                    &mut argument_error,
+                    next_option_value(&mut args),
+                ),
                 other => assign_equals_options(
                     other,
                     &mut EqualsOptions {
@@ -207,6 +249,7 @@ impl NativeOptions {
                         argument_error: &mut argument_error,
                         frame_culling: &mut frame_culling,
                         frames: &mut frames,
+                        record: &mut record,
                     },
                 ),
             }
@@ -232,6 +275,7 @@ impl NativeOptions {
             lod: lod
                 .flatten()
                 .unwrap_or_else(ornis_render::lod_selection_from_env),
+            record,
         }
     }
 }
@@ -243,34 +287,82 @@ struct EqualsOptions<'a> {
     argument_error: &'a mut Option<String>,
     frame_culling: &'a mut Option<FrameCulling>,
     frames: &'a mut Option<u64>,
+    record: &'a mut RecordOptions,
 }
 
 fn assign_equals_options(arg: &str, options: &mut EqualsOptions<'_>) {
-    if let Some(value) = arg.strip_prefix("--ao=") {
-        keep_first_ao(
-            options.ambient_occlusion,
-            (!value.is_empty()).then_some(value),
-        );
-    } else if let Some(value) = arg.strip_prefix("--aa=") {
-        *options.aa_explicit = true;
-        assign_aa(
-            options.anti_alias,
-            options.argument_error,
-            (!value.is_empty()).then_some(value),
-        );
-    } else if let Some(value) = arg.strip_prefix("--frame-culling=") {
-        assign_frame_culling(
-            options.frame_culling,
-            options.argument_error,
-            (!value.is_empty()).then_some(value),
-        );
-    } else if let Some(value) = arg.strip_prefix("--frames=") {
-        assign_frames(
-            options.frames,
-            options.argument_error,
-            (!value.is_empty()).then_some(value),
-        );
+    // Dispatch by flag name instead of an else-if chain: the chain nests one
+    // level per branch, the match does not.
+    let Some((flag, value)) = arg.split_once('=') else {
+        return;
+    };
+    let value = (!value.is_empty()).then_some(value);
+    match flag {
+        "--ao" => keep_first_ao(options.ambient_occlusion, value),
+        "--aa" => assign_aa_equals(options, value),
+        "--frame-culling" => {
+            assign_frame_culling(options.frame_culling, options.argument_error, value);
+        }
+        "--frames" => assign_frames(options.frames, options.argument_error, value),
+        "--record" => assign_record_path(&mut options.record.path, options.argument_error, value),
+        "--record-fps" => {
+            assign_record_fps(&mut options.record.fps, options.argument_error, value);
+        }
+        "--record-size" => {
+            assign_record_size(&mut options.record.size, options.argument_error, value);
+        }
+        _ => {}
     }
+}
+
+/// `--aa=...`: the mode was given explicitly, so textured-forward no
+/// longer overrides it.
+fn assign_aa_equals(options: &mut EqualsOptions<'_>, value: Option<&str>) {
+    *options.aa_explicit = true;
+    assign_aa(options.anti_alias, options.argument_error, value);
+}
+
+/// `--record PATH`: the file a launch recording writes to.
+fn assign_record_path(slot: &mut Option<PathBuf>, error: &mut Option<String>, value: Option<&str>) {
+    match value.filter(|path| !path.is_empty()) {
+        Some(path) => *slot = Some(PathBuf::from(path)),
+        None => {
+            error.get_or_insert_with(|| "--record requires a file path".to_owned());
+        }
+    }
+}
+
+/// `--record-fps N`: the recording's output rate.
+fn assign_record_fps(slot: &mut FrameRate, error: &mut Option<String>, value: Option<&str>) {
+    match value
+        .and_then(|value| value.parse::<u32>().ok())
+        .and_then(FrameRate::new)
+    {
+        Some(rate) => *slot = rate,
+        None => {
+            error.get_or_insert_with(|| "--record-fps requires a positive integer".to_owned());
+        }
+    }
+}
+
+/// `--record-size WxH`: the recording's output resolution.
+fn assign_record_size(
+    slot: &mut Option<FrameSize>,
+    error: &mut Option<String>,
+    value: Option<&str>,
+) {
+    match value.and_then(parse_frame_size) {
+        Some(size) => *slot = Some(size),
+        None => {
+            error.get_or_insert_with(|| "--record-size requires WxH".to_owned());
+        }
+    }
+}
+
+/// `WxH` dimensions, e.g. `1280x720` or `1280X720`.
+fn parse_frame_size(value: &str) -> Option<FrameSize> {
+    let (width, height) = value.split_once(['x', 'X'])?;
+    FrameSize::new(width.trim().parse().ok()?, height.trim().parse().ok()?).ok()
 }
 
 fn assign_aa(slot: &mut AntiAliasMode, error: &mut Option<String>, value: Option<&str>) {
@@ -407,7 +499,7 @@ fn cull_debug_requested(argv: impl IntoIterator<Item = String>, env: bool) -> bo
 }
 
 /// Render settings [`GameApp::initialize`] applies to the renderer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RenderOptions {
     /// Anti-aliasing mode of the frame.
     anti_alias: AntiAliasMode,
@@ -423,6 +515,8 @@ struct RenderOptions {
     textured_forward: bool,
     /// Screen-space AO for the textured deferred plan.
     ambient_occlusion: Option<AoSettings>,
+    /// Video recording options (#493); the path starts one at launch.
+    record: RecordOptions,
 }
 
 /// Turns a world source into the builder [`run_native`] runs.
@@ -586,6 +680,8 @@ struct GameContext {
     frames_left: Option<u64>,
     /// Debug stats window (`None` unless `--stats`).
     stats: Option<stats::StatsWindow>,
+    /// Recording defaults (#493): path starts one, F9 toggles with them.
+    record: RecordOptions,
 }
 
 /// Pointer scale published to the orbit camera for a window scale factor.
@@ -623,6 +719,119 @@ fn publish_frame_time(runtime: &mut GameWorld, dt_seconds: f32) {
         .set_frame_time(dt_seconds);
 }
 
+/// Wall-clock seconds since the Unix epoch (0 before it), for auto file names.
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Default recording file: `ornis-recording-<unix>.mp4` in the working dir.
+fn default_recording_path() -> PathBuf {
+    PathBuf::from(format!("ornis-recording-{}.mp4", unix_seconds()))
+}
+
+/// Starts a video recording into the world's recorder slot (#493).
+///
+/// The output size defaults to the window size rounded down to even
+/// dimensions (H.264 4:2:0); an explicit `--record-size` is used as is.
+fn start_recording(runtime: &mut GameWorld, options: &RecordOptions, window: (u32, u32)) {
+    let can_capture = runtime
+        .engine()
+        .world()
+        .resources()
+        .get::<ornis_render::gpu_resources::GpuSurfaceState>()
+        .is_none_or(|state| state.usage.contains(wgpu::TextureUsages::COPY_SRC));
+    if !can_capture {
+        eprintln!(
+            "[recording] the window surface does not support COPY_SRC; recording is unavailable"
+        );
+        return;
+    }
+    let path = options.path.clone().unwrap_or_else(default_recording_path);
+    let size = options
+        .size
+        .unwrap_or_else(|| FrameSize::even(window.0, window.1));
+    let settings = RecordingSettings::new(path, size, options.fps);
+    match VideoRecorder::start(settings) {
+        Ok(recorder) => {
+            eprintln!(
+                "[recording] started {} ({} at {}), F9 stops",
+                recorder.settings().path.display(),
+                recorder.settings().size,
+                recorder.settings().fps,
+            );
+            runtime
+                .engine_mut()
+                .world_mut()
+                .resources_mut()
+                .insert(VideoRecorderSlot(std::sync::Mutex::new(Some(recorder))));
+        }
+        Err(error) => eprintln!("[recording] cannot start: {error}"),
+    }
+}
+
+/// Stops the active recording (if any), finalizes the file and prints its
+/// summary. Returns the outcome for hosts (and tests) that want it.
+fn stop_recording(runtime: &mut GameWorld) -> Option<Result<RecordingSummary, RecordingError>> {
+    let slot = runtime
+        .engine_mut()
+        .world_mut()
+        .resources_mut()
+        .get_mut::<VideoRecorderSlot>()?;
+    let mut guard = slot
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut recorder = guard.take()?;
+    let outcome = recorder.stop();
+    if let Some(error) = recorder.fatal_error() {
+        eprintln!("[recording] capture error: {error}");
+    }
+    match &outcome {
+        Ok(summary) => {
+            eprintln!(
+                "[recording] saved {} ({} frames, {:.1} s at {})",
+                summary.path.display(),
+                summary.frames,
+                summary.duration_secs(),
+                summary.fps,
+            );
+            let dropped = recorder.dropped_frames();
+            if dropped > 0 {
+                eprintln!("[recording] dropped {dropped} frame(s): the encoder fell behind");
+            }
+            let failed = recorder.failed_frames();
+            if failed > 0 {
+                eprintln!("[recording] {failed} frame(s) failed to read back");
+            }
+        }
+        Err(error) => eprintln!("[recording] failed to finish: {error}"),
+    }
+    Some(outcome)
+}
+
+/// F9: starts a recording with `record`, or stops the active one.
+fn toggle_recording(runtime: &mut GameWorld, record: &RecordOptions, window: (u32, u32)) {
+    let active = runtime
+        .engine()
+        .world()
+        .resources()
+        .get::<VideoRecorderSlot>()
+        .is_some_and(|slot| {
+            slot.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+        });
+    if active {
+        let _ = stop_recording(runtime);
+    } else {
+        start_recording(runtime, record, window);
+    }
+}
+
 impl GameApp {
     fn context(&mut self) -> Option<&mut GameContext> {
         self.context.as_mut()
@@ -646,6 +855,7 @@ impl GameApp {
             textured_materials,
             textured_forward,
             ambient_occlusion,
+            record,
         } = render;
         let window_attrs = WindowAttributes::default()
             .with_title(title)
@@ -721,9 +931,13 @@ impl GameApp {
                     .copied()
                     .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb)
             });
+        // RENDER_ATTACHMENT always; COPY_SRC only where the platform offers
+        // it, so the video recorder (#493) can read the final image back and
+        // surfaces without the usage still configure.
+        let surface_usage = ornis_render::render_backend::surface_usage(surface_caps.usages);
 
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: surface_usage,
             format: surface_format,
             width: size.width.max(1),
             height: size.height.max(1),
@@ -826,6 +1040,7 @@ impl GameApp {
                 GpuSurfaceState {
                     size: (surface_config.width, surface_config.height),
                     format: surface_format,
+                    usage: surface_usage,
                 },
                 GpuFrameState {
                     renderer: renderer3d,
@@ -841,6 +1056,16 @@ impl GameApp {
             }
         }
 
+        // #493: `--record PATH` starts recording before the first presented
+        // frame; the surface was configured with `COPY_SRC` above.
+        if record.path.is_some() {
+            start_recording(
+                &mut runtime,
+                &record,
+                (surface_config.width, surface_config.height),
+            );
+        }
+
         Ok(GameContext {
             window,
             runtime,
@@ -850,6 +1075,7 @@ impl GameApp {
             last_frame: Instant::now(),
             frames_left: frames,
             stats: None,
+            record,
         })
     }
 
@@ -1049,6 +1275,7 @@ impl ApplicationHandler for GameApp {
                 textured_materials: self.options.textured_materials,
                 textured_forward: self.options.textured_forward,
                 ambient_occlusion: self.ambient_occlusion,
+                record: self.options.record.clone(),
             };
             match build {
                 Some(build) => match Self::initialize(
@@ -1153,19 +1380,22 @@ impl ApplicationHandler for GameApp {
                         .get::<ornis_render::gpu_resources::GpuSurface>(),
                 ) {
                     let guard = surface.0.lock().unwrap_or_else(|e| e.into_inner());
-                    // Take the format from the updated GpuSurfaceState.
-                    let format = ctx
+                    // Take the format and usage from the updated GpuSurfaceState.
+                    let (format, usage) = ctx
                         .runtime
                         .engine()
                         .world()
                         .resources()
                         .get::<ornis_render::gpu_resources::GpuSurfaceState>()
-                        .map(|s| s.format)
-                        .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb);
+                        .map(|s| (s.format, s.usage))
+                        .unwrap_or((
+                            wgpu::TextureFormat::Bgra8UnormSrgb,
+                            wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        ));
                     guard.configure(
                         &device,
                         &wgpu::SurfaceConfiguration {
-                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            usage,
                             format,
                             width: w,
                             height: h,
@@ -1197,6 +1427,17 @@ impl ApplicationHandler for GameApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = matches!(event.state, ElementState::Pressed);
+                if pressed
+                    && !event.repeat
+                    && event.physical_key == PhysicalKey::Code(winit::keyboard::KeyCode::F9)
+                {
+                    let size = ctx.window.inner_size();
+                    // F9 recordings never overwrite the launch file: they
+                    // get a timestamped name even after `--record PATH`.
+                    let mut options = ctx.record.clone();
+                    options.path = None;
+                    toggle_recording(&mut ctx.runtime, &options, (size.width, size.height));
+                }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     Self::update_input(ctx, |input| input.set_key(code as u32, pressed));
                 }
@@ -1262,6 +1503,10 @@ impl ApplicationHandler for GameApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Finalize an active recording before the GPU state goes away.
+        if let Some(ctx) = self.context.as_mut() {
+            stop_recording(&mut ctx.runtime);
+        }
         self.context = None;
     }
 }
@@ -1270,9 +1515,11 @@ impl ApplicationHandler for GameApp {
 mod tests {
     use super::{
         AntiAliasMode, AoMethod, AoSettings, DetailCulling, FrameCulling, LodSelection,
-        NATIVE_USAGE, NativeAoError, NativeOptions, anti_alias_by_name, cull_debug_requested,
-        known_detail_culling, known_frame_culling, known_lod, pointer_dpr, publish_frame_time,
-        textured_deferred_plan, validate_ao_options, validate_textured_options,
+        NATIVE_USAGE, NativeAoError, NativeOptions, RecordOptions, VideoRecorderSlot,
+        anti_alias_by_name, cull_debug_requested, default_recording_path, known_detail_culling,
+        known_frame_culling, known_lod, pointer_dpr, publish_frame_time, start_recording,
+        stop_recording, textured_deferred_plan, toggle_recording, unix_seconds,
+        validate_ao_options, validate_textured_options,
     };
 
     fn options(args: &[&str]) -> NativeOptions {
@@ -1502,6 +1749,53 @@ mod tests {
         assert_eq!(known_lod("near"), None, "a typo falls back");
     }
 
+    #[test]
+    fn record_cli_parses_path_rate_and_size() {
+        assert_eq!(options(&[]).record, RecordOptions::default());
+        let parsed = options(&[
+            "--record",
+            "clip.mp4",
+            "--record-fps",
+            "60",
+            "--record-size",
+            "1280x720",
+        ]);
+        assert_eq!(
+            parsed.record,
+            RecordOptions {
+                path: Some(std::path::PathBuf::from("clip.mp4")),
+                fps: ornis_render::FrameRate::new(60).expect("non-zero"),
+                size: Some(ornis_render::FrameSize::new(1280, 720).expect("non-zero")),
+            }
+        );
+        let equals = options(&[
+            "--record=clip.mp4",
+            "--record-fps=24",
+            "--record-size=640x480",
+        ]);
+        assert_eq!(
+            equals.record.path,
+            Some(std::path::PathBuf::from("clip.mp4"))
+        );
+        assert_eq!(equals.record.fps.get(), 24);
+        assert_eq!(equals.record.size.map(|size| size.width()), Some(640));
+    }
+
+    #[test]
+    fn record_cli_rejects_bad_values() {
+        let cases: [&[&str]; 5] = [
+            &["--record-fps", "0"],
+            &["--record-fps", "fast"],
+            &["--record-size", "1280"],
+            &["--record-size", "0x720"],
+            &["--record"],
+        ];
+        for args in cases {
+            let parsed = options(args);
+            assert!(parsed.argument_error.is_some(), "{args:?}");
+        }
+    }
+
     /// The same drag measured in CSS pixels rotates the orbit camera by the
     /// same angle on a 1x and a 2x display. `CursorMoved` keeps delivering
     /// physical pixels, so the runner publishes the window scale factor as
@@ -1546,5 +1840,94 @@ mod tests {
             (one_x - two_x).length() < 1e-5,
             "40 CSS px at 1x put the eye at {one_x}, the same drag at 2x at {two_x}"
         );
+    }
+
+    /// Recording file removed when the test ends.
+    struct TempVideo(std::path::PathBuf);
+
+    impl Drop for TempVideo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A fast-rate recording into a per-test temp file.
+    fn record_options(name: &str) -> (TempVideo, RecordOptions) {
+        let file = TempVideo(
+            std::env::temp_dir().join(format!("ornis-runner-{name}-{}.mp4", std::process::id())),
+        );
+        let options = RecordOptions {
+            path: Some(file.0.clone()),
+            // 500 fps: every millisecond of the synthetic frames is a new
+            // tick, so three pushed frames become three output frames.
+            fps: ornis_render::FrameRate::new(500).expect("non-zero"),
+            size: Some(ornis_render::FrameSize::even(64, 48)),
+        };
+        (file, options)
+    }
+
+    /// Three CPU frames one tick apart, through the installed recorder.
+    fn push_test_frames(world: &mut ornis_app::GameWorld) {
+        let slot = world
+            .engine()
+            .world()
+            .resources()
+            .get::<VideoRecorderSlot>()
+            .expect("recorder installed");
+        let mut guard = slot
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let recorder = guard.as_mut().expect("recording active");
+        for (millis, shade) in [(0u64, 20u8), (2, 90), (4, 200)] {
+            let pixels = [shade, shade, shade, 255].repeat(64 * 48);
+            recorder.push_cpu_frame(
+                std::time::Duration::from_millis(millis),
+                ornis_render::RgbaFrame::new(64, 48, pixels).expect("matching buffer"),
+            );
+        }
+    }
+
+    #[test]
+    fn recording_starts_stops_and_writes_an_mp4() {
+        let (file, options) = record_options("start-stop");
+        let mut world = ornis_app::GameWorld::new();
+        start_recording(&mut world, &options, (320, 240));
+        push_test_frames(&mut world);
+        let summary = stop_recording(&mut world)
+            .expect("a recording was active")
+            .expect("clean finish");
+        assert_eq!(summary.frames, 3, "one output frame per pushed tick");
+        assert_eq!(summary.fps.get(), 500);
+        let bytes = std::fs::read(&file.0).expect("recording written");
+        assert_eq!(&bytes[4..8], b"ftyp", "an MP4 file");
+    }
+
+    #[test]
+    fn toggle_recording_starts_then_stops() {
+        let (file, options) = record_options("toggle");
+        let mut world = ornis_app::GameWorld::new();
+        toggle_recording(&mut world, &options, (320, 240));
+        push_test_frames(&mut world);
+        toggle_recording(&mut world, &options, (320, 240));
+        assert!(
+            std::fs::metadata(&file.0).expect("recording written").len() > 0,
+            "the toggle finalized a non-empty file"
+        );
+    }
+
+    #[test]
+    fn default_recording_path_is_a_timestamped_mp4() {
+        let path = default_recording_path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("file name");
+        let stamp = name
+            .strip_prefix("ornis-recording-")
+            .and_then(|rest| rest.strip_suffix(".mp4"))
+            .expect("timestamped mp4 name");
+        assert!(stamp.parse::<u64>().is_ok(), "{stamp}");
+        assert!(unix_seconds() > 0, "epoch seconds");
     }
 }

@@ -17,6 +17,12 @@ use ornis_gpu_abi::particles::BIRTH;
 use ornis_gpu_abi::particles::BLEND;
 use ornis_gpu_abi::particles::COLOR_END;
 use ornis_gpu_abi::particles::COLOR_START;
+use ornis_gpu_abi::particles::CURVE_COUNT;
+use ornis_gpu_abi::particles::CURVE_KEY_COLOR;
+use ornis_gpu_abi::particles::CURVE_KEY_SIZE;
+use ornis_gpu_abi::particles::CURVE_KEY_TIME;
+use ornis_gpu_abi::particles::CURVE_KEY_WORDS;
+use ornis_gpu_abi::particles::CURVE_KEYS;
 use ornis_gpu_abi::particles::FLIPBOOK_COUNT;
 use ornis_gpu_abi::particles::FLIPBOOK_FRAME;
 use ornis_gpu_abi::particles::FLIPBOOK_MODE;
@@ -38,6 +44,8 @@ use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::Vec3;
 
+use crate::Curve;
+use crate::CurveKey;
 use crate::Flipbook;
 use crate::Particle;
 
@@ -48,10 +56,16 @@ pub type DstList = Storage<f32, 0, 2, ReadWrite>;
 /// Particle list the billboard vertex stage reads (group 0, binding 5).
 pub type DrawList = Storage<f32, 0, 5, ReadOnly>;
 
+/// Word offset of the second interior curve key from [`CURVE_KEYS`].
+const KEY1: u32 = CURVE_KEY_WORDS;
+/// Word offset of the third interior curve key from [`CURVE_KEYS`].
+const KEY2: u32 = KEY1 + CURVE_KEY_WORDS;
+/// Word offset of the fourth interior curve key from [`CURVE_KEYS`].
+const KEY3: u32 = KEY2 + CURVE_KEY_WORDS;
+
 /// Load the record at word `base` of the source list.
 #[inline(always)]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
-// qual:allow(dry, duplicate) reason: "the three list views are distinct storage types; the translator has no generics to fold them into one loader"
 pub fn load_src(list: SrcList, base: u32) -> Particle {
     Particle {
         position: Vec3::new(
@@ -90,6 +104,35 @@ pub fn load_src(list: SrcList, base: u32) -> Particle {
             columns: list.load(base + ATLAS_COLUMNS),
             rows: list.load(base + ATLAS_ROWS),
         },
+        curve: load_curve_src(list, base),
+    }
+}
+
+/// Load one interior curve key at word `base` of the source list.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+// qual:allow(dry, duplicate) reason: "the three list views are distinct storage types; the translator has no generics to fold them into one loader"
+fn load_key_src(list: SrcList, base: u32) -> CurveKey {
+    CurveKey {
+        time: list.load(base + CURVE_KEY_TIME),
+        size: list.load(base + CURVE_KEY_SIZE),
+        red: list.load(base + CURVE_KEY_COLOR),
+        green: list.load(base + CURVE_KEY_COLOR + 1),
+        blue: list.load(base + CURVE_KEY_COLOR + 2),
+        alpha: list.load(base + CURVE_KEY_COLOR + ALPHA_LANE),
+    }
+}
+
+/// Load the interior curve keys at word `base` of the source list.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn load_curve_src(list: SrcList, base: u32) -> Curve {
+    Curve {
+        count: list.load(base + CURVE_COUNT),
+        key0: load_key_src(list, base + CURVE_KEYS),
+        key1: load_key_src(list, base + CURVE_KEYS + KEY1),
+        key2: load_key_src(list, base + CURVE_KEYS + KEY2),
+        key3: load_key_src(list, base + CURVE_KEYS + KEY3),
     }
 }
 
@@ -127,11 +170,34 @@ pub fn store_dst(list: DstList, base: u32, particle: Particle) {
     list.store(base + FLIPBOOK_MODE, particle.flipbook.mode);
     list.store(base + ATLAS_COLUMNS, particle.flipbook.columns);
     list.store(base + ATLAS_ROWS, particle.flipbook.rows);
+    store_curve_dst(list, base, particle.curve);
+}
+
+/// Store one interior curve key at word `base` of the destination list.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn store_key_dst(list: DstList, base: u32, key: CurveKey) {
+    list.store(base + CURVE_KEY_TIME, key.time);
+    list.store(base + CURVE_KEY_SIZE, key.size);
+    list.store(base + CURVE_KEY_COLOR, key.red);
+    list.store(base + CURVE_KEY_COLOR + 1, key.green);
+    list.store(base + CURVE_KEY_COLOR + 2, key.blue);
+    list.store(base + CURVE_KEY_COLOR + ALPHA_LANE, key.alpha);
+}
+
+/// Store the interior curve keys at word `base` of the destination list.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn store_curve_dst(list: DstList, base: u32, curve: Curve) {
+    list.store(base + CURVE_COUNT, curve.count);
+    store_key_dst(list, base + CURVE_KEYS, curve.key0);
+    store_key_dst(list, base + CURVE_KEYS + KEY1, curve.key1);
+    store_key_dst(list, base + CURVE_KEYS + KEY2, curve.key2);
+    store_key_dst(list, base + CURVE_KEYS + KEY3, curve.key3);
 }
 
 /// Load the record at word `base` of the draw list.
 #[inline(always)]
-// qual:allow(dry, duplicate) reason: "the draw list is a distinct storage type; the translator has no generics to fold it into the source loader"
 pub fn load_draw(list: DrawList, base: u32) -> Particle {
     Particle {
         position: Vec3::new(
@@ -170,6 +236,33 @@ pub fn load_draw(list: DrawList, base: u32) -> Particle {
             columns: list.load(base + ATLAS_COLUMNS),
             rows: list.load(base + ATLAS_ROWS),
         },
+        curve: load_curve_draw(list, base),
+    }
+}
+
+/// Load one interior curve key at word `base` of the draw list.
+#[inline(always)]
+// qual:allow(dry, duplicate) reason: "the draw list is a distinct storage type; the translator has no generics to fold it into the source loader"
+fn load_key_draw(list: DrawList, base: u32) -> CurveKey {
+    CurveKey {
+        time: list.load(base + CURVE_KEY_TIME),
+        size: list.load(base + CURVE_KEY_SIZE),
+        red: list.load(base + CURVE_KEY_COLOR),
+        green: list.load(base + CURVE_KEY_COLOR + 1),
+        blue: list.load(base + CURVE_KEY_COLOR + 2),
+        alpha: list.load(base + CURVE_KEY_COLOR + ALPHA_LANE),
+    }
+}
+
+/// Load the interior curve keys at word `base` of the draw list.
+#[inline(always)]
+fn load_curve_draw(list: DrawList, base: u32) -> Curve {
+    Curve {
+        count: list.load(base + CURVE_COUNT),
+        key0: load_key_draw(list, base + CURVE_KEYS),
+        key1: load_key_draw(list, base + CURVE_KEYS + KEY1),
+        key2: load_key_draw(list, base + CURVE_KEYS + KEY2),
+        key3: load_key_draw(list, base + CURVE_KEYS + KEY3),
     }
 }
 

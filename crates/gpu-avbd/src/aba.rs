@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1857) reason: "one GPU chain kernel: the ABA passes and the ragdoll drive share one word contract; splitting them would scatter the layout"
+// qual:allow(srp, file_length=1870) reason: "one GPU chain kernel: the ABA passes, the ragdoll drive and the pose record share one word contract; splitting them would scatter the layout"
 // qual:allow(srp, max_independent_clusters=11) reason: "word I/O, scalar helpers, the drive, the three ABA passes, the tether, resync, integration and the pose record are the stages of one kernel"
 //! GPU ragdoll chain tick: hinge drives, the Featherstone ABA passes and
 //! semi-implicit integration, one invocation per chain.
@@ -26,9 +26,9 @@
 //!   like the CPU `ext_impulses`: `impulse / dt` in the bias force of one
 //!   step, consumed once;
 //! - the floating root's servo tether is the CPU `base_tether` (PD pull to
-//!   the captured pose, acceleration- or force-based); the pose is the one
-//!   staged on the constant record, so a host that moves the tether
-//!   recaptures;
+//!   the captured pose, acceleration- or force-based); the target is the one
+//!   staged on the constant record, so a host that moves the tether writes
+//!   that record (`GpuAbaChain::set_tether_pose`) instead of recapturing;
 //! - `resync_coordinates` is repeated at the start of every tick, so a host
 //!   teleport of a body pose re-derives the generalized coordinate like the
 //!   CPU step;
@@ -1334,11 +1334,11 @@ fn solve6(
 }
 
 /// Stores the floating-root tether wrench (body frame, six lanes at `at`) —
-/// the CPU `base_tether`: a PD pull to the pose captured when the servo was
-/// set. Acceleration-based motors (the default) scale by the root's
-/// articulated inertia, force-based ones apply absolute gains; force and
-/// torque are each clamped to the budget. Zero without a position/servo
-/// override on the link.
+/// the CPU `base_tether`: a PD pull to the pose staged on the constant record
+/// (captured when the servo was set, or moved by the host's tether setter).
+/// Acceleration-based motors (the default) scale by the root's articulated
+/// inertia, force-based ones apply absolute gains; force and torque are each
+/// clamped to the budget. Zero without a position/servo override on the link.
 // qual:allow(complexity, max_function_lines=154) reason: "one wrench: the attitude error, the two motor models and the two clamps in the CPU order"
 // qual:allow(complexity, magic_numbers) reason: "quaternion lanes, spatial lane indices and the 6×6 row stride"
 // qual:allow(srp, max_parameters=7) reason: "the three buffers, the three record bases and the output lanes"
@@ -2024,13 +2024,12 @@ fn clear_pose_records(pose: &Storage<u32, 0, ABA_POSE, ReadWrite>, joints: u32) 
 /// Writes the §4.1 local pose of `link` into its pose record: the body pose
 /// against the parent body (rotation `R_p⁻¹·R_c`, translation
 /// `R_p⁻¹·(p_c − p_p)` divided by the parent's accumulated bind scale), and
-/// the live blend weight. A non-finite frame or a degenerate bind scale
-/// writes the inert identity record (weight zero) instead: the consumer
-/// never blends a broken pose.
-// qual:allow(complexity, max_function_lines=130) reason: "one record: the parent-relative seam, its validity checks and the twelve lane writes"
+/// the live blend weight clamped to `[0, 1]` (`Clamped01`, like the CPU
+/// packing). The root has no parent frame: it writes its pose undivided. A
+/// non-finite frame or a degenerate bind scale writes the inert identity
+/// record (weight zero) instead: the consumer never blends a broken pose.
+// qual:allow(complexity, max_function_lines=100) reason: "one record: the parent-relative seam, its validity checks and the twelve lane writes"
 // qual:allow(complexity, magic_numbers) reason: "quaternion lanes and pose record offsets"
-// qual:allow(srp, max_parameters=5) reason: "the three buffers and the two record bases"
-// qual:allow(dry, fragment) reason: "the twelve record lanes are written one by one, like the tether's wrench lanes; a loop over storage addresses would obscure the layout"
 // qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn store_pose_record(
     constants: &Storage<u32, 0, ABA_CONSTANTS>,
@@ -2049,6 +2048,7 @@ fn store_pose_record(
     let mut ry = q.y;
     let mut rz = q.z;
     let mut rw = qw;
+    let mut ok = 1u32;
     let parent = constants.load(cbase + C_POSE_PARENT);
     if parent != NONE {
         let pbase = parent * S_WORDS;
@@ -2065,11 +2065,27 @@ fn store_pose_record(
         ry = pqw * q.y + pq.x * q.z - pq.y * qw - pq.z * q.x;
         rz = pqw * q.z - pq.x * q.y + pq.y * q.x - pq.z * qw;
         rw = pqw * qw + pq.x * q.x + pq.y * q.y + pq.z * q.z;
+        // The parent's accumulated bind scale is folded into the bind
+        // frames, so the seam divides it out again. Only a child has a
+        // parent frame: the root keeps its pose as-is, like the CPU seam
+        // (`local_against_parent` runs for children only).
+        let scale = load_vec3(constants, cbase + C_POSE_SCALE);
+        if scale.x != 0.0
+            && scale.y != 0.0
+            && scale.z != 0.0
+            && finite(scale.x) == 1
+            && finite(scale.y) == 1
+            && finite(scale.z) == 1
+        {
+            tx /= scale.x;
+            ty /= scale.y;
+            tz /= scale.z;
+        } else {
+            ok = 0;
+        }
     }
-    let scale = load_vec3(constants, cbase + C_POSE_SCALE);
-    // The seam fails closed: any non-finite lane (or a degenerate bind
-    // scale) writes the inert record instead of a garbage pose.
-    let mut ok = 1u32;
+    // The seam fails closed: any non-finite lane writes the inert record
+    // instead of a garbage pose.
     let local = [tx, ty, tz, rx, ry, rz, rw];
     let mut k = 0u32;
     while k < 7 {
@@ -2077,20 +2093,6 @@ fn store_pose_record(
             ok = 0;
         }
         k += 1;
-    }
-    if ok == 1
-        && scale.x != 0.0
-        && scale.y != 0.0
-        && scale.z != 0.0
-        && finite(scale.x) == 1
-        && finite(scale.y) == 1
-        && finite(scale.z) == 1
-    {
-        tx /= scale.x;
-        ty /= scale.y;
-        tz /= scale.z;
-    } else {
-        ok = 0;
     }
     let scaled = [tx, ty, tz];
     k = 0;
@@ -2100,7 +2102,13 @@ fn store_pose_record(
         }
         k += 1;
     }
-    let mut weight = load_f32(state, sbase + S_WEIGHT);
+    // The IK record's weight is `Clamped01` (CPU `pack_ik_ragdoll`): a raw
+    // out-of-range weight would over-blend, a non-finite one is no weight.
+    let raw_weight = load_f32(state, sbase + S_WEIGHT);
+    let mut weight = 0.0;
+    if finite(raw_weight) == 1 {
+        weight = clamp_f32(raw_weight, 0.0, 1.0);
+    }
     if ok == 0 {
         tx = 0.0;
         ty = 0.0;
@@ -2124,7 +2132,6 @@ fn store_pose_record(
 /// Writes the pose output of one chain: clears the joint records, then fills
 /// every bone record from the post-step body poses. Disabled
 /// (`P_POSE_JOINTS == 0`) leaves the buffer untouched.
-// qual:allow(srp, max_parameters=5) reason: "the four buffers plus the chain length"
 // qual:allow(test_quality, untested) reason: "shader helper; the headless device parity gate runs the generated WGSL against the CPU engine"
 fn write_pose_records(
     params: &Storage<u32, 0, ABA_PARAMS>,
@@ -2245,8 +2252,10 @@ const _: () = {
     assert!(C_POSE_PARENT + 1 == C_POSE_SCALE);
     assert!(C_POSE_SCALE + 3 == C_POSE_SLOT);
     assert!(C_POSE_SLOT + 1 == C_WORDS);
+    assert!(POSE_T == 0);
     assert!(POSE_R + 4 == POSE_W);
     assert!(POSE_W + 4 == POSE_WORDS);
+    assert!(POSE_WORDS == 12);
     assert!(S_WEIGHT + 2 == S_EXT_ANG);
     assert!(S_EXT_LIN + 3 == S_WORDS);
     assert!(T_WORDS == T_SOLVE + DOF * AUGMENTED);

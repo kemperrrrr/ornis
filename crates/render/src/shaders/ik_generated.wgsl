@@ -1,19 +1,82 @@
-@group(0) @binding(2)
-var<storage> storage_0_2_: array<u32>;
-@group(0) @binding(4)
-var<storage, read_write> storage_0_4_: array<u32>;
-@group(0) @binding(3)
-var<storage> storage_0_3_: array<u32>;
 @group(0) @binding(0)
 var<storage> storage_0_0_: array<u32>;
+@group(0) @binding(4)
+var<storage, read_write> storage_0_4_: array<u32>;
+@group(0) @binding(7)
+var<storage, read_write> storage_0_7_: array<u32>;
+@group(0) @binding(2)
+var<storage> storage_0_2_: array<u32>;
+@group(0) @binding(3)
+var<storage> storage_0_3_: array<u32>;
 @group(0) @binding(1)
 var<storage> storage_0_1_: array<u32>;
 @group(0) @binding(6)
 var<storage> storage_0_6_: array<u32>;
 @group(0) @binding(5)
 var<storage, read_write> storage_0_5_: array<u32>;
-@group(0) @binding(7)
-var<storage, read_write> storage_0_7_: array<u32>;
+
+fn _RINvNtCs_12ornis_gpu_ik7history6rotateKm0_Km4_Km7_EB4_(id: u32, publish: u32) {
+    var word_u002e_sroa_u002e_0_u002e_05_1: u32;
+    var word_u002e_sroa_u002e_0_u002e_05_2: u32;
+    var word_u002e_sroa_u002e_0_u002e_05_3: u32;
+
+    let _e5 = storage_0_0_[0u];
+    if (id < _e5) {
+    } else {
+        return;
+    }
+    if (publish == 0u) {
+        let _e12 = storage_0_0_[1u];
+        if (_e12 == 0u) {
+            word_u002e_sroa_u002e_0_u002e_05_3 = 0u;
+            loop {
+                let _e24 = word_u002e_sroa_u002e_0_u002e_05_3;
+                let _e29 = storage_0_4_[(_e24 + (id << 4u))];
+                storage_0_7_[(((id * 52u) + 32u) + _e24)] = _e29;
+                let _e33 = (_e24 + 1u);
+                if (_e33 == 16u) {
+                    break;
+                } else {
+                    word_u002e_sroa_u002e_0_u002e_05_3 = _e33;
+                    continue;
+                }
+            }
+        } else {
+            let _e41 = storage_0_0_[(id + 3u)];
+            if (_e41 == 4294967295u) {
+                return;
+            }
+            word_u002e_sroa_u002e_0_u002e_05_2 = 0u;
+            loop {
+                let _e53 = word_u002e_sroa_u002e_0_u002e_05_2;
+                let _e58 = storage_0_4_[(_e53 + (_e41 << 4u))];
+                storage_0_7_[(((id * 52u) + 32u) + _e53)] = _e58;
+                let _e62 = (_e53 + 1u);
+                if (_e62 == 16u) {
+                    break;
+                } else {
+                    word_u002e_sroa_u002e_0_u002e_05_2 = _e62;
+                    continue;
+                }
+            }
+        }
+    } else {
+        word_u002e_sroa_u002e_0_u002e_05_1 = 0u;
+        loop {
+            let _e73 = word_u002e_sroa_u002e_0_u002e_05_1;
+            let _e78 = storage_0_7_[(_e73 + (id * 52u))];
+            storage_0_4_[(_e73 + (id << 4u))] = _e78;
+            let _e82 = (_e73 + 1u);
+            if (_e82 == 16u) {
+                break;
+            } else {
+                word_u002e_sroa_u002e_0_u002e_05_1 = _e82;
+                continue;
+            }
+        }
+    }
+    return;
+}
 
 fn _RNvNtCs_12ornis_gpu_ik6solver16ik_triangle_area(unnamed_4: f32, unnamed_5: f32, unnamed_6: f32) -> f32 {
     var _0_u002e_sroa_u002e_0_u002e_0_: f32;
@@ -6688,53 +6751,29 @@ fn cs_main_attach(@builtin(global_invocation_id) global_invocation_id_1: vec3<u3
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main_history_previous(@builtin(global_invocation_id) global_invocation_id_2: vec3<u32>) {
-    var word_u002e_sroa_u002e_0_u002e_05_: u32;
-
-    let _e5 = storage_0_0_[0u];
-    if (global_invocation_id_2.x < _e5) {
-    } else {
-        return;
-    }
-    let _e10 = storage_0_0_[1u];
-    if (_e10 == 0u) {
-    } else {
-        return;
-    }
-    word_u002e_sroa_u002e_0_u002e_05_ = 0u;
-    loop {
-        let _e22 = word_u002e_sroa_u002e_0_u002e_05_;
-        let _e27 = storage_0_4_[(_e22 + (global_invocation_id_2.x << 4u))];
-        storage_0_7_[(((global_invocation_id_2.x * 52u) + 32u) + _e22)] = _e27;
-        let _e31 = (_e22 + 1u);
-        if (_e31 == 16u) {
-            break;
-        } else {
-            word_u002e_sroa_u002e_0_u002e_05_ = _e31;
-            continue;
-        }
-    }
+    _RINvNtCs_12ornis_gpu_ik7history6rotateKm0_Km4_Km7_EB4_(global_invocation_id_2.x, 0u);
     return;
 }
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main_history_publish(@builtin(global_invocation_id) global_invocation_id_3: vec3<u32>) {
-    var word_u002e_sroa_u002e_0_u002e_05_1: u32;
+    var word_u002e_sroa_u002e_0_u002e_05_: u32;
 
     let _e5 = storage_0_0_[0u];
     if (global_invocation_id_3.x < _e5) {
     } else {
         return;
     }
-    word_u002e_sroa_u002e_0_u002e_05_1 = 0u;
+    word_u002e_sroa_u002e_0_u002e_05_ = 0u;
     loop {
-        let _e14 = word_u002e_sroa_u002e_0_u002e_05_1;
+        let _e14 = word_u002e_sroa_u002e_0_u002e_05_;
         let _e19 = storage_0_7_[(_e14 + (global_invocation_id_3.x * 52u))];
         storage_0_4_[(_e14 + (global_invocation_id_3.x << 4u))] = _e19;
         let _e23 = (_e14 + 1u);
         if (_e23 == 16u) {
             break;
         } else {
-            word_u002e_sroa_u002e_0_u002e_05_1 = _e23;
+            word_u002e_sroa_u002e_0_u002e_05_ = _e23;
             continue;
         }
     }

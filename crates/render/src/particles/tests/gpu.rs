@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1673) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
+// qual:allow(srp, file_length=1880) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -348,6 +348,48 @@ fn draw_covering_frame(
     read_target(device, queue, &target)
 }
 
+/// Two frames of `emitter` at `dt`: the first spawns one particle, the second
+/// steps it to age `dt`; the target is cleared between them, so the readback
+/// holds only the stepped particle.
+fn draw_stepped_frame(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    emitter: ParticleEmitter,
+    dt: f32,
+) -> Vec<u16> {
+    let (target, target_view) = target_texture(device);
+    let (_depth, depth_view) = depth_texture(device);
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
+    let placed = instance(emitter);
+    let settings = ParticleSettings {
+        dt,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    state.update(std::slice::from_ref(&placed), settings);
+    submit_frame(
+        device,
+        queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+    );
+    clear_target(device, queue, &target_view);
+    state.update(std::slice::from_ref(&placed), settings);
+    submit_frame(
+        device,
+        queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+    );
+    read_target(device, queue, &target)
+}
+
 /// View depth of the surface a raw depth of `raw` stands for, at the centre
 /// pixel.
 fn surface_depth(uniform: &CameraUniform, raw: f32) -> f32 {
@@ -384,6 +426,65 @@ fn read_list(device: &wgpu::Device, queue: &wgpu::Queue, state: &ParticleState) 
     .expect("list readback");
     let words: &[f32] = bytemuck::cast_slice(&list_bytes);
     (words.to_vec(), count)
+}
+
+/// One live record decoded as `(birth, position, size, colour)` at its age
+/// fraction: the size/colour curve is read from the record's own words and
+/// evaluated with the reference mirror, exactly as the draw stage does.
+fn record_look(record: &[f32]) -> (u32, Vec3, f32, Vec4) {
+    let age = record[abi::AGE as usize];
+    let lifetime = record[abi::LIFETIME as usize];
+    let fraction = if lifetime > 0.0 {
+        (age / lifetime).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let key_count = record[abi::CURVE_COUNT as usize] as u32;
+    let keys: Vec<super::ParticleCurveKey> = (0..key_count as usize)
+        .map(|key| {
+            let base = abi::CURVE_KEYS as usize + key * abi::CURVE_KEY_WORDS as usize;
+            let color = abi::CURVE_KEY_COLOR as usize;
+            super::ParticleCurveKey {
+                time: record[base + abi::CURVE_KEY_TIME as usize],
+                size: record[base + abi::CURVE_KEY_SIZE as usize],
+                color: Vec4::new(
+                    record[base + color],
+                    record[base + color + 1],
+                    record[base + color + 2],
+                    record[base + color + 3],
+                ),
+            }
+        })
+        .collect();
+    let word = |base: u32, lane: usize| record[base as usize + lane];
+    let (size, color) = reference::evaluate_look(
+        fraction,
+        (
+            record[abi::SIZE_START as usize],
+            record[abi::SIZE_END as usize],
+        ),
+        (
+            Vec4::new(
+                word(abi::COLOR_START, 0),
+                word(abi::COLOR_START, 1),
+                word(abi::COLOR_START, 2),
+                word(abi::COLOR_START, 3),
+            ),
+            Vec4::new(
+                word(abi::COLOR_END, 0),
+                word(abi::COLOR_END, 1),
+                word(abi::COLOR_END, 2),
+                word(abi::COLOR_END, 3),
+            ),
+        ),
+        &keys,
+    );
+    (
+        record[abi::BIRTH as usize].to_bits(),
+        Vec3::new(record[0], record[1], record[2]),
+        size,
+        color,
+    )
 }
 
 /// Runs `frames` frames of `placed` with `settings` and submits each one.
@@ -483,7 +584,6 @@ fn gpu_capacity_change_migrates_the_live_list() {
 }
 
 #[test]
-// qual:allow(complexity, max_function_lines=130) reason: "one parity test: the frame loop, the record decode and the per-lane comparison"
 fn gpu_parity_particles_match_the_cpu_reference() {
     let Some((device, queue)) = crate::try_headless_device() else {
         return;
@@ -493,6 +593,19 @@ fn gpu_parity_particles_match_the_cpu_reference() {
         lifetime: [5.0, 5.0],
         speed: [0.5, 0.5],
         size: [0.1, 0.1],
+        // Unsorted on purpose: the emitter sanitizes the keys before packing.
+        curve: vec![
+            super::ParticleCurveKey {
+                time: 0.7,
+                size: 0.2,
+                color: Vec4::new(0.0, 0.0, 1.0, 0.25),
+            },
+            super::ParticleCurveKey {
+                time: 0.25,
+                size: 0.4,
+                color: Vec4::new(1.0, 0.0, 0.0, 0.75),
+            },
+        ],
         max_particles: 256,
         seed: 11,
         ..Default::default()
@@ -537,35 +650,11 @@ fn gpu_parity_particles_match_the_cpu_reference() {
     )
     .expect("list readback");
     let words: &[f32] = bytemuck::cast_slice(&list_bytes);
-    // (birth, position, size at the age fraction, colour at the age fraction):
-    // the size/colour curves are evaluated from the record's own endpoints,
-    // exactly as the draw stage does.
+    // (birth, position, size at the age fraction, colour at the age fraction)
     let mut records: Vec<(u32, Vec3, f32, Vec4)> = (0..count as usize)
         .map(|index| {
             let base = index * abi::RECORD_WORDS as usize;
-            let record = &words[base..base + abi::RECORD_WORDS as usize];
-            let age = record[abi::AGE as usize];
-            let lifetime = record[abi::LIFETIME as usize];
-            let fraction = if lifetime > 0.0 {
-                (age / lifetime).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let lerp = |start: f32, end: f32| start + (end - start) * fraction;
-            let size_start = record[abi::SIZE_START as usize];
-            let size_end = record[abi::SIZE_END as usize];
-            let color = |lane: usize| {
-                lerp(
-                    record[abi::COLOR_START as usize + lane],
-                    record[abi::COLOR_END as usize + lane],
-                )
-            };
-            (
-                record[abi::BIRTH as usize].to_bits(),
-                Vec3::new(record[0], record[1], record[2]),
-                lerp(size_start, size_end),
-                Vec4::new(color(0), color(1), color(2), color(3)),
-            )
+            record_look(&words[base..base + abi::RECORD_WORDS as usize])
         })
         .collect();
     records.sort_by_key(|record| record.0);
@@ -613,7 +702,6 @@ fn gpu_parity_particles_match_the_cpu_reference() {
 
 #[test]
 fn gpu_parity_particles_follow_an_attractor() {
-    // qual:allow(dry, fragment) reason: "the parity harness repeats the neighbouring test's frame loop; extracting it would hide the linear GPU sequence"
     let Some((device, queue)) = crate::try_headless_device() else {
         return;
     };
@@ -1576,6 +1664,135 @@ fn gpu_parity_flipbook_advances_the_atlas_cell() {
     assert!(
         probe[1] > 0.1,
         "frame 1 samples the opaque atlas cell: {probe:?}"
+    );
+}
+
+#[test]
+fn gpu_parity_colour_curve_follows_an_interior_key() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    // Two frames of dt 0.25 on a lifetime of 0.5 put the particle at age
+    // fraction 0.5, exactly the interior key: the profile is green there
+    // while the linear white endpoint pair would still be white.
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [0.5, 0.5],
+        speed: [0.0, 0.0],
+        size: [screen_cover(), screen_cover()],
+        color_start: Vec4::ONE,
+        color_end: Vec4::ONE,
+        curve: vec![super::ParticleCurveKey {
+            time: 0.5,
+            size: screen_cover(),
+            color: Vec4::new(0.0, 1.0, 0.0, 1.0),
+        }],
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        ..Default::default()
+    };
+    let words = draw_stepped_frame(&device, &queue, emitter, 0.25);
+    let red = target_lane(&words, 32, 32, 0);
+    let green = target_lane(&words, 32, 32, 1);
+    assert!(green > 0.9, "the interior key colours the sprite: {green}");
+    assert!(red < 0.1, "the linear endpoint pair is overridden: {red}");
+}
+
+#[test]
+fn gpu_parity_colour_curve_interpolates_between_keys() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    // Age fraction 0.5 lies strictly between the keys at 0.25 and 0.75: the
+    // draw must run the interpolation branch, not land on a key. The CPU
+    // reference evaluates the same piecewise-linear profile; the endpoint
+    // pair alone would give white.
+    let start = Vec4::ONE;
+    let end = Vec4::ONE;
+    let red = super::ParticleCurveKey {
+        time: 0.25,
+        size: screen_cover(),
+        color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+    };
+    let blue = super::ParticleCurveKey {
+        time: 0.75,
+        color: Vec4::new(0.0, 0.0, 1.0, 1.0),
+        ..red
+    };
+    let keys = [red, blue];
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [0.5, 0.5],
+        speed: [0.0, 0.0],
+        size: [screen_cover(), screen_cover()],
+        color_start: start,
+        color_end: end,
+        curve: keys.to_vec(),
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        ..Default::default()
+    };
+    let words = draw_stepped_frame(&device, &queue, emitter, 0.25);
+    let (_, expected) =
+        reference::evaluate_look(0.5, (screen_cover(), screen_cover()), (start, end), &keys);
+    // The centre pixel has full coverage (radial mask ~ 1, no depth fade), so
+    // each lane is the curve value up to half-float rounding.
+    for lane in 0..3 {
+        let got = target_lane(&words, 32, 32, lane);
+        assert!(
+            (got - expected[lane]).abs() < 1.0e-2,
+            "lane {lane} between keys: {got} vs {}",
+            expected[lane]
+        );
+    }
+}
+
+#[test]
+fn gpu_parity_size_curve_follows_an_interior_key() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    // Same timing: the interior key collapses the quad at age fraction 0.5,
+    // where the covering endpoint pair would fill the target.
+    let covering = ParticleEmitter {
+        spawn_rate: 0.0,
+        burst: 1,
+        lifetime: [0.5, 0.5],
+        speed: [0.0, 0.0],
+        size: [screen_cover(), screen_cover()],
+        color_start: Vec4::ONE,
+        color_end: Vec4::ONE,
+        blend: super::ParticleBlend::Alpha,
+        max_particles: 16,
+        seed: 5,
+        ..Default::default()
+    };
+    let linear = draw_stepped_frame(&device, &queue, covering.clone(), 0.25);
+    assert!(
+        target_alpha(&linear, 32, 32) > 0.9,
+        "the covering endpoints fill the target"
+    );
+    let curved = draw_stepped_frame(
+        &device,
+        &queue,
+        ParticleEmitter {
+            curve: vec![super::ParticleCurveKey {
+                time: 0.5,
+                size: 0.0,
+                color: Vec4::ONE,
+            }],
+            ..covering
+        },
+        0.25,
+    );
+    let curved_alpha = target_alpha(&curved, 32, 32);
+    assert!(
+        curved_alpha < 1.0e-3,
+        "the interior key collapses the sprite: {curved_alpha}"
     );
 }
 

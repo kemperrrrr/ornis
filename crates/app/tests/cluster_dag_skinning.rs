@@ -266,8 +266,7 @@ fn check_pose(
     boxes: &[Vec<Bounds>],
     pose: &Pose,
     primitive: usize,
-    removed: usize,
-) -> Vec<Vec3> {
+) -> (Vec<Vec3>, usize) {
     let (name, palette) = pose;
     let skinned = skin(mesh, palette);
     let clusters = dag.clusters();
@@ -288,8 +287,7 @@ fn check_pose(
         dynamic.push(bounds);
     }
     check_refit(dag, &dynamic);
-    writeln!(std::io::stderr(), "::notice title=Cluster DAG skinning::skin primitive={primitive} pose={name} clusters={} removed_vertices={removed} static_sphere_corner_misses={static_misses}", clusters.meshlets.len()).expect("write diagnostics");
-    skinned
+    (skinned, static_misses)
 }
 
 fn check_primitive(
@@ -311,10 +309,17 @@ fn check_primitive(
     );
     let boxes = build_boxes(mesh, &dag, skeleton.parents.len());
     let removed = removed_vertices(&dag);
-    poses
+    let outcomes: Vec<_> = poses
         .iter()
-        .map(|pose| check_pose(mesh, &dag, &boxes, pose, primitive, removed))
-        .collect()
+        .map(|pose| check_pose(mesh, &dag, &boxes, pose, primitive))
+        .collect();
+    let summaries: Vec<_> = poses
+        .iter()
+        .zip(&outcomes)
+        .map(|((name, _), (_, misses))| format!("{name}:{misses}"))
+        .collect();
+    writeln!(std::io::stderr(), "::notice title=Cluster DAG skinning::primitive={primitive} clusters={} removed_vertices={removed} static_sphere_corner_misses={}", dag.clusters().meshlets.len(), summaries.join(",")).expect("write diagnostics");
+    outcomes.into_iter().map(|(skinned, _)| skinned).collect()
 }
 
 fn report_shared_positions(meshes: &[&LoadedMesh], poses: &[Pose], skinned: &[Vec<Vec<Vec3>>]) {
@@ -329,18 +334,21 @@ fn report_shared_positions(meshes: &[&LoadedMesh], poses: &[Pose], skinned: &[Ve
         }
     }
     assert!(!pairs.is_empty(), "fixture should have shared positions");
+    let mut summaries = Vec::new();
     for (pose, (name, _)) in poses.iter().enumerate() {
         let max_gap = pairs
             .iter()
             .map(|&(a, b)| skinned[0][pose][a].distance(skinned[1][pose][b]))
             .fold(0.0_f32, f32::max);
-        writeln!(
-            std::io::stderr(),
-            "::notice title=Cluster DAG skinning::skin cross_primitive pose={name} coincident_pairs={} max_gap={max_gap:.8}",
-            pairs.len()
-        )
-        .expect("write diagnostics");
+        summaries.push(format!("{name}:{max_gap:.8}"));
     }
+    writeln!(
+        std::io::stderr(),
+        "::notice title=Cluster DAG skinning::cross_primitive coincident_pairs={} max_gap={}",
+        pairs.len(),
+        summaries.join(",")
+    )
+    .expect("write diagnostics");
 }
 
 #[test]
@@ -365,3 +373,6 @@ fn mannequin_sampled_poses_probe_skinning_and_bounds() {
         .collect();
     report_shared_positions(&meshes, &poses, &skinned);
 }
+
+#[path = "cluster_dag_skinning/skin_quality/mod.rs"]
+mod skin_quality;

@@ -107,6 +107,16 @@ pub fn surface_present_mode() -> wgpu::PresentMode {
     present_mode_for(std::env::var(NO_VSYNC_ENV).ok().as_deref())
 }
 
+/// Usage of a native window surface: render target plus copy source.
+///
+/// `COPY_SRC` is what lets the video recorder (#493) read the final image
+/// back without an intermediate render target; it is only requested when
+/// the platform reports it ([`surface_usage`]), Metal and Vulkan swapchains
+/// usually do.
+pub fn surface_usage(available: wgpu::TextureUsages) -> wgpu::TextureUsages {
+    wgpu::TextureUsages::RENDER_ATTACHMENT | available.intersection(wgpu::TextureUsages::COPY_SRC)
+}
+
 /// Environment variable selecting the CPU frame culling of the shared
 /// instance batch (#337): `off`, `linear`, `bvh`, or `auto`
 /// (case-insensitive). Anything else keeps the default,

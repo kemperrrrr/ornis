@@ -134,6 +134,7 @@ pub(super) fn setup(
     engine.world_mut().insert(GpuSurfaceState {
         size: (64, 64),
         format: config.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
     });
     engine
         .world_mut()
