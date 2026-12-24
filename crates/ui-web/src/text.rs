@@ -474,6 +474,22 @@ mod tests {
     }
 
     #[test]
+    fn deserialize_font_size_clamps_zero_and_keeps_positive_values() {
+        let mut zero = serde_json::Deserializer::from_str("0");
+        assert_eq!(
+            deserialize_font_size(&mut zero).expect("zero deserializes"),
+            MIN_FONT_PX
+        );
+        let mut positive = serde_json::Deserializer::from_str("18");
+        assert_eq!(
+            deserialize_font_size(&mut positive).expect("positive deserializes"),
+            18
+        );
+        let mut invalid = serde_json::Deserializer::from_str("\"bad\"");
+        assert!(deserialize_font_size(&mut invalid).is_err());
+    }
+
+    #[test]
     fn lines_serialize_as_span_arrays() {
         let line = red("ab");
         let json = serde_json::to_string(&line).expect("line serializes");
