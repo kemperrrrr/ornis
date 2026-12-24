@@ -1919,6 +1919,46 @@ impl AvbdEngine {
         }
         #[cfg(not(feature = "gpu"))]
         self.cpu_iterations();
+        // Hard equality rows are projected after the penalty race: an
+        // anchored SixDof lock with exactly one free angular axis (the planar
+        // plane lock) is a hard kinematic constraint, but its penalty rows
+        // leave a residual swing whose BDF1 read is a nonzero off-normal spin
+        // that no stiffness removes (measured: 1.34e-3 rad/s at pen 1e5 vs
+        // 1.00e-3 at 1e6, 1.5e-2 at an impact step). The final pose is swung
+        // exactly onto the manifold `qrel = R(e_k, theta) * q_ref`, keeping
+        // the free-axis twist (the SI path projects the same manifold in its
+        // position pass). Only anchored joints (exactly one dynamic side):
+        // with two dynamic bodies the correction has to be split by inertia,
+        // the general joint-projection problem this pass does not open.
+        for j in &self.joints {
+            if j.kind != AvbdJointKind::SixDof {
+                continue;
+            }
+            let Some(k) = crate::joint::sixdof_swing_axis(&j.six_ang) else {
+                continue;
+            };
+            if j.six_ang[k] != AxisConfig::Free {
+                continue;
+            }
+            let a_dynamic = self.bodies[j.a].body_type == BodyType::Dynamic;
+            let b_dynamic = self.bodies[j.b].body_type == BodyType::Dynamic;
+            if a_dynamic == b_dynamic {
+                continue;
+            }
+            let e = SIXDOF_FRAME[k];
+            let qa = self.bodies[j.a].orientation;
+            let qb = self.bodies[j.b].orientation;
+            let qrel = qa.conjugate() * qb;
+            // `qrel * q_ref^-1` is a rotation about the free axis when the
+            // lock is satisfied; keep only its twist and rebuild the rest.
+            let twist = crate::engine::joints::quat_twist(qrel * j.q_ref.conjugate(), e);
+            let qrel_target = Quat::from_axis_angle(e, twist) * j.q_ref;
+            if b_dynamic {
+                self.bodies[j.b].orientation = (qa * qrel_target).normalize();
+            } else {
+                self.bodies[j.a].orientation = (qb * qrel_target.conjugate()).normalize();
+            }
+        }
         // BDF1 velocities + orientation renormalization (deviation from the
         // demo, which never renormalizes: prevents long-term quat drift).
         for h in 0..n {
