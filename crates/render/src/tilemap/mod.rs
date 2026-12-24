@@ -1,8 +1,8 @@
 //! 2D tile maps: a layered grid of tile indices over one tile set, with
 //! chunk-granular partial updates and streaming visible-window geometry.
 //!
-//! The map is plain data ([`map::TileMap`]): cells, layers, dirty chunks and
-//! cell/world/screen conversion. [`tileset`] describes the atlas the indices
+//! The map is plain data ([`TileMap`](map/struct.TileMap.html)): cells, layers, dirty chunks and
+//! cell/world/screen conversion. [`tileset`](tileset/index.html) describes the atlas the indices
 //! point into, and [`mesh`] turns the visible window into one indexed mesh
 //! that the existing 3D renderer draws with an orthographic camera (2D as
 //! degenerate 3D, per `PLAN.md` § k: no separate 2D renderer).
@@ -23,10 +23,12 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod cell;
 pub mod map;
 pub mod mesh;
 pub mod tileset;
 
-pub use map::{CHUNK_SIZE, Cell, CellRange, Chunk, TileMap, TileMapError, View2d};
+pub use cell::{Cell, CellRange, Chunk};
+pub use map::{CHUNK_SIZE, MAX_MAP_CELLS, TileMap, TileMapError, View2d};
 pub use mesh::{TilemapMesh, TilemapSync, WindowLayout};
 pub use tileset::{TileId, TileSet, TileSetError, TileUv};

@@ -62,22 +62,23 @@ pub struct TileUv {
 
 impl TileUv {
     /// Rectangle from texel rectangle `[x, y, width, height]`.
+    ///
+    /// The math runs in `u64`, so a far corner past `u32::MAX` texels (only
+    /// reachable through inconsistent public fields) does not wrap.
     pub fn from_texels(rect: [u32; 4], texture_size: [u32; 2]) -> Self {
-        let scale = |v: u32, total: u32| {
+        let scale = |v: u64, total: u32| {
             if total == 0 {
                 0.0
             } else {
                 v as f32 / total as f32
             }
         };
+        let (x, y) = (u64::from(rect[0]), u64::from(rect[1]));
         Self {
-            min: [
-                scale(rect[0], texture_size[0]),
-                scale(rect[1], texture_size[1]),
-            ],
+            min: [scale(x, texture_size[0]), scale(y, texture_size[1])],
             max: [
-                scale(rect[0] + rect[2], texture_size[0]),
-                scale(rect[1] + rect[3], texture_size[1]),
+                scale(x + u64::from(rect[2]), texture_size[0]),
+                scale(y + u64::from(rect[3]), texture_size[1]),
             ],
         }
     }
@@ -180,14 +181,15 @@ impl TileSet {
         }
     }
 
-    /// Number of tiles in the set.
-    pub fn tile_count(&self) -> u32 {
-        self.columns * self.rows
+    /// Number of tiles in the set. Counted in `u64`: two large axes can
+    /// exceed `u32::MAX`.
+    pub fn tile_count(&self) -> u64 {
+        u64::from(self.columns) * u64::from(self.rows)
     }
 
     /// UV rectangle of `tile`, or `None` past the end.
     pub fn uv(&self, tile: TileId) -> Option<TileUv> {
-        if tile.0 >= self.tile_count() {
+        if u64::from(tile.0) >= self.tile_count() {
             return None;
         }
         self.uv_xy(tile.0 % self.columns, tile.0 / self.columns)
@@ -199,8 +201,15 @@ impl TileSet {
         if column >= self.columns || row >= self.rows {
             return None;
         }
-        let x = self.margin[0] + column * (self.tile_size[0] + self.spacing[0]);
-        let y = self.margin[1] + row * (self.tile_size[1] + self.spacing[1]);
+        let origin = |axis: usize, index: u32| {
+            u64::from(self.margin[axis])
+                + u64::from(index)
+                    * (u64::from(self.tile_size[axis]) + u64::from(self.spacing[axis]))
+        };
+        // A tile origin beyond `u32::MAX` texels lies outside any texture
+        // (reachable only through inconsistent public fields).
+        let x = u32::try_from(origin(0, column)).ok()?;
+        let y = u32::try_from(origin(1, row)).ok()?;
         Some(TileUv::from_texels(
             [x, y, self.tile_size[0], self.tile_size[1]],
             self.texture_size,
@@ -210,11 +219,14 @@ impl TileSet {
 
 /// Tiles that fit along one axis, or `None` when not even one does.
 fn grid_axis(size: u32, tile: u32, margin: u32, spacing: u32) -> Option<u32> {
-    let usable = size.checked_sub(2 * margin)?;
+    // `u64`: twice a large margin overflows `u32`.
+    let usable = u64::from(size).checked_sub(2 * u64::from(margin))?;
+    let tile = u64::from(tile);
     if usable < tile {
         return None;
     }
-    Some((usable - tile) / (tile + spacing) + 1)
+    // At most `size` tiles fit, so the count fits in `u32`.
+    u32::try_from((usable - tile) / (tile + u64::from(spacing)) + 1).ok()
 }
 
 #[cfg(test)]

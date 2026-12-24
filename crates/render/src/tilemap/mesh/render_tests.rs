@@ -8,8 +8,6 @@
 //! blocking read-back. Skip contract: no adapter prints SKIP (CI runs on
 //! lavapipe; `ORNIS_REQUIRE_GPU` turns the skip into a failure).
 
-// qual:allow(srp, file_length=414) reason: "one gate file: the scene, its frame, read-back and golden comparison of the same pass"
-
 use glam::Mat4;
 use ornis_core::units::LinearRgb;
 

@@ -95,8 +95,9 @@ impl WindowLayout {
 
     /// Slot index of `chunk`, or `None` outside the window.
     pub fn slot(&self, chunk: Chunk) -> Option<u32> {
-        let x = u32::try_from(chunk.x - self.chunk_min.x).ok()?;
-        let y = u32::try_from(chunk.y - self.chunk_min.y).ok()?;
+        // Checked: public chunk coordinates can be arbitrarily far apart.
+        let x = u32::try_from(chunk.x.checked_sub(self.chunk_min.x)?).ok()?;
+        let y = u32::try_from(chunk.y.checked_sub(self.chunk_min.y)?).ok()?;
         if x >= self.chunks[0] || y >= self.chunks[1] {
             return None;
         }
@@ -127,8 +128,6 @@ pub struct TilemapMesh {
     mesh: Mesh,
     range: CellRange,
     layout: WindowLayout,
-    /// World size of one tile.
-    tile_size: [f32; 2],
 }
 
 impl TilemapMesh {
@@ -144,12 +143,9 @@ impl TilemapMesh {
             mesh: empty_mesh(device),
             range,
             layout,
-            tile_size: map.tile_size(),
         };
         mesh.rebuild(device, map, tileset);
-        for layer in 0..map.layer_count() {
-            map.take_dirty(layer);
-        }
+        drain_dirty(map);
         mesh
     }
 
@@ -177,8 +173,9 @@ impl TilemapMesh {
         if range != self.range || map.layer_count() != self.layout.layers {
             self.range = range;
             self.layout = WindowLayout::new(range, map.layer_count());
-            self.tile_size = map.tile_size();
             self.rebuild(device, map, tileset);
+            // The rebuilt mesh already reflects every dirty chunk.
+            drain_dirty(map);
             return TilemapSync {
                 rebuilt: true,
                 chunks: 0,
@@ -200,22 +197,25 @@ impl TilemapMesh {
     }
 
     /// Recreates both buffers and fills every slot from the map.
+    ///
+    /// A map without layers gets the placeholder mesh: wgpu rejects
+    /// zero-sized buffers, and there is nothing to draw.
     // qual:allow(iosp) reason: "one allocation pass: gather the vertices, derive the static index list, then upload"
     // qual:allow(dry, boilerplate) reason: "wgpu buffer descriptors are struct literals with one non-default field each"
     fn rebuild(&mut self, device: &wgpu::Device, map: &TileMap, tileset: &TileSet) {
+        if self.layout.layers == 0 {
+            self.mesh = empty_mesh(device);
+            return;
+        }
         let vertex_count = self.layout.vertex_count();
         let mut vertices = Vec::with_capacity(vertex_count as usize);
-        for layer in 0..self.layout.layers.max(1) {
+        for layer in 0..self.layout.layers {
             for slot in 0..self.layout.slots() {
                 let chunk = self.layout.chunk_of_slot(slot);
                 QuadWriter::new(&mut vertices, map, tileset).chunk(layer, chunk);
             }
         }
         let indices = indices_for(vertex_count / QUAD_VERTICES);
-        let extent = [
-            self.layout.chunks[0] as f32 * CHUNK_SIZE as f32 * self.tile_size[0],
-            self.layout.chunks[1] as f32 * CHUNK_SIZE as f32 * self.tile_size[1],
-        ];
         self.mesh = Mesh {
             vertex_buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tilemap vertices"),
@@ -229,7 +229,11 @@ impl TilemapMesh {
             }),
             num_indices: indices.len() as u32,
             vertex_count: vertices.len() as u32,
-            bounding_radius: (extent[0] * extent[0] + extent[1] * extent[1]).sqrt() * HALF,
+            // Tiles are placed in world coordinates, not around the object
+            // origin, so a radius measured from the origin would be wrong for
+            // a window away from it. Unbounded keeps the mesh out of the
+            // unit-mesh shared batch (#337), like other custom meshes.
+            bounding_radius: f32::INFINITY,
             lods: Vec::new(),
         };
     }
@@ -254,6 +258,13 @@ impl TilemapMesh {
             offset,
             bytemuck::cast_slice(&vertices),
         );
+    }
+}
+
+/// Drains the dirty chunks of every layer.
+fn drain_dirty(map: &mut TileMap) {
+    for layer in 0..map.layer_count() {
+        map.take_dirty(layer);
     }
 }
 
