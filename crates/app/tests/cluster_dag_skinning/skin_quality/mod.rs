@@ -1,5 +1,6 @@
 //! CPU research: sampled surface distances and posed edge gaps on static cuts.
 mod junctions;
+mod pose_selection;
 mod seams;
 mod surface;
 

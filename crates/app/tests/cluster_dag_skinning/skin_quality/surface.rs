@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use glam::Vec3;
 
-type Triangle = [Vec3; 3];
+pub(super) type Triangle = [Vec3; 3];
 
 fn segment_distance2(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     let ab = b - a;
@@ -102,8 +102,14 @@ impl Node {
             children,
         }
     }
-    fn nearest(&self, point: Vec3, triangles: &[Triangle], order: &[usize], best: &mut f32) {
-        if self.bounds.distance2(point) > *best {
+    fn nearest(
+        &self,
+        point: Vec3,
+        triangles: &[Triangle],
+        order: &[usize],
+        best: &mut (f32, usize),
+    ) {
+        if self.bounds.distance2(point) > best.0 {
             return;
         }
         if let Some((left, right)) = &self.children {
@@ -116,7 +122,10 @@ impl Node {
             second.nearest(point, triangles, order, best);
         } else {
             for &index in &order[self.range.clone()] {
-                *best = best.min(triangle_distance2(point, triangles[index]));
+                let distance = triangle_distance2(point, triangles[index]);
+                if distance < best.0 || (distance == best.0 && index < best.1) {
+                    *best = (distance, index);
+                }
             }
         }
     }
@@ -129,6 +138,21 @@ pub(super) struct Surface {
 }
 
 impl Surface {
+    /// Refuse malformed or extreme inputs in the selection experiment. The
+    /// coordinate limit keeps the f32 BVH intermediates away from overflow;
+    /// it does not certify any floating-point error bound.
+    pub(super) fn try_new(indices: &[[u32; 3]], positions: &[Vec3]) -> Option<Self> {
+        if indices.is_empty()
+            || indices.iter().flatten().any(|&index| {
+                positions
+                    .get(index as usize)
+                    .is_none_or(|point| !point.is_finite() || point.abs().max_element() > 1e8)
+            })
+        {
+            return None;
+        }
+        Some(Self::new(indices, positions))
+    }
     pub(super) fn new(indices: &[[u32; 3]], positions: &[Vec3]) -> Self {
         let triangles: Vec<_> = indices
             .iter()
@@ -145,10 +169,21 @@ impl Surface {
         }
     }
     fn distance(&self, point: Vec3) -> f32 {
-        let mut best = f32::INFINITY;
+        let mut best = (f32::INFINITY, usize::MAX);
         self.root
             .nearest(point, &self.triangles, &self.order, &mut best);
-        best.sqrt()
+        best.0.sqrt()
+    }
+    /// Nearest triangle by centroid query; the returned primitive is only a
+    /// witness, not necessarily the best primitive for bounding a whole face.
+    pub(super) fn nearest_triangle(&self, point: Vec3) -> Option<Triangle> {
+        let mut best = (f32::INFINITY, usize::MAX);
+        self.root
+            .nearest(point, &self.triangles, &self.order, &mut best);
+        self.triangles.get(best.1).copied()
+    }
+    pub(super) fn triangles(&self) -> &[Triangle] {
+        &self.triangles
     }
     fn samples(&self) -> Vec<Vec3> {
         let count = self.triangles.len().min(128);
@@ -194,13 +229,13 @@ fn nearest_distance_and_acceleration_agree_with_brute_force() {
     let root = Node::build(&triangles, &mut order, 0);
     for i in 0..31 {
         let p = Vec3::new(i as f32 * 0.77, 3.1, -2.0);
-        let mut best = f32::INFINITY;
+        let mut best = (f32::INFINITY, usize::MAX);
         root.nearest(p, &triangles, &order, &mut best);
         let brute = triangles
             .iter()
             .map(|&t| triangle_distance2(p, t))
             .fold(f32::INFINITY, f32::min);
-        assert!((best - brute).abs() < 1e-5);
+        assert!((best.0 - brute).abs() < 1e-5);
     }
 }
 
