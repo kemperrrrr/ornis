@@ -52,10 +52,12 @@ struct StageResult {
 /// Canonical stage ids in gate order. `--only` selects a subset for CI
 /// sharding; the default (no `--only`) runs everything implied by the
 /// level flags, exactly as before.
-const LEVEL1_IDS: [&str; 17] = [
+const LEVEL1_IDS: [&str; 19] = [
     "fmt",
     "clippy-physics",
     "test-physics",
+    "clippy-app-gpu",
+    "test-app-gpu",
     "test-wasm2gpu",
     "test-render-gpu",
     "clippy",
@@ -1455,6 +1457,35 @@ fn level1(stages: &mut StageList<'_>) {
             "--",
             "--test-threads=1",
         ]),
+        false,
+    );
+
+    // App GPU ragdoll owner (feature `gpu`, native-only): the device chain
+    // owner and its pose hand-off would otherwise never be compiled by the
+    // gate, and the feature path would rot. The clippy half runs in the
+    // clippy shard, the tests in the gpu shard (they need an adapter on CI).
+    stages.run(
+        "clippy-app-gpu",
+        "clippy (app gpu)",
+        "cargo clippy -p ornis-app --features gpu --all-targets -- -D warnings",
+        stages.cargo(&[
+            "clippy",
+            "-p",
+            "ornis-app",
+            "--features",
+            "gpu",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ]),
+        false,
+    );
+    stages.run(
+        "test-app-gpu",
+        "test (app gpu)",
+        "cargo test -p ornis-app --features gpu",
+        stages.cargo(&["test", "-p", "ornis-app", "--features", "gpu"]),
         false,
     );
 

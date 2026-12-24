@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 
 use super::indirect_draw_gpu::offscreen_frame;
 use super::mannequin_joint_gpu::{
-    JointMode, capture, class, joint_frame, joint_geometry, materials,
+    JointMode, capture, class, joint_camera, joint_frame, joint_geometry, materials,
 };
 use super::meshlet_draw_gpu::lit_renderer;
 use super::{Renderer3D, read_lock, test_util};
@@ -30,7 +30,7 @@ const LOD: LodSelection = LodSelection {
 };
 
 /// Upload generated levels over the exact vertex buffer the DAG uses.
-fn lod_mesh(
+pub(super) fn lod_mesh(
     device: &wgpu::Device,
     source: &Mesh,
     primitive: &ModelPrimitive,
@@ -67,7 +67,7 @@ fn lod_mesh(
 }
 
 /// GPU-written LOD instance counts and triangle total, not a CPU estimate.
-fn lod_draw(
+pub(super) fn lod_draw(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderer: &Renderer3D,
     mesh: &Mesh,
@@ -89,7 +89,7 @@ fn lod_draw(
     assert_eq!(words[level * stride + 1], 1);
     assert_eq!(words[level * stride], mesh.lods[level].index_count);
     assert_eq!(words[level * stride + 2], mesh.lods[level].first_index);
-    let expected = LodView::of(LOD, &vp)?.level(Vec3::ZERO, 1.0, 0);
+    let expected = LodView::of(renderer.lod_selection(), &vp)?.level(Vec3::ZERO, 1.0, 0);
     assert_eq!(
         level,
         usize::from(expected).min(mesh.lods.len() - 1),
@@ -99,7 +99,11 @@ fn lod_draw(
 }
 
 /// Sum the actual meshlet indirect draw records after GPU frustum/cone culling.
-fn dag_triangles(renderer: &Renderer3D, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<u32> {
+pub(super) fn dag_triangles(
+    renderer: &Renderer3D,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Option<u32> {
     let snapshot = renderer.read_meshlet_snapshot(device, queue)?;
     let indices: u32 = snapshot.draws.iter().map(|draw| draw[0] * draw[1]).sum();
     assert!(indices > 0 && indices.is_multiple_of(3));
@@ -107,7 +111,7 @@ fn dag_triangles(renderer: &Renderer3D, device: &wgpu::Device, queue: &wgpu::Que
 }
 
 /// Source-relative screen-space diagnostics; no equal-quality claim.
-fn pixel_metrics(source: &[u8], candidate: &[u8], empty: &[u8]) -> [u64; 7] {
+pub(super) fn pixel_metrics(source: &[u8], candidate: &[u8], empty: &[u8]) -> [u64; 7] {
     let reference: Vec<_> = source
         .chunks_exact(4)
         .zip(empty.chunks_exact(4))
@@ -165,7 +169,7 @@ fn row(
 }
 
 /// Upload the same two diagnostic materials to each renderer.
-fn renderers(device: &wgpu::Device, queue: &wgpu::Queue, lod: bool) -> [Renderer3D; 2] {
+pub(super) fn renderers(device: &wgpu::Device, queue: &wgpu::Queue, lod: bool) -> [Renderer3D; 2] {
     std::array::from_fn(|_| {
         let renderer = lit_renderer(device, queue);
         renderer.upload_materials(device, queue, &materials());
@@ -179,25 +183,49 @@ fn renderers(device: &wgpu::Device, queue: &wgpu::Queue, lod: bool) -> [Renderer
     })
 }
 
+/// Geometry and renderer state shared by the two static mannequin probes.
+pub(super) struct LodFixture {
+    pub(super) meshes: [Mesh; 2],
+    pub(super) lods: [Mesh; 2],
+    pub(super) dag_renderers: [Renderer3D; 2],
+    pub(super) lod_renderers: [Renderer3D; 2],
+}
+
+/// The same two meshes, LOD chains and independent renderers for both probes.
+pub(super) fn lod_fixture(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<LodFixture> {
+    let mut assets = AssetServer::new();
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
+    let id = assets.load_gltf_file(&path).ok()?;
+    let model = assets.model(id)?;
+    let (norm, meshes, dags) = joint_geometry(device, model);
+    let lods: [Mesh; 2] =
+        std::array::from_fn(|i| lod_mesh(device, &meshes[i], &model.primitives[i], norm));
+    assert!(lods.iter().all(|mesh| mesh.lods.len() > 1));
+    let dag_renderers = renderers(device, queue, false);
+    let lod_renderers = renderers(device, queue, true);
+    for (renderer, (mesh, dag)) in dag_renderers.iter().zip(meshes.iter().zip(&dags)) {
+        assert!(renderer.set_shared_cluster_dag(device, mesh, dag));
+    }
+    Some(LodFixture {
+        meshes,
+        lods,
+        dag_renderers,
+        lod_renderers,
+    })
+}
+
 #[test]
 fn gpu_parity_mannequin_source_dag_and_lod_views() {
     let Some((device, queue)) = test_util::try_device() else {
         return;
     };
-    let mut assets = AssetServer::new();
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
-    let id = assets.load_gltf_file(&path).expect("mannequin");
-    let model = assets.model(id).expect("model");
-    let (norm, meshes, dags) = joint_geometry(&device, model);
-    let lods: [Mesh; 2] =
-        std::array::from_fn(|i| lod_mesh(&device, &meshes[i], &model.primitives[i], norm));
-    assert!(lods.iter().all(|mesh| mesh.lods.len() > 1));
-    let dag_renderers = renderers(&device, &queue, false);
-    let lod_renderers = renderers(&device, &queue, true);
-    for (renderer, (mesh, dag)) in dag_renderers.iter().zip(meshes.iter().zip(&dags)) {
-        assert!(renderer.set_shared_cluster_dag(&device, mesh, dag));
-    }
+    let LodFixture {
+        meshes,
+        lods,
+        dag_renderers,
+        lod_renderers,
+    } = lod_fixture(&device, &queue).expect("mannequin fixture");
     let mut csv = String::from(
         "view,distance,mode,triangles_part0,triangles_part1,lod_part0,lod_part1,source_pixels,missing_pixels,added_pixels,interior_missing,source_seam_pixels,seam_background_pixels,changed_rgb_pixels\n",
     );
@@ -217,10 +245,7 @@ fn gpu_parity_mannequin_source_dag_and_lod_views() {
     // not a nearest-neighbour enlargement of the original PNG.
     cameras.push(("front-detail", Vec3::Z, 2.0, 25.0));
     for (view, direction, distance, fov) in cameras {
-        let eye = direction * distance;
-        let projection =
-            glam::camera::rh::proj::directx::perspective(fov.to_radians(), 16.0 / 9.0, 0.1, 100.0);
-        let vp = projection * glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let (eye, vp, _) = joint_camera(direction, distance, fov);
         for renderer in dag_renderers.iter().chain(&lod_renderers) {
             renderer.set_camera(&queue, &vp.to_cols_array_2d(), eye.to_array());
         }

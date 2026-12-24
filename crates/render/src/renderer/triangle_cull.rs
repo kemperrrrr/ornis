@@ -380,6 +380,44 @@ fn collect_attach_history(
     history
 }
 
+/// Copies every solved palette slot of `draws` into the palette history:
+/// next frame's previous palette.
+fn publish_palette_history(
+    encoder: &mut wgpu::CommandEncoder,
+    draws: &[&crate::ik::IkDraw],
+    palette: &wgpu::Buffer,
+    history: &wgpu::Buffer,
+) {
+    let slot_bytes = u64::from(PALETTE_BYTE_SIZE as u32);
+    for ik in draws {
+        for slot in &ik.palette_slots {
+            encoder.copy_buffer_to_buffer(
+                palette,
+                u64::from(*slot) * slot_bytes,
+                history,
+                u64::from(*slot) * slot_bytes,
+                slot_bytes,
+            );
+        }
+    }
+}
+
+/// Which frame a custom pre-pass belongs to: the window frame owns the shared
+/// motion history, texture-camera passes only read it.
+///
+/// Camera passes draw a filtered subset of the frame's draws in their own
+/// dense order; publishing from them would replace the entity-keyed attach
+/// maps with that subset and rotate the slot history to an order the window
+/// frame never built. They therefore reproject from the window frame's
+/// history and leave publication to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrepassRole {
+    /// The window (main) frame: reads and publishes the motion history.
+    Main,
+    /// A texture-camera pass: reads the motion history, never publishes it.
+    Camera,
+}
+
 impl Renderer3D {
     /// Opt-in triangle culling of custom meshes in the camera passes (see
     /// the module docs); default [`TriangleCulling::Off`]. Switching drops
@@ -432,9 +470,36 @@ impl Renderer3D {
         encoder: &mut wgpu::CommandEncoder,
         customs: &[CustomGbufferDraw<'_>],
     ) {
+        self.render_custom_prepasses_with(device, encoder, customs, PrepassRole::Main);
+    }
+
+    /// [`Self::render_custom_prepasses`] with the frame role: a camera pass
+    /// records the same compute pre-passes but never publishes the shared
+    /// motion history (see [`PrepassRole`]).
+    pub(crate) fn render_custom_prepasses_with(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        customs: &[CustomGbufferDraw<'_>],
+        role: PrepassRole,
+    ) {
         self.render_morph_prepass(device, encoder, customs);
-        self.render_ik_prepass(device, encoder, customs);
+        self.render_ik_prepass(device, encoder, customs, role);
         self.record_triangle_cull(device, encoder, customs);
+    }
+
+    /// The frame's unique IK draws: one per shared solve record. Every mesh
+    /// of a root references the same draw, so the solve runs once. Sorted by
+    /// pointer, deduped.
+    fn ik_draws<'a>(customs: &[CustomGbufferDraw<'a>]) -> Vec<&'a crate::ik::IkDraw> {
+        let mut draws: Vec<&crate::ik::IkDraw> = customs
+            .iter()
+            .filter(|custom| matches!(custom.draw, SkinnedDraw::Gpu(_)))
+            .filter_map(|custom| custom.ik)
+            .collect();
+        draws.sort_unstable_by_key(|ik| *ik as *const crate::ik::IkDraw);
+        draws.dedup_by_key(|ik| *ik as *const crate::ik::IkDraw);
+        draws
     }
 
     /// Records every entry's IK compute pre-pass into `encoder` (issue
@@ -443,43 +508,98 @@ impl Renderer3D {
     /// so it must be ordered before the shadow and g-buffer passes that bind
     /// them.
     ///
-    /// Entries without an [`IkDraw`](crate::ik::IkDraw) record nothing. The
-    /// motion history rotates here (palette and attach previous models in,
-    /// solved models out), so it assumes one call per frame — the shipped
-    /// schedule's single `RenderFrame3D::render`; a second call in the same
-    /// frame would rotate the history one frame early.
+    /// An entry without an [`IkDraw`](crate::ik::IkDraw) records no solve and
+    /// no attach dispatch, but the per-object history still rotates: the
+    /// history pass covers every staged slot, not only the attached ones. The
+    /// motion history is read here by every role (palette and attach previous
+    /// models in); only the window frame publishes the solved models out
+    /// ([`PrepassRole`]), so a camera pass never rotates the shared history
+    /// early and the publish assumes the window frame's single call. The
+    /// shipped schedule is one window `RenderFrame3D::render` per frame; a
+    /// second main call in the same frame would rotate the history twice.
     fn render_ik_prepass(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         customs: &[CustomGbufferDraw<'_>],
+        role: PrepassRole,
     ) {
+        // Host bookkeeping before any buffer lock: `publish_history_alignment`
+        // takes the record cache, which an upload holds while it grows and
+        // writes the history buffers; taking it after any of them would invert
+        // that order. It needs only the slot count, and the next upload cannot
+        // observe the snapshot before this frame's commands are submitted (the
+        // frame state is serialized).
+        match role {
+            PrepassRole::Main => self.publish_history_alignment(
+                self.history_slots
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            // A camera pass never publishes: it only reads the shared history.
+            PrepassRole::Camera => {}
+        }
         let palette = read_lock(&self.palette_buffer);
+        let per_object = read_lock(&self.per_object_buffer);
+        let draws = Self::ik_draws(customs);
+        self.record_previous_history(device, encoder, &draws, &per_object);
+        // Solve every root: the pass also writes the node globals and the
+        // attach records of objects attached to solved nodes. A root whose
+        // ragdoll chain runs on the device first copies its pose GPU→GPU
+        // into the side-data region, so the solve blends it without a CPU
+        // round-trip.
+        for ik in &draws {
+            ik.record_ragdoll_source(encoder);
+            self.ik_compute
+                .record(device, encoder, ik, &palette, &per_object);
+        }
+        // Compose the skinned attached objects' node deltas into their
+        // palettes, after every solve (the target palette's root may be any
+        // record of the dispatch). The normal matrix follows the patched skin.
+        for ik in &draws {
+            self.ik_compute
+                .record_attach(device, encoder, ik, &palette, &per_object);
+        }
+        self.record_solved_history(device, encoder, &draws, &palette, &per_object, role);
+    }
+
+    /// Pass 1: every history read, before any solve writes.
+    ///
+    /// Copies each IK draw's palette history, the attach model and palette
+    /// history of the attached objects, and the per-object model history of
+    /// every slot into the buffers the passes reproject from.
+    fn record_previous_history(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        draws: &[&crate::ik::IkDraw],
+        per_object: &wgpu::Buffer,
+    ) {
         let previous = read_lock(&self.previous_palette_buffer);
         let history = read_lock(&self.palette_history);
-        let per_object = read_lock(&self.per_object_buffer);
         let attach_history = read_lock(&self.attach_model_history);
+        let history_source = read_lock(&self.history_source);
+        let history_slots = self
+            .history_slots
+            .load(std::sync::atomic::Ordering::Relaxed);
         let previous_attach = read_lock(&self.previous_attach_slots);
+        let previous_attach_palette = read_lock(&self.previous_attach_palette_slots);
         let staged_attach = read_lock(&self.staged_attach_slots);
         let slot_bytes = u64::from(PALETTE_BYTE_SIZE as u32);
-        // One dispatch per shared IK record: every mesh of a root references
-        // the same draw, so the solve runs once. Sorted by pointer, deduped.
-        let mut draws: Vec<&crate::ik::IkDraw> = customs
-            .iter()
-            .filter(|custom| matches!(custom.draw, SkinnedDraw::Gpu(_)))
-            .filter_map(|custom| custom.ik)
-            .collect();
-        draws.sort_unstable_by_key(|ik| *ik as *const crate::ik::IkDraw);
-        draws.dedup_by_key(|ik| *ik as *const crate::ik::IkDraw);
         // Attached objects of the frame: the slot pairs whose model history
         // rotates (previous, current) and the slots to publish. Slots are
         // unique per entity, so one pass each keeps the copies independent of
         // the draw order.
-        let attach = collect_attach_history(&draws, &staged_attach, &previous_attach);
-        // Pass 1: every history read, before any write (a later root's
-        // previous slot may be an earlier root's current slot when the dense
-        // order changes; interleaving would hand it a fresh palette).
-        for ik in &draws {
+        let attach = collect_attach_history(draws, &staged_attach, &previous_attach);
+        // Skinned attached objects draw through a palette the attach pass
+        // patches after the solve: the CPU previous palette cannot know the
+        // delta, so the GPU palette history supplies it, keyed by entity
+        // because palette slots reorder between frames (#563).
+        let attach_palette_pairs: Vec<(u32, u32)> = draws
+            .iter()
+            .flat_map(|ik| &ik.attach_palette_slots)
+            .filter_map(|(entity, to)| previous_attach_palette.get(entity).map(|from| (*from, *to)))
+            .collect();
+        for ik in draws {
             for (from, to) in &ik.history {
                 encoder.copy_buffer_to_buffer(
                     &history,
@@ -490,48 +610,193 @@ impl Renderer3D {
                 );
             }
         }
+        // Per-object model history for every slot: the previous model comes
+        // from the GPU copy, not the CPU reference. The source's order flag
+        // skips the copy on a frame whose dense order changed (slot `i` may
+        // hold another entity); the publish below re-aligns it. Runs before
+        // the entity-keyed attach copies, which stay authoritative for their
+        // slots.
+        self.ik_compute.record_history_previous(
+            device,
+            encoder,
+            &history_source,
+            per_object,
+            &attach_history,
+            history_slots,
+        );
         // Attached objects: their previous model comes from the GPU attach
         // history too (the per-object record is patched in place below, so
         // the host never holds the drawn matrix).
-        crate::ik::copy_attach_previous_models(
+        crate::ik::copy_attach_previous_models(encoder, per_object, &attach_history, &attach.pairs);
+        // Same for the palette of a skinned attached object: the attach pass
+        // patches it below, so last frame's patched bytes are the only
+        // correct reprojection source.
+        crate::ik::copy_attach_previous_palettes(
             encoder,
-            &per_object,
-            &attach_history,
-            &attach.pairs,
+            &history,
+            &previous,
+            &attach_palette_pairs,
         );
-        // Pass 2: solve every root. The pass also writes the node globals and
-        // the attach records of objects attached to solved nodes.
-        for ik in &draws {
-            self.ik_compute
-                .record(device, encoder, ik, &palette, &per_object);
+    }
+
+    /// Pass 4: publishes this frame's final palettes and models (attachment
+    /// deltas included) as next frame's history, and keeps only the slots
+    /// this frame published for the next lookup.
+    ///
+    /// Only the window frame publishes ([`PrepassRole`]): a camera pass draws
+    /// a filtered subset in its own dense order, so publishing there would
+    /// drop the unseen entities' map entries and rotate the slot history away
+    /// from the order the window frame maps against.
+    // qual:allow(srp, max_parameters=6) reason: "the device, the encoder, the draws, the two bound buffers and the frame role: one publish's whole input"
+    fn record_solved_history(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        draws: &[&crate::ik::IkDraw],
+        palette: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
+        role: PrepassRole,
+    ) {
+        if role != PrepassRole::Main {
+            return;
         }
-        // Pass 3: the skinned attached objects' node deltas into their
-        // palettes, after every solve (the target palette's root may be any
-        // record of the dispatch). The normal matrix follows the patched skin.
-        for ik in &draws {
-            self.ik_compute
-                .record_attach(device, encoder, ik, &palette, &per_object);
-        }
-        // Pass 4: publish this frame's final palettes (attachment deltas
-        // included) as the next frame's motion history.
-        for ik in &draws {
-            for slot in &ik.palette_slots {
-                encoder.copy_buffer_to_buffer(
-                    &palette,
-                    u64::from(*slot) * slot_bytes,
-                    &history,
-                    u64::from(*slot) * slot_bytes,
-                    slot_bytes,
-                );
-            }
-        }
-        crate::ik::publish_attach_models(encoder, &per_object, &attach_history, &attach.slots);
-        drop(previous_attach);
-        drop(staged_attach);
+        let history_slots = self
+            .history_slots
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let history = read_lock(&self.palette_history);
+        let attach_history = read_lock(&self.attach_model_history);
+        let history_source = read_lock(&self.history_source);
+        let previous_attach = read_lock(&self.previous_attach_slots);
+        let staged_attach = read_lock(&self.staged_attach_slots);
+        // The palettes the solve wrote (and the attach pass patched) become
+        // next frame's previous palette.
+        publish_palette_history(encoder, draws, palette, &history);
+        let attach = collect_attach_history(draws, &staged_attach, &previous_attach);
+        crate::ik::publish_attach_models(encoder, per_object, &attach_history, &attach.slots);
+        let attach_palette_slots: Vec<u32> = draws
+            .iter()
+            .flat_map(|ik| &ik.attach_palette_slots)
+            .map(|(_, slot)| *slot)
+            .collect();
+        let published_attach_palettes: std::collections::HashMap<ornis_core::Entity, u32> = draws
+            .iter()
+            .flat_map(|ik| &ik.attach_palette_slots)
+            .copied()
+            .collect();
+        crate::ik::publish_attach_palettes(encoder, palette, &history, &attach_palette_slots);
+        // The solved models (attach patch included) are next frame's history.
+        self.ik_compute.record_history_publish(
+            device,
+            encoder,
+            &history_source,
+            per_object,
+            &attach_history,
+            history_slots,
+        );
         // Only the slots this frame published are next frame's history: an
         // attached object that did not draw must not reproject from a matrix
         // that was never written.
+        drop(previous_attach);
+        drop(staged_attach);
         *write_lock(&self.previous_attach_slots) = attach.published;
+        *write_lock(&self.previous_attach_palette_slots) = published_attach_palettes;
+    }
+
+    /// Records the just-published dense order as the mapping base of the next
+    /// upload, pinned to a fresh publication generation: a growth (or a second
+    /// upload before a render) bumps the generation without publishing and
+    /// thereby invalidates the snapshot.
+    ///
+    /// A frame whose dense order equals the published one (the common case)
+    /// keeps the snapshot: the entity list and its inverse lookup are not
+    /// rebuilt, only the generation moves. A reorder rebuilds both from the
+    /// record cache.
+    ///
+    /// Lock order: `record_cache` (read) before `published_history` (write),
+    /// the same order every upload takes them (`record_cache` write, then the
+    /// history source, then this snapshot). The window IK pre-pass calls it
+    /// before it takes any buffer lock, so no path waits for the record cache
+    /// while holding one.
+    fn publish_history_alignment(&self, slots: u32) {
+        let cache = read_lock(&self.record_cache);
+        let entities = &cache.entities()[..(slots as usize).min(cache.entities().len())];
+        let mut alignment = write_lock(&self.published_history);
+        alignment.generation = self
+            .history_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if alignment.entities.as_slice() == entities {
+            return;
+        }
+        alignment.entities.clear();
+        alignment.entities.extend_from_slice(entities);
+        alignment.index.clear();
+        alignment.index.extend(
+            entities
+                .iter()
+                .enumerate()
+                .map(|(index, entity)| (*entity, index as u32)),
+        );
+    }
+
+    /// Test seam of the window frame's host bookkeeping: marks the current
+    /// staged order as published, as [`Self::record_solved_history`] does for
+    /// a window frame.
+    #[cfg(test)]
+    pub(crate) fn publish_history_for_test(&self) {
+        self.publish_history_alignment(
+            self.history_slots
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+    }
+
+    /// Test seam: the published alignment's generation and entity list, plus
+    /// the live generation counter, so a camera pass or a redundant
+    /// publication can be checked against it.
+    #[cfg(test)]
+    pub(crate) fn published_history_for_test(&self) -> (u32, u32, Vec<ornis_core::Entity>) {
+        let alignment = read_lock(&self.published_history);
+        (
+            alignment.generation,
+            self.history_generation
+                .load(std::sync::atomic::Ordering::Relaxed),
+            alignment.entities.clone(),
+        )
+    }
+
+    /// Test seam: the GPU palette history buffer, for a content check that a
+    /// camera pass left it alone.
+    #[cfg(test)]
+    pub(crate) fn palette_history_for_test(&self) -> wgpu::Buffer {
+        read_lock(&self.palette_history).clone()
+    }
+
+    /// Test seam: seeds the attach history maps a window frame would have
+    /// published, so a camera pass can be checked for leaving them alone.
+    #[cfg(test)]
+    pub(crate) fn seed_attach_history_for_test(
+        &self,
+        entity: ornis_core::Entity,
+        model_slot: u32,
+        palette_slot: u32,
+    ) {
+        write_lock(&self.previous_attach_slots).insert(entity, model_slot);
+        write_lock(&self.previous_attach_palette_slots).insert(entity, palette_slot);
+    }
+
+    /// Test seam: the attach history entries of `entity` (model slot,
+    /// palette slot).
+    #[cfg(test)]
+    pub(crate) fn attach_history_for_test(
+        &self,
+        entity: ornis_core::Entity,
+    ) -> (Option<u32>, Option<u32>) {
+        (
+            read_lock(&self.previous_attach_slots).get(&entity).copied(),
+            read_lock(&self.previous_attach_palette_slots)
+                .get(&entity)
+                .copied(),
+        )
     }
 
     /// Plans and records this frame's culling dispatches and keeps the

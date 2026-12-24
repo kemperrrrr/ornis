@@ -27,7 +27,9 @@ use crate::frame_passes::{
 use crate::gpu_resources::FrameCommandBuffers;
 use crate::mesh::Mesh;
 use crate::pass_profiler::{self, FrameGpuTimes, PassProfiler, RecordingArm};
-use crate::renderer::{CustomGbufferDraw, Renderer3D, SINGLE_SAMPLE_COUNT, TexturedGbufferDraw};
+use crate::renderer::{
+    CustomGbufferDraw, PrepassRole, Renderer3D, SINGLE_SAMPLE_COUNT, TexturedGbufferDraw,
+};
 use crate::schedule_bridge::ProjectionError;
 use crate::system::{
     ClearTransparent, ClearWhite, Frame, FramePass, SystemSet, SystemViews, WriteClear,
@@ -1822,7 +1824,15 @@ impl RenderFrame3D {
         customs: &[CustomGbufferDraw<'_>],
     ) {
         assert!(!self.textured, "use render_textured with a textured plan");
-        self.render_draws(context, renderer, mesh, instance_count, customs, &[]);
+        self.render_draws(
+            context,
+            renderer,
+            mesh,
+            instance_count,
+            customs,
+            &[],
+            PrepassRole::Main,
+        );
     }
 
     /// Records a textured deferred or forward frame with caller-prepared draws.
@@ -1857,6 +1867,54 @@ impl RenderFrame3D {
         customs: &[CustomGbufferDraw<'_>],
         textured: &[TexturedGbufferDraw<'_>],
     ) -> Result<(), TexturedFrameError> {
+        self.render_textured_with(
+            context,
+            renderer,
+            mesh,
+            instance_count,
+            customs,
+            textured,
+            PrepassRole::Main,
+        )
+    }
+
+    /// [`Self::render_textured`] for one texture-camera pass: the camera draws
+    /// a filtered subset in its own dense order, so it reprojects from the
+    /// window frame's motion history but leaves publication to it.
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(srp, max_parameters=6) reason: "the frame context, the renderer, the shared mesh, the two draw lists and the history role: one textured frame's whole input"
+    pub(crate) fn render_textured_camera(
+        &mut self,
+        context: crate::render_backend::RenderContext<'_>,
+        renderer: &Renderer3D,
+        mesh: &Mesh,
+        instance_count: u32,
+        customs: &[CustomGbufferDraw<'_>],
+        textured: &[TexturedGbufferDraw<'_>],
+    ) -> Result<(), TexturedFrameError> {
+        self.render_textured_with(
+            context,
+            renderer,
+            mesh,
+            instance_count,
+            customs,
+            textured,
+            PrepassRole::Camera,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(srp, max_parameters=7) reason: "the frame context, the renderer, the shared mesh, the two draw lists and the history role: the shared body of both textured entry points"
+    fn render_textured_with(
+        &mut self,
+        context: crate::render_backend::RenderContext<'_>,
+        renderer: &Renderer3D,
+        mesh: &Mesh,
+        instance_count: u32,
+        customs: &[CustomGbufferDraw<'_>],
+        textured: &[TexturedGbufferDraw<'_>],
+        role: PrepassRole,
+    ) -> Result<(), TexturedFrameError> {
         validate_textured_frame(
             self.textured,
             self.systems.sample_count(),
@@ -1874,12 +1932,20 @@ impl RenderFrame3D {
         {
             return Err(TexturedFrameError::SkinnedForward);
         }
-        self.render_draws(context, renderer, mesh, instance_count, customs, textured);
+        self.render_draws(
+            context,
+            renderer,
+            mesh,
+            instance_count,
+            customs,
+            textured,
+            role,
+        );
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    // qual:allow(srp, max_parameters=6) reason: "the frame context, the renderer, the shared mesh and the two draw lists"
+    // qual:allow(srp, max_parameters=7) reason: "the frame context, the renderer, the shared mesh, the two draw lists and the history role: one draw pass's whole input"
     // qual:allow(srp, nms) reason: "the method records draws through the renderer and does not mutate the plan"
     fn render_draws(
         &mut self,
@@ -1889,6 +1955,7 @@ impl RenderFrame3D {
         instance_count: u32,
         customs: &[CustomGbufferDraw<'_>],
         textured: &[TexturedGbufferDraw<'_>],
+        role: PrepassRole,
     ) {
         let Self {
             executor,
@@ -1921,10 +1988,10 @@ impl RenderFrame3D {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("morph pre-pass"),
                 });
-            renderer.render_custom_prepasses(device, &mut morph_encoder, customs);
+            renderer.render_custom_prepasses_with(device, &mut morph_encoder, customs, role);
             queue.submit(Some(morph_encoder.finish()));
         } else {
-            renderer.render_custom_prepasses(device, encoder, customs);
+            renderer.render_custom_prepasses_with(device, encoder, customs, role);
         }
         let dispatch = PassDispatch {
             systems,
