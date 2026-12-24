@@ -74,6 +74,21 @@ pub struct CameraView {
     pub far: Meters,
 }
 
+impl From<&CameraDesc> for CameraView {
+    /// The authored look-at view of a camera component.
+    fn from(desc: &CameraDesc) -> Self {
+        Self {
+            eye: desc.position,
+            target: desc.target,
+            up: desc.up.get(),
+            projection: desc.projection,
+            fov: desc.fov,
+            near: desc.near,
+            far: desc.far,
+        }
+    }
+}
+
 impl OrbitCamera {
     const MIN_RADIUS: f32 = 0.5;
     const MAX_RADIUS: f32 = 1000.0;

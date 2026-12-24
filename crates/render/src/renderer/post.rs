@@ -151,24 +151,6 @@ fn create_layout(
     })
 }
 
-/// Composite color attachment: the fullscreen mix clears the target first.
-fn composite_color(target: &wgpu::TextureView) -> wgpu::RenderPassColorAttachment<'_> {
-    wgpu::RenderPassColorAttachment {
-        view: target,
-        depth_slice: None,
-        resolve_target: None,
-        ops: wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 1.0,
-            }),
-            store: wgpu::StoreOp::Store,
-        },
-    }
-}
-
 /// Inputs of the opt-in distance-fog pass: the deferred HDR layer plus the
 /// g-buffer depth it linearizes, the fog color/density, and the output view.
 /// Grouped so the pass signature stays small (like [`CompositeInputs`]).
@@ -736,12 +718,13 @@ impl Renderer3D {
         let bind_group = self.prepare_composite(device, queue, encoder, &inputs, dt_seconds);
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("composite pass"),
-            color_attachments: &[Some(composite_color(inputs.target))],
+            color_attachments: &[Some(self.window_color_attachment(inputs.target))],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        self.confine_to_window_view(&mut rpass);
         let format = self.output_format();
         self.draw_composite(device, &mut rpass, &bind_group, false, format);
         drop(rpass);
@@ -779,7 +762,7 @@ impl Renderer3D {
             |prepared| {
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("composite + outline pass"),
-                    color_attachments: &[Some(composite_color(inputs.target))],
+                    color_attachments: &[Some(self.window_color_attachment(inputs.target))],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: outline.depth,
                         depth_ops: Some(super::outline::outline_depth_ops()),
@@ -789,6 +772,7 @@ impl Renderer3D {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                self.confine_to_window_view(&mut rpass);
                 self.draw_composite(device, &mut rpass, &bind_group, true, self.output_format());
                 if let Some(prepared) = prepared {
                     prepared.record(&mut rpass, outline.mesh);
@@ -968,6 +952,7 @@ impl Renderer3D {
             multiview_mask: None,
         });
 
+        self.confine_to_window_view(&mut rpass);
         rpass.set_pipeline(&self.fog.pipeline);
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
