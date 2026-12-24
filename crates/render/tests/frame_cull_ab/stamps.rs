@@ -63,20 +63,6 @@ impl Stamps {
         })
     }
 
-    /// One bracket writing the slots `first` and `first + 1`.
-    fn bracket(&self, encoder: &mut wgpu::CommandEncoder, first: u32) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("frame ab bracket"),
-            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                query_set: &self.queries,
-                beginning_of_pass_write_index: Some(first),
-                end_of_pass_write_index: Some(first + 1),
-            }),
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-
     /// Runs `body` between the two brackets of timed encoder `index`.
     fn around(
         &self,
@@ -85,9 +71,14 @@ impl Stamps {
         body: impl FnOnce(&mut wgpu::CommandEncoder),
     ) {
         let first = index * SLOTS_PER_ENCODER;
-        self.bracket(encoder, first);
+        ornis_render::gpu_test::timestamp_bracket(encoder, &self.pipeline, &self.queries, first);
         body(encoder);
-        self.bracket(encoder, first + SLOTS_PER_ENCODER / 2);
+        ornis_render::gpu_test::timestamp_bracket(
+            encoder,
+            &self.pipeline,
+            &self.queries,
+            first + SLOTS_PER_ENCODER / 2,
+        );
     }
 
     /// Resolves every slot (record after the last timed encoder's passes).

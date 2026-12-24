@@ -106,23 +106,20 @@ impl Renderer3D {
         ranges: impl Into<LevelRanges>,
     ) {
         let ranges = ranges.into();
-        self.disarm_occlusion();
-        self.disarm_meshlets();
         if !self
             .indirect_draw
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            self.indirect_ready
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            *write_lock(&self.staged_batch) = None;
+            self.disarm_indirect_batch();
             return;
         }
         let staged = write_lock(&self.staged_batch).take();
         let Some((view_proj, count)) = staged else {
-            self.indirect_ready
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+            self.disarm_indirect_batch();
             return;
         };
+        self.disarm_occlusion();
+        self.disarm_meshlets();
         let selection = self.lod_selection();
         let regions = match selection.is_off() {
             true => 1,
@@ -163,6 +160,21 @@ impl Renderer3D {
     pub(crate) fn indirect_batch_ready(&self) -> bool {
         self.indirect_ready
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Drops the armed indirect batch so the next frame draws directly.
+    ///
+    /// A multi-view frame re-records the plan once per camera with a
+    /// filtered instance batch; the compacted indirect list belongs to the
+    /// full batch of the first view, so it must not be submitted from a
+    /// later one. Also the reset of [`prepare_indirect_batch`] when it finds
+    /// nothing to arm.
+    pub(crate) fn disarm_indirect_batch(&self) {
+        self.disarm_occlusion();
+        self.disarm_meshlets();
+        self.indirect_ready
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *write_lock(&self.staged_batch) = None;
     }
 }
 

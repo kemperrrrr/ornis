@@ -236,7 +236,7 @@ fn longest_column<const G: u32, const B: u32>(src: &Storage<f32, G, B>, at: u32)
 /// 1 of each, `4` read-write per-instance levels (#126; read and written only
 /// with more than one level).
 ///
-/// The bounding sphere is the host [`instance_sphere`] of the record: the
+/// The bounding sphere is the host `instance_sphere` of the record: the
 /// model translation as the center and the longest model column as the
 /// radius. Deriving it here instead of reading a host-computed sphere is what
 /// lets a slot whose model the GPU rewrote after staging (an attached

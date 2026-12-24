@@ -125,6 +125,7 @@ fn history_engine(
     world.insert(GpuSurfaceState {
         size: GATE_SIZE,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
     });
     world.insert(std::sync::Mutex::new(GpuFrameState {
         renderer,

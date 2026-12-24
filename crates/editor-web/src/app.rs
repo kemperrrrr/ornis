@@ -10,6 +10,7 @@ pub(crate) fn App() -> Element {
     match current_root() {
         Root::Launcher => rsx! { crate::launcher::Launcher {} },
         Root::Editor => rsx! { crate::editor::Editor {} },
+        Root::Game => rsx! { crate::editor::game::Game {} },
     }
 }
 

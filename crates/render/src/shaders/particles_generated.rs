@@ -2,7 +2,7 @@
 //!
 //! The shaders live in `crates/gpu-particles`. One module holds every entry:
 //! the spawn/simulate/subevents/pad/sort/args compute kernels and the
-//! billboard vertex/fragment pair.
+//! billboard, mesh and trail vertex stages plus their shared fragment stage.
 //!
 //! `xtask build-shaders --package ornis-gpu-particles --entry all --artifact
 //! crates/render/src/shaders/particles_generated.wgsl` writes the checked-in
@@ -30,6 +30,8 @@ pub const ARGS_ENTRY: &str = "cs_main_args";
 pub const VS_ENTRY: &str = "vs_main";
 /// Mesh-particle vertex entry point.
 pub const VS_MESH_ENTRY: &str = "vs_main_mesh";
+/// Trail-ribbon vertex entry point.
+pub const VS_TRAIL_ENTRY: &str = "vs_main_trail";
 /// Billboard fragment entry point.
 pub const FS_ENTRY: &str = "fs_main";
 
@@ -211,6 +213,10 @@ mod tests {
         );
         assert_eq!(
             super::super::entry_stage(&module, VS_MESH_ENTRY),
+            Some(naga::ShaderStage::Vertex)
+        );
+        assert_eq!(
+            super::super::entry_stage(&module, VS_TRAIL_ENTRY),
             Some(naga::ShaderStage::Vertex)
         );
         assert_eq!(
