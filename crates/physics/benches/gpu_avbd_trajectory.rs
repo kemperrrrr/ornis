@@ -138,12 +138,13 @@ mod work {
 
         /// Whether the unchanged long-horizon drift limits still gate.
         ///
-        /// They were calibrated on the committed small stack over 180 steps;
-        /// on a larger scene or a longer horizon the drift is dominated by
-        /// chaos and is reported instead (issue #524). The local one-step
-        /// norm is the gate in every configuration.
+        /// They were calibrated on the committed small stack; on a larger
+        /// scene the drift is dominated by chaos and is reported instead
+        /// (issue #524 reserves the informational drift for large scenes, so
+        /// the horizon length does not switch the gate off). The local
+        /// one-step norm is the gate in every configuration.
         fn drift_gated(self) -> bool {
-            self.bodies() <= DRIFT_GATE_MAX_BODIES && self.parity_steps <= DEFAULT_PARITY_STEPS
+            self.bodies() <= DRIFT_GATE_MAX_BODIES
         }
 
         /// Steps the engine measurement runs in total (untimed + timed).
@@ -640,9 +641,8 @@ mod work {
             limits.angular_velocity_rms
         );
         println!(
-            "  drift / local amplification: position {:.0}x, rotation {:.0}x (horizon accumulation)",
+            "  drift / local amplification: position {:.0}x (drift m / local rms m), rotation not compared (drift is a max quaternion lane, local norm is rad) (horizon accumulation)",
             drift.position / local.position_rms.max(1e-12),
-            drift.orientation / local.rotation_max.max(1e-12)
         );
     }
 

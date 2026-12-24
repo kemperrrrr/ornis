@@ -8,7 +8,7 @@
 # - INFORMATIONAL performance report: there is no timing threshold. Step times
 #   depend on the runner and the Mesa/lavapipe version, so they are published
 #   for comparison, never used to fail the job. On the 1k-body run the long
-#   drift is informational too: it is chaos-dominated, the local norm is gate.
+#   drift is informational too: it is chaos-dominated, the local norm is the gate.
 #
 # Results are uploaded as an artifact and mirrored into the job summary.
 name: AVBD trajectory benchmark

@@ -107,18 +107,45 @@ impl ParityError {
     }
 
     /// Element-wise worst of two measurements, for aggregating a horizon.
+    ///
+    /// A `NaN` in either operand stays `NaN` in that field, so a non-finite
+    /// step cannot be hidden by a later finite one when the horizon is gated.
     #[must_use]
     pub fn worst(self, other: Self) -> Self {
         Self {
-            position_rms: self.position_rms.max(other.position_rms),
-            position_max: self.position_max.max(other.position_max),
-            rotation_rms: self.rotation_rms.max(other.rotation_rms),
-            rotation_max: self.rotation_max.max(other.rotation_max),
-            linear_velocity_rms: self.linear_velocity_rms.max(other.linear_velocity_rms),
-            linear_velocity_max: self.linear_velocity_max.max(other.linear_velocity_max),
-            angular_velocity_rms: self.angular_velocity_rms.max(other.angular_velocity_rms),
-            angular_velocity_max: self.angular_velocity_max.max(other.angular_velocity_max),
+            position_rms: worst_finite_or_nan(self.position_rms, other.position_rms),
+            position_max: worst_finite_or_nan(self.position_max, other.position_max),
+            rotation_rms: worst_finite_or_nan(self.rotation_rms, other.rotation_rms),
+            rotation_max: worst_finite_or_nan(self.rotation_max, other.rotation_max),
+            linear_velocity_rms: worst_finite_or_nan(
+                self.linear_velocity_rms,
+                other.linear_velocity_rms,
+            ),
+            linear_velocity_max: worst_finite_or_nan(
+                self.linear_velocity_max,
+                other.linear_velocity_max,
+            ),
+            angular_velocity_rms: worst_finite_or_nan(
+                self.angular_velocity_rms,
+                other.angular_velocity_rms,
+            ),
+            angular_velocity_max: worst_finite_or_nan(
+                self.angular_velocity_max,
+                other.angular_velocity_max,
+            ),
         }
+    }
+}
+
+/// Larger of two values, or `NaN` when either is `NaN`.
+///
+/// `f32::max` drops `NaN` (`0.0f32.max(NaN) == 0.0`), which would let a
+/// non-finite step disappear from an aggregated horizon.
+fn worst_finite_or_nan(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.max(b)
     }
 }
 
@@ -212,6 +239,11 @@ impl ParityLimits {
     /// sequential sweep and the device's colour-ordered one, and that is the
     /// channel that varies most between states. A solver that really diverges
     /// misses all four by orders of magnitude. Tuning provenance is #524.
+    ///
+    /// The gate checks the RMS channels only. The `*_max` fields are reported
+    /// as diagnostics and are not gated: a single-body outlier shows up in the
+    /// RMS diluted by about `1 / sqrt(N)`, so one badly wrong body in a large
+    /// scene can pass the RMS gate.
     pub const LOCAL_STEP: Self = Self {
         position_rms: 1.0e-3,
         rotation_rms: 1.0e-3,
@@ -407,6 +439,49 @@ mod tests {
         assert_eq!(worst.position_rms, 0.5);
         assert_eq!(worst.position_max, 2.0);
         assert_eq!(worst.rotation_rms, 0.3);
+    }
+
+    #[test]
+    fn worst_keeps_nan_from_either_operand() {
+        let fields: [fn(&mut ParityError) -> &mut f32; 8] = [
+            |e| &mut e.position_rms,
+            |e| &mut e.position_max,
+            |e| &mut e.rotation_rms,
+            |e| &mut e.rotation_max,
+            |e| &mut e.linear_velocity_rms,
+            |e| &mut e.linear_velocity_max,
+            |e| &mut e.angular_velocity_rms,
+            |e| &mut e.angular_velocity_max,
+        ];
+        let small = ParityError {
+            position_rms: 1e-6,
+            position_max: 1e-6,
+            rotation_rms: 1e-6,
+            rotation_max: 1e-6,
+            linear_velocity_rms: 1e-6,
+            linear_velocity_max: 1e-6,
+            angular_velocity_rms: 1e-6,
+            angular_velocity_max: 1e-6,
+        };
+        for field in fields {
+            let mut with_nan = ParityError::default();
+            *field(&mut with_nan) = f32::NAN;
+            assert!(
+                field(&mut ParityError::default().worst(with_nan)).is_nan(),
+                "NaN on the right operand must survive"
+            );
+            assert!(
+                field(&mut with_nan.worst(small)).is_nan(),
+                "NaN on the left operand must survive"
+            );
+        }
+        // An aggregated horizon with a NaN RMS step still fails the gate.
+        let nan_step = ParityError {
+            rotation_rms: f32::NAN,
+            ..ParityError::default()
+        };
+        let horizon = ParityError::default().worst(nan_step).worst(small);
+        assert!(ParityLimits::LOCAL_STEP.check(horizon).is_err());
     }
 
     #[test]
