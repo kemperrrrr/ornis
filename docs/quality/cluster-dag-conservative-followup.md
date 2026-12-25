@@ -103,3 +103,43 @@ phases). Repeat on a stable, idle machine and retain individual logs; the
 reported measurements are CPU-only, not GPU timings. Fixture paths and sample
 poses are built into the test. Do not infer real-time or screen-space quality
 from these timings or samples.
+
+## Apple M1 CPU measurement
+
+The user reported three successful runs on a MacBook Air with Apple M1,
+Rust 1.97.1 and commit `4dc7b32e21e973ab6aefae1b25583f751f551a06` in
+[PR #645](https://github.com/kemperrrrr/ornis/pull/645#issuecomment-8065230506).
+These are the user's summarized results; raw logs were not independently
+inspected here. `caffeinate -i` was used, no other cargo/rustc processes
+were running, but GUI applications and VPN remained active. The machine was
+not fully idle; load averages and the full conditions are in the comment.
+This is a CPU experiment, not GPU or screen-space performance.
+
+The first run included a 3m43s release build (240s wall, 13.43s test).
+The second and third were already built (14s wall each, 13.39s and 13.36s
+in the test). Per-pose medians below are from the second run and cover both
+directions and all three cuts. The other two runs had similar medians; these
+are not confidence intervals or a controlled benchmark.
+
+| Model | BVH build ms | full outward ms | cheap ms | f64 samples ms | max skin residual |
+|---|---:|---:|---:|---:|---:|
+| Mannequin, 2 primitives, 16 poses | 8.622 | 65.434 | 14.262 | 446.709 | 0.000000259 |
+| Fox, 16 poses | 0.500 | 3.289 | 0.841 | 30.367 | 0.000010361 |
+| Rigged Figure, 5 poses | 0.149 | 1.021 | 0.343 | 12.237 | 0.000000224 |
+
+The cheap walk was roughly 4.6×, 3.9× and 3.0× faster respectively than
+the full outward walk, excluding the shared surface/BVH build. These timings
+compare research computations, not frame time. The skin residual is an
+observed difference under the limited f64 comparison described above, **not**
+a certified CPU/GPU error allowance.
+
+All three runs reported the same selections. The conservative mixed-level
+guard rejected every Mannequin candidate, so all budgets selected Source;
+Fox selected a 576-triangle cut identical to the source; Rigged Figure
+selected a 256-triangle source-identical cut, not its simplified 128-triangle
+far cut. Thus agreement between full and cheap decisions on these fixtures
+does **not** demonstrate effective simplification. Reported unmatched edges,
+boundary deltas and gap diagnostics were zero, including forced far and mixed
+cuts, but those diagnostics neither prove coverage nor certify seams. The
+user's forced mixed choices were across Mannequin primitives; the synthetic
+sphere test above separately exercises a mixed-level cut inside one primitive.
