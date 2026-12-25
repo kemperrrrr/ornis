@@ -1,6 +1,7 @@
 //! A necessary, index-exact boundary check for every traced reduction.
 //! This cannot prove geometric coverage, non-intersection, or skinning parity.
 use ornis_assets::cluster_dag::{ClusterDag, DagProvenance};
+use ornis_gltf::LoadedMesh;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +108,11 @@ pub(super) struct Audit {
     pub groups: usize,
     pub passed: usize,
     pub first_failure: Option<Failure>,
+    pub before_invalid: usize,
+    pub after_invalid: usize,
+    pub changed: usize,
+    pub changed_same_position: usize,
+    pub changed_same_skin: usize,
     results: Vec<Result<(), Failure>>,
 }
 
@@ -118,18 +124,65 @@ impl Audit {
     }
 }
 
-pub(super) fn measure(dag: &ClusterDag, history: &DagProvenance) -> Audit {
+// Compare *directed edge multisets* without welding away duplicate edges.
+// Bitwise identity is sufficient for these attributes, not necessary for
+// mathematically equivalent influences. This is only a cause diagnostic.
+fn signatures<T: Ord + Clone>(
+    border: &BTreeMap<(u32, u32), bool>,
+    key: impl Fn(u32) -> Option<T>,
+) -> Option<BTreeMap<(T, T), usize>> {
+    let mut counts = BTreeMap::new();
+    for (&(a, b), &forward) in border {
+        let (a, b) = if forward { (a, b) } else { (b, a) };
+        *counts.entry((key(a)?, key(b)?)).or_default() += 1;
+    }
+    Some(counts)
+}
+
+pub(super) fn measure(
+    dag: &ClusterDag,
+    history: &DagProvenance,
+    mesh: Option<&LoadedMesh>,
+) -> Audit {
     let mut report = Audit::default();
     for reduction in history.reductions() {
         report.groups += 1;
         let outputs: Vec<_> = reduction.outputs().collect();
-        let outcome = boundary(dag, reduction.inputs()).and_then(|before| {
-            if before == boundary(dag, &outputs)? {
-                Ok(())
-            } else {
+        let before = boundary(dag, reduction.inputs());
+        let after = boundary(dag, &outputs);
+        let outcome = match (&before, &after) {
+            (Err(reason), _) => {
+                report.before_invalid += 1;
+                Err(*reason)
+            }
+            (_, Err(reason)) => {
+                report.after_invalid += 1;
+                Err(*reason)
+            }
+            (Ok(a), Ok(b)) if a == b => Ok(()),
+            (Ok(a), Ok(b)) => {
+                report.changed += 1;
+                let position =
+                    |i: u32| mesh?.positions.get(i as usize).map(|p| p.map(f32::to_bits));
+                let skin = |i: u32| {
+                    Some((
+                        position(i)?,
+                        *mesh?.joints.as_ref()?.get(i as usize)?,
+                        mesh?.weights.as_ref()?.get(i as usize)?.map(f32::to_bits),
+                    ))
+                };
+                let same = |x: Option<_>, y: Option<_>| x.is_some() && x == y;
+                if same(signatures(a, position), signatures(b, position)) {
+                    report.changed_same_position += 1;
+                }
+                // Separate comparison because the key includes joint/weight bits.
+                let sa = signatures(a, skin);
+                if sa.is_some() && sa == signatures(b, skin) {
+                    report.changed_same_skin += 1;
+                }
                 Err(Failure::Changed)
             }
-        });
+        };
         report.results.push(outcome);
         match outcome {
             Ok(()) => report.passed += 1,
@@ -169,4 +222,16 @@ fn source_leaf_comparison_preserves_winding_and_multiplicity() {
     assert!(!same_faces(&source, &[[0, 1, 2], [0, 1, 2]]));
     assert!(!same_faces(&source, &[[0, 1, 2]]));
     assert!(!same_faces(&[], &[]));
+}
+
+#[test]
+fn directed_signatures_distinguish_coincident_vertices_with_different_skin() {
+    let before = boundary_triangles(&[[0, 1, 2]]).unwrap();
+    let after = boundary_triangles(&[[3, 4, 5]]).unwrap();
+    let positions = [0, 1, 2, 0, 1, 2];
+    let skin = [0, 1, 2, 0, 1, 9];
+    let pos = |i: u32| Some(positions[i as usize]);
+    let skinned = |i: u32| Some((positions[i as usize], skin[i as usize]));
+    assert_eq!(signatures(&before, pos), signatures(&after, pos));
+    assert_ne!(signatures(&before, skinned), signatures(&after, skinned));
 }

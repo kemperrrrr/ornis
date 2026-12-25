@@ -123,8 +123,22 @@ fn build_cut_for_view(dag: &ClusterDag, view: &DagView) -> Cut {
 }
 
 fn fixture<'a>(mesh: &'a LoadedMesh, center: Vec3, extent: f32) -> Fixture<'a> {
+    fixture_with_builder(mesh, center, extent, false)
+}
+
+fn fixture_with_builder<'a>(
+    mesh: &'a LoadedMesh,
+    center: Vec3,
+    extent: f32,
+    indexed: bool,
+) -> Fixture<'a> {
     assert!(mesh.morph_targets.is_empty());
-    let (dag, history) = ClusterDag::build_with_provenance(
+    let build = if indexed {
+        ClusterDag::build_with_indexed_boundaries
+    } else {
+        ClusterDag::build_with_provenance
+    };
+    let (dag, history) = build(
         &mesh.positions,
         &mesh.indices,
         &DagAttributes {
@@ -132,7 +146,7 @@ fn fixture<'a>(mesh: &'a LoadedMesh, center: Vec3, extent: f32) -> Fixture<'a> {
             uvs: mesh.uvs.as_deref(),
         },
     );
-    let reduction_audit = replacement_audit::measure(&dag, &history);
+    let reduction_audit = replacement_audit::measure(&dag, &history, Some(mesh));
     let leaves_match = replacement_audit::source_leaves_match(&dag, &history, &mesh.indices);
     let cuts = [1.5_f32, 8.0, 100.0]
         .map(|distance| {

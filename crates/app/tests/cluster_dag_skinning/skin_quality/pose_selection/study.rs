@@ -12,7 +12,7 @@ use ornis_app::anim_wiring::{skel_clip_from_loaded, skeleton_from_loaded};
 use super::super::super::{
     Skeleton, canonical_staged_weights, palette, palette_from_locals, sample_locals, skin,
 };
-use super::super::{Fixture, fixture, junctions, seams, surface, view_origin};
+use super::super::{Fixture, fixture_with_builder, junctions, seams, surface, view_origin};
 use super::{
     Assurance, Candidate, Choice, Surface, choose, edge_audit, oracle64, outward, supported,
     symmetric_bound,
@@ -393,7 +393,7 @@ fn blended_palette(
     palette_from_locals(skeleton, &locals)
 }
 
-fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
+fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str], indexed: bool) {
     assert!(!model.primitives.is_empty());
     let first = &model.primitives[0];
     let node = &model.nodes[first.node.index()];
@@ -408,14 +408,25 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
     let meshes: Vec<_> = model.primitives.iter().map(|p| &p.mesh).collect();
     let (center, extent) = view_origin(&meshes);
     let build = Instant::now();
-    let fixtures: Vec<_> = meshes.iter().map(|m| fixture(m, center, extent)).collect();
+    let fixtures: Vec<_> = meshes
+        .iter()
+        .map(|m| fixture_with_builder(m, center, extent, indexed))
+        .collect();
     for (primitive, fixture) in fixtures.iter().enumerate() {
         let report = &fixture.reduction_audit;
         note(
             "Provenance fixture",
             &format!(
-                "model={label} p{primitive} leaves_match={} groups={} exact_boundaries={} first_failure={:?}",
-                fixture.leaves_match, report.groups, report.passed, report.first_failure
+                "model={label} p{primitive} indexed={indexed} leaves_match={} groups={} exact_boundaries={} first_failure={:?} before_invalid={} after_invalid={} changed={} changed_same_position={} changed_same_skin={}",
+                fixture.leaves_match,
+                report.groups,
+                report.passed,
+                report.first_failure,
+                report.before_invalid,
+                report.after_invalid,
+                report.changed,
+                report.changed_same_position,
+                report.changed_same_skin
             ),
         );
     }
@@ -516,8 +527,9 @@ fn expanded_pose_study() {
             &["clip_0"],
         ),
     ];
+    let indexed = std::env::var_os("ORNIS_INDEXED_EXPERIMENT").is_some();
     for (label, path, clips) in fixtures {
         let model = ornis_gltf::load_path(&path).expect("load research fixture");
-        run_model(label, &model, clips);
+        run_model(label, &model, clips, indexed);
     }
 }
