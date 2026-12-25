@@ -11,7 +11,7 @@ use ornis_app::anim_wiring::{skel_clip_from_loaded, skeleton_from_loaded};
 
 use super::super::super::{Skeleton, palette, palette_from_locals, sample_locals, skin};
 use super::super::{Fixture, fixture, junctions, seams, surface, view_origin};
-use super::{Candidate, Choice, Surface, choose, supported, symmetric_bound};
+use super::{Assurance, Candidate, Choice, Surface, choose, supported, symmetric_bound};
 
 const BUDGETS: [f64; 4] = [0.005, 0.01, 0.02, 0.05];
 const FRACTIONS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
@@ -74,6 +74,18 @@ fn seam_report(fixtures: &[Fixture<'_>], posed: &[Vec<Vec3>], choices: &[Choice]
     )
 }
 
+fn same_indexed_triangles(a: &[[u32; 3]], b: &[[u32; 3]]) -> bool {
+    let sorted = |triangles: &[[u32; 3]]| {
+        let mut triangles = triangles.to_vec();
+        for triangle in &mut triangles {
+            triangle.sort_unstable();
+        }
+        triangles.sort_unstable();
+        triangles
+    };
+    sorted(a) == sorted(b)
+}
+
 #[derive(Default)]
 struct Timings {
     build: Duration,
@@ -94,7 +106,11 @@ fn assess(
         return (Vec::new(), "invalid_source".to_owned());
     };
     let mut candidates = Vec::new();
-    let mut details = String::new();
+    let self_sample = surface::measure(&source, &source).max;
+    let mut details = format!(
+        " source_tri={} self_sample={self_sample:.6}",
+        f.source.len()
+    );
     for (index, cut) in f.cuts.iter().enumerate() {
         let start = Instant::now();
         let target = Surface::try_new(&cut.triangles, posed);
@@ -124,8 +140,9 @@ fn assess(
         });
         write!(
             details,
-            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}",
-            cut.triangles.len()
+            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/sameidx:{}",
+            cut.triangles.len(),
+            same_indexed_triangles(&f.source, &cut.triangles)
         )
         .unwrap();
     }
@@ -153,7 +170,21 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
     for (index, (candidates, detail)) in results.iter().enumerate() {
         let mut budgets = String::new();
         for fraction in BUDGETS {
-            let choice = choose(candidates, f64::from(extent) * fraction, true);
+            let choice = choose(
+                candidates,
+                f64::from(extent) * fraction,
+                true,
+                Assurance::Experimental,
+            );
+            assert_eq!(
+                choose(
+                    candidates,
+                    f64::from(extent) * fraction,
+                    true,
+                    Assurance::Certified
+                ),
+                Choice::Source
+            );
             write!(budgets, " {fraction:.3}={choice:?}").unwrap();
             if fraction == 0.01 {
                 choices.push(choice);
@@ -255,6 +286,9 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
             );
         }
     }
+    if clip_names.len() < 2 {
+        return;
+    }
     let clips: Vec<_> = clip_names[..2]
         .iter()
         .map(|name| {
@@ -284,20 +318,25 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
 #[ignore = "slow CPU research probe; run explicitly in release mode"]
 fn expanded_pose_study() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let fixtures = [
+    let fixtures: [(&str, PathBuf, &[&str]); 3] = [
         (
             "mannequin",
             root.join("../../assets/starter/ual1_standard.glb"),
-            ["Idle_Loop", "Dance_Loop", "Sprint_Loop"],
+            &["Idle_Loop", "Dance_Loop", "Sprint_Loop"],
         ),
         (
             "fox",
             root.join("tests/fixtures/fox/Fox.glb"),
-            ["Survey", "Walk", "Run"],
+            &["Survey", "Walk", "Run"],
+        ),
+        (
+            "rigged-figure",
+            root.join("tests/fixtures/rigged-figure/RiggedFigure.glb"),
+            &["clip_0"],
         ),
     ];
     for (label, path, clips) in fixtures {
         let model = ornis_gltf::load_path(&path).expect("load research fixture");
-        run_model(label, &model, &clips);
+        run_model(label, &model, clips);
     }
 }

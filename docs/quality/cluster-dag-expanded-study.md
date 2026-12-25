@@ -10,9 +10,11 @@ cargo test --release -p ornis-app --test cluster_dag_skinning \
 ```
 
 The fixture set contains the existing Quaternius UAL-1 mannequin (two
-primitives; Idle, Dance, Sprint) and Khronos Fox (one primitive; Survey, Walk,
-Run). For each, it tests rest, four fractions of each chosen clip, and three channel-wise blends
-between the first two clips sampled at 25% of their durations. It uses
+primitives; Idle, Dance, Sprint), Khronos Fox (one primitive; Survey, Walk,
+Run), and Khronos Rigged Figure (one primitive; one unnamed clip). It tests
+rest and four fractions of each chosen clip. For the first two models it also
+tests three channel-wise blends between their first two clips at 25% of each
+clip duration. It uses
 identity-root CPU palettes and three statically selected complete cuts, and
 reports both directional witness estimates and independently sampled surface
 maxima for each, plus choices at 0.5%, 1%, 2%, and 5% of bind-space extent.
@@ -25,6 +27,12 @@ Fox is the Khronos Group glTF Sample Assets version at commit
 Model: PixelMannen, CC0; rigging and animation: tomkranis, CC BY 4.0;
 glTF conversion: Asobo Studio and scurest, CC BY 4.0. Source and license:
 <https://github.com/KhronosGroup/glTF-Sample-Assets/tree/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/Fox>.
+The upstream license and metadata are retained beside the fixture.
+
+Rigged Figure is by Cesium, CC BY 4.0; the same Khronos source revision,
+`Models/RiggedFigure/glTF-Binary/RiggedFigure.glb` (SHA-256
+`d6be85417d3e256861ee733eea6916093a7af7c79c16366181fd8abcaeb38cf5`).
+Source and license: <https://github.com/KhronosGroup/glTF-Sample-Assets/tree/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/RiggedFigure>.
 The upstream license and metadata are retained beside the fixture.
 
 At the 1% selection, the probe reports the same exact-edge and split-edge
@@ -53,9 +61,9 @@ A synthetic test exhibits a concrete boundary failure: the computed binary64
 sqrt(3) witness is below the exact distance. An exactly equal floating-point
 budget accepts it even though the exact geometric distance is larger. The test
 uses an integer comparison of significands, not a rounded squared comparison.
-The probe's `choose` remains exploratory; it must not be used as a guaranteed
-selector. A strict consumer has to choose `Source` whenever it requires a
-certified bound, until an outward-rounded implementation and all its input,
+The probe now requires an explicit experimental-or-certified assurance mode.
+Certified mode always returns `Source`; the experimental mode must not be used
+as a guaranteed selector. Strict fallback remains in effect until an outward-rounded implementation and all its input,
 space and deformation assumptions are proven. Adding an arbitrary epsilon,
 checking sampled vertices, or choosing a triangle via a float BVH does not
 provide such a proof. A concrete next step is to specify and test outward
@@ -74,3 +82,42 @@ to establish a budget, develop a conservative cheaper proxy, and test it
 against exact/deformed reference surfaces across animation transitions and
 more models. Any future GPU implementation needs explicit CPU/GPU arithmetic
 and synchronization tests. Real M1 measurements remain a separate task.
+
+## Initial observations (mannequin and Fox)
+
+A release run on GitHub's Linux runner, [job 160011780924](https://github.com/kemperrrrr/ornis/actions/runs/51759666015/job/160011780924),
+completed 16 poses per model (rest, twelve clip samples, three blends). At 1%,
+the mannequin's first primitive chose near in all 16; its second chose near in
+6 and Source in 10. At 0.5% both always chose Source; at 2% both always chose
+near. At 5%, both chose middle except the first primitive at Dance@0.50, where
+it chose near. These are experimental, uncertified choices.
+
+Fox had 576 triangles in each of its three cuts, and both directional witness
+estimates printed as zero in every pose. Consequently every budget chose the
+first cut: this fixture tests another skinned asset, **not effective reduction**
+or pose-dependent LOD switching. Its source-to-cut sample sometimes reported
+nonzero distances despite the zero witness: for Survey→Walk at weight 0.75,
+0.001587 object units versus a printed witness of zero. The f32 sampled metric
+and posed sample generation are not an exact oracle; its scale-dependent
+assertion tolerance (extent × 1e-4, or about 0.0155 for Fox) permits this.
+Do not use those sample maxima to certify or falsify a bound without first
+addressing numerical error, degenerates, and rounding in the independent
+metric. Fox's zero-error cuts also make its simplification results weak.
+
+For these poses, selected 1% cuts and the mannequin's forced near/far material
+combination had no exact-pair gaps, no raw boundary delta, and no split-edge
+candidates. All source and selected unmatched counts were zero, so the
+split-edge heuristic did not exercise real T-junctions. These diagnostics do
+not prove the absence of cracks or characterize arbitrary mixed cluster cuts.
+
+Across those 16 poses, median single observations in milliseconds were:
+
+| Model | CPU skin | construct surfaces/BVHs | witness, all three cuts | sampled checks | seam diagnostics |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mannequin, both primitives | 1.217 | 12.263 | 93.365 | 6.090 | 89.811 |
+| Fox, one primitive | 0.244 | 0.644 | 4.524 | 1.941 | 2.875 |
+
+These elapsed times were from one shared runner, without warmup or repetition;
+they are a scope/cost signal only. The numbers do not include palette sampling
+or static DAG build, and sampled checks and seam diagnostics are not part of a
+hypothetical selection algorithm. They do not establish GPU performance.
