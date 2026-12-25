@@ -1,7 +1,8 @@
 //! GPU particles: emitters, a deterministic CPU reference and the render pass.
 //!
 //! [`ParticleEmitter`] is the ECS component: an emitter shape, a spawn rate
-//! (plus a one-shot burst), lifetime/speed/rotation ranges, linear colour/size
+//! (plus a one-shot or repeating burst), lifetime/speed/rotation ranges,
+//! linear colour/size
 //! curves, a blend mode, a draw style, a sprite-sheet flipbook and a seed.
 //! Extraction places it on the entity transform ([`EmitterInstance`]); the
 //! renderer advances one
@@ -722,7 +723,23 @@ pub struct ParticleEmitter {
     /// One-shot spawns: the count is reserved on the frame this value
     /// changes (the first use counts as a change from `0`), on top of the
     /// continuous [`Self::spawn_rate`].
+    ///
+    /// With a positive [`Self::burst_interval`] it is instead the number of
+    /// particles emitted by every repeating burst.
     pub burst: u32,
+    /// Seconds between repeating bursts. `0` (the default) keeps
+    /// [`Self::burst`] a one-shot that re-arms only when its value changes.
+    #[serde(default)]
+    pub burst_interval: f32,
+    /// Seconds before the first repeating burst; `0` (the default) starts the
+    /// schedule immediately. Only used with a positive [`Self::burst_interval`].
+    #[serde(default)]
+    pub burst_delay: f32,
+    /// Total number of bursts of a repeating schedule (`0`, the default,
+    /// repeats without limit). Only used with a positive
+    /// [`Self::burst_interval`].
+    #[serde(default)]
+    pub burst_repeats: u32,
     /// Lifetime range in seconds.
     pub lifetime: [f32; 2],
     /// Initial speed range in world units per second.
@@ -786,6 +803,9 @@ impl Default for ParticleEmitter {
             shape_extent: Vec3::ONE,
             spawn_rate: 100.0,
             burst: 0,
+            burst_interval: 0.0,
+            burst_delay: 0.0,
+            burst_repeats: 0,
             lifetime: [1.0, 2.0],
             speed: [0.2, 1.0],
             angular_speed: [0.0, 0.0],
@@ -814,6 +834,8 @@ impl ParticleEmitter {
         let mut copy = self.clone();
         copy.shape_extent = finite_vec3(copy.shape_extent, Vec3::ONE).max(Vec3::ZERO);
         copy.spawn_rate = finite_or(copy.spawn_rate, 0.0, 0.0);
+        copy.burst_interval = finite_or(copy.burst_interval, 0.0, 0.0);
+        copy.burst_delay = finite_or(copy.burst_delay, 0.0, 0.0);
         copy.lifetime = ordered_range(copy.lifetime, MIN_LIFETIME);
         copy.speed = ordered_range(copy.speed, 0.0);
         copy.angular_speed = ordered_range(copy.angular_speed, 0.0);
@@ -1047,8 +1069,13 @@ pub struct SpawnBatch {
     pub count: u32,
 }
 
+/// Tolerance of the accumulated repeating-burst clock when it is compared
+/// with the schedule edges.
+const BURST_TIME_EPSILON: f64 = 1.0e-6;
+
 /// Per-emitter CPU state that survives frames: the fractional spawn carry,
-/// the next birth id, the last reserved burst and the stable owner id.
+/// the next birth id, the last reserved burst, the repeating-burst clock and
+/// the stable owner id.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EmitterRuntime {
     /// Fractional particle carried into the next frame.
@@ -1057,6 +1084,17 @@ pub struct EmitterRuntime {
     next_birth: u32,
     /// Authored burst value the last reservation consumed.
     last_burst: u32,
+    /// Accumulated time of the repeating-burst schedule, in seconds.
+    burst_time: f64,
+    /// Bursts already emitted by the repeating-burst schedule.
+    bursts_fired: u32,
+    /// Repeating schedule the clock is currently running, so a changed
+    /// interval, delay or repeat count restarts it at zero.
+    schedule_interval: f32,
+    /// Delay of [`Self::schedule_interval`].
+    schedule_delay: f32,
+    /// Repeat count of [`Self::schedule_interval`].
+    schedule_repeats: u32,
     /// Stable owner id stamped into the emitter's records (see
     /// [`EmitterRuntimes::entry`]).
     pub(crate) owner: u32,
@@ -1066,10 +1104,18 @@ impl EmitterRuntime {
     /// Advances the emitter by `dt` and reserves its spawns.
     ///
     /// The continuous part is `count = floor(carry + rate · dt)`; the
-    /// fraction stays in `carry`. A changed [`ParticleEmitter::burst`]
-    /// (including the first use, which differs from the initial `0`) reserves
-    /// its increase once: a one-shot burst that re-arms only when the
-    /// authored value moves again. The birth ids advance by the whole
+    /// fraction stays in `carry`. Without a repeating schedule (a zero or
+    /// non-finite [`ParticleEmitter::burst_interval`]) a changed
+    /// [`ParticleEmitter::burst`] (including the first use, which differs
+    /// from the initial `0`) reserves its increase once: a one-shot burst
+    /// that re-arms only when the authored value moves again.
+    ///
+    /// With a positive [`ParticleEmitter::burst_interval`] the bursts follow
+    /// the accumulated frame time: the first one fires after
+    /// [`ParticleEmitter::burst_delay`] (at once for `0`), then one every
+    /// interval, each reserving [`ParticleEmitter::burst`] spawns.
+    /// [`ParticleEmitter::burst_repeats`] caps the total burst count (`0`
+    /// repeats without limit). The birth ids advance by the whole
     /// reservation even for spawns past [`ParticleEmitter::max_particles`]
     /// (they are dropped, never reissued).
     pub fn advance(&mut self, emitter: &ParticleEmitter, dt: f32) -> SpawnBatch {
@@ -1084,8 +1130,7 @@ impl EmitterRuntime {
         self.carry = self.carry.min(MAX_PARTICLES_LIMIT as f32);
         let rate_count = self.carry as u32;
         self.carry -= rate_count as f32;
-        let reserved = emitter.burst.saturating_sub(self.last_burst);
-        self.last_burst = emitter.burst;
+        let reserved = self.burst_spawns(emitter, step);
         let count = rate_count.saturating_add(reserved);
         let first_birth = self.next_birth;
         self.next_birth = self.next_birth.wrapping_add(count);
@@ -1093,6 +1138,62 @@ impl EmitterRuntime {
             first_birth,
             count: count.min(emitter.max_particles),
         }
+    }
+
+    /// Spawns of the one-shot or repeating burst for this step.
+    fn burst_spawns(&mut self, emitter: &ParticleEmitter, step: f32) -> u32 {
+        let interval = finite_or(emitter.burst_interval, 0.0, 0.0);
+        if interval <= 0.0 {
+            self.burst_time = 0.0;
+            self.bursts_fired = 0;
+            let reserved = emitter.burst.saturating_sub(self.last_burst);
+            self.last_burst = emitter.burst;
+            return reserved;
+        }
+        self.repeating_burst_spawns(emitter, step, interval)
+    }
+
+    /// Spawns of the repeating-burst schedule of this step.
+    fn repeating_burst_spawns(
+        &mut self,
+        emitter: &ParticleEmitter,
+        step: f32,
+        interval: f32,
+    ) -> u32 {
+        let delay = finite_or(emitter.burst_delay, 0.0, 0.0);
+        let repeats = emitter.burst_repeats;
+        if self.schedule_interval != interval
+            || self.schedule_delay != delay
+            || self.schedule_repeats != repeats
+        {
+            self.burst_time = 0.0;
+            self.bursts_fired = 0;
+            self.schedule_interval = interval;
+            self.schedule_delay = delay;
+            self.schedule_repeats = repeats;
+        }
+        self.last_burst = emitter.burst;
+        if repeats != 0 && self.bursts_fired >= repeats {
+            return 0;
+        }
+        self.burst_time += f64::from(step);
+        let elapsed = self.burst_time + BURST_TIME_EPSILON;
+        let delay = f64::from(delay);
+        if elapsed < delay {
+            return 0;
+        }
+        let interval = f64::from(interval);
+        let due = ((elapsed - delay) / interval).floor();
+        let due = (due as u64).saturating_add(1).min(u64::from(u32::MAX));
+        let scheduled = if repeats == 0 {
+            due
+        } else {
+            due.min(u64::from(repeats))
+        };
+        let new_bursts = scheduled.saturating_sub(u64::from(self.bursts_fired));
+        self.bursts_fired = scheduled as u32;
+        let reserved = new_bursts.saturating_mul(u64::from(emitter.burst));
+        u32::try_from(reserved).unwrap_or(u32::MAX)
     }
 }
 
