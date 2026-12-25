@@ -72,7 +72,7 @@ impl AudioBackend {
         };
         let voice = VoiceId::from_raw(id as u64);
 
-        let Some(audio_buffer) = self.decode_stereo(&input) else {
+        let Some(audio_buffer) = self.decode_buffer(&input) else {
             return voice;
         };
         let Some((source, gain, panner)) = self.build_source_chain(&input, &audio_buffer) else {
@@ -94,21 +94,32 @@ impl AudioBackend {
         voice
     }
 
-    /// Interleave-decode the input samples into a stereo `AudioBuffer`.
+    /// Pack the interleaved input samples into a mono or stereo `AudioBuffer`
+    /// matching `input.channels` (Web Audio up-mixes a mono buffer to stereo
+    /// automatically, and `playbackRate` then works per source channel).
     /// Returns `None` when there is no audio or the context rejects the buffer.
-    fn decode_stereo(&self, input: &MixInput) -> Option<AudioBuffer> {
+    fn decode_buffer(&self, input: &MixInput) -> Option<AudioBuffer> {
         let sample_rate = self.context.sample_rate();
-        let channels = 2u32;
-        let frame_count = input.samples.len() as u32 / channels;
+        let channels = input.channels.max(1);
+        let frame_count = input.samples.len() as u32 / u32::from(channels);
         if frame_count == 0 {
             return None;
         }
 
+        if channels == 1 {
+            let audio_buffer = self
+                .context
+                .create_buffer(1, frame_count, sample_rate)
+                .ok()?;
+            let mono: Vec<f32> = input.samples.iter().map(|s| s * input.volume).collect();
+            audio_buffer.copy_to_channel(&mono, 0).ok()?;
+            return Some(audio_buffer);
+        }
+
         let audio_buffer = self
             .context
-            .create_buffer(channels, frame_count, sample_rate)
+            .create_buffer(2, frame_count, sample_rate)
             .ok()?;
-
         let mut left_channel: Vec<f32> = Vec::with_capacity(frame_count as usize);
         let mut right_channel: Vec<f32> = Vec::with_capacity(frame_count as usize);
 

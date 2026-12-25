@@ -66,46 +66,70 @@ impl ActiveSound {
         true
     }
 
-    /// Read one interpolated sample at the fractional cursor and advance it by
-    /// `pitch`. Integer positions (in particular every step at `pitch = 1.0`)
-    /// return the exact stored sample, so unity pitch is bit-identical to the old
-    /// integer-cursor mixer. Non-looping playback stops once the cursor reaches
-    /// the end; the final partial interval interpolates against the last sample
-    /// without reading past the slice. Looping playback wraps modulo clip length
-    /// and interpolates across the loop seam.
-    fn next_sample(&mut self) -> Option<f32> {
+    /// Read one stereo frame `(L, R)` at the fractional frame cursor and advance
+    /// it by `pitch` audio frames. Each channel is interpolated independently, so
+    /// stereo channels never bleed into each other and stereo duration/pitch
+    /// match Web Audio (`pitch = 2.0` halves duration and raises pitch an octave).
+    /// At integer positions (`frac == 0.0`, including every step at `pitch = 1.0`)
+    /// stored channel samples are returned unchanged, keeping mono `pitch = 1.0`
+    /// bit-identical. Non-looping playback stops once the cursor reaches the last
+    /// frame count; the final partial interval holds the last frame's sample
+    /// without reading past the buffer. Looping playback wraps modulo frame count
+    /// and interpolates each channel across the loop seam.
+    fn next_frame(&mut self) -> Option<(f32, f32)> {
         let input = &mut self.input;
-        let len = input.samples.len();
-        if len == 0 {
+        let channels = usize::from(input.channels.max(1));
+        let frames = input.samples.len() / channels;
+        if frames == 0 {
             return None;
         }
-        let len_f = len as f64;
-        if input.cursor >= len_f {
+        let frames_f = frames as f64;
+        if input.cursor >= frames_f {
             if !input.looping {
                 return None;
             }
-            input.cursor %= len_f;
+            input.cursor %= frames_f;
         }
 
         let i0 = input.cursor as usize;
-        let frac = input.cursor - i0 as f64;
-        let sample = if frac == 0.0 {
-            input.samples[i0]
+        let frac = (input.cursor - i0 as f64) as f32;
+        let i1 = if i0 + 1 < frames {
+            i0 + 1
+        } else if input.looping {
+            0
         } else {
-            let i1 = if i0 + 1 < len {
-                i0 + 1
-            } else if input.looping {
-                0
-            } else {
-                i0
-            };
-            let s0 = input.samples[i0];
-            let s1 = input.samples[i1];
-            s0 + (s1 - s0) * frac as f32
+            i0
+        };
+        let left = sample_at(&input.samples, i0, i1, channels, 0, frac);
+        let right = if channels == 1 {
+            left
+        } else {
+            sample_at(&input.samples, i0, i1, channels, 1, frac)
         };
 
         input.cursor += f64::from(input.pitch);
-        Some(sample)
+        Some((left, right))
+    }
+}
+
+/// Sample channel `ch` of frame `i0` interpolated toward frame `i1` by `frac`.
+/// Pure logic (no calls), so it stays safe in the IOSP sense.
+fn sample_at(samples: &[f32], i0: usize, i1: usize, channels: usize, ch: usize, frac: f32) -> f32 {
+    let s0 = samples[i0 * channels + ch];
+    if frac == 0.0 {
+        s0
+    } else {
+        let s1 = samples[i1 * channels + ch];
+        s0 + (s1 - s0) * frac
+    }
+}
+
+/// Mono downmix of a stereo pair for spatial panning (`mono` for single-channel).
+fn mono_pair(left: f32, right: f32, channels: u16) -> f32 {
+    if channels <= 1 {
+        left
+    } else {
+        (left + right) / 2.0
     }
 }
 
@@ -296,22 +320,22 @@ fn mix(active_sounds: &mut Vec<ActiveSound>, output: &mut [f32], output_channels
         let mut right: f32 = 0.0;
 
         active_sounds.retain_mut(|sound| {
-            let Some(sample) = sound.next_sample() else {
+            let Some((src_l, src_r)) = sound.next_frame() else {
                 return false;
             };
 
             let vol = sound.input.volume.clamp(0.0, 1.0);
-            let s = sample * vol;
 
             if let Some(sp) = sound.input.spatial {
+                let mono = mono_pair(src_l, src_r, sound.input.channels) * vol;
                 let atten =
                     distance_attenuation(sp.distance, sp.rolloff_factor, sp.reference_distance);
-                let (l, r) = pan_sample(s * atten, sp.azimuth);
+                let (l, r) = pan_sample(mono * atten, sp.azimuth);
                 left += l;
                 right += r;
             } else {
-                left += s;
-                right += s;
+                left += src_l * vol;
+                right += src_r * vol;
             }
 
             true
@@ -329,7 +353,7 @@ fn mix(active_sounds: &mut Vec<ActiveSound>, output: &mut [f32], output_channels
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::{AudioClip, AudioSource};
+    use crate::source::{AudioClip, AudioSource, SpatialParams};
 
     fn active(input: MixInput) -> ActiveSound {
         ActiveSound {
@@ -635,6 +659,118 @@ mod tests {
         mix(&mut empty_sounds, &mut sink, 1);
         assert_eq!(sink, vec![0.0, 0.0]);
         assert!(empty_sounds.is_empty());
+    }
+
+    fn stereo_clip(interleaved: &[f32]) -> AudioClip {
+        AudioClip {
+            sample_rate: 48000,
+            channels: 2,
+            samples: std::sync::Arc::new(interleaved.to_vec()),
+        }
+    }
+
+    #[test]
+    fn mix_stereo_unity_pitch_keeps_channels_and_true_duration() {
+        // Four stereo frames: L ascends, R descends.
+        let clip = stereo_clip(&[0.5, -0.5, 0.25, -0.25, 0.125, -0.125, 0.0625, -0.0625]);
+        let src = AudioSource::new(); // pitch = 1.0
+        let mut sounds = vec![active(MixInput::new(&clip, &src, None))];
+
+        let mut out = vec![0.0f32; 12]; // 6 stereo output frames
+        mix(&mut sounds, &mut out, 2);
+        assert_eq!(
+            out,
+            vec![
+                0.5, -0.5, 0.25, -0.25, 0.125, -0.125, 0.0625, -0.0625, 0.0, 0.0, 0.0, 0.0
+            ],
+            "4 stereo frames end after 4 output frames, not 8"
+        );
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn mix_stereo_pitch_two_halves_duration_and_keeps_both_channels() {
+        let clip = stereo_clip(&[
+            0.0, 0.0, // frame 0
+            0.125, -0.125, // frame 1
+            0.25, -0.25, // frame 2
+            0.375, -0.375, // frame 3
+            0.5, -0.5, // frame 4
+            0.625, -0.625, // frame 5
+            0.75, -0.75, // frame 6
+            0.875, -0.875, // frame 7
+        ]);
+        let mut src = AudioSource::new();
+        src.pitch = 2.0;
+        let mut sounds = vec![active(MixInput::new(&clip, &src, None))];
+
+        let mut out = vec![0.0f32; 16]; // 8 stereo output frames
+        mix(&mut sounds, &mut out, 2);
+        assert_eq!(
+            out,
+            vec![
+                0.0, 0.0, 0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0
+            ],
+            "reads frames 0, 2, 4, 6 of both channels and ends after 4 frames"
+        );
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn mix_stereo_fractional_pitch_interpolates_each_channel_separately() {
+        let clip = stereo_clip(&[0.0, 0.5, 0.5, 1.0]); // L=[0,0.5], R=[0.5,1.0]
+        let mut src = AudioSource::new();
+        src.pitch = 0.5;
+        let mut sounds = vec![active(MixInput::new(&clip, &src, None))];
+
+        let mut out = vec![0.0f32; 12]; // 6 stereo output frames
+        mix(&mut sounds, &mut out, 2);
+        assert_eq!(
+            &out[..8],
+            &[0.0, 0.5, 0.25, 0.75, 0.5, 1.0, 0.5, 1.0],
+            "L interpolates only L samples and R only R samples"
+        );
+        // Cursor after 4 frames at 0.5 reaches frame 2.0 >= frame_count 2: dropped.
+        assert_eq!(&out[8..], &[0.0, 0.0, 0.0, 0.0]);
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn mix_spatial_stereo_downmixes_before_panning() {
+        let clip = stereo_clip(&[0.5, -0.1, 0.5, -0.1]); // mono downmix = 0.2 per frame
+        let mut src = AudioSource::new();
+        src.spatial = true;
+        let input = MixInput::new(&clip, &src, Some(SpatialParams::default()));
+        let mut sounds = vec![active(input)];
+
+        let mut out = vec![0.0f32; 6]; // 3 stereo frames
+        mix(&mut sounds, &mut out, 2);
+        for frame in out[..4].chunks_exact(2) {
+            assert!(
+                (frame[0] - 0.2).abs() < 1e-6,
+                "L={} expected ~0.2",
+                frame[0]
+            );
+            assert!(
+                (frame[1] - 0.2).abs() < 1e-6,
+                "R={} expected ~0.2",
+                frame[1]
+            );
+        }
+        assert_eq!(&out[4..], &[0.0, 0.0], "spatial stereo ends after 2 frames");
+        assert!(sounds.is_empty());
+    }
+
+    #[test]
+    fn mix_input_channels_clamps_zero_to_mono() {
+        let clip = AudioClip {
+            sample_rate: 48000,
+            channels: 0,
+            samples: std::sync::Arc::new(vec![0.5; 4]),
+        };
+        let input = MixInput::new(&clip, &AudioSource::new(), None);
+        assert_eq!(input.channels, 1);
     }
 
     #[test]

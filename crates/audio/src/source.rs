@@ -227,6 +227,8 @@ impl Default for SpatialParams {
 pub struct MixInput {
     /// Shared interleaved clip samples.
     pub samples: SampleBuffer,
+    /// Interleaved channel count of `samples` (>= 1: 1 = mono, 2 = stereo).
+    pub channels: u16,
     /// Final linear gain (source volume × listener master gain).
     pub volume: f32,
     /// Playback rate/pitch multiplier (normalized by [`normalize_pitch`]).
@@ -235,16 +237,17 @@ pub struct MixInput {
     pub looping: bool,
     /// `Some` when the source requested spatialization.
     pub spatial: Option<SpatialParams>,
-    /// Backend-owned fractional read cursor into `samples` (interleaved index).
+    /// Backend-owned fractional read cursor in audio frames (0 = first frame).
     pub cursor: f64,
 }
 
 impl MixInput {
-    /// Bind a clip to its source component: copies volume, normalized pitch and
-    /// looping, shares the sample buffer, starts playback from the beginning.
+    /// Bind a clip to its source component: copies channels, volume, normalized
+    /// pitch and looping, shares the sample buffer, starts playback from frame 0.
     pub fn new(clip: &AudioClip, source: &AudioSource, spatial: Option<SpatialParams>) -> Self {
         Self {
             samples: clip.samples.clone(),
+            channels: clip.channels.max(1),
             volume: source.volume,
             pitch: normalize_pitch(source.pitch),
             looping: source.looping,
