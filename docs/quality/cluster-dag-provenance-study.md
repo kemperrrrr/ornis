@@ -41,5 +41,39 @@ audit and the outward witness estimate, but is diagnostic only, not a safe
 selection. Timings for fixture building now include provenance and replacement
 audits, so they cannot be compared directly to previous fixture build times.
 
-The release run on real fixtures and the investigation of the macOS CI
-performance gate are pending.
+## Release fixture results
+
+Release research job `160155639499` (run `51804671903`, commit `96bf33ea`)
+passed on a shared Linux runner. The traced sphere build matched the ordinary
+DAG and its selected cuts passed the combinatorial frontier test; the two
+mixed sphere cuts used 12 and 14 reductions, but their selected reductions
+failed the exact index-boundary audit (only 2 of 17 total groups passed).
+This is not evidence of a crack: the audit intentionally does not weld split
+vertices or prove the simplifier's topology.
+
+| Fixture / primitive | reductions with exact indexed boundary | candidate frontiers | candidate cuts whose used groups all pass |
+|---|---:|---:|---:|
+| Mannequin p0 | 153 / 186 | 3 / 3 | 1 / 3 |
+| Mannequin p1 | 14 / 125 | 3 / 3 | 0 / 3 |
+| Fox p0 | 0 / 0 | 3 / 3 | 3 / 3 (no reductions) |
+| Rigged Figure p0 | 0 / 1 | 3 / 3 | 2 / 3 (zero reductions) |
+
+These are the three fixed cuts per primitive; pose changes do not change the
+DAG trace. On the 16 Mannequin poses and four budgets, both primitives stayed
+Source even in the *hypothetical* trace-and-edge diagnostic: p0's source
+fails the position-welded edge audit, and p1's candidate cuts include
+raw-degenerate edges. Fox and Rigged Figure chose source-identical cuts. The
+near Mannequin p0 cut did use two index-boundary-preserving reductions, but
+this alone does not prove coverage or establish skinning-safe borders. No
+useful safe simplification is demonstrated yet.
+
+## macOS performance gate
+
+The separate Cull BVH run `51798477850` on commit `d1e57258` initially could
+not acquire a macOS runner. Its next attempt ran and failed the within-run
+`cpu` scene `auto/linear` gate: paired ratio 1.57 against limit 1.25, with
+reported auto and linear p50s 13.172 and 9.464 ms. The ratio is a paired
+statistic, not necessarily the ratio of the two displayed medians. The test
+is unrelated to the *experimental* trace path, but causation is not known;
+a further same-commit rerun was launched to investigate. The limit was not
+changed and failure was not dismissed as noise. Result pending.
