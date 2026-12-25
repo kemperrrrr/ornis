@@ -82,10 +82,9 @@ fn real_dag_mixed_cut_is_inspected_and_rejected() {
         }
         mixed += 1;
         let candidate = MeshView {
-            raw: &raw,
-            posed: &posed,
             triangles: &cut.triangles,
             owners: Some(&cut.owners),
+            ..reference
         };
         let seam = seams::measure(&[candidate], &[reference]);
         let junction = junctions::measure(&[candidate]);

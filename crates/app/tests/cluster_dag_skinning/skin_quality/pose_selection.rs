@@ -144,12 +144,13 @@ fn report_fixture(
     let mut candidates = Vec::new();
     let mut detail = String::new();
     for (index, cut) in fixture.cuts.iter().enumerate() {
+        let candidate = Candidate {
+            triangles: cut.triangles.len(),
+            bound: f64::INFINITY,
+            uniform_level: cut.levels.len() == 1,
+        };
         let Some(target) = Surface::try_new(&cut.triangles, posed) else {
-            candidates.push(Candidate {
-                triangles: cut.triangles.len(),
-                bound: f64::INFINITY,
-                uniform_level: cut.levels.len() == 1,
-            });
+            candidates.push(candidate);
             write!(detail, " cut{index}(invalid)").unwrap();
             continue;
         };
@@ -161,9 +162,8 @@ fn report_fixture(
         assert!(f64::from(forward.max) <= a + 1e-4);
         assert!(f64::from(reverse.max) <= b + 1e-4);
         candidates.push(Candidate {
-            triangles: cut.triangles.len(),
             bound: a.max(b),
-            uniform_level: cut.levels.len() == 1,
+            ..candidate
         });
         write!(
             detail,

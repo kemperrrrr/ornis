@@ -114,8 +114,9 @@ fn full_and_cheap_walk_bound_translated_faces_and_reject_boundary() {
     use super::{Assurance, Candidate, Choice, Surface, choose};
     let a = [Vec3::ZERO, Vec3::X, Vec3::Y];
     let b = a.map(|v| v + Vec3::Z * 0.25);
-    let src = Surface::new(&[[0, 1, 2]], &a);
-    let dst = Surface::new(&[[0, 1, 2]], &b);
+    let indices = [[0, 1, 2]];
+    let src = Surface::new(&indices, &a);
+    let dst = Surface::new(&indices, &b);
     let full = directed(&src, &dst).unwrap();
     let fast = cheap(&src, &dst).unwrap();
     assert!(full >= 0.25 && fast >= 0.25);
@@ -150,4 +151,19 @@ fn cheap_finds_same_faces_even_when_order_changes() {
     let b = Surface::new(&[[3, 2, 0], [2, 1, 0]], &points);
     assert_eq!(cheap(&a, &b), Some(0.0));
     assert_eq!(cheap(&b, &a), Some(0.0));
+}
+
+#[test]
+fn cheap_witness_can_be_safe_but_too_loose() {
+    use super::Surface;
+    let a = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    let b = a.map(|p| p + 10.0 * Vec3::X);
+    let mut points = a.to_vec();
+    points.extend(b);
+    points.extend(a.map(|p| p + 0.1 * Vec3::Z));
+    let source = Surface::new(&[[0, 1, 2], [3, 4, 5]], &points);
+    let target = Surface::new(&[[3, 4, 5], [6, 7, 8]], &points);
+    let full = directed(&source, &target).unwrap();
+    let proxy = cheap(&source, &target).unwrap();
+    assert!(full < 0.2 && proxy > 1.0);
 }

@@ -150,15 +150,16 @@ fn assess(
         self_oracle.count
     );
     for (index, cut) in f.cuts.iter().enumerate() {
+        let candidate = Candidate {
+            triangles: cut.triangles.len(),
+            bound: f64::INFINITY,
+            uniform_level: cut.levels.len() == 1,
+        };
         let start = Instant::now();
         let target = Surface::try_new(&cut.triangles, posed);
         timing.build += start.elapsed();
         let Some(target) = target else {
-            candidates.push(Candidate {
-                triangles: cut.triangles.len(),
-                bound: f64::INFINITY,
-                uniform_level: cut.levels.len() == 1,
-            });
+            candidates.push(candidate);
             write!(details, " cut{index}=invalid").unwrap();
             continue;
         };
@@ -193,9 +194,8 @@ fn assess(
         );
         assert!(reference_a.max <= cheap_a + tolerance && reference_b.max <= cheap_b + tolerance);
         candidates.push(Candidate {
-            triangles: cut.triangles.len(),
             bound: conservative_a.max(conservative_b),
-            uniform_level: cut.levels.len() == 1,
+            ..candidate
         });
         write!(
             details,

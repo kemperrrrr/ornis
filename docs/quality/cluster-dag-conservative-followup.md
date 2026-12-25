@@ -57,4 +57,49 @@ errors but cannot certify a bound: its samples miss most of a surface. Times
 are single shared-CI CPU observations, excluding the BVH build from both
 witness calculations. They do not represent M1 or GPU performance.
 
-Fixture and CI results for this revision are pending.
+## Results and reproducibility
+
+GitHub Actions release research job `160057372967` (run 51773812669)
+passed on a shared Linux runner. Medians below are one observation per pose,
+including both directions and all three cuts. Mannequin has two primitives
+(16 poses), Fox one (16), Rigged Figure one (5). `cheap` includes building
+its exact-face hash each time. Surface construction / BVH build is separate.
+
+| Model | BVH build ms | full outward ms | cheap ms | f64 samples ms | max skin residual |
+|---|---:|---:|---:|---:|---:|
+| Mannequin | 8.787 | 84.896 | 20.555 | 540.011 | 0.000000256 |
+| Fox | 0.500 | 3.924 | 0.946 | 34.848 | 0.000010361 |
+| Rigged Figure | 0.156 | 1.243 | 0.395 | 14.436 | 0.000000225 |
+
+The cheap proxy was roughly 3–4 times faster than the full outward walk in
+these observations. On the 212 fixture/pose/budget decisions (0.5–5% of
+extent), reconstructing decisions from the rounded reported bounds gave the
+same cut as the full walk. This is not a general accuracy claim: Fox's cuts
+are index-identical, Rigged Figure's near cuts are identical, and the
+synthetic `cheap_witness_can_be_safe_but_too_loose` test demonstrates a case
+where an arbitrary fallback is much looser than a BVH witness. The f64 sampled
+maxima did not exceed either bound beyond the probe's explicit tolerance;
+this is an empirical spot check, not proof. The skin residual is object units,
+and reflects only the computation described above.
+
+The actual sphere DAG selected mixed levels `{1,2}` at distance 24 and
+`{1,3}` at 48: 772 and 386 triangles versus 3072 source triangles. The
+heuristics reported zero unmatched edges, cluster gaps, and split candidates
+in both poses; the selector still refused both. The test's smooth synthetic
+deformation is not a skinned fixture and zero diagnostics do not establish
+coverage or watertightness. The separate synthetic T-junction demonstrates
+that split edges can open.
+
+To reproduce the probe on the user's M1, from the repository root, with its
+required Rust toolchain and native dependencies installed:
+
+```sh
+cargo test --locked --release -p ornis-app --test cluster_dag_skinning \
+  expanded_pose_study -- --ignored --nocapture 2>&1 | tee pose-study-m1.log
+```
+
+The first run includes build costs in wall time (not in the reported inner
+phases). Repeat on a stable, idle machine and retain individual logs; the
+reported measurements are CPU-only, not GPU timings. Fixture paths and sample
+poses are built into the test. Do not infer real-time or screen-space quality
+from these timings or samples.
