@@ -137,9 +137,15 @@ button { font: inherit; color: inherit; }
 .search.palette:focus-within { border-color: var(--accent); }
 .search.palette kbd { font-family: inherit; font-size: 11px; line-height: 1; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; flex-shrink: 0; }
 
-/* Bake scene: top-row button and modal form */
+/* Bake scene: top-row button (grouped with #toggle-right so they never overlap)
+   and modal form */
+.top-right-actions {
+  position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
+  display: flex; align-items: center; gap: 8px;
+}
+.center-top .top-right-actions #toggle-right.docked { position: static; transform: none; }
 .bake-button {
-  position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
+  flex-shrink: 0;
   padding: 5px 12px; border-radius: 999px; cursor: pointer;
   background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
 }

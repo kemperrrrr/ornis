@@ -21,18 +21,22 @@ const FALLBACK_STEM: &str = "scene";
 
 /// Default bake output next to the current scene (`foo.ron` → `foo.baked.ron`).
 ///
-/// A missing or bare filename uses `editor/` so the default always lands
-/// inside the backend scene sandbox (`assets/` or `editor/`).
+/// Any file extension (`ron` in any case, `glb`, `gltf`, …) is replaced with
+/// `.baked.ron`. A missing or bare filename uses `editor/` so the default
+/// always lands inside the backend scene sandbox (`assets/` or `editor/`).
 fn default_bake_target(scene_path: Option<&str>) -> String {
-    let trimmed = scene_path.unwrap_or("").trim();
-    let (dir, name) = match trimmed.rsplit_once('/') {
+    let normalized = scene_path.unwrap_or("").trim().replace('\\', "/");
+    let (dir, name) = match normalized.rsplit_once('/') {
         Some((dir, name)) if !dir.is_empty() && !name.is_empty() => (dir, name),
-        _ => (FALLBACK_DIR, trimmed.rsplit('/').next().unwrap_or(trimmed)),
+        _ => (
+            FALLBACK_DIR,
+            normalized.rsplit('/').next().unwrap_or(&normalized),
+        ),
     };
-    let stem = name
-        .strip_suffix(".ron")
-        .or_else(|| name.strip_suffix(".RON"))
-        .unwrap_or(name);
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) => stem,
+        None => name,
+    };
     let stem = if stem.is_empty() { FALLBACK_STEM } else { stem };
     format!("{dir}/{stem}.baked.ron")
 }
@@ -74,13 +78,14 @@ pub fn bake_scene_spawn(mut store: Store, target: String, overwrite: bool) {
             return;
         }
     };
-    store.write().bake_busy = true;
-    store.write().bake_outcome = None;
+    let target = payload["target"].as_str().unwrap_or_default().to_owned();
+    store.write().begin_bake(target);
     spawn_local(async move {
         let id = store.write().next_request_id();
         if let Err(error) = crate::transport::send_command(bake_command(), id, payload).await {
             let mut state = store.write();
             state.bake_busy = false;
+            state.bake_target = None;
             state.bake_outcome = Some(Err(error.clone()));
             state.log(format!("bake_scene failed: {error}"), true);
         }
@@ -154,9 +159,9 @@ pub fn BakeDialog() -> Element {
                 button {
                     id: "bake-cancel",
                     r#type: "button",
-                    disabled: busy,
+                    title: if busy { "Close dialog; the queued bake keeps running and reports to the console" } else { "Close dialog" },
                     onclick: move |_| store.write().close_bake(),
-                    "Cancel"
+                    if busy { "Close (runs in background)" } else { "Cancel" }
                 }
                 button {
                     id: "bake-confirm",
@@ -199,6 +204,26 @@ mod tests {
         assert_eq!(
             default_bake_target(Some("assets/.ron")),
             "assets/scene.baked.ron"
+        );
+        assert_eq!(
+            default_bake_target(Some("assets/models/robot.glb")),
+            "assets/models/robot.baked.ron"
+        );
+        assert_eq!(
+            default_bake_target(Some("assets/models/robot.gltf")),
+            "assets/models/robot.baked.ron"
+        );
+        assert_eq!(
+            default_bake_target(Some("assets/a.b/mix.Ron")),
+            "assets/a.b/mix.baked.ron"
+        );
+        assert_eq!(
+            default_bake_target(Some("assets/noext")),
+            "assets/noext.baked.ron"
+        );
+        assert_eq!(
+            default_bake_target(Some("assets\\levels\\win.ron")),
+            "assets/levels/win.baked.ron"
         );
     }
 

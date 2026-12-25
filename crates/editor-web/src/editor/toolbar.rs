@@ -25,7 +25,6 @@ pub fn TopRow() -> Element {
     let project_name = state.project_name.clone();
     let hide_left = state.hide_left;
     let hide_right = state.hide_right;
-    let bake_busy = state.bake_busy;
     drop(state);
 
     let playing = mode != EditorMode::Edit;
@@ -93,21 +92,22 @@ pub fn TopRow() -> Element {
                 }
                 CommandPalette {}
             }
-            button {
-                class: "bake-button",
-                id: "btn-bake-scene",
-                title: "Bake scene to a standalone .ron (bake_scene)",
-                disabled: bake_busy,
-                onclick: move |_| store.write().open_bake(),
-                "Bake"
-            }
-            if hide_right {
+            div { class: "top-right-actions",
                 button {
-                    class: "ghost docked",
-                    id: "toggle-right",
-                    title: "Expand panel",
-                    onclick: move |_| store.write().hide_right = false,
-                    Icon { name: "dock-right" }
+                    class: "bake-button",
+                    id: "btn-bake-scene",
+                    title: "Bake scene to a standalone .ron (bake_scene)",
+                    onclick: move |_| store.write().open_bake(),
+                    "Bake"
+                }
+                if hide_right {
+                    button {
+                        class: "ghost docked",
+                        id: "toggle-right",
+                        title: "Expand panel",
+                        onclick: move |_| store.write().hide_right = false,
+                        Icon { name: "dock-right" }
+                    }
                 }
             }
         }
