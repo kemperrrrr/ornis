@@ -1,5 +1,7 @@
 //! Research-only pose-dependent selection from complete precomputed cuts.
 //! Not a runtime algorithm or a floating-point-certified bound.
+
+mod study;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -12,7 +14,7 @@ use super::{mannequin, mannequin_fixtures};
 
 /// A selected cut is an experimental result only; Source means rendering
 /// the original, not a finest DAG cut whose coverage was merely assumed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Cut(usize),
     Source,
@@ -185,6 +187,25 @@ fn witness_bounds_cover_triangle_interior_and_both_directions() {
             assert!(f64::from(point.distance(mapped)) <= a + 1e-6);
         }
     }
+}
+
+#[test]
+fn rounded_witness_is_not_a_certificate_at_the_budget_boundary() {
+    // For binary64, this representable value is below the exact sqrt(3).
+    // Compare squared integer significands, not rounded floating-point squares.
+    let lower = f64::from_bits(0x3ffb_b67a_e858_4caa);
+    let significand = u128::from((1_u64 << 52) | (lower.to_bits() & ((1_u64 << 52) - 1)));
+    assert!(significand * significand < (3_u128 << 104));
+    let observed = triangle_witness_bound([Vec3::ONE; 3], [Vec3::ZERO; 3]);
+    assert_eq!(observed, lower);
+    let candidate = Candidate {
+        triangles: 1,
+        bound: observed,
+    };
+    assert_eq!(choose(&[candidate], lower, true), Choice::Cut(0));
+    // The real separation between (1,1,1) and (0,0,0) is sqrt(3),
+    // so this estimated decision would exceed that exact budget. A strict
+    // consumer must reject the uncertified estimate and render Source.
 }
 
 #[test]
