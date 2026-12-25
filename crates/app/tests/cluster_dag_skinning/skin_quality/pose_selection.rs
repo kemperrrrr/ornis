@@ -1,6 +1,7 @@
 //! Research-only pose-dependent selection from complete precomputed cuts.
 //! Not a runtime algorithm or a floating-point-certified bound.
 
+mod mixed_dag;
 mod oracle64;
 mod outward;
 mod study;
@@ -26,6 +27,7 @@ enum Choice {
 struct Candidate {
     triangles: usize,
     bound: f64,
+    uniform_level: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +46,11 @@ fn choose(candidates: &[Candidate], budget: f64, supported: bool, assurance: Ass
         .iter()
         .enumerate()
         .filter(|(_, cut)| {
-            cut.triangles > 0 && cut.bound.is_finite() && cut.bound >= 0.0 && cut.bound <= budget
+            cut.uniform_level
+                && cut.triangles > 0
+                && cut.bound.is_finite()
+                && cut.bound >= 0.0
+                && cut.bound <= budget
         })
         .min_by_key(|(index, cut)| (cut.triangles, *index))
         .map_or(Choice::Source, |(index, _)| Choice::Cut(index))
@@ -142,6 +148,7 @@ fn report_fixture(
             candidates.push(Candidate {
                 triangles: cut.triangles.len(),
                 bound: f64::INFINITY,
+                uniform_level: cut.levels.len() == 1,
             });
             write!(detail, " cut{index}(invalid)").unwrap();
             continue;
@@ -156,6 +163,7 @@ fn report_fixture(
         candidates.push(Candidate {
             triangles: cut.triangles.len(),
             bound: a.max(b),
+            uniform_level: cut.levels.len() == 1,
         });
         write!(
             detail,
@@ -211,6 +219,7 @@ fn rounded_witness_is_not_a_certificate_at_the_budget_boundary() {
     let candidate = Candidate {
         triangles: 1,
         bound: observed,
+        uniform_level: true,
     };
     assert_eq!(
         choose(&[candidate], lower, true, Assurance::Experimental),
@@ -234,6 +243,7 @@ fn selection_changes_with_pose_and_falls_back_on_invalid_inputs() {
     let safe = Candidate {
         triangles: 1,
         bound: symmetric_bound(&same, &same).unwrap().0,
+        uniform_level: true,
     };
     let deformed = Candidate {
         bound: symmetric_bound(&same, &displaced).unwrap().0,
@@ -322,6 +332,7 @@ fn rejected_surfaces_and_nonfinite_candidates_never_select_a_cut() {
     let unbounded = Candidate {
         triangles: 1,
         bound: f64::INFINITY,
+        uniform_level: true,
     };
     assert_eq!(
         choose(&[unbounded], 1.0, true, Assurance::Experimental),

@@ -64,3 +64,66 @@ fn triangle_witness_upward_and_rejects_invalid() {
     assert!(bound > super::triangle_witness_bound([Vec3::ONE; 3], [Vec3::ZERO; 3]));
     assert!(triangle([Vec3::splat(f32::NAN); 3], [Vec3::ZERO; 3]).is_none());
 }
+
+/// Full directed walk: BVH only chooses an actual target triangle. Its
+/// optimality and search rounding do not enter the witness construction.
+/// A failed query refuses the bound. Surface validity is a precondition.
+pub(super) fn directed(source: &super::Surface, target: &super::Surface) -> Option<f64> {
+    let mut result = 0.0_f64;
+    for &face in source.triangles() {
+        let center =
+            ((face[0].as_dvec3() + face[1].as_dvec3() + face[2].as_dvec3()) / 3.0).as_vec3();
+        let witness = target.nearest_triangle(center)?;
+        result = result.max(triangle(face, witness)?);
+    }
+    Some(result)
+}
+
+/// Avoids all spatial queries, using a deterministic target face per source
+/// face. Any actual triangle is a valid witness; quality can be very poor.
+pub(super) fn cheap(source: &super::Surface, target: &super::Surface) -> Option<f64> {
+    let from = source.triangles();
+    let to = target.triangles();
+    if from.is_empty() || to.is_empty() {
+        return None;
+    }
+    let mut result = 0.0_f64;
+    for (i, &face) in from.iter().enumerate() {
+        let witness = to[i * to.len() / from.len()];
+        result = result.max(triangle(face, witness)?);
+    }
+    Some(result)
+}
+
+#[test]
+fn full_and_cheap_walk_bound_translated_faces_and_reject_boundary() {
+    use super::{Assurance, Candidate, Choice, Surface, choose};
+    let a = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    let b = a.map(|v| v + Vec3::Z * 0.25);
+    let src = Surface::new(&[[0, 1, 2]], &a);
+    let dst = Surface::new(&[[0, 1, 2]], &b);
+    let full = directed(&src, &dst).unwrap();
+    let fast = cheap(&src, &dst).unwrap();
+    assert!(full >= 0.25 && fast >= 0.25);
+    let c = Candidate {
+        triangles: 1,
+        bound: full,
+        uniform_level: true,
+    };
+    assert_eq!(
+        choose(&[c], full, true, Assurance::Certified),
+        Choice::Source
+    );
+    assert_eq!(
+        choose(&[c], 0.249, true, Assurance::Experimental),
+        Choice::Source
+    );
+    let mixed = Candidate {
+        uniform_level: false,
+        ..c
+    };
+    assert_eq!(
+        choose(&[mixed], 1.0, true, Assurance::Experimental),
+        Choice::Source
+    );
+}

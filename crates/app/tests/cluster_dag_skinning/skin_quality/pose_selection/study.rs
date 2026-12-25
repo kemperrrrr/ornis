@@ -9,9 +9,13 @@ use glam::Vec3;
 use ornis_animation::{JointTrs, SkelClip};
 use ornis_app::anim_wiring::{skel_clip_from_loaded, skeleton_from_loaded};
 
-use super::super::super::{Skeleton, palette, palette_from_locals, sample_locals, skin};
+use super::super::super::{
+    Skeleton, canonical_staged_weights, palette, palette_from_locals, sample_locals, skin,
+};
 use super::super::{Fixture, fixture, junctions, seams, surface, view_origin};
-use super::{Assurance, Candidate, Choice, Surface, choose, oracle64, supported, symmetric_bound};
+use super::{
+    Assurance, Candidate, Choice, Surface, choose, oracle64, outward, supported, symmetric_bound,
+};
 
 const BUDGETS: [f64; 4] = [0.005, 0.01, 0.02, 0.05];
 const FRACTIONS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
@@ -114,6 +118,8 @@ struct Timings {
     witness: Duration,
     sample: Duration,
     oracle: Duration,
+    outward: Duration,
+    cheap: Duration,
 }
 
 fn assess(
@@ -151,6 +157,7 @@ fn assess(
             candidates.push(Candidate {
                 triangles: cut.triangles.len(),
                 bound: f64::INFINITY,
+                uniform_level: cut.levels.len() == 1,
             });
             write!(details, " cut{index}=invalid").unwrap();
             continue;
@@ -158,6 +165,14 @@ fn assess(
         let start = Instant::now();
         let (a, b) = symmetric_bound(&source, &target).unwrap_or((f64::INFINITY, f64::INFINITY));
         timing.witness += start.elapsed();
+        let start = Instant::now();
+        let conservative_a = outward::directed(&source, &target).unwrap_or(f64::INFINITY);
+        let conservative_b = outward::directed(&target, &source).unwrap_or(f64::INFINITY);
+        timing.outward += start.elapsed();
+        let start = Instant::now();
+        let cheap_a = outward::cheap(&source, &target).unwrap_or(f64::INFINITY);
+        let cheap_b = outward::cheap(&target, &source).unwrap_or(f64::INFINITY);
+        timing.cheap += start.elapsed();
         let start = Instant::now();
         let sampled_a = surface::measure(&source, &target).max;
         let sampled_b = surface::measure(&target, &source).max;
@@ -172,20 +187,52 @@ fn assess(
         let tolerance = f64::from(extent.max(1.0)) * 1e-4;
         assert!(f64::from(sampled_a) <= a + tolerance);
         assert!(f64::from(sampled_b) <= b + tolerance);
+        assert!(
+            reference_a.max <= conservative_a + tolerance
+                && reference_b.max <= conservative_b + tolerance
+        );
+        assert!(reference_a.max <= cheap_a + tolerance && reference_b.max <= cheap_b + tolerance);
         candidates.push(Candidate {
             triangles: cut.triangles.len(),
-            bound: a.max(b),
+            bound: conservative_a.max(conservative_b),
+            uniform_level: cut.levels.len() == 1,
         });
         write!(
             details,
-            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/oracle64:{:.9}/{:.9}/sameidx:{}",
+            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/oracle64:{:.9}/{:.9}/outward:{conservative_a:.9}/{conservative_b:.9}/cheap:{cheap_a:.9}/{cheap_b:.9}/levels:{:?}/sameidx:{}",
             cut.triangles.len(),
-            reference_a.max, reference_b.max,
+            reference_a.max, reference_b.max, &cut.levels,
             same_indexed_triangles(&f.source, &cut.triangles)
         )
         .unwrap();
     }
     (candidates, details)
+}
+
+// Compares the f32 CPU result with an f64 evaluation using the same rounded
+// canonical weights and palette; diagnostic only, not an error certificate.
+fn skin_residual(mesh: &ornis_gltf::LoadedMesh, palette: &[glam::Mat4], posed: &[Vec3]) -> f64 {
+    let matrices: Vec<_> = palette
+        .iter()
+        .map(|m| glam::DMat4::from_cols_array(&m.to_cols_array().map(f64::from)))
+        .collect();
+    let joints = mesh.joints.as_ref().unwrap();
+    let weights = mesh.weights.as_ref().unwrap();
+    let mut maximum = 0.0_f64;
+    for (i, position) in mesh.positions.iter().enumerate() {
+        let p = Vec3::from_array(*position).as_dvec3();
+        let weights = canonical_staged_weights(weights[i]);
+        let mut reference = glam::DVec3::ZERO;
+        for (slot, weight) in weights.into_iter().enumerate() {
+            let matrix = matrices
+                .get(joints[i][slot] as usize)
+                .copied()
+                .unwrap_or(glam::DMat4::IDENTITY);
+            reference += matrix.transform_point3(p) * f64::from(weight);
+        }
+        maximum = maximum.max(reference.distance(posed[i].as_dvec3()));
+    }
+    maximum
 }
 
 fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[glam::Mat4]) {
@@ -199,6 +246,11 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
     let start = Instant::now();
     let posed: Vec<_> = fixtures.iter().map(|f| skin(f.mesh, palette)).collect();
     let skin_time = start.elapsed();
+    let skin64 = fixtures
+        .iter()
+        .zip(&posed)
+        .map(|(f, p)| skin_residual(f.mesh, palette, p))
+        .fold(0.0_f64, f64::max);
     let mut timing = Timings::default();
     let results: Vec<_> = fixtures
         .iter()
@@ -240,10 +292,12 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
     note(
         "Expanded pose seams and timing",
         &format!(
-            "{label} selected={choices:?} skin_ms={:.3} bvh_ms={:.3} witness_ms={:.3} sample_ms={:.3} oracle_ms={:.3} seam_ms={:.3} {seams}",
+            "{label} selected={choices:?} skin_ms={:.3} skin64={skin64:.9} bvh_ms={:.3} witness_ms={:.3} outward_ms={:.3} cheap_ms={:.3} sample_ms={:.3} oracle_ms={:.3} seam_ms={:.3} {seams}",
             skin_time.as_secs_f64() * 1000.0,
             timing.build.as_secs_f64() * 1000.0,
             timing.witness.as_secs_f64() * 1000.0,
+            timing.outward.as_secs_f64() * 1000.0,
+            timing.cheap.as_secs_f64() * 1000.0,
             timing.sample.as_secs_f64() * 1000.0,
             timing.oracle.as_secs_f64() * 1000.0,
             seam_time.as_secs_f64() * 1000.0

@@ -79,9 +79,13 @@ fn build_cut(dag: &ClusterDag, eye: Vec3) -> Cut {
         pixels_per_unit: 1303.7,
         threshold: 1.0,
     };
-    let selected = dag.select(&view);
+    build_cut_for_view(dag, &view)
+}
+
+fn build_cut_for_view(dag: &ClusterDag, view: &DagView) -> Cut {
+    let selected = dag.select(view);
     assert!(!selected.is_empty());
-    assert_eq!(selected, dag.walk(&view).clusters);
+    assert_eq!(selected, dag.walk(view).clusters);
     let clusters = dag.clusters();
     let mut levels = BTreeSet::new();
     let mut triangles = Vec::new();
