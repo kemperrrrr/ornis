@@ -1,5 +1,7 @@
 //! Research-only pose-dependent selection from complete precomputed cuts.
 //! Not a runtime algorithm or a floating-point-certified bound.
+
+mod study;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -12,7 +14,7 @@ use super::{mannequin, mannequin_fixtures};
 
 /// A selected cut is an experimental result only; Source means rendering
 /// the original, not a finest DAG cut whose coverage was merely assumed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Cut(usize),
     Source,
@@ -24,8 +26,16 @@ struct Candidate {
     bound: f64,
 }
 
-fn choose(candidates: &[Candidate], budget: f64, supported: bool) -> Choice {
-    if !supported || !budget.is_finite() || budget < 0.0 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Assurance {
+    /// Explicitly opt into an uncertified, research-only estimate.
+    Experimental,
+    /// No candidate is certified yet, so strict selection must use Source.
+    Certified,
+}
+
+fn choose(candidates: &[Candidate], budget: f64, supported: bool, assurance: Assurance) -> Choice {
+    if assurance == Assurance::Certified || !supported || !budget.is_finite() || budget < 0.0 {
         return Choice::Source;
     }
     candidates
@@ -159,7 +169,7 @@ fn report_fixture(
         write!(
             detail,
             " budget={budget:.6}:{:?}",
-            choose(&candidates, budget, true)
+            choose(&candidates, budget, true, Assurance::Experimental)
         )
         .unwrap();
     }
@@ -188,6 +198,32 @@ fn witness_bounds_cover_triangle_interior_and_both_directions() {
 }
 
 #[test]
+fn rounded_witness_is_not_a_certificate_at_the_budget_boundary() {
+    // For binary64, this representable value is below the exact sqrt(3).
+    // Compare squared integer significands, not rounded floating-point squares.
+    let lower = f64::from_bits(0x3ffb_b67a_e858_4caa);
+    let significand = u128::from((1_u64 << 52) | (lower.to_bits() & ((1_u64 << 52) - 1)));
+    assert!(significand * significand < (3_u128 << 104));
+    let observed = triangle_witness_bound([Vec3::ONE; 3], [Vec3::ZERO; 3]);
+    assert_eq!(observed, lower);
+    let candidate = Candidate {
+        triangles: 1,
+        bound: observed,
+    };
+    assert_eq!(
+        choose(&[candidate], lower, true, Assurance::Experimental),
+        Choice::Cut(0)
+    );
+    assert_eq!(
+        choose(&[candidate], lower, true, Assurance::Certified),
+        Choice::Source
+    );
+    // The real separation between (1,1,1) and (0,0,0) is sqrt(3),
+    // so this estimated decision would exceed that exact budget. A strict
+    // consumer must reject the uncertified estimate and render Source.
+}
+
+#[test]
 fn selection_changes_with_pose_and_falls_back_on_invalid_inputs() {
     let source = [Vec3::ZERO, Vec3::X, Vec3::Y];
     let same = Surface::new(&[[0, 1, 2]], &source);
@@ -201,21 +237,42 @@ fn selection_changes_with_pose_and_falls_back_on_invalid_inputs() {
         bound: symmetric_bound(&same, &displaced).unwrap().0,
         ..safe
     };
-    assert_eq!(choose(&[safe], 0.1, true), Choice::Cut(0));
-    assert_eq!(choose(&[deformed], 0.1, true), Choice::Source);
-    assert_eq!(choose(&[safe], 0.1, false), Choice::Source);
-    assert_eq!(choose(&[safe], f64::NAN, true), Choice::Source);
-    assert_eq!(choose(&[], 1.0, true), Choice::Source);
+    assert_eq!(
+        choose(&[safe], 0.1, true, Assurance::Experimental),
+        Choice::Cut(0)
+    );
+    assert_eq!(
+        choose(&[deformed], 0.1, true, Assurance::Experimental),
+        Choice::Source
+    );
+    assert_eq!(
+        choose(&[safe], 0.1, false, Assurance::Experimental),
+        Choice::Source
+    );
+    assert_eq!(
+        choose(&[safe], f64::NAN, true, Assurance::Experimental),
+        Choice::Source
+    );
+    assert_eq!(
+        choose(&[], 1.0, true, Assurance::Experimental),
+        Choice::Source
+    );
     let malformed = Candidate {
         bound: f64::NAN,
         ..safe
     };
-    assert_eq!(choose(&[malformed], 1.0, true), Choice::Source);
+    assert_eq!(
+        choose(&[malformed], 1.0, true, Assurance::Experimental),
+        Choice::Source
+    );
     let dense = Candidate {
         triangles: 10,
         ..safe
     };
-    assert_eq!(choose(&[dense, safe], 0.1, true), Choice::Cut(1));
+    assert_eq!(
+        choose(&[dense, safe], 0.1, true, Assurance::Experimental),
+        Choice::Cut(1)
+    );
 }
 
 #[test]
@@ -264,8 +321,14 @@ fn rejected_surfaces_and_nonfinite_candidates_never_select_a_cut() {
         triangles: 1,
         bound: f64::INFINITY,
     };
-    assert_eq!(choose(&[unbounded], 1.0, true), Choice::Source);
-    assert_eq!(choose(&[unbounded], -1.0, true), Choice::Source);
+    assert_eq!(
+        choose(&[unbounded], 1.0, true, Assurance::Experimental),
+        Choice::Source
+    );
+    assert_eq!(
+        choose(&[unbounded], -1.0, true, Assurance::Experimental),
+        Choice::Source
+    );
 }
 
 #[test]

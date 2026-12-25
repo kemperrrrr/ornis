@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use glam::{Mat4, Vec3};
 use ornis_animation::skinning::{blend_vertex_reference, canonical_staged_weights};
-use ornis_animation::{SkelClip, Skeleton, compose_model_matrices, skinning_matrices};
+use ornis_animation::{JointTrs, SkelClip, Skeleton, compose_model_matrices, skinning_matrices};
 use ornis_app::anim_wiring::{skel_clip_from_loaded, skeleton_from_loaded};
 use ornis_assets::cluster_dag::{BvhChildren, ClusterDag, DagAttributes};
 use ornis_gltf::LoadedMesh;
@@ -105,7 +105,7 @@ fn posed_bounds(boxes: &[Bounds], palette: &[Mat4]) -> Bounds {
     result
 }
 
-fn palette(skeleton: &Skeleton, clip: Option<(&SkelClip, f32)>) -> Vec<Mat4> {
+fn sample_locals(skeleton: &Skeleton, clip: Option<(&SkelClip, f32)>) -> Vec<JointTrs> {
     let mut locals = skeleton.rest.to_vec();
     if let Some((clip, time)) = clip {
         let mut seen = vec![false; locals.len()];
@@ -121,6 +121,10 @@ fn palette(skeleton: &Skeleton, clip: Option<(&SkelClip, f32)>) -> Vec<Mat4> {
             local.scale = track.scale.sample(time).unwrap_or(local.scale);
         }
     }
+    locals
+}
+
+fn palette_from_locals(skeleton: &Skeleton, locals: &[JointTrs]) -> Vec<Mat4> {
     let matrices: Vec<_> = locals
         .iter()
         .map(|local| {
@@ -131,6 +135,10 @@ fn palette(skeleton: &Skeleton, clip: Option<(&SkelClip, f32)>) -> Vec<Mat4> {
     compose_model_matrices(skeleton, &matrices, &Mat4::IDENTITY, &mut models)
         .expect("valid skeleton");
     skinning_matrices(&models, &skeleton.inverse_bind)
+}
+
+fn palette(skeleton: &Skeleton, clip: Option<(&SkelClip, f32)>) -> Vec<Mat4> {
+    palette_from_locals(skeleton, &sample_locals(skeleton, clip))
 }
 
 fn skin(mesh: &LoadedMesh, palette: &[Mat4]) -> Vec<Vec3> {
