@@ -24,7 +24,8 @@ including duplicates and winding (up to cyclic rotation). This check is
 fail-closed on an empty source or invalid index-buffer length. It avoids
 positional welding, but presumes both inputs refer to the same immutable
 primitive and skinning attributes; it is not a geometric or GPU certificate.
-The release results below predate that additional check; a new run is needed.
+A subsequent release run (`160158959653`, commit `d02cee3a`) found exact
+source-to-leaf agreement for all four primitives.
 
 This verifies **combinatorial provenance of meshlets only**. It assumes the
 trace faithfully describes its companion DAG. More importantly, a
@@ -82,5 +83,7 @@ not acquire a macOS runner. Its next attempt ran and failed the within-run
 reported auto and linear p50s 13.172 and 9.464 ms. The ratio is a paired
 statistic, not necessarily the ratio of the two displayed medians. The test
 is unrelated to the *experimental* trace path, but causation is not known;
-a further same-commit rerun was launched to investigate. The limit was not
-changed and failure was not dismissed as noise. Result pending.
+a further same-commit rerun passed. Its displayed CPU p50s were 7.431 ms
+auto and 7.798 ms linear, compared with 13.172 and 9.464 ms in the failure.
+This establishes that the failure did not reproduce on that repeat, not why
+it happened. The limit was not changed and failure is not dismissed as noise.

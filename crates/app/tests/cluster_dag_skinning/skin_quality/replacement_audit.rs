@@ -144,13 +144,17 @@ pub(super) fn measure(dag: &ClusterDag, history: &DagProvenance) -> Audit {
 #[test]
 fn exact_index_boundary_detects_split_but_not_missing_closed_surface() {
     let patch = [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]];
-    let reduced = [[0, 1, 2], [0, 2, 3]];
-    let split = [[0, 5, 2], [5, 1, 2], [0, 2, 3]];
-    assert_eq!(boundary_triangles(&patch), boundary_triangles(&reduced));
-    assert_ne!(boundary_triangles(&patch), boundary_triangles(&split));
+    let expected = boundary_triangles(&patch);
+    for (candidate, should_match) in [
+        (vec![[0, 1, 2], [0, 2, 3]], true),
+        (vec![[0, 5, 2], [5, 1, 2], [0, 2, 3]], false),
+    ] {
+        assert_eq!(boundary_triangles(&candidate) == expected, should_match);
+    }
     let shell = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
-    let mut both = shell.to_vec();
-    both.extend(shell.iter().map(|tri| tri.map(|v| v + 4)));
+    let both: Vec<_> = (0..2)
+        .flat_map(|offset| shell.iter().map(move |tri| tri.map(|v| v + 4 * offset)))
+        .collect();
     // Disjoint closed shell loss leaves no boundary; lineage alone also
     // cannot prove the replacement's geometric surface was preserved.
     assert_eq!(boundary_triangles(&both), boundary_triangles(&shell));

@@ -66,74 +66,6 @@ jobs:
   #   reset. The `pull_request` event runs the PR's own workflow files, so
   #   such a change is visible only in the diff under `.github/` — catching
   #   it is the owner's review (no CODEOWNERS: single-owner repo).
-  pose-research-temporary:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      CARGO_INCREMENTAL: 0
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift
-      - name: Install system dependencies
-        run: .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config mesa-vulkan-drivers mold libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: quality
-      - name: Run expanded CPU study and publish compact report
-        shell: bash
-        run: |
-          mkdir -p target
-          set +e
-          cargo test --locked --release -p ornis-assets traced_build_preserves_dag_and_checks_real_frontiers -- --nocapture > target/pose-study.log 2>&1
-          status=$?
-          if [ "$status" -eq 0 ]; then
-            cargo test --locked --release -p ornis-app --test cluster_dag_skinning real_dag_mixed_cut_is_inspected_and_rejected -- --nocapture >> target/pose-study.log 2>&1
-            status=$?
-          fi
-          if [ "$status" -eq 0 ]; then
-            cargo test --locked --release -p ornis-app --test cluster_dag_skinning expanded_pose_study -- --ignored --nocapture >> target/pose-study.log 2>&1
-            status=$?
-          fi
-          python3 -c 'import base64,gzip,pathlib; s=base64.b64encode(gzip.compress(pathlib.Path("target/pose-study.log").read_bytes())).decode(); [print(f"::notice title=pose-study-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
-          exit "$status"
-      - name: Upload study output
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: expanded-pose-study
-          path: target/pose-study.log
-          if-no-files-found: warn
-
-  # Approval is per-head: the owner's `baseline-bump-approved` label must
-  # not carry over to a later push (or a reopen after pushes to a closed
-  # PR, which fire no `synchronize`) that grows the baseline further.
-  # Threat model:
-  # - Runs on the `pull_request` event: the token never gets secrets and,
-  #   for fork PRs, is read-only. NOT `pull_request_target` — that would
-  #   run with a write token in the context of untrusted PR content. This
-  #   job additionally checks out nothing and runs no PR code: it only
-  #   calls the REST API through `gh`, and its only inputs (PR number,
-  #   repository) are passed via `env`, never interpolated into the script.
-  # - Permissions are scoped to this job: `pull-requests: write` is the
-  #   minimum that lets `DELETE .../labels/<name>` work; `contents` and
-  #   everything else is `none` (a job-level `permissions` block replaces
-  #   the workflow default). Fork PR + label present => the DELETE is
-  #   forbidden => the job fails red and `fast` below fails with it
-  #   (fail closed), instead of silently honouring a stale label.
-  # - No race with the guard: `fast` runs only after this job, so it can
-  #   never read the previous head's label. `run_attempt == 1` keeps the
-  #   owner flow working: «set the label, then Re-run jobs» reruns with
-  #   attempt >= 2 and must NOT strip the label just set.
-  # - Out of scope: a PR that edits this job (or `fast`) to dodge the
-  #   reset. The `pull_request` event runs the PR's own workflow files, so
-  #   such a change is visible only in the diff under `.github/` — catching
-  #   it is the owner's review (no CODEOWNERS: single-owner repo).
   reset-approval:
     if: github.event_name == 'pull_request' && github.run_attempt == 1
     runs-on: ubuntu-latest
@@ -258,10 +190,6 @@ jobs:
 
       - name: Verify rustqual version (vendored fork)
         run: ./third_party/rustqual/target/release/rustqual --version
-      - name: Temporary quality diagnostics
-        run: |
-          ./third_party/rustqual/target/release/rustqual --format json --no-fail > /tmp/rq.json
-          python3 -c 'import json,gzip,base64; d=json.load(open("/tmp/rq.json")); match=lambda v: "cluster_dag" in json.dumps(v) or "skin_quality" in json.dumps(v); o={k:[v for v in d.get(k,[]) if match(v)] for k in ("fragments","boilerplate","dead_code")}; o["srp"]=[v for v in (d.get("srp") or {}).get("module_warnings",[]) if match(v)]; s=base64.b64encode(gzip.compress(json.dumps(o).encode())).decode(); [print(f"::notice title=rq-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
 
       # RAT-24: read the owner-approval label live from the PR API instead
       # of the event payload, so labeling needs no workflow trigger (and

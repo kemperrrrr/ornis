@@ -236,6 +236,7 @@ impl ClusterDag {
     /// The trace checks a combinatorial frontier, not geometric coverage or
     /// seam safety. Normal builds do not allocate this trace.
     #[must_use]
+    // qual:api — opt-in diagnostic builder exposed to cross-crate research consumers.
     pub fn build_with_provenance(
         positions: &[[f32; 3]],
         indices: &[u32],

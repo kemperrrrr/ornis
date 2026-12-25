@@ -38,6 +38,7 @@ pub struct DagProvenance {
 impl DagProvenance {
     /// Reductions in build order.
     #[must_use]
+    // qual:api — public diagnostic trace accessor or validator.
     pub fn reductions(&self) -> &[DagReduction] {
         &self.reductions
     }
@@ -50,6 +51,7 @@ impl DagProvenance {
 
     /// Number of successful group reductions recorded.
     #[must_use]
+    // qual:api — public diagnostic trace accessor or validator.
     pub fn reduction_count(&self) -> usize {
         self.reductions.len()
     }
@@ -96,6 +98,7 @@ impl DagProvenance {
     /// Whether a cut expands to every recorded level-zero cluster exactly
     /// once. This is a combinatorial check, not a rendering certificate.
     #[must_use]
+    // qual:api — public diagnostic trace accessor or validator.
     pub fn is_frontier(&self, cut: &[u32]) -> bool {
         self.frontier_reductions(cut).is_some()
     }
