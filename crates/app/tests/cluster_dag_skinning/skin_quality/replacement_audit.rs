@@ -212,6 +212,14 @@ fn exact_index_boundary_detects_split_but_not_missing_closed_surface() {
     // cannot prove the replacement's geometric surface was preserved.
     assert_eq!(boundary_triangles(&both), boundary_triangles(&shell));
     assert_eq!(boundary_triangles(&[[0, 1, 1]]), Err(Failure::Invalid));
+    let before = boundary_triangles(&[[0, 1, 2]]).unwrap();
+    let after = boundary_triangles(&[[3, 4, 5]]).unwrap();
+    let positions = [0, 1, 2, 0, 1, 2];
+    let skin = [0, 1, 2, 0, 1, 9];
+    let pos = |i: u32| Some(positions[i as usize]);
+    let skinned = |i: u32| Some((positions[i as usize], skin[i as usize]));
+    assert_eq!(signatures(&before, pos), signatures(&after, pos));
+    assert_ne!(signatures(&before, skinned), signatures(&after, skinned));
 }
 
 #[test]
@@ -222,16 +230,4 @@ fn source_leaf_comparison_preserves_winding_and_multiplicity() {
     assert!(!same_faces(&source, &[[0, 1, 2], [0, 1, 2]]));
     assert!(!same_faces(&source, &[[0, 1, 2]]));
     assert!(!same_faces(&[], &[]));
-}
-
-#[test]
-fn directed_signatures_distinguish_coincident_vertices_with_different_skin() {
-    let before = boundary_triangles(&[[0, 1, 2]]).unwrap();
-    let after = boundary_triangles(&[[3, 4, 5]]).unwrap();
-    let positions = [0, 1, 2, 0, 1, 2];
-    let skin = [0, 1, 2, 0, 1, 9];
-    let pos = |i: u32| Some(positions[i as usize]);
-    let skinned = |i: u32| Some((positions[i as usize], skin[i as usize]));
-    assert_eq!(signatures(&before, pos), signatures(&after, pos));
-    assert_ne!(signatures(&before, skinned), signatures(&after, skinned));
 }

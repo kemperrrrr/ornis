@@ -18,11 +18,11 @@ const TARGET_RATIO: usize = 2;
 type Boundary = BTreeMap<(u32, u32), bool>;
 
 pub(super) fn indexed_boundary(indices: &[u32]) -> Option<Boundary> {
-    if indices.is_empty() || !indices.len().is_multiple_of(3) {
+    if indices.is_empty() || !indices.len().is_multiple_of(TRIANGLE_CORNERS) {
         return None;
     }
     let mut edges = BTreeMap::<(u32, u32), (u32, u32)>::new();
-    for t in indices.chunks_exact(3) {
+    for t in indices.chunks_exact(TRIANGLE_CORNERS) {
         for (from, to) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             if from == to {
                 return None;

@@ -81,7 +81,7 @@ jobs:
             ORNIS_INDEXED_EXPERIMENT=1 cargo test --locked --release -p ornis-app --test cluster_dag_skinning expanded_pose_study -- --ignored --nocapture >> target/pose-study.log 2>&1
             status=$?
           fi
-          python3 -c 'import base64,gzip,pathlib; lines=pathlib.Path("target/pose-study.log").read_bytes().splitlines(); phase=False; out=[]; exec("for line in lines:\n if b"=== INDEXED EXPERIMENT ===" in line: phase=True\n if b"Provenance fixture" in line or b"test result" in line or b"=== INDEXED EXPERIMENT ===" in line or (phase and (b"Expanded pose selection" in line or b"Expanded pose seams and timing" in line)): out.append(line)"); s=base64.b64encode(gzip.compress(b"\n".join(out),9)).decode(); [print(f"::notice title=pose-study-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
+          python3 -c 'import base64,gzip,pathlib; b,sep,e=pathlib.Path("target/pose-study.log").read_bytes().partition(b"=== INDEXED EXPERIMENT ==="); keep=lambda raw,terms: b"\n".join(l for l in raw.splitlines() if any(t in l for t in terms)); a=(b"Provenance fixture",b"test result"); o=keep(b,a)+b"\n"+sep+b"\n"+keep(e,a+(b"Expanded pose selection",b"Expanded pose seams and timing")); s=base64.b64encode(gzip.compress(o,9)).decode(); [print(f"::notice title=pose-study-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]' || exit $?
           exit "$status"
       - name: Upload study output
         if: always()
