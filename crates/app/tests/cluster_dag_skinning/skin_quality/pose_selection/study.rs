@@ -13,6 +13,7 @@ use super::super::super::{
     Skeleton, canonical_staged_weights, palette, palette_from_locals, sample_locals, skin,
 };
 use super::super::{Fixture, fixture_with_builder, junctions, seams, surface, view_origin};
+use super::identity::same_indexed_triangles;
 use super::{
     Assurance, Candidate, Choice, Surface, choose, edge_audit, oracle64, outward, supported,
     symmetric_bound,
@@ -77,18 +78,6 @@ fn seam_report(fixtures: &[Fixture<'_>], posed: &[Vec<Vec3>], choices: &[Choice]
         junction.max_cluster,
         junction.max_material
     )
-}
-
-fn same_indexed_triangles(a: &[[u32; 3]], b: &[[u32; 3]]) -> bool {
-    let sorted = |triangles: &[[u32; 3]]| {
-        let mut triangles = triangles.to_vec();
-        for triangle in &mut triangles {
-            triangle.sort_unstable();
-        }
-        triangles.sort_unstable();
-        triangles
-    };
-    sorted(a) == sorted(b)
 }
 
 /// Independent f64 plane residual for each sampled triangle centroid.
@@ -488,14 +477,6 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str], indexe
             &pose,
         );
     }
-}
-
-#[test]
-fn triangle_identity_check_preserves_multiplicity() {
-    let a = [[0, 1, 2], [2, 3, 0]];
-    assert!(same_indexed_triangles(&a, &[[3, 0, 2], [2, 1, 0]]));
-    assert!(!same_indexed_triangles(&a, &[[0, 1, 2], [0, 1, 2]]));
-    assert!(!same_indexed_triangles(&a, &[[0, 1, 2]]));
 }
 
 #[test]

@@ -81,7 +81,7 @@ jobs:
             ORNIS_INDEXED_EXPERIMENT=1 cargo test --locked --release -p ornis-app --test cluster_dag_skinning expanded_pose_study -- --ignored --nocapture >> target/pose-study.log 2>&1
             status=$?
           fi
-          python3 -c 'import base64,gzip,pathlib; s=base64.b64encode(gzip.compress(pathlib.Path("target/pose-study.log").read_bytes())).decode(); [print(f"::notice title=pose-study-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
+          python3 -c 'import base64,gzip,pathlib; lines=pathlib.Path("target/pose-study.log").read_bytes().splitlines(); phase=False; out=[]; exec("for line in lines:\n if b"=== INDEXED EXPERIMENT ===" in line: phase=True\n if b"Provenance fixture" in line or b"test result" in line or b"=== INDEXED EXPERIMENT ===" in line or (phase and (b"Expanded pose selection" in line or b"Expanded pose seams and timing" in line)): out.append(line)"); s=base64.b64encode(gzip.compress(b"\n".join(out),9)).decode(); [print(f"::notice title=pose-study-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
           exit "$status"
       - name: Upload study output
         if: always()
@@ -242,7 +242,7 @@ jobs:
       - name: Temporary quality diagnostics
         run: |
           ./third_party/rustqual/target/release/rustqual --format json --no-fail > /tmp/rq.json
-          python3 -c 'import json,gzip,base64; d=json.load(open("/tmp/rq.json")); match=lambda v: "cluster_dag" in json.dumps(v) or "skin_quality" in json.dumps(v); o={k:[v for v in d.get(k,[]) if match(v)] for k in ("fragments","boilerplate","dead_code")}; o["srp"]=[v for v in (d.get("srp") or {}).get("module_warnings",[]) if match(v)]; s=base64.b64encode(gzip.compress(json.dumps(o).encode())).decode(); [print(f"::notice title=rq-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
+          python3 -c 'import json,gzip,base64; d=json.load(open("/tmp/rq.json")); match=lambda v: "cluster_dag" in json.dumps(v) or "skin_quality" in json.dumps(v); o={k:[v for v in d.get(k,[]) if match(v)] for k in ("fragments","boilerplate","dead_code")}; o["srp"]=[v for v in (d.get("srp") or {}).get("module_warnings",[]) if match(v)]; o["magic"]=[v for v in d.get("functions",[]) if match(v) and (v.get("complexity") or {}).get("magic_numbers")]; s=base64.b64encode(gzip.compress(json.dumps(o).encode())).decode(); [print(f"::notice title=rq-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
 
       # RAT-24: read the owner-approval label live from the PR API instead
       # of the event payload, so labeling needs no workflow trigger (and

@@ -2,6 +2,7 @@
 //! Not a runtime algorithm or a floating-point-certified bound.
 
 mod edge_audit;
+mod identity;
 mod mixed_dag;
 mod oracle64;
 mod outward;
