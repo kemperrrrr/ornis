@@ -138,6 +138,43 @@ pub fn hessian_lin(inv_mass: f32, dt: f32) -> f32 {
     h
 }
 
+/// Implicit mass-proportional (Rayleigh) damping rate `c/h` of a deformable
+/// particle: `damping / dt` for a positive rate, `0.0` otherwise.
+///
+/// Shared by the CPU deform sweep (`DeformableBody::solve_sweep_inner`),
+/// [`stamp_particle_damping`] and the colour-ordered reference so the sign and
+/// zero-rate rule cannot diverge between CPU and device.
+#[inline(always)]
+pub fn particle_damping_over_h(damping: f32, dt: f32) -> f32 {
+    if damping > 0.0 { damping / dt } else { 0.0 }
+}
+
+/// Stamp implicit mass-proportional damping of one particle into the top-left
+/// `3×3` of the assembled `6×6` (`h`) and the linear residual (`b`).
+///
+/// Mass-proportional damping is a property of the vertex's body, not of an
+/// element: it enters once per particle as `c/h` on the three linear diagonal
+/// entries and `c/h·(x − prev_x)` in the residual, where `prev_x` is the
+/// step-start position (`pos0` of the staged particle record). Constant
+/// indices keep `h` in registers for the backend.
+#[inline(always)]
+pub fn stamp_particle_damping(
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    damping: f32,
+    dt: f32,
+    pos: [f32; LINEAR],
+    prev_pos: [f32; LINEAR],
+) {
+    let damp_over_h = particle_damping_over_h(damping, dt);
+    h[0] += damp_over_h;
+    h[7] += damp_over_h;
+    h[14] += damp_over_h;
+    b[0] += damp_over_h * (pos[0] - prev_pos[0]);
+    b[1] += damp_over_h * (pos[1] - prev_pos[1]);
+    b[2] += damp_over_h * (pos[2] - prev_pos[2]);
+}
+
 /// Hessian entry `value/dt²` (one angular diagonal or world-block entry), or
 /// `0.0` for a degenerate `dt`.
 #[inline(always)]
@@ -530,6 +567,14 @@ pub const DOF_KIND_RIGID: u32 = 0;
 /// `dof_kind` of a deformable particle: 3 DOF, `3×3` linear solve and
 /// position-only integration (orientation stays identity).
 pub const DOF_KIND_PARTICLE: u32 = 1;
+/// Word of the particle mass-proportional damping rate inside a rung-3 system
+/// record (`pad[1]`).
+///
+/// The second trailing pad word of the 40-word record: `0.0` for rigid bodies
+/// (which already carry their own joint/drive damping), `c` in 1/s for a
+/// particle vertex. `pos0.xyz` of the same record is the particle's step-start
+/// position `prev_x`, so no extra position staging is needed.
+pub const MULTI_PARTICLE_DAMPING_WORD: u32 = 39;
 
 /// Words per packed element record (#350 scene ABI).
 ///
@@ -594,8 +639,9 @@ pub const ELEMENT_MEMBRANE_REST_AREA: u32 = 4;
 pub const ELEMENT_MEMBRANE_MU: u32 = 5;
 /// Membrane payload word: surface first Lamé parameter (N/m).
 pub const ELEMENT_MEMBRANE_LAMBDA: u32 = 6;
-/// Membrane payload word: damping rate (1/s, `0`: body damping is declined
-/// by the device projection).
+/// Membrane payload word: reserved per-element damping slot (`0` — body
+/// mass-proportional damping is staged per vertex in
+/// [`MULTI_PARTICLE_DAMPING_WORD`], not per incident element).
 pub const ELEMENT_MEMBRANE_DAMPING: u32 = 7;
 /// Last of the four membrane `Dm^-1` payload words (`dm_inv[1][1]`).
 pub const ELEMENT_MEMBRANE_DM_INV_LAST: u32 = ELEMENT_MEMBRANE_DM_INV + 3;
@@ -608,23 +654,25 @@ pub const ELEMENT_TET_REST_VOLUME: u32 = 9;
 pub const ELEMENT_TET_MU: u32 = 10;
 /// Tet payload word: first Lamé parameter.
 pub const ELEMENT_TET_LAMBDA: u32 = 11;
-/// Tet payload word: damping rate (1/s, `0`: body damping is declined by the
-/// device projection).
+/// Tet payload word: reserved per-element damping slot (`0` — body
+/// mass-proportional damping is staged per vertex in
+/// [`MULTI_PARTICLE_DAMPING_WORD`], not per incident tet).
 pub const ELEMENT_TET_DAMPING: u32 = 12;
 
 /// Bend payload word: rest dihedral angle (rad).
 pub const ELEMENT_BEND_REST_ANGLE: u32 = 0;
 /// Bend payload word: angular stiffness (N m/rad).
 pub const ELEMENT_BEND_STIFFNESS: u32 = 1;
-/// Bend payload word: damping rate (1/s, `0` in M2).
+/// Bend payload word: reserved per-element damping slot (`0` — body damping
+/// lives in [`MULTI_PARTICLE_DAMPING_WORD`]).
 pub const ELEMENT_BEND_DAMPING: u32 = 2;
 
 /// Edge payload word: rest length (m), relative to [`SCENE_ELEMENT_PAYLOAD`].
 pub const ELEMENT_EDGE_REST: u32 = 0;
 /// Edge payload word: penalty stiffness (N/m).
 pub const ELEMENT_EDGE_STIFFNESS: u32 = 1;
-/// Edge payload word: damping rate (1/s, `0` in M1: body damping is still
-/// declined before staging).
+/// Edge payload word: reserved per-element damping slot (`0` — body damping
+/// lives in [`MULTI_PARTICLE_DAMPING_WORD`]).
 pub const ELEMENT_EDGE_DAMPING: u32 = 2;
 
 // Contact scene layout: the host reuses these constants for packing.
@@ -4819,6 +4867,17 @@ pub fn cs_main_multi(
                 elements: count.field_u32::<5>(),
             },
         );
+        // Mass-proportional body damping (`c/h` diagonal, `c/h·(x − prev_x)`
+        // residual) stamps once per vertex after the element rows, matching
+        // `DeformableBody::solve_sweep_inner` on the CPU.
+        stamp_particle_damping(
+            &mut h,
+            &mut b,
+            systems.load(base + MULTI_PARTICLE_DAMPING_WORD),
+            dt,
+            pos,
+            load_vec3(&systems, base + SYS_POS0_WORD),
+        );
         solve_particle_lane(&h, &b, &poses, &delta, &ok_flags, index);
         return;
     }
@@ -5334,5 +5393,32 @@ mod tests {
         );
         assert_eq!(grad, [0.0; 3]);
         assert_eq!(hess, [[0.0; 3]; 3]);
+    }
+
+    #[test]
+    fn particle_damping_stamps_diagonal_and_prev_position_residual() {
+        assert_eq!(particle_damping_over_h(3.0, 0.5), 6.0);
+        assert_eq!(particle_damping_over_h(0.0, 0.5), 0.0);
+        assert_eq!(particle_damping_over_h(-2.0, 0.5), 0.0);
+
+        let mut h = [0.0f32; MATRIX_ELEMS];
+        let mut b = [0.0f32; DOF];
+        h[7] = 10.0;
+        b[3] = 4.0;
+        stamp_particle_damping(&mut h, &mut b, 3.0, 0.5, [1.0, 3.0, -2.0], [0.0, 1.0, 0.5]);
+        assert_eq!(h[0], 6.0);
+        assert_eq!(h[7], 16.0);
+        assert_eq!(h[14], 6.0);
+        assert_eq!(h[1], 0.0, "off-diagonal stays untouched");
+        assert_eq!(b[0], 6.0);
+        assert_eq!(b[1], 12.0);
+        assert_eq!(b[2], -15.0);
+        assert_eq!(b[3], 4.0, "angular residual stays untouched");
+
+        // Zero or negative rate is an exact identity on the assembled system.
+        let (h0, b0) = (h, b);
+        stamp_particle_damping(&mut h, &mut b, 0.0, 0.5, [9.0; 3], [1.0; 3]);
+        assert_eq!(h, h0);
+        assert_eq!(b, b0);
     }
 }

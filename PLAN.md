@@ -1521,11 +1521,13 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   (C5a/C5b) и attachment-ряды не входят: непроникновение гарантируется
   только для найденных пар и измеряется тестами (fold без пересечений,
   тетр-куб на полу без инверсии), а truncation-гарантия — остаток #350.
-  **2026-12-25 (issue #350, M0–M4):** GPU-перенос деформируемых влит в
+  **2026-12-25 (issue #350, M0–M4 и #628):** GPU-перенос деформируемых влит в
   `master` (PR #537/#547/#560/#574/#590): единый vertex roster, element-
   регион (membrane/bend/tet/edge), weighted self-collision и particle–rigid
-  coupling на устройстве; демпфирование не перенесено (типизированный
-  отказ → CPU-фолбэк), non-penetration — M5; путь opt-in и default off,
+  coupling на устройстве; массово-пропорциональное демпфирование перенесено
+  в #628 (слот `pad[1]` 40-word system-записи, общая `no_std` функция
+  `particle_damping_over_h`); non-penetration — M5, rigid-сторона во
+  взвешенных контактах — #629; путь opt-in и default off,
   подробности — в разделе «Выполнение 2026-09-30» (GPU AVBD rung 3).
   Сущности сейчас нет (поиск `soft|cloth|particle|deform` по крейтам
   пуст; `RigidBody` не подходит — частице не нужны кватернион/инерция).
@@ -1837,9 +1839,11 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   (#574) — Neo-Hookean тетраэдры (tet-cantilever parity, 10k device-шагов
   без NaN); M4 (#590) — weighted vertex–triangle/edge–edge soft rows,
   particle–rigid контакты, трение и warm start, per-colour compaction
-  индекс-листа, mixed pole parity gate. Демпфирование на устройство ещё не
-  перенесено (типизированный отказ → CPU-фолбэк); non-penetration — M5;
-  GPU по-прежнему default off.
+  индекс-листа, mixed pole parity gate. Демпфирование на устройство перенесено
+  (#628): `c/h` в диагональ top-left 3×3 и `c/h·(x − prev_x)` в residual из
+  `pad[1]` записи частицы, `GpuDeformUnsupported::Damping` снят, parity с
+  colour-ordered референсом и 180-шаговая смешанная сцена с 0 fallback'ов;
+  non-penetration — M5; GPU по-прежнему default off.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):
   `pin_body_solver` + coupling-пасс (`couple_cross_joints`: PBD-проекция
   4 релаксации + velocity-импульс, канонический порядок, mass-restore),

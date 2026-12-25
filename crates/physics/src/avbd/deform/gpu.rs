@@ -8,7 +8,8 @@
 //!
 //! Ported rows: sphere contacts (single unit-weight particle per side, one
 //! side a rigid body, or weighted particle sides since M4), membrane, bending,
-//! tet and distance (edge) elements. Damping has no device scene record yet.
+//! tet and distance (edge) elements, and mass-proportional body damping
+//! (#628, staged per particle in `pad[1]` of the system record).
 //! Anything outside that subset is a typed [`GpuDeformUnsupported`] and the
 //! step falls back to the authoritative CPU sweep with one counted fallback.
 
@@ -34,14 +35,6 @@ pub(crate) enum GpuDeformUnsupported {
         body: usize,
         /// Element count of the body.
         elements: usize,
-    },
-    /// Mass-proportional damping has no device scene record yet.
-    #[error("deformable body {body} has damping {damping}, not represented on the device")]
-    Damping {
-        /// Deformable registry index.
-        body: usize,
-        /// Damping rate (1/s).
-        damping: f32,
     },
     /// A weighted contact (more than one participant or a non-unit weight on a
     /// side) also names a rigid endpoint. The device weighted row is
@@ -131,10 +124,11 @@ impl AvbdEngine {
     /// Why the current deformable roster cannot run on the device kernel.
     ///
     /// `None` means the projection is supported: every element is a ported
-    /// kind (since M3: membrane, bending, tet and distance edges), no
-    /// damping, every contact participant in range with finite weights (a
-    /// weighted side is ported since M4; a rigid endpoint on a weighted pair
-    /// is not), every referenced particle in range.
+    /// kind (since M3: membrane, bending, tet and distance edges), mass-
+    /// proportional damping is staged per particle (#628), every contact
+    /// participant is in range with finite weights (a weighted side is ported
+    /// since M4; a rigid endpoint on a weighted pair is not), every referenced
+    /// particle in range.
     pub(crate) fn gpu_deform_projection_error(&self) -> Option<GpuDeformUnsupported> {
         for (index, body) in self.deformables.iter().enumerate() {
             if body
@@ -145,12 +139,6 @@ impl AvbdEngine {
                 return Some(GpuDeformUnsupported::Elements {
                     body: index,
                     elements: body.elements.len(),
-                });
-            }
-            if body.damping != 0.0 {
-                return Some(GpuDeformUnsupported::Damping {
-                    body: index,
-                    damping: body.damping,
                 });
             }
         }
@@ -240,7 +228,8 @@ impl AvbdEngine {
                     body.velocities[particle].to_array(),
                     body.prev_positions[particle].to_array(),
                     body.inertial[particle].to_array(),
-                );
+                )
+                .with_particle_damping(body.damping);
                 let (start, count) = ranges[vertex];
                 system.row_start = start as f32;
                 system.row_count = count as f32;
@@ -443,6 +432,40 @@ mod tests {
             assert_eq!(packed.pen, [0.0; abi::SCENE_ELEMENT_DUAL_SLOTS as usize]);
         }
         assert!(tets > 0, "a tet cube carries tets");
+    }
+
+    /// Damped deformable bodies pass the projection and stage their damping
+    /// rate into word 39 (`pad[1]`) of every particle's system record; rigid
+    /// records keep that lane zero (#628).
+    #[test]
+    fn damped_bodies_stage_particle_damping_without_refusal() {
+        let mut cloth = DeformableBody::cloth_grid(ClothDesc::new(Vec3::ZERO, 4, 4));
+        cloth.damping = 2.5;
+        let mut solid = DeformableBody::tet_cube(TetDesc::new(Vec3::new(3.0, 0.0, 0.0), 0.5, 1));
+        solid.damping = 4.0;
+        let mut engine = AvbdEngine::new(Vec3::ZERO);
+        engine.add_body(RigidBody::new_box(
+            Vec3::new(-3.0, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+        ));
+        engine.add_deformable(cloth);
+        engine.add_deformable(solid);
+        assert_eq!(engine.gpu_deform_projection_error(), None);
+        let systems = engine.gpu_deform_particle_systems();
+        let cloth_particles = engine.deformables[0].particle_count();
+        for (index, system) in systems.iter().enumerate() {
+            assert!(system.is_particle());
+            let expected = if index < cloth_particles { 2.5 } else { 4.0 };
+            assert_eq!(system.pad[1], expected, "particle {index} damping word");
+        }
+        let rigid = GpuAvbdMultiSystem::from_body_state(
+            crate::gpu::GpuAvbdMass::from_body(&engine.bodies[0]),
+            &engine.bodies[0],
+            0,
+            0,
+        );
+        assert_eq!(rigid.pad[1], 0.0, "rigid records keep pad[1] zero");
     }
 
     /// A scene mixing a rigid-rigid pair and soft contacts must give every

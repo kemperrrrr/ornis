@@ -64,8 +64,9 @@
 //! rigid body are still absent (S4). Sleep is an `Engine`-level concern (S6).
 //! Membrane, bending, tet and distance rows run on the GPU device path since
 //! #350 M3; weighted self-collision sides (vertex-triangle, edge-edge) and the
-//! particle-rigid coupling rows since M4. The CPU sweep stays authoritative and
-//! is what a declined scene falls back to.
+//! particle-rigid coupling rows since M4; mass-proportional damping since #628.
+//! The CPU sweep stays authoritative and is what a declined scene falls back
+//! to.
 
 mod api;
 mod bend;
@@ -226,11 +227,7 @@ impl DeformableBody {
             self.rebuild_element_csr();
         }
         let inv_h2 = 1.0 / (h * h);
-        let damp_over_h = if self.damping > 0.0 {
-            self.damping / h
-        } else {
-            0.0
-        };
+        let damp_over_h = ornis_gpu_avbd::particle_damping_over_h(self.damping, h);
         for v in (0..self.positions.len()).rev() {
             let inv_mass = self.inv_masses[v];
             if inv_mass <= 0.0 {
