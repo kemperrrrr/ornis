@@ -18,10 +18,11 @@
 //! kernels read and what the host stages: [`GpuAvbdMass`] and the CPU
 //! references ([`avbd_inertial_hessian_diag`], [`avbd_diag_solve_cpu`],
 //! [`avbd_stamp_row_cpu`], [`avbd_stamp_angular_row_cpu`],
-//! [`avbd_ldl_6x6_cpu`], [`avbd_stage_multi_solve`]), the
-//! [`GpuAvbdStub`]/[`GpuAvbdDispatch`] seam, the rung-2 [`WgpuAvbdSolver`],
-//! and the rung-3 [`WgpuAvbdMultiSolver`]. Host-side rung-3 staging lives on
-//! `AvbdEngine` (`gpu_avbd_multi_systems`, `gpu_avbd_coloring`, …). Rung 3 is
+//! [`avbd_ldl_6x6_cpu`], [`avbd_stage_multi_solve`]), the rung-1
+//! [`AVBD_STUB_ENTRY`]/[`avbd_stub_wgsl`] kernel artifact, the rung-2
+//! [`WgpuAvbdSolver`], and the rung-3 [`WgpuAvbdMultiSolver`]. Host-side
+//! rung-3 staging lives on `AvbdEngine` (`gpu_avbd_multi_systems`,
+//! `gpu_avbd_coloring`, …). Rung 3 is
 //! the full opt-in GPU `AvbdEngine::step`: the device-resident iteration loop
 //! runs every `ITERS` iteration of all colours plus both dual domains in one
 //! submission, keeping poses and dual state in device buffers, and reads poses
@@ -38,7 +39,7 @@ mod multi_dual;
 pub use multi_dual::{AVBD_SCENE_DUAL_ENTRY, avbd_scene_dual_wgsl};
 
 use super::{GpuBodyState, GpuDispatchError};
-use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, SPATIAL_DOF, solve_6x6, world_inertia};
+use crate::avbd::{ANGULAR_OFFSET, SPATIAL_DOF, solve_6x6, world_inertia};
 use crate::body::{BodyType, RigidBody};
 // `AvbdEngine::step_cpu` is inherent; no `PhysicsEngine` trait import needed.
 use bytemuck::Zeroable as _;
@@ -159,116 +160,14 @@ pub fn avbd_diag_solve_cpu(
     out
 }
 // ---------------------------------------------------------------------------
-// STUB spike-interface: rung-1 GPU AVBD kernel
+// Rung-1 GPU AVBD kernel: inertial diagonal solve (`cs_main`)
 // ---------------------------------------------------------------------------
-
-/// STUB dispatch seam for the rung-1 GPU AVBD kernel.
-///
-/// Rung 1 pins the per-body inertial contract in the shader: the kernel
-/// below assembles the lumped Hessian diagonal from the mass roster and
-/// solves the diagonal LDL system (helpers stitched via `helpers(...)`).
-/// Contact rows, the dense 6x6 LDL and device execution are not part of
-/// this seam: they live in the rung-2 [`WgpuAvbdSolver`] and rung-3
-/// [`WgpuAvbdMultiSolver`] below. Stepping through the stub always falls
-/// back to the CPU [`AvbdEngine`]; the kernel moves no engine state yet.
-/// Honest by construction: `runs_on_device` returns `false` until a real
-/// dispatch lands here.
-///
-/// Unwired spike surface (no engine holds one yet), hence `allow(dead_code)`.
-#[allow(dead_code)]
-pub trait GpuAvbdDispatch {
-    /// Advance `engine` by `dt`. CPU fallback until the device path lands.
-    fn step_avbd(&self, engine: &mut AvbdEngine, dt: f32);
-    /// Whether stepping touches the device. `false` while the stub falls back.
-    fn runs_on_device(&self) -> bool;
-}
-
-/// STUB GPU AVBD solver: config + CPU reference, no device path.
-///
-/// Holds only the buffer-size bound a future dispatch will need. Pair with
-/// [`avbd_stub_wgsl`] for the rung-1 kernel source (inertial Hessian
-/// diagonal + diagonal LDL, no contacts yet).
-///
-/// [`AvbdEngine::set_gpu_avbd`] can attach one, but it never dispatches:
-/// `runs_on_device` is always `false`, so attaching is inert and does not
-/// count a GPU fallback. Kept for the dispatch-seam tests; rung-3 device
-/// work uses [`WgpuAvbdMultiSolver`].
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug)]
-pub struct GpuAvbdStub {
-    /// Maximum bodies one future dispatch covers (buffer-size bound only,
-    /// not a physics bound — mirrors the `GpuSequentialImpulse` caps).
-    pub max_bodies: usize,
-}
-
-impl GpuAvbdStub {
-    /// Describe a stub dispatch for up to `max_bodies` bodies.
-    #[allow(dead_code)]
-    pub fn new(max_bodies: usize) -> Self {
-        Self { max_bodies }
-    }
-
-    /// Whether stepping touches the device. Always `false` on the stub.
-    pub fn runs_on_device(&self) -> bool {
-        false
-    }
-
-    /// Honest CPU reference: steps the CPU AVBD engine in place
-    /// (non-recursive; does not consult any attached GPU dispatch).
-    pub fn step_cpu(&self, engine: &mut AvbdEngine, dt: f32) {
-        engine.step_cpu(dt);
-    }
-
-    /// Build the device mass roster for `bodies`: one [`GpuAvbdMass`] per
-    /// body (dynamics carry their mass model, everything else zeroes).
-    /// Pure (no device); the future dispatch will upload this verbatim.
-    /// Entries mirror [`avbd_inertial_hessian_diag`]'s inputs exactly.
-    #[allow(dead_code)]
-    pub fn mass_roster(&self, bodies: &[RigidBody]) -> Vec<GpuAvbdMass> {
-        bodies.iter().map(GpuAvbdMass::from_body).collect()
-    }
-
-    /// CPU reference for the rung-1 device dispatch: assemble the inertial
-    /// Hessian diagonal per body and solve the diagonal LDL system —
-    /// exactly what `cs_main` computes per invocation. The future
-    /// device path validates against this (tolerance, never bit-identical).
-    /// Returns `None` only on a body/rhs length mismatch.
-    #[allow(dead_code)]
-    pub fn stage_diag_solve(
-        &self,
-        bodies: &[RigidBody],
-        rhs: &[[f32; SPATIAL_DOF]],
-        dt: f32,
-    ) -> Option<Vec<[f32; SPATIAL_DOF]>> {
-        if bodies.len() != rhs.len() {
-            return None;
-        }
-        bodies
-            .iter()
-            .zip(rhs.iter())
-            .map(|(b, r)| {
-                let m = GpuAvbdMass::from_body(b);
-                let h = avbd_inertial_hessian_diag(m.inv_mass, m.inertia, dt);
-                Some(avbd_diag_solve_cpu(h, *r))
-            })
-            .collect()
-    }
-}
-
-impl GpuAvbdDispatch for GpuAvbdStub {
-    fn step_avbd(&self, engine: &mut AvbdEngine, dt: f32) {
-        self.step_cpu(engine, dt);
-    }
-
-    fn runs_on_device(&self) -> bool {
-        self.runs_on_device()
-    }
-}
 
 /// Rung-1 entry point of the translated module.
 ///
-/// The stub has no pipeline yet (spike surface, like [`avbd_stub_wgsl`]), so the
-/// name is dead until one exists — the artifact is what pins it.
+/// The rung-1 kernel is a reference artifact dispatched by the device
+/// round-trip test in `gpu_batches.rs`; engine stepping attaches
+/// [`WgpuAvbdMultiSolver`] instead.
 #[allow(dead_code)]
 pub const AVBD_STUB_ENTRY: &str = "cs_main";
 
@@ -276,8 +175,6 @@ pub const AVBD_STUB_ENTRY: &str = "cs_main";
 /// translated from Rust through LLVM IR (`crates/gpu-avbd`, artifact
 /// `avbd_stub_generated.wgsl`). Pure (no device) so tests pin it without an
 /// adapter.
-///
-/// Unwired spike surface (no engine holds one yet), hence `allow(dead_code)`.
 #[allow(dead_code)]
 pub fn avbd_stub_wgsl() -> String {
     include_str!("avbd_stub_generated.wgsl").to_owned()
@@ -1086,8 +983,7 @@ pub const GPU_AVBD_SYSTEM_STRIDE: u64 = std::mem::size_of::<GpuAvbdSystem>() as 
 /// This is a linear-system device path, not an engine step: discovery,
 /// multi-row manifolds and iteration stay host-side (rung 3), so no
 /// [`AvbdEngine`] holds one. It is a **test-only reference kernel**:
-/// engine stepping attaches [`WgpuAvbdMultiSolver`] instead, and
-/// [`GpuAvbdDispatch::step_avbd`] is not implemented here. This solver's
+/// engine stepping attaches [`WgpuAvbdMultiSolver`] instead. This solver's
 /// own [`WgpuAvbdSolver::runs_on_device`] returns `true`: it really
 /// dispatches, proven by the device round-trip test against
 /// [`avbd_stage_contact_solve`] in tolerance per member plus the flag.
@@ -1104,7 +1000,7 @@ pub struct WgpuAvbdSolver {
     readback_delta: wgpu::Buffer,
     readback_ok: wgpu::Buffer,
     /// Buffer-size bound for one dispatch (not a physics bound — mirrors
-    /// the [`GpuAvbdStub`] / `GpuSequentialImpulse` caps).
+    /// the `GpuSequentialImpulse` caps).
     pub max_bodies: usize,
 }
 
@@ -3960,7 +3856,7 @@ mod scene_capacity_tests {
 #[cfg(test)]
 mod inertia_parity_tests {
     use super::*;
-    use crate::avbd::{quat_integrate, world_inertia};
+    use crate::avbd::{AvbdEngine, quat_integrate, world_inertia};
     use crate::body::RigidBody;
     use crate::engine::PhysicsEngine;
     use glam::{Quat, Vec3};
