@@ -86,6 +86,28 @@ fn same_indexed_triangles(a: &[[u32; 3]], b: &[[u32; 3]]) -> bool {
     sorted(a) == sorted(b)
 }
 
+/// Independent f64 plane residual for each sampled triangle centroid.
+/// A centroid is inside its triangle in exact arithmetic. This measures
+/// roundoff in the local check, not distance to arbitrary other surfaces.
+fn centroid_plane_residual(triangles: &[[u32; 3]], posed: &[Vec3]) -> (f64, usize) {
+    let count = triangles.len().min(128);
+    let mut maximum = 0.0_f64;
+    let mut degenerate = 0;
+    for i in 0..count {
+        let [a, b, c] =
+            triangles[i * triangles.len() / count].map(|j| posed[j as usize].as_dvec3());
+        let normal = (b - a).cross(c - a);
+        let length = normal.length();
+        if length == 0.0 || !length.is_finite() {
+            degenerate += 1;
+            continue;
+        }
+        let centroid = (a + b + c) / 3.0;
+        maximum = maximum.max((centroid - a).dot(normal).abs() / length);
+    }
+    (maximum, degenerate)
+}
+
 #[derive(Default)]
 struct Timings {
     build: Duration,
@@ -208,6 +230,11 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
             timing.sample.as_secs_f64() * 1000.0,
             seam_time.as_secs_f64() * 1000.0
         ),
+    );
+    let far = vec![Choice::Cut(2); fixtures.len()];
+    note(
+        "Expanded pose forced far",
+        &format!("{label} {}", seam_report(fixtures, &posed, &far)),
     );
     if fixtures.len() == 2 {
         let mixed = [Choice::Cut(0), Choice::Cut(2)];
