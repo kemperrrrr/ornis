@@ -2,8 +2,8 @@
 //!
 //! [`ParticleEmitter`] is the ECS component: an emitter shape, a spawn rate
 //! (plus a one-shot or repeating burst), lifetime/speed/rotation ranges,
-//! linear colour/size
-//! curves, a blend mode, a draw style, a sprite-sheet flipbook and a seed.
+//! linear colour/size curves, a blend mode, a draw style, a sprite-sheet
+//! flipbook and a seed.
 //! Extraction places it on the entity transform ([`EmitterInstance`]); the
 //! renderer advances one
 //! [`EmitterRuntime`] per entity, spawns the frame's particles with a
@@ -1069,9 +1069,10 @@ pub struct SpawnBatch {
     pub count: u32,
 }
 
-/// Tolerance of the accumulated repeating-burst clock when it is compared
-/// with the schedule edges.
-const BURST_TIME_EPSILON: f64 = 1.0e-6;
+/// Dimensionless tolerance of the accumulated repeating-burst clock relative
+/// to one interval; absorbs frame-time rounding without inventing extra
+/// bursts for intervals shorter than an absolute time epsilon.
+const BURST_RATIO_EPSILON: f64 = 1.0e-6;
 
 /// Per-emitter CPU state that survives frames: the fractional spawn carry,
 /// the next birth id, the last reserved burst, the repeating-burst clock and
@@ -1087,7 +1088,7 @@ pub struct EmitterRuntime {
     /// Accumulated time of the repeating-burst schedule, in seconds.
     burst_time: f64,
     /// Bursts already emitted by the repeating-burst schedule.
-    bursts_fired: u32,
+    bursts_fired: u64,
     /// Repeating schedule the clock is currently running, so a changed
     /// interval, delay or repeat count restarts it at zero.
     schedule_interval: f32,
@@ -1173,25 +1174,27 @@ impl EmitterRuntime {
             self.schedule_repeats = repeats;
         }
         self.last_burst = emitter.burst;
-        if repeats != 0 && self.bursts_fired >= repeats {
+        if repeats != 0 && self.bursts_fired >= u64::from(repeats) {
             return 0;
         }
         self.burst_time += f64::from(step);
-        let elapsed = self.burst_time + BURST_TIME_EPSILON;
+        let elapsed = self.burst_time;
         let delay = f64::from(delay);
-        if elapsed < delay {
+        let interval = f64::from(interval);
+        if elapsed + interval * BURST_RATIO_EPSILON < delay {
             return 0;
         }
-        let interval = f64::from(interval);
-        let due = ((elapsed - delay) / interval).floor();
-        let due = (due as u64).saturating_add(1).min(u64::from(u32::MAX));
+        let due = ((elapsed - delay) / interval + BURST_RATIO_EPSILON)
+            .floor()
+            .max(0.0) as u64;
+        let due = due.saturating_add(1);
         let scheduled = if repeats == 0 {
             due
         } else {
             due.min(u64::from(repeats))
         };
-        let new_bursts = scheduled.saturating_sub(u64::from(self.bursts_fired));
-        self.bursts_fired = scheduled as u32;
+        let new_bursts = scheduled.saturating_sub(self.bursts_fired);
+        self.bursts_fired = scheduled;
         let reserved = new_bursts.saturating_mul(u64::from(emitter.burst));
         u32::try_from(reserved).unwrap_or(u32::MAX)
     }

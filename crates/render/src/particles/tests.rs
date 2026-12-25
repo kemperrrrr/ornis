@@ -10,6 +10,9 @@ use super::*;
 #[path = "tests/gpu.rs"]
 mod gpu;
 
+#[path = "tests/burst.rs"]
+mod burst;
+
 #[test]
 fn params_are_one_vec4_per_abi_column() {
     let columns = ornis_gpu_abi::particles::PARAM_COLUMNS;
@@ -290,92 +293,6 @@ fn burst_fires_once_and_rearms_on_a_change() {
         "a change reserves only the increase"
     );
     assert_eq!(runtime.advance(&rearmed, 0.1).count, 0);
-}
-
-#[test]
-fn repeating_burst_fires_on_the_interval() {
-    let emitter = ParticleEmitter {
-        spawn_rate: 0.0,
-        burst: 3,
-        burst_interval: 0.5,
-        max_particles: 64,
-        ..Default::default()
-    };
-    let mut runtime = EmitterRuntime::default();
-    let mut births = 0;
-    let mut first = 0;
-    for _ in 0..8 {
-        let batch = runtime.advance(&emitter, 0.25);
-        if births == 0 && batch.count > 0 {
-            first = batch.first_birth;
-        }
-        births += batch.count;
-    }
-    assert_eq!(births, 15, "five bursts of three over two seconds");
-    assert_eq!(first, 0, "the first repeating burst starts the birth ids");
-    let stopped = runtime.advance(&emitter, 0.0);
-    assert_eq!(stopped.count, 0, "the same instant does not fire again");
-    assert_eq!(stopped.first_birth, 15);
-}
-
-#[test]
-fn repeating_burst_honours_delay_and_repeat_count() {
-    let emitter = ParticleEmitter {
-        spawn_rate: 0.0,
-        burst: 4,
-        burst_interval: 0.5,
-        burst_delay: 0.5,
-        burst_repeats: 2,
-        max_particles: 64,
-        ..Default::default()
-    };
-    let mut runtime = EmitterRuntime::default();
-    let mut births = 0;
-    for step in 0..12 {
-        let batch = runtime.advance(&emitter, 0.25);
-        if step == 0 {
-            assert_eq!(batch.count, 0, "the start delay holds the first burst");
-        }
-        births += batch.count;
-    }
-    assert_eq!(births, 8, "two bursts of four, then the schedule stops");
-}
-
-#[test]
-fn repeating_burst_restarts_when_its_schedule_changes() {
-    let emitter = ParticleEmitter {
-        spawn_rate: 0.0,
-        burst: 2,
-        burst_interval: 1.0,
-        max_particles: 64,
-        ..Default::default()
-    };
-    let mut runtime = EmitterRuntime::default();
-    assert_eq!(runtime.advance(&emitter, 0.5).count, 2);
-    assert_eq!(runtime.advance(&emitter, 0.25).count, 0);
-    let faster = ParticleEmitter {
-        burst_interval: 0.5,
-        ..emitter
-    };
-    assert_eq!(
-        runtime.advance(&faster, 0.25).count,
-        2,
-        "the first step of the new schedule fires at once"
-    );
-    assert_eq!(runtime.advance(&faster, 0.25).count, 2);
-}
-
-#[test]
-fn burst_interval_and_delay_sanitize_to_zero() {
-    let emitter = ParticleEmitter {
-        burst_interval: f32::NAN,
-        burst_delay: -1.0,
-        ..Default::default()
-    }
-    .sanitized();
-    assert_eq!(emitter.burst_interval, 0.0);
-    assert_eq!(emitter.burst_delay, 0.0);
-    assert_eq!(emitter.burst_repeats, 0);
 }
 
 #[test]
@@ -685,32 +602,6 @@ fn simulate_spawns_a_burst_once() {
         3,
     );
     assert_eq!(list.len(), 4, "the burst fires on the first frame only");
-}
-
-#[test]
-fn simulate_spawns_a_repeating_burst_on_the_interval() {
-    let emitter = ParticleEmitter {
-        spawn_rate: 0.0,
-        burst: 2,
-        burst_interval: 0.5,
-        lifetime: [10.0, 10.0],
-        max_particles: 16,
-        ..Default::default()
-    };
-    let list = reference::simulate(
-        &emitter,
-        Vec3::ZERO,
-        Vec3::Y,
-        ParticleSettings {
-            dt: 0.25,
-            ..Default::default()
-        },
-        Vec3::ZERO,
-        Vec3::NEG_Z,
-        16,
-        5,
-    );
-    assert_eq!(list.len(), 6, "three bursts of two over 1.25 seconds");
 }
 
 #[test]
@@ -1939,37 +1830,6 @@ fn particle_effect_round_trips_through_ron() {
     let text = effect.to_ron().expect("serializes");
     let back = ParticleEffect::from_ron(&text).expect("parses");
     assert_eq!(back, effect.sanitized());
-}
-
-#[test]
-fn particle_effect_without_repeat_burst_fields_uses_the_defaults() {
-    let effect = ParticleEffect {
-        emitters: vec![ParticleEffectEmitter {
-            emitter: ParticleEmitter {
-                burst: 2,
-                ..Default::default()
-            },
-            offset: Vec3::ZERO,
-        }],
-        ..Default::default()
-    };
-    let text = effect.to_ron().expect("serializes");
-    assert!(text.contains("burst_interval"));
-    let old = text
-        .lines()
-        .filter(|line| {
-            let field = line.trim_start();
-            !field.starts_with("burst_interval:")
-                && !field.starts_with("burst_delay:")
-                && !field.starts_with("burst_repeats:")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let back = ParticleEffect::from_ron(&old).expect("old assets still parse");
-    assert_eq!(back.emitters[0].emitter.burst, 2);
-    assert_eq!(back.emitters[0].emitter.burst_interval, 0.0);
-    assert_eq!(back.emitters[0].emitter.burst_delay, 0.0);
-    assert_eq!(back.emitters[0].emitter.burst_repeats, 0);
 }
 
 #[test]
