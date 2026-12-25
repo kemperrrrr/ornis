@@ -3,7 +3,7 @@ use super::super::{
     build_cut_for_view, junctions,
     seams::{self, MeshView},
 };
-use super::{Assurance, Candidate, Choice, choose};
+use super::{Assurance, Candidate, Choice, choose, edge_audit};
 use glam::Vec3;
 use ornis_assets::cluster_dag::{ClusterDag, DagAttributes, DagView};
 use std::io::Write as _;
@@ -88,7 +88,8 @@ fn real_dag_mixed_cut_is_inspected_and_rejected() {
         };
         let seam = seams::measure(&[candidate], &[reference]);
         let junction = junctions::measure(&[candidate]);
-        writeln!(std::io::stderr(), "::notice title=Mixed DAG::distance={distance} levels={:?} tris={} source={} unmatched={} raw_delta={} cluster_gaps={} split_candidates={} split_gaps={}", cut.levels, cut.triangles.len(), source.len(), seam.raw_unmatched, seam.raw_boundary_delta, seam.gapped_cluster, junction.cluster_candidates, junction.cluster_gaps).expect("diagnostic");
+        let edge = edge_audit::check(&reference, &candidate);
+        writeln!(std::io::stderr(), "::notice title=Mixed DAG::distance={distance} levels={:?} tris={} source={} unmatched={} raw_delta={} cluster_gaps={} split_candidates={} split_gaps={} edge={edge:?}", cut.levels, cut.triangles.len(), source.len(), seam.raw_unmatched, seam.raw_boundary_delta, seam.gapped_cluster, junction.cluster_candidates, junction.cluster_gaps).expect("diagnostic");
         let unconfirmed = Candidate {
             triangles: cut.triangles.len(),
             bound: 0.0,

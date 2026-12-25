@@ -14,7 +14,8 @@ use super::super::super::{
 };
 use super::super::{Fixture, fixture, junctions, seams, surface, view_origin};
 use super::{
-    Assurance, Candidate, Choice, Surface, choose, oracle64, outward, supported, symmetric_bound,
+    Assurance, Candidate, Choice, Surface, choose, edge_audit, oracle64, outward, supported,
+    symmetric_bound,
 };
 
 const BUDGETS: [f64; 4] = [0.005, 0.01, 0.02, 0.05];
@@ -120,6 +121,7 @@ struct Timings {
     oracle: Duration,
     outward: Duration,
     cheap: Duration,
+    edge: Duration,
 }
 
 fn assess(
@@ -127,14 +129,21 @@ fn assess(
     posed: &[Vec3],
     extent: f32,
     timing: &mut Timings,
-) -> (Vec<Candidate>, String) {
+) -> (Vec<Candidate>, Vec<Candidate>, String) {
     let start = Instant::now();
     let source = Surface::try_new(&f.source, posed);
     timing.build += start.elapsed();
     let Some(source) = source else {
-        return (Vec::new(), "invalid_source".to_owned());
+        return (Vec::new(), Vec::new(), "invalid_source".to_owned());
     };
     let mut candidates = Vec::new();
+    let mut edge_only = Vec::new();
+    let source_view = seams::MeshView {
+        raw: &f.mesh.positions,
+        posed,
+        triangles: &f.source,
+        owners: None,
+    };
     let start = Instant::now();
     let self_sample = surface::measure(&source, &source).max;
     let (plane_residual, degenerate) = centroid_plane_residual(&f.source, posed);
@@ -160,9 +169,18 @@ fn assess(
         timing.build += start.elapsed();
         let Some(target) = target else {
             candidates.push(candidate);
+            edge_only.push(candidate);
             write!(details, " cut{index}=invalid").unwrap();
             continue;
         };
+        let start = Instant::now();
+        let cut_view = seams::MeshView {
+            triangles: &cut.triangles,
+            owners: Some(&cut.owners),
+            ..source_view
+        };
+        let edge_result = edge_audit::check(&source_view, &cut_view);
+        timing.edge += start.elapsed();
         let start = Instant::now();
         let (a, b) = symmetric_bound(&source, &target).unwrap_or((f64::INFINITY, f64::INFINITY));
         timing.witness += start.elapsed();
@@ -197,16 +215,21 @@ fn assess(
             bound: conservative_a.max(conservative_b),
             ..candidate
         });
+        edge_only.push(Candidate {
+            bound: conservative_a.max(conservative_b),
+            uniform_level: edge_result.is_ok(),
+            ..candidate
+        });
         write!(
             details,
-            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/oracle64:{:.9}/{:.9}/outward:{conservative_a:.9}/{conservative_b:.9}/cheap:{cheap_a:.9}/{cheap_b:.9}/levels:{:?}/sameidx:{}",
+            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/oracle64:{:.9}/{:.9}/outward:{conservative_a:.9}/{conservative_b:.9}/cheap:{cheap_a:.9}/{cheap_b:.9}/levels:{:?}/edge:{edge_result:?}/sameidx:{}",
             cut.triangles.len(),
             reference_a.max, reference_b.max, cut.levels,
             same_indexed_triangles(&f.source, &cut.triangles)
         )
         .unwrap();
     }
-    (candidates, details)
+    (candidates, edge_only, details)
 }
 
 // Compares the f32 CPU result with an f64 evaluation using the same rounded
@@ -258,7 +281,7 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
         .map(|(f, p)| assess(f, p, extent, &mut timing))
         .collect();
     let mut choices = Vec::new();
-    for (index, (candidates, detail)) in results.iter().enumerate() {
+    for (index, (candidates, hypothetical, detail)) in results.iter().enumerate() {
         let mut budgets = String::new();
         for fraction in BUDGETS {
             let choice = choose(
@@ -276,7 +299,17 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
                 ),
                 Choice::Source
             );
-            write!(budgets, " {fraction:.3}={choice:?}").unwrap();
+            let provisional = choose(
+                hypothetical,
+                f64::from(extent) * fraction,
+                true,
+                Assurance::Experimental,
+            );
+            write!(
+                budgets,
+                " {fraction:.3}={choice:?}/edge_only:{provisional:?}"
+            )
+            .unwrap();
             if fraction == 0.01 {
                 choices.push(choice);
             }
@@ -292,12 +325,13 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
     note(
         "Expanded pose seams and timing",
         &format!(
-            "{label} selected={choices:?} skin_ms={:.3} skin64={skin64:.9} bvh_ms={:.3} witness_ms={:.3} outward_ms={:.3} cheap_ms={:.3} sample_ms={:.3} oracle_ms={:.3} seam_ms={:.3} {seams}",
+            "{label} selected={choices:?} skin_ms={:.3} skin64={skin64:.9} bvh_ms={:.3} witness_ms={:.3} outward_ms={:.3} cheap_ms={:.3} edge_ms={:.3} sample_ms={:.3} oracle_ms={:.3} seam_ms={:.3} {seams}",
             skin_time.as_secs_f64() * 1000.0,
             timing.build.as_secs_f64() * 1000.0,
             timing.witness.as_secs_f64() * 1000.0,
             timing.outward.as_secs_f64() * 1000.0,
             timing.cheap.as_secs_f64() * 1000.0,
+            timing.edge.as_secs_f64() * 1000.0,
             timing.sample.as_secs_f64() * 1000.0,
             timing.oracle.as_secs_f64() * 1000.0,
             seam_time.as_secs_f64() * 1000.0
