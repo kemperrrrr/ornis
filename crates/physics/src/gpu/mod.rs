@@ -298,6 +298,20 @@ pub enum GpuDispatchError {
         /// Available size.
         capacity: u64,
     },
+    /// A per-slot stride is not a multiple of the device's storage-buffer
+    /// offset alignment, so binding the slot at `slot * stride` would be
+    /// invalid.
+    #[error(
+        "{slot} slot stride {stride} is not a multiple of the storage-buffer offset alignment {alignment}"
+    )]
+    SlotAlignment {
+        /// Slot buffer being bound (`systems` or `rows`).
+        slot: &'static str,
+        /// Per-slot stride in bytes.
+        stride: u64,
+        /// Device `min_storage_buffer_offset_alignment` in bytes.
+        alignment: u64,
+    },
     /// A scene-enabled system carries residual data instead of body velocities.
     #[error("scene-enabled systems require body-state velocities in the state slot")]
     StateKindMismatch,

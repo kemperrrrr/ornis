@@ -1940,6 +1940,91 @@ fn slot_bytes(
     }
 }
 
+/// Typed capacity error for a byte-sized buffer measurement.
+fn capacity_bytes(resource: &'static str, needed: u64, capacity: u64) -> GpuDispatchError {
+    GpuDispatchError::CapacityExceeded {
+        resource,
+        needed,
+        capacity,
+    }
+}
+
+/// Per-slot bytes of a `count`-element slot buffer, checked against the
+/// storage-buffer binding limit.
+fn checked_slot_stride(
+    count: usize,
+    stride: u64,
+    binding_limit: u64,
+    resource: &'static str,
+) -> Result<u64, GpuDispatchError> {
+    match (count as u64).checked_mul(stride) {
+        Some(bytes) if bytes <= binding_limit => Ok(bytes),
+        overflow => Err(capacity_bytes(
+            resource,
+            overflow.unwrap_or(u64::MAX),
+            binding_limit,
+        )),
+    }
+}
+
+/// Per-slot colour buffer sizes for the given caps, validated against the
+/// storage-buffer binding limit and the slot-offset alignment.
+///
+/// Every per-slot stride is also used as a binding-offset multiplier
+/// (`slot * stride`), so `systems` and `rows` must be multiples of
+/// `alignment` (the device's `min_storage_buffer_offset_alignment`); a
+/// non-multiple is [`GpuDispatchError::SlotAlignment`] rather than an invalid
+/// bind group for slot >= 1. The index list is padded to the alignment by
+/// [`index_slot_stride`]. Pure so tests can exercise alignments the local
+/// adapter does not report.
+fn color_slot_sizes(
+    max_bodies: usize,
+    max_rows: usize,
+    binding_limit: u64,
+    alignment: u64,
+) -> Result<SlotSizes, GpuDispatchError> {
+    let systems = checked_slot_stride(
+        max_bodies,
+        GPU_AVBD_MULTI_SYSTEM_STRIDE,
+        binding_limit,
+        "systems binding size",
+    )?;
+    let rows = checked_slot_stride(
+        max_rows,
+        GPU_AVBD_ROW_STRIDE,
+        binding_limit,
+        "rows binding size",
+    )?;
+    let oks = (max_bodies as u64)
+        .checked_mul(F32_BYTES)
+        .ok_or_else(|| capacity_bytes("colour ok flags", u64::MAX, binding_limit))?;
+    // Index list: a length header plus one word per roster slot, padded so
+    // the next slot's binding offset stays aligned.
+    let indices = index_slot_stride(max_bodies, alignment);
+    if indices > binding_limit {
+        return Err(capacity_bytes(
+            "indices binding size",
+            indices,
+            binding_limit,
+        ));
+    }
+    for (slot, stride) in [("systems", systems), ("rows", rows)] {
+        if !stride.is_multiple_of(alignment) {
+            return Err(GpuDispatchError::SlotAlignment {
+                slot,
+                stride,
+                alignment,
+            });
+        }
+    }
+    Ok(SlotSizes {
+        systems,
+        rows,
+        indices,
+        oks,
+    })
+}
+
 /// Bytes per colour slot of the four per-slot buffers.
 #[derive(Clone, Copy)]
 struct SlotSizes {
@@ -1982,52 +2067,13 @@ impl ColorSlots {
         max_rows: usize,
     ) -> Result<(SlotSizes, u64), GpuDispatchError> {
         let limits = device.limits();
-        let buffer_limit = limits.max_buffer_size;
-        let binding_limit = limits.max_storage_buffer_binding_size;
-        let systems = max_bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE;
-        let rows = max_rows as u64 * GPU_AVBD_ROW_STRIDE;
-        let oks = max_bodies as u64 * F32_BYTES;
-        // Index list: a length header plus one word per roster slot, padded so
-        // the next slot's binding offset stays aligned.
-        let alignment = limits.min_storage_buffer_offset_alignment as u64;
-        let indices = index_slot_stride(max_bodies, alignment);
-        // Each slot is bound as its own buffer range, so the per-slot size is
-        // what `max_storage_buffer_binding_size` limits.
-        for (resource, per_slot) in [
-            ("systems binding size", systems),
-            ("rows binding size", rows),
-            ("indices binding size", indices),
-        ] {
-            if per_slot > binding_limit {
-                return Err(GpuDispatchError::CapacityExceeded {
-                    resource,
-                    needed: per_slot,
-                    capacity: binding_limit,
-                });
-            }
-        }
-        // Slot offsets are `slot * per_slot`; every per-slot stride must be a
-        // multiple of the device's storage-buffer offset alignment or the
-        // second slot's binding is invalid.
-        debug_assert_eq!(
-            systems % alignment,
-            0,
-            "systems slot stride {systems} is not a multiple of {alignment}"
-        );
-        debug_assert_eq!(
-            rows % alignment,
-            0,
-            "rows slot stride {rows} is not a multiple of {alignment}"
-        );
-        Ok((
-            SlotSizes {
-                systems,
-                rows,
-                indices,
-                oks,
-            },
-            buffer_limit,
-        ))
+        let sizes = color_slot_sizes(
+            max_bodies,
+            max_rows,
+            limits.max_storage_buffer_binding_size,
+            limits.min_storage_buffer_offset_alignment as u64,
+        )?;
+        Ok((sizes, limits.max_buffer_size))
     }
 
     /// Allocate one slot generation's systems, rows, index-list and
@@ -2588,7 +2634,9 @@ impl WgpuAvbdMultiSolver {
     ///
     /// # Errors
     /// Returns [`GpuDispatchError::StorageBufferLimit`] when the device cannot
-    /// bind all seven storage buffers used by the multi-row kernel.
+    /// bind all seven storage buffers used by the multi-row kernel, and
+    /// [`GpuDispatchError::SlotAlignment`] when a colour-slot stride is not a
+    /// multiple of the device's storage-buffer offset alignment.
     // qual:allow(iosp) reason: "device-scene constructor: limit check, shader/layout setup and buffer allocation are the stages of one setup"
     pub fn new_with_scene_capacity(
         device: std::sync::Arc<wgpu::Device>,
@@ -3834,6 +3882,74 @@ mod scene_capacity_tests {
             slot_bytes(u64::MAX, 2, u64::MAX, "slots"),
             Err(GpuDispatchError::CapacityExceeded {
                 resource: "slots",
+                needed: u64::MAX,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn colour_slot_plan_rejects_unaligned_systems_stride() {
+        let bodies = MIN_BUFFER_CAP;
+        let systems = bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE;
+        // An alignment that does not divide the systems stride trips the
+        // systems check in both debug and release builds.
+        let alignment = systems + 1;
+        assert!(matches!(
+            color_slot_sizes(bodies, MIN_BUFFER_CAP, u64::MAX, alignment),
+            Err(GpuDispatchError::SlotAlignment {
+                slot: "systems",
+                stride,
+                alignment: reported,
+            }) if stride == systems && reported == alignment
+        ));
+    }
+
+    #[test]
+    fn colour_slot_plan_rejects_unaligned_rows_stride() {
+        let bodies = MIN_BUFFER_CAP;
+        let systems = bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE;
+        let rows = bodies as u64 * GPU_AVBD_ROW_STRIDE;
+        // The systems stride is an exact multiple while rows is not.
+        let alignment = systems;
+        assert!(!rows.is_multiple_of(alignment));
+        assert!(matches!(
+            color_slot_sizes(bodies, bodies, u64::MAX, alignment),
+            Err(GpuDispatchError::SlotAlignment {
+                slot: "rows",
+                stride,
+                alignment: reported,
+            }) if stride == rows && reported == alignment
+        ));
+    }
+
+    #[test]
+    fn colour_slot_plan_accepts_aligned_and_zero_caps() {
+        let sizes = color_slot_sizes(MIN_BUFFER_CAP, MIN_BUFFER_CAP, u64::MAX, 256)
+            .expect("minimum capacity is 256-byte aligned");
+        assert!(sizes.systems.is_multiple_of(256));
+        assert!(sizes.rows.is_multiple_of(256));
+        assert!(sizes.indices.is_multiple_of(256));
+        let empty = color_slot_sizes(0, 0, 1024, 256).expect("zero caps are valid");
+        assert_eq!(empty.systems, 0);
+        assert_eq!(empty.rows, 0);
+        assert_eq!(empty.oks, 0);
+    }
+
+    #[test]
+    fn colour_slot_plan_reports_overflow_as_capacity_errors() {
+        assert!(matches!(
+            color_slot_sizes(usize::MAX, 0, u64::MAX, 256),
+            Err(GpuDispatchError::CapacityExceeded {
+                resource: "systems binding size",
+                needed: u64::MAX,
+                ..
+            })
+        ));
+        assert!(matches!(
+            color_slot_sizes(0, usize::MAX, u64::MAX, 256),
+            Err(GpuDispatchError::CapacityExceeded {
+                resource: "rows binding size",
                 needed: u64::MAX,
                 ..
             })
