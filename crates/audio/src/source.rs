@@ -71,6 +71,37 @@ impl From<ClipId> for usize {
     }
 }
 
+/// Opaque handle to one live playback instance on a backend.
+///
+/// Returned when playback starts and used to address live parameter changes
+/// (such as pitch) to a specific voice even after earlier voices finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VoiceId(u64);
+
+impl VoiceId {
+    /// Wrap a raw backend voice counter.
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Raw voice counter value.
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Normalize a playback pitch/rate multiplier shared by both backends:
+/// positive finite values pass through unchanged; `NaN`, infinities and
+/// values `<= 0.0` fall back to `1.0` (normal speed and pitch), since Web Audio
+/// rejects non-finite `playbackRate` values and reverse playback is unsupported.
+pub fn normalize_pitch(pitch: f32) -> f32 {
+    if pitch.is_finite() && pitch > 0.0 {
+        pitch
+    } else {
+        1.0
+    }
+}
+
 /// Per-entity playback component referencing a clip registered in the engine.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioSource {
@@ -78,8 +109,11 @@ pub struct AudioSource {
     pub clip_id: Option<ClipId>,
     /// Linear gain multiplier, clamped to [0, 1] at mix time.
     pub volume: f32,
-    /// Playback rate multiplier (1.0 = normal). Reserved for future resampling;
-    /// currently not applied by the mixers.
+    /// Playback rate and pitch multiplier (`1.0` = normal, `2.0` = one octave
+    /// higher and twice as fast). Applied on start and updated live while
+    /// playing on both native (linear interpolation) and Web Audio
+    /// (`playbackRate`). Non-finite values and values `<= 0.0` fall back to
+    /// `1.0` via [`normalize_pitch`].
     pub pitch: f32,
     /// Restart from the beginning when the clip finishes.
     pub looping: bool,
@@ -193,26 +227,32 @@ impl Default for SpatialParams {
 pub struct MixInput {
     /// Shared interleaved clip samples.
     pub samples: SampleBuffer,
+    /// Interleaved channel count of `samples` (>= 1: 1 = mono, 2 = stereo).
+    pub channels: u16,
     /// Final linear gain (source volume × listener master gain).
     pub volume: f32,
+    /// Playback rate/pitch multiplier (normalized by [`normalize_pitch`]).
+    pub pitch: f32,
     /// Whether the backend should restart the clip at its end.
     pub looping: bool,
     /// `Some` when the source requested spatialization.
     pub spatial: Option<SpatialParams>,
-    /// Backend-owned read cursor into `samples` (interleaved index).
-    pub cursor: usize,
+    /// Backend-owned fractional read cursor in audio frames (0 = first frame).
+    pub cursor: f64,
 }
 
 impl MixInput {
-    /// Bind a clip to its source component: copies volume/looping, shares the
-    /// sample buffer, starts playback from the beginning.
+    /// Bind a clip to its source component: copies channels, volume, normalized
+    /// pitch and looping, shares the sample buffer, starts playback from frame 0.
     pub fn new(clip: &AudioClip, source: &AudioSource, spatial: Option<SpatialParams>) -> Self {
         Self {
             samples: clip.samples.clone(),
+            channels: clip.channels.max(1),
             volume: source.volume,
+            pitch: normalize_pitch(source.pitch),
             looping: source.looping,
             spatial,
-            cursor: 0,
+            cursor: 0.0,
         }
     }
 }
@@ -287,17 +327,44 @@ mod tests {
         };
         let mut src = AudioSource::new();
         src.volume = 0.25;
+        src.pitch = 1.5;
         src.looping = true;
 
         let input = MixInput::new(&clip, &src, None);
         assert_eq!(input.samples.len(), 100);
         assert_eq!(input.volume, 0.25);
+        assert_eq!(input.pitch, 1.5);
         assert!(input.looping);
         assert!(input.spatial.is_none());
-        assert_eq!(input.cursor, 0);
+        assert_eq!(input.cursor, 0.0);
 
         let sp = SpatialParams::default();
         let input2 = MixInput::new(&clip, &src, Some(sp));
         assert!(input2.spatial.is_some());
+    }
+
+    #[test]
+    fn mix_input_normalizes_invalid_pitch_to_unity() {
+        let clip = AudioClip {
+            sample_rate: 44100,
+            channels: 1,
+            samples: std::sync::Arc::new(vec![0.5f32; 8]),
+        };
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut src = AudioSource::new();
+            src.pitch = bad;
+            assert_eq!(MixInput::new(&clip, &src, None).pitch, 1.0);
+        }
+    }
+
+    #[test]
+    fn normalize_pitch_rules() {
+        assert_eq!(normalize_pitch(0.5), 0.5);
+        assert_eq!(normalize_pitch(2.0), 2.0);
+        assert_eq!(normalize_pitch(1.0), 1.0);
+        for invalid in [0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(normalize_pitch(invalid), 1.0, "input {invalid}");
+        }
+        assert_eq!(VoiceId::from_raw(42).as_u64(), 42);
     }
 }

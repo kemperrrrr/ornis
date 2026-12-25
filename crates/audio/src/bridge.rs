@@ -118,30 +118,45 @@ pub fn install_gameplay_audio_bridge(engine: &mut Engine) {
 mod tests {
     use super::*;
     use crate::backend::AudioBackendTrait;
-    use crate::source::{AudioClip, AudioState, ClipId, MixInput};
+    use crate::source::{AudioClip, AudioState, ClipId, MixInput, VoiceId};
     use ornis_core::Entity;
     use std::sync::{Arc, Mutex as StdMutex};
+
+    type PitchLog = Arc<StdMutex<Vec<(VoiceId, f32)>>>;
 
     /// Thread-safe recording backend: proves the DAG path without hardware.
     struct MockBackend {
         plays: Arc<StdMutex<Vec<MixInput>>>,
+        pitch_updates: PitchLog,
     }
 
     impl MockBackend {
-        fn shared() -> (Self, Arc<StdMutex<Vec<MixInput>>>) {
+        fn shared() -> (Self, Arc<StdMutex<Vec<MixInput>>>, PitchLog) {
             let plays = Arc::new(StdMutex::new(Vec::new()));
+            let pitch_updates = Arc::new(StdMutex::new(Vec::new()));
             (
                 Self {
                     plays: plays.clone(),
+                    pitch_updates: pitch_updates.clone(),
                 },
                 plays,
+                pitch_updates,
             )
         }
     }
 
     impl AudioBackendTrait for MockBackend {
-        fn play(&mut self, input: MixInput) {
-            self.plays.lock().expect("mock lock").push(input);
+        fn play(&mut self, input: MixInput) -> VoiceId {
+            let mut plays = self.plays.lock().expect("mock lock");
+            let voice = VoiceId::from_raw(plays.len() as u64);
+            plays.push(input);
+            voice
+        }
+        fn set_pitch(&mut self, voice: VoiceId, pitch: f32) {
+            self.pitch_updates
+                .lock()
+                .expect("pitch log lock")
+                .push((voice, pitch));
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self
@@ -172,18 +187,18 @@ mod tests {
         }
     }
 
-    fn engine_with_audio() -> (Engine, Arc<StdMutex<Vec<MixInput>>>) {
-        let (backend, plays) = MockBackend::shared();
+    fn engine_with_audio() -> (Engine, Arc<StdMutex<Vec<MixInput>>>, PitchLog) {
+        let (backend, plays, pitch_updates) = MockBackend::shared();
         let plugin = crate::schedule::AudioPlugin::with_backend(Box::new(backend));
         let mut engine = Engine::new();
         plugin.install(&mut engine);
         install_gameplay_audio_bridge(&mut engine);
-        (engine, plays)
+        (engine, plays, pitch_updates)
     }
 
     #[test]
     fn source_position_reaches_spatial_params_through_run_frame() {
-        let (mut engine, plays) = engine_with_audio();
+        let (mut engine, plays, _) = engine_with_audio();
         let clip_id = engine
             .world()
             .resources()
@@ -209,7 +224,7 @@ mod tests {
 
     #[test]
     fn listener_entity_drives_spatial_relative() {
-        let (mut engine, plays) = engine_with_audio();
+        let (mut engine, plays, _) = engine_with_audio();
         let clip_id = engine
             .world()
             .resources()
@@ -241,7 +256,7 @@ mod tests {
 
     #[test]
     fn listener_component_gain_ducks_volume() {
-        let (mut engine, plays) = engine_with_audio();
+        let (mut engine, plays, _) = engine_with_audio();
         let clip_id = engine
             .world()
             .resources()
@@ -282,10 +297,41 @@ mod tests {
 
     #[test]
     fn install_is_idempotent() {
-        let (mut engine, _) = engine_with_audio();
+        let (mut engine, _, _) = engine_with_audio();
         install_gameplay_audio_bridge(&mut engine);
         install_gameplay_audio_bridge(&mut engine);
         let mermaid = engine.schedule().mermaid();
         assert_eq!(mermaid.matches("audio_listener_sync").count(), 1);
+    }
+
+    #[test]
+    fn source_pitch_change_reaches_live_voice_through_run_frame() {
+        let (mut engine, plays, pitch_updates) = engine_with_audio();
+        let clip_id = engine
+            .world()
+            .resources()
+            .get::<AudioHost>()
+            .expect("audio host")
+            .register_clip(sample_clip());
+        let e: Entity;
+        {
+            let store = engine.world_mut().store_mut().expect("store");
+            e = store.create_entity();
+            store.insert(e, playing_source(clip_id, false));
+        }
+
+        engine.run_frame(1.0 / 60.0);
+        {
+            let store = engine.world_mut().store_mut().expect("store");
+            let mut lane = store.write_lane::<AudioSource>().expect("lane");
+            lane.get_mut(e).expect("entity").pitch = 2.0;
+        }
+        engine.run_frame(1.0 / 60.0);
+
+        assert_eq!(plays.lock().expect("plays lock").len(), 1);
+        assert_eq!(
+            pitch_updates.lock().expect("pitch log").as_slice(),
+            &[(VoiceId::from_raw(0), 2.0)]
+        );
     }
 }

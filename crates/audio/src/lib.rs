@@ -25,5 +25,5 @@ pub use engine::AudioEngine;
 pub use schedule::{AudioHost, AudioPlugin};
 pub use source::{
     AudioClip, AudioListener, AudioSource, AudioState, ClipId, MixInput, SampleBuffer,
-    SpatialParams,
+    SpatialParams, VoiceId,
 };
