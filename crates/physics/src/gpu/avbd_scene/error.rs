@@ -231,4 +231,17 @@ pub enum GpuContactSceneError {
         /// The unported kind code.
         kind: u32,
     },
+    /// A weighted-side range is outside the packed participant list, or the
+    /// side list was attached after the element region.
+    #[error("pair {pair} side range starting at {start} with count {count} is outside 0..{sides}")]
+    MalformedSideRegion {
+        /// Pair index.
+        pair: usize,
+        /// First participant index.
+        start: u32,
+        /// Participant count.
+        count: u32,
+        /// Available participant entries.
+        sides: usize,
+    },
 }

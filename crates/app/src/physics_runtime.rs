@@ -30,6 +30,9 @@ use ornis_core::{
 };
 use ornis_editor::EditorOnly;
 use ornis_physics::joint::{JointHandle, JointKind};
+use ornis_physics::particle_colliders::ColliderSnapshot;
+use ornis_physics::particle_colliders::ParticleCollider as PhysicsParticleCollider;
+use ornis_physics::particle_colliders::ParticleColliderShape as PhysicsColliderShape;
 use ornis_physics::soft_render::{MIN_TUBE_SIDES, tube_indices, tube_positions};
 use ornis_physics::{
     BodyHandle, BodyType, ContactImpulse, PhysicsEngine, RigidBody, SoftBody, SoftHandle,
@@ -37,6 +40,8 @@ use ornis_physics::{
 };
 #[cfg(test)]
 use ornis_render::extract_render_data;
+use ornis_render::particles::ParticleCollider;
+use ornis_render::particles::ParticleColliders;
 
 /// Spatial components in a world-space position.
 const VEC3_COMPONENTS: usize = 3;
@@ -140,6 +145,17 @@ impl PhysicsRuntime {
     // qual:api — §8.5 coupling seam.
     pub fn gravity(&self) -> Vec3 {
         self.gravity
+    }
+
+    /// Bounded analytic collider snapshot of the current solver bodies for
+    /// the particle simulation.
+    ///
+    /// Sphere, box and half-space bodies are published in handle order; the
+    /// rest is dropped and counted. `max` is the particle-side budget
+    /// ([`ParticleColliders::capacity`]), so the snapshot never exceeds what
+    /// the GPU buffer holds.
+    pub fn particle_colliders(&self, max: usize) -> ColliderSnapshot {
+        ornis_physics::particle_colliders::collect_particle_colliders(&self.solver, max)
     }
 
     /// Teleports the bound body's world pose (`docs/ragdoll-design.md`
@@ -525,6 +541,11 @@ pub fn install_physics(engine: &mut Engine, gravity: Vec3) {
     // One world gravity value for every consumer: the solver above and the
     // render particle pass, which reads it as the default particle gravity.
     let _ = engine.world_mut().insert(ornis_core::Gravity(gravity));
+    // The particle collision pass reads this bounded analytic set; the
+    // physics sync-out republishes it every fixed step.
+    let _ = engine
+        .world_mut()
+        .insert(Mutex::new(ParticleColliders::new()));
     // Prepends land at the front, so registration runs in reverse: the
     // final fixed order is sync-in → soft-sync-in → step → sync-out →
     // soft-sync-out (mesh upload last, reading settled solver state).
@@ -620,6 +641,7 @@ impl System for PhysicsSyncOut {
         SystemAccess::new()
             .writes::<SmartStore>()
             .reads::<Mutex<PhysicsRuntime>>()
+            .writes::<Mutex<ParticleColliders>>()
             .writes_lane::<RigidBody>()
             .reads_lane::<ChildOf>()
             .reads_lane::<GlobalTransform>()
@@ -635,10 +657,15 @@ impl System for PhysicsSyncOut {
         let Some(runtime_resource) = resources.get::<Mutex<PhysicsRuntime>>() else {
             return;
         };
-        runtime_resource
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sync_out(store);
+        let snapshot = {
+            let mut runtime = runtime_resource.lock().unwrap_or_else(|e| e.into_inner());
+            runtime.sync_out(store);
+            runtime.particle_colliders(ParticleColliders::capacity())
+        };
+        if let Some(colliders) = resources.get::<Mutex<ParticleColliders>>() {
+            let mut target = colliders.lock().unwrap_or_else(|e| e.into_inner());
+            *target = map_collider_snapshot(&snapshot);
+        }
     }
 }
 
@@ -861,6 +888,36 @@ fn pin_hierarchy_identity(store: &SmartStore, entity: Entity) {
         && let Some(transform) = lane.get_mut(entity)
     {
         *transform = GlobalTransform::IDENTITY;
+    }
+}
+
+/// Maps the physics collider snapshot onto the render particle set.
+///
+/// The two crates cannot name each other's collider types: the physics side
+/// describes its world, the render side packs the GPU words. The budget is
+/// already enforced by the snapshot, and its drop count travels along so the
+/// render stats report why the set is smaller than the world.
+fn map_collider_snapshot(snapshot: &ColliderSnapshot) -> ParticleColliders {
+    let mut colliders = ParticleColliders::new();
+    colliders.extend_with_dropped(
+        snapshot.colliders.iter().map(map_collider),
+        snapshot.dropped,
+    );
+    colliders
+}
+
+/// One physics collider as the render particle set stores it.
+fn map_collider(collider: &PhysicsParticleCollider) -> ParticleCollider {
+    match collider.shape {
+        PhysicsColliderShape::Sphere { radius } => {
+            ParticleCollider::sphere(collider.position, radius)
+        }
+        PhysicsColliderShape::Box { half_extents } => {
+            ParticleCollider::boxed(collider.position, half_extents, collider.rotation)
+        }
+        PhysicsColliderShape::HalfSpace { normal } => {
+            ParticleCollider::plane(collider.position, normal)
+        }
     }
 }
 
@@ -1246,6 +1303,77 @@ mod tests {
             runtime.bindings.get(&entities[3]),
             Some(&BodyHandle::from_raw(1))
         );
+    }
+
+    #[test]
+    fn physics_bodies_publish_particle_colliders() {
+        use ornis_render::particles::ParticleColliderShape;
+        use ornis_render::particles::ParticleCollision;
+        use ornis_render::particles::ParticleSettings;
+        use ornis_render::particles::reference;
+
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("world store");
+        let floor = store.create_entity();
+        store.insert(
+            floor,
+            RigidBody::try_new_halfspace(Vec3::ZERO, Vec3::Y, 0.0).expect("static floor"),
+        );
+        let ball = store.create_entity();
+        store.insert(ball, dynamic_body(Vec3::new(5.0, 1.0, 0.0)));
+        store.insert(ball, transform(Vec3::new(5.0, 1.0, 0.0)));
+        install_physics(&mut engine, Vec3::ZERO);
+        engine.run_frame(1.0 / 60.0);
+
+        let colliders = engine
+            .world()
+            .resources()
+            .get::<Mutex<ParticleColliders>>()
+            .expect("particle colliders resource")
+            .lock()
+            .expect("collider lock")
+            .clone();
+        assert_eq!(colliders.len(), 2, "the floor and the sphere are published");
+        assert_eq!(colliders.stats(0).dropped, 0);
+        assert_eq!(
+            colliders.into_iter().next().expect("one collider").shape,
+            ParticleColliderShape::Plane { normal: Vec3::Y },
+            "the floor is a half-space"
+        );
+
+        // A particle falling onto the published floor bounces back up.
+        let settings = ParticleSettings {
+            gravity: Vec3::new(0.0, -10.0, 0.0),
+            dt: 1.0 / 60.0,
+            collision: ParticleCollision::Bounce {
+                restitution: 0.5,
+                friction: 0.0,
+            },
+            ..Default::default()
+        };
+        let env = reference::StepEnv::new(settings, Vec3::ZERO, Vec3::NEG_Z);
+        let mut particle = reference::SimParticle::sentinel();
+        particle.position = Vec3::new(0.0, 2.0, 0.0);
+        particle.velocity = Vec3::new(0.0, -1.0, 0.0);
+        particle.lifetime = 10.0;
+        particle.size_start = 0.1;
+        particle.size_end = 0.1;
+        particle.forward = Vec3::NEG_Z;
+        // qual:allow(dry, fragment) reason: "the bridge test repeats the reference bounce loop of the particle module; it checks the published physics floor end to end"
+        let mut bounced = false;
+        for _ in 0..180 {
+            reference::integrate(&mut particle, &env);
+            reference::collide_bodies(&mut particle, &colliders, settings.collision);
+            if particle.velocity.y > 0.0 {
+                bounced = true;
+            }
+            assert!(
+                particle.position.y > -0.2,
+                "the floor holds: {:?}",
+                particle.position
+            );
+        }
+        assert!(bounced, "the particle bounced off the physics floor");
     }
 
     #[test]

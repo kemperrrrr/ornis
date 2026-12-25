@@ -1,5 +1,5 @@
-// qual:allow(srp, file_length=490) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
-// qual:allow(srp, max_independent_clusters=8) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers are separate small formulas"
+// qual:allow(srp, file_length=625) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
+// qual:allow(srp, max_independent_clusters=9) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers and the curve unpack are separate small formulas"
 //! Spawn and simulate kernels.
 //!
 //! The simulate dispatch integrates the source list and appends the survivors
@@ -14,7 +14,11 @@
 //! birth) order. The args kernel publishes the clamped live count.
 //!
 //! The simulate kernel also resolves the frame's depth collision (kill or
-//! bounce) against the scene depth buffer, after the integration step.
+//! bounce) against the scene depth buffer, then the bounded analytic physics
+//! colliders, after the integration step, and appends a death or collision
+//! entry to the event ring (see [`crate::events`]). When both paths see the
+//! same body, the analytic pass keeps the outward velocity the depth bounce
+//! produced.
 //!
 //! The per-particle math lives in [`spawn_particle`]
 //! and [`integrate_particle`], which the host
@@ -22,9 +26,12 @@
 
 use ornis_gpu_abi::particles::COL_ANGULAR;
 use ornis_gpu_abi::particles::COL_CAMERA;
+use ornis_gpu_abi::particles::COL_COLLIDERS;
 use ornis_gpu_abi::particles::COL_COLLISION;
 use ornis_gpu_abi::particles::COL_COLOR_END;
 use ornis_gpu_abi::particles::COL_COLOR_START;
+use ornis_gpu_abi::particles::COL_CURVE;
+use ornis_gpu_abi::particles::COL_CURVE_KEY;
 use ornis_gpu_abi::particles::COL_EMIT;
 use ornis_gpu_abi::particles::COL_FIELD;
 use ornis_gpu_abi::particles::COL_FIELD_PARAMS;
@@ -40,18 +47,25 @@ use ornis_gpu_abi::particles::COL_SHAPE;
 use ornis_gpu_abi::particles::COL_SPAWN;
 use ornis_gpu_abi::particles::COL_SPEED;
 use ornis_gpu_abi::particles::COL_STEP;
+use ornis_gpu_abi::particles::COL_TRAIL;
 use ornis_gpu_abi::particles::COL_VIEW;
 use ornis_gpu_abi::particles::COL_VIEW_PROJ;
 use ornis_gpu_abi::particles::COL_WIND;
 use ornis_gpu_abi::particles::COLLISION_KILL;
 use ornis_gpu_abi::particles::COLLISION_NONE;
+use ornis_gpu_abi::particles::CURVE_KEY_COLUMNS;
 use ornis_gpu_abi::particles::DEPTH_CLEAR;
+use ornis_gpu_abi::particles::EVENT_COLLISION;
+use ornis_gpu_abi::particles::EVENT_DEATH;
 use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
 use ornis_gpu_abi::particles::FIELD_TURBULENCE;
 use ornis_gpu_abi::particles::MAX_BOUNCE_CORRECTION;
+use ornis_gpu_abi::particles::MAX_COLLIDERS;
 use ornis_gpu_abi::particles::MIN_FIELD_DISTANCE2;
 use ornis_gpu_abi::particles::MIN_NORMAL_LEN2;
+use ornis_gpu_abi::particles::QUERY_COUNTER;
 use ornis_gpu_abi::particles::RECORD_WORDS;
+use ornis_gpu_abi::particles::WORKGROUP_SIZE;
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::DepthTexture2d;
 use ornis_gpu_shader::ReadOnly;
@@ -63,13 +77,19 @@ use ornis_gpu_shader::gpu_entry;
 use ornis_gpu_shader::sin;
 use ornis_gpu_shader::sqrt;
 
+use crate::Curve;
+use crate::CurveKey;
 use crate::Params;
 use crate::Particle;
 use crate::ParticleParams;
 use crate::SpawnDesc;
 use crate::StepDesc;
 use crate::ZERO;
+use crate::collide::CollisionDesc;
+use crate::collide::ViewDesc;
+use crate::collide::collide_bodies;
 use crate::column;
+use crate::events::push_event;
 use crate::integrate_particle;
 use crate::record::load_src;
 use crate::record::store_dst;
@@ -185,6 +205,25 @@ fn read_word(params: Params) -> u32 {
 fn capacity(params: Params) -> u32 {
     let (capacity, _, _, _) = column::<{ COL_LIST }>(params);
     capacity as u32
+}
+
+/// Active collider count of the recording, clamped to the buffer budget.
+///
+/// The uniform is host data: the declared count is clamped by the buffer's
+/// advertised capacity and by [`MAX_COLLIDERS`], so a corrupt lane can never
+/// walk past the uploaded storage.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn collider_budget(params: Params) -> u32 {
+    let (declared_lane, max_lane, _, _) = column::<{ COL_COLLIDERS }>(params);
+    let declared = declared_lane as u32;
+    let max_colliders = max_lane as u32;
+    let capped = if max_colliders < MAX_COLLIDERS {
+        max_colliders
+    } else {
+        MAX_COLLIDERS
+    };
+    if declared < capped { declared } else { capped }
 }
 
 /// Camera eye and forward axis, the pair the sort key needs.
@@ -412,43 +451,36 @@ fn surface_under(params: Params, depth: DepthTexture2d<0, 6>, position: Vec3) ->
     )
 }
 
-/// The record with a replaced motion state; the curves and the id are kept.
+/// The scene surface the particle is behind: the positive view depth of the
+/// surface under it, or [`NO_SURFACE`] when it does not collide.
+///
+/// A particle collides when the frame's mode is not
+/// [`COLLISION_NONE`](ornis_gpu_abi::particles::COLLISION_NONE), it projects
+/// onto a real surface and lies behind it. The simulate entry computes it once
+/// and hands it to [`collide_particle`], so an event can say whether the
+/// particle hit without a second depth read.
 #[inline(always)]
-fn with_motion(
-    particle: Particle,
-    position: Vec3,
-    velocity: Vec3,
-    lifetime: f32,
-    key: f32,
-) -> Particle {
-    Particle {
-        position,
-        velocity,
-        age: particle.age,
-        lifetime,
-        size_start: particle.size_start,
-        size_end: particle.size_end,
-        start_red: particle.start_red,
-        start_green: particle.start_green,
-        start_blue: particle.start_blue,
-        start_alpha: particle.start_alpha,
-        end_red: particle.end_red,
-        end_green: particle.end_green,
-        end_blue: particle.end_blue,
-        end_alpha: particle.end_alpha,
-        birth: particle.birth,
-        key,
-        blend: particle.blend,
-        style: particle.style,
-        angle: particle.angle,
-        angular_speed: particle.angular_speed,
-        flipbook: particle.flipbook,
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn collision_surface(particle: Particle, params: Params, depth: DepthTexture2d<0, 6>) -> f32 {
+    let (mode, _, _, _) = column::<{ COL_COLLISION }>(params);
+    if mode == COLLISION_NONE as f32 {
+        return NO_SURFACE;
     }
+    let surface = surface_under(params, depth, particle.position);
+    if surface <= 0.0 {
+        return NO_SURFACE;
+    }
+    let depth_value = view_depth(params, particle.position);
+    if depth_value <= surface {
+        return NO_SURFACE;
+    }
+    surface
 }
 
-/// Applies the frame's collision mode to `particle` against the scene depth:
-/// kills it behind a surface, or bounces it back off the surface normal with
-/// the restitution and friction factors.
+/// Applies the frame's collision mode to `particle` against the surface at
+/// `surface` (see [`collision_surface`]): kills it behind the surface, or
+/// bounces it back off the surface normal with the restitution and friction
+/// factors.
 ///
 /// The bounce normal comes from the depth neighbours ([`surface_normal`]),
 /// oriented toward the camera (the visible side of the surface). The
@@ -459,30 +491,27 @@ fn with_motion(
 /// restitution.
 #[inline(always)]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
-fn collide_particle(particle: Particle, params: Params, depth: DepthTexture2d<0, 6>) -> Particle {
+fn collide_particle(
+    particle: Particle,
+    params: Params,
+    depth: DepthTexture2d<0, 6>,
+    surface: f32,
+) -> Particle {
     let (mode, restitution, friction, _) = column::<{ COL_COLLISION }>(params);
-    if mode == COLLISION_NONE as f32 {
-        return particle;
-    }
-    let surface = surface_under(params, depth, particle.position);
     if surface <= 0.0 {
-        return particle;
-    }
-    let (camera, forward) = camera_axes(params);
-    let depth_value = view_depth(params, particle.position);
-    if depth_value <= surface {
         return particle;
     }
     if mode == COLLISION_KILL as f32 {
         // Kill: the survivor check (`age < lifetime`) drops the particle.
-        return with_motion(
-            particle,
+        return particle.with_motion(
             particle.position,
             particle.velocity,
             particle.age,
             particle.key,
         );
     }
+    let (camera, forward) = camera_axes(params);
+    let depth_value = view_depth(params, particle.position);
     let recovered = surface_normal(params, depth, particle.position);
     let facing = vec_dot(recovered, forward);
     let normal = if facing > 0.0 {
@@ -510,8 +539,7 @@ fn collide_particle(particle: Particle, params: Params, depth: DepthTexture2d<0,
         vec_scale(tangent, 1.0 - friction),
         vec_scale(normal, push * restitution),
     );
-    with_motion(
-        particle,
+    particle.with_motion(
         position,
         velocity,
         particle.lifetime,
@@ -519,10 +547,12 @@ fn collide_particle(particle: Particle, params: Params, depth: DepthTexture2d<0,
     )
 }
 
-/// Reads one live record, integrates it, resolves the depth collision and
-/// appends it while it is alive.
+/// Reads one live record, integrates it, resolves the depth collision,
+/// records an event when it died or hit and appends it while it is alive.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
-// qual:allow(srp, max_parameters=6) reason: "one parameter per binding the simulate entry declares; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_simulate(i32)`"
+// qual:allow(srp, max_parameters=7) reason: "one parameter per binding the simulate entry declares; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_simulate(i32)`"
+// qual:allow(srp, max_parameters=8) reason: "compute entry point: invocation id plus one parameter per shader binding"
+#[allow(clippy::too_many_arguments)]
 #[gpu_entry(compute(threads(64)))]
 pub fn cs_main_simulate(
     id: u32,
@@ -530,6 +560,8 @@ pub fn cs_main_simulate(
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] src: Storage<f32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 2)] dst: Storage<f32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 3)] counters: Storage<AtomicU32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 9)] events: Storage<f32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 10, read_only)] colliders: Storage<f32, ReadOnly>,
     #[gpu(depth_texture_2d, group = 0, binding = 6)] depth: DepthTexture2d,
 ) {
     let (dt, _, _, _) = column::<{ COL_FRAME }>(params);
@@ -539,6 +571,8 @@ pub fn cs_main_simulate(
     let (field_kind, field_x, field_y, field_z) = column::<{ COL_FIELD }>(params);
     let (field_strength, field_radius, field_frequency, field_phase) =
         column::<{ COL_FIELD_PARAMS }>(params);
+    let (collision_mode, restitution, friction, _) = column::<{ COL_COLLISION }>(params);
+    let collider_count = collider_budget(params);
     let (camera, forward) = camera_axes(params);
     let count = counters.atomic_add(read_word(params), 0);
     let limit = capacity(params);
@@ -565,13 +599,178 @@ pub fn cs_main_simulate(
             forward,
         };
         let next = integrate_particle(previous, step);
-        let collided = collide_particle(next, params, depth);
-        if collided.age < collided.lifetime {
+        // Whether the lifetime ran out before the collision response: the
+        // response is what turns a kill into a death (it sets the lifetime to
+        // the age), so the pre-collision state is what tells an age expiry
+        // from a kill.
+        let expired = next.age >= next.lifetime;
+        let surface = collision_surface(next, params, depth);
+        let collided = collide_particle(next, params, depth, surface);
+        let body = collide_bodies(
+            collided,
+            colliders,
+            collider_count,
+            CollisionDesc {
+                mode: collision_mode as u32,
+                restitution,
+                friction,
+            },
+            ViewDesc { camera, forward },
+        );
+        // One atomic per workgroup instead of per particle: lane 0 adds the
+        // collider tests of the whole group, the number of walking threads
+        // (`walked`, capped by the live count) times the collider count. The
+        // clear dispatch zeroed the word, so the frame total stays exact.
+        // No tests run without a response mode (the collider walk is
+        // skipped); the mask needs the workgroup size to be a power of two.
+        let lane = id & (WORKGROUP_SIZE - 1);
+        if lane == 0 && collision_mode != COLLISION_NONE as f32 && collider_count > 0 {
+            let remaining = live - (id - lane);
+            let walked = if remaining < WORKGROUP_SIZE {
+                remaining
+            } else {
+                WORKGROUP_SIZE
+            };
+            counters.atomic_add(QUERY_COUNTER, walked * collider_count);
+        }
+        // The history records the resolved position: a bounced particle's
+        // newest entry is where it is drawn, not the pre-collision point.
+        let bounced = crate::push_trail(body.particle);
+        let hit = surface > 0.0 || body.hit > 0.0;
+        if bounced.age < bounced.lifetime {
+            // A bounce that survived is still a collision event.
+            if hit {
+                push_event(EVENT_COLLISION, bounced, params, events, counters);
+            }
             let slot = counters.atomic_add(write_word(params), 1);
             if slot < limit {
-                store_dst(dst, slot * RECORD_WORDS, collided);
+                store_dst(dst, slot * RECORD_WORDS, bounced);
+            }
+        } else {
+            // Lifetime first: a particle whose lifetime ran out is a death
+            // even when it also hit a surface or collider this step (a bounce
+            // keeps the lifetime), so only a collision kill is a collision.
+            // Two calls with a literal kind instead of one select: the
+            // translator rejects the `uitofp i1` LLVM folds a select of
+            // `0`/`1` into.
+            if hit && !expired {
+                push_event(EVENT_COLLISION, bounced, params, events, counters);
+            } else {
+                push_event(EVENT_DEATH, bounced, params, events, counters);
             }
         }
+    }
+}
+
+/// Column offset of the second interior curve key from [`COL_CURVE_KEY`].
+const KEY1_COLUMN: usize = CURVE_KEY_COLUMNS;
+/// Column offset of the third interior curve key from [`COL_CURVE_KEY`].
+const KEY2_COLUMN: usize = KEY1_COLUMN + CURVE_KEY_COLUMNS;
+/// Column offset of the fourth interior curve key from [`COL_CURVE_KEY`].
+const KEY3_COLUMN: usize = KEY2_COLUMN + CURVE_KEY_COLUMNS;
+
+/// The interior curve keys of a spawn block: the count and the four keys, two
+/// `vec4` columns each (`(time, size, red, green)`, `(blue, alpha, ·, ·)`).
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+// qual:allow(dry, boilerplate) reason: "the key columns are a fixed unrolled sequence: the translator has no arrays or generics to loop over them"
+fn curve_from_params(params: Params) -> Curve {
+    let (count, _, _, _) = column::<{ COL_CURVE }>(params);
+    let (k0_time, k0_size, k0_red, k0_green) = column::<{ COL_CURVE_KEY }>(params);
+    let (k0_blue, k0_alpha, _, _) = column::<{ COL_CURVE_KEY + 1 }>(params);
+    let (k1_time, k1_size, k1_red, k1_green) = column::<{ COL_CURVE_KEY + KEY1_COLUMN }>(params);
+    let (k1_blue, k1_alpha, _, _) = column::<{ COL_CURVE_KEY + KEY1_COLUMN + 1 }>(params);
+    let (k2_time, k2_size, k2_red, k2_green) = column::<{ COL_CURVE_KEY + KEY2_COLUMN }>(params);
+    let (k2_blue, k2_alpha, _, _) = column::<{ COL_CURVE_KEY + KEY2_COLUMN + 1 }>(params);
+    let (k3_time, k3_size, k3_red, k3_green) = column::<{ COL_CURVE_KEY + KEY3_COLUMN }>(params);
+    let (k3_blue, k3_alpha, _, _) = column::<{ COL_CURVE_KEY + KEY3_COLUMN + 1 }>(params);
+    Curve {
+        count,
+        key0: CurveKey {
+            time: k0_time,
+            size: k0_size,
+            red: k0_red,
+            green: k0_green,
+            blue: k0_blue,
+            alpha: k0_alpha,
+        },
+        key1: CurveKey {
+            time: k1_time,
+            size: k1_size,
+            red: k1_red,
+            green: k1_green,
+            blue: k1_blue,
+            alpha: k1_alpha,
+        },
+        key2: CurveKey {
+            time: k2_time,
+            size: k2_size,
+            red: k2_red,
+            green: k2_green,
+            blue: k2_blue,
+            alpha: k2_alpha,
+        },
+        key3: CurveKey {
+            time: k3_time,
+            size: k3_size,
+            red: k3_red,
+            green: k3_green,
+            blue: k3_blue,
+            alpha: k3_alpha,
+        },
+    }
+}
+
+/// The spawn fields of one emitter block, with `origin`, `seed` and `owner`
+/// overridden.
+///
+/// The spawn kernel passes the block's own origin, seed and owner; the
+/// sub-emitter kernel passes the event's position, the event-derived seed and
+/// the child owner, so both spawns share one unpack.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+pub fn spawn_desc(params: Params, origin: Vec3, seed: u32, owner: u32) -> SpawnDesc {
+    let (ex, ey, ez, shape) = column::<{ COL_SHAPE }>(params);
+    let (dx, dy, dz, _) = column::<{ COL_EMIT }>(params);
+    let (speed_min, speed_max, size_start, size_end) = column::<{ COL_SPEED }>(params);
+    let (_, lifetime_min, lifetime_max, spread_cos) = column::<{ COL_STEP }>(params);
+    let (red, green, blue, alpha) = column::<{ COL_COLOR_START }>(params);
+    let (end_red, end_green, end_blue, end_alpha) = column::<{ COL_COLOR_END }>(params);
+    let (style, _, _, blend) = column::<{ COL_VIEW }>(params);
+    let (angular_min, angular_max, _, _) = column::<{ COL_ANGULAR }>(params);
+    let (frame_rate, frame_count, atlas_columns, atlas_rows) = column::<{ COL_FLIPBOOK }>(params);
+    let (frame_mode, _, _, _) = column::<{ COL_FLIPBOOK_MODE }>(params);
+    let (trail_length, _, _, _) = column::<{ COL_TRAIL }>(params);
+    let (camera, forward) = camera_axes(params);
+    SpawnDesc {
+        seed,
+        origin,
+        shape: shape as u32,
+        extent: Vec3::new(ex, ey, ez),
+        direction: Vec3::new(dx, dy, dz),
+        spread_cos,
+        speed_min,
+        speed_max,
+        lifetime_min,
+        lifetime_max,
+        size_start,
+        size_end,
+        color_start: (red, green, blue, alpha),
+        color_end: (end_red, end_green, end_blue, end_alpha),
+        blend,
+        style,
+        angular_speed_min: angular_min,
+        angular_speed_max: angular_max,
+        frame_rate,
+        frame_count,
+        frame_mode,
+        atlas_columns,
+        atlas_rows,
+        curve: curve_from_params(params),
+        trail_length: trail_length as u32,
+        camera,
+        forward,
+        owner,
     }
 }
 
@@ -592,19 +791,9 @@ pub fn cs_main_spawn(
     #[gpu(storage_buffer, group = 0, binding = 3)] counters: Storage<AtomicU32, ReadWrite>,
 ) {
     let (_, spawn_count, first_birth_lane, seed_lane) = column::<{ COL_FRAME }>(params);
-    let (spawn_offset_lane, _, _, _) = column::<{ COL_SPAWN }>(params);
+    let (spawn_offset_lane, _, owner_lane, _) = column::<{ COL_SPAWN }>(params);
     let (ox, oy, oz, _) = column::<{ COL_ORIGIN }>(params);
-    let (ex, ey, ez, shape) = column::<{ COL_SHAPE }>(params);
-    let (dx, dy, dz, _) = column::<{ COL_EMIT }>(params);
-    let (speed_min, speed_max, size_start, size_end) = column::<{ COL_SPEED }>(params);
-    let (_, lifetime_min, lifetime_max, spread_cos) = column::<{ COL_STEP }>(params);
-    let (red, green, blue, alpha) = column::<{ COL_COLOR_START }>(params);
-    let (end_red, end_green, end_blue, end_alpha) = column::<{ COL_COLOR_END }>(params);
-    let (style, _, _, blend) = column::<{ COL_VIEW }>(params);
-    let (angular_min, angular_max, _, _) = column::<{ COL_ANGULAR }>(params);
-    let (frame_rate, frame_count, atlas_columns, atlas_rows) = column::<{ COL_FLIPBOOK }>(params);
-    let (frame_mode, _, _, _) = column::<{ COL_FLIPBOOK_MODE }>(params);
-    let (camera, forward) = camera_axes(params);
+
     let spawns = spawn_count as u32;
     if id < spawns {
         let birth = f32::to_bits(first_birth_lane) + id;
@@ -615,33 +804,12 @@ pub fn cs_main_spawn(
         // cumulative offset. Past the capacity the slot is simply dropped.
         let slot = base + f32::to_bits(spawn_offset_lane) + id;
         if slot < capacity(params) {
-            let desc = SpawnDesc {
-                seed: f32::to_bits(seed_lane),
-                origin: Vec3::new(ox, oy, oz),
-                shape: shape as u32,
-                extent: Vec3::new(ex, ey, ez),
-                direction: Vec3::new(dx, dy, dz),
-                spread_cos,
-                speed_min,
-                speed_max,
-                lifetime_min,
-                lifetime_max,
-                size_start,
-                size_end,
-                color_start: (red, green, blue, alpha),
-                color_end: (end_red, end_green, end_blue, end_alpha),
-                blend,
-                style,
-                angular_speed_min: angular_min,
-                angular_speed_max: angular_max,
-                frame_rate,
-                frame_count,
-                frame_mode,
-                atlas_columns,
-                atlas_rows,
-                camera,
-                forward,
-            };
+            let desc = spawn_desc(
+                params,
+                Vec3::new(ox, oy, oz),
+                f32::to_bits(seed_lane),
+                owner_lane as u32,
+            );
             store_dst(dst, slot * RECORD_WORDS, spawn_particle(desc, birth));
         }
     }

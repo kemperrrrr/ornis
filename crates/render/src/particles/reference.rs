@@ -1,5 +1,5 @@
-// qual:allow(srp, file_length=506) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
-// qual:allow(srp, max_independent_clusters=3) reason: "the field math, the bounce and the facing normal are independent helpers of one reference"
+// qual:allow(srp, file_length=745) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
+// qual:allow(srp, max_independent_clusters=4) reason: "the field math, the bounce, the facing normal and the trail ring are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
 //! A plain Rust mirror of the shader arithmetic with the same shared constants
@@ -9,7 +9,9 @@
 //! so a divergence in either implementation fails the gate.
 //!
 //! Depth collision is GPU-only (the reference has no depth buffer); [`collide`]
-//! mirrors its response math for a known surface depth and normal.
+//! mirrors its response math for a known surface depth and normal. Analytic
+//! physics colliders are mirrored fully ([`collider_contact`],
+//! [`collide_bodies`]) because their world-space test needs no depth buffer.
 
 use glam::Vec3;
 use glam::Vec4;
@@ -20,10 +22,9 @@ use ornis_gpu_abi::particles::HASH_MUL_B;
 use ornis_gpu_abi::particles::HASH_SHIFT_A;
 use ornis_gpu_abi::particles::HASH_SHIFT_B;
 use ornis_gpu_abi::particles::HASH_SHIFT_C;
-use ornis_gpu_abi::particles::MAX_BOUNCE_CORRECTION;
+use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
 use ornis_gpu_abi::particles::MIN_FIELD_DISTANCE2;
 use ornis_gpu_abi::particles::MIN_JITTER_LEN2;
-use ornis_gpu_abi::particles::MIN_NORMAL_LEN2;
 use ornis_gpu_abi::particles::SENTINEL_KEY;
 use ornis_gpu_abi::particles::STREAM_ANGLE;
 use ornis_gpu_abi::particles::STREAM_ANGULAR_SPEED;
@@ -36,13 +37,14 @@ use ornis_gpu_abi::particles::STREAM_SHAPE_Z;
 use ornis_gpu_abi::particles::STREAM_SPEED;
 use ornis_gpu_abi::particles::STREAMS_PER_BIRTH;
 use ornis_gpu_abi::particles::TAU;
+use ornis_gpu_abi::particles::TRAIL_WORDS;
+use ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT;
 use ornis_gpu_abi::particles::UNIT_SCALE;
 
-use crate::particles::EmitterRuntime;
-use crate::particles::ParticleCollision;
-use crate::particles::ParticleEmitter;
-use crate::particles::ParticleField;
-use crate::particles::ParticleSettings;
+use crate::particles::{
+    EmitterRuntime, LookCurve, ParticleColliders, ParticleCollision, ParticleCurveKey,
+    ParticleEmitter, ParticleField, ParticleSettings,
+};
 
 /// Flipbook playback state of one reference particle (the host mirror of the
 /// shader record's flipbook words).
@@ -141,6 +143,16 @@ pub struct SimParticle {
     pub angular_speed: f32,
     /// Flipbook playback state of the sprite atlas.
     pub flipbook: Flipbook,
+    /// Interior keys of the size/colour curve.
+    pub curve: LookCurve,
+    /// Trail length in history points (`0` keeps the point sprite).
+    pub trail_length: u32,
+    /// Valid history entries, at most [`Self::trail_length`].
+    pub trail_count: u32,
+    /// Ring index of the newest history entry.
+    pub trail_head: u32,
+    /// History ring of `(x, y, z, age)` entries.
+    pub trail: [f32; TRAIL_WORDS as usize],
     /// View forward axis the key is measured along; [`collide`] mirrors the
     /// kernel's response relative to it.
     pub forward: Vec3,
@@ -165,6 +177,11 @@ impl SimParticle {
             angle: 0.0,
             angular_speed: 0.0,
             flipbook: Flipbook::NONE,
+            curve: LookCurve::NONE,
+            trail_length: 0,
+            trail_count: 0,
+            trail_head: 0,
+            trail: [0.0; TRAIL_WORDS as usize],
             forward: Vec3::ZERO,
         }
     }
@@ -178,21 +195,87 @@ impl SimParticle {
         }
     }
 
-    /// Billboard size at the current age (the draw's interpolation).
-    pub fn size(&self) -> f32 {
-        mix(self.size_start, self.size_end, self.age_fraction())
-    }
-
-    /// Linear RGBA at the current age (the draw's interpolation).
-    pub fn color(&self) -> Vec4 {
-        let fraction = self.age_fraction();
-        Vec4::new(
-            mix(self.color_start.x, self.color_end.x, fraction),
-            mix(self.color_start.y, self.color_end.y, fraction),
-            mix(self.color_start.z, self.color_end.z, fraction),
-            mix(self.color_start.w, self.color_end.w, fraction),
+    /// Billboard size and linear RGBA at the current age: the draw's curve
+    /// evaluation, mirrored from the kernel's `Particle::look`.
+    pub fn look(&self) -> (f32, Vec4) {
+        evaluate_look(
+            self.age_fraction(),
+            (self.size_start, self.size_end),
+            (self.color_start, self.color_end),
+            self.curve.keys(),
         )
     }
+
+    /// Billboard size at the current age.
+    pub fn size(&self) -> f32 {
+        self.look().0
+    }
+
+    /// Linear RGBA at the current age.
+    pub fn color(&self) -> Vec4 {
+        self.look().1
+    }
+}
+
+/// Size and linear RGBA at age fraction `t`: the host mirror of the shader's
+/// curve evaluation.
+///
+/// `size` and `color` are the `(start, end)` endpoint pairs at times `0`/`1`.
+/// The profile is piecewise linear through them and `keys` (ordered by time),
+/// held constant outside the outer keys. With no keys the arithmetic is the
+/// plain endpoint mix `start + (end - start) · t`, so a default emitter is
+/// unchanged.
+#[must_use]
+pub fn evaluate_look(
+    t: f32,
+    size: (f32, f32),
+    color: (Vec4, Vec4),
+    keys: &[ParticleCurveKey],
+) -> (f32, Vec4) {
+    let (size_start, size_end) = size;
+    let (color_start, color_end) = color;
+    let mut time = 0.0;
+    let mut size = size_start;
+    let mut color = color_start;
+    let mut index = 0;
+    while index < keys.len() {
+        let key = keys[index];
+        if t <= key.time {
+            let span = key.time - time;
+            let local = if span > 0.0 {
+                ((t - time) / span).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            size = mix(size, key.size, local);
+            color = Vec4::new(
+                mix(color.x, key.color.x, local),
+                mix(color.y, key.color.y, local),
+                mix(color.z, key.color.z, local),
+                mix(color.w, key.color.w, local),
+            );
+        } else {
+            size = key.size;
+            color = key.color;
+        }
+        time = key.time;
+        index += 1;
+    }
+    let tail = 1.0 - time;
+    let local = if tail > 0.0 {
+        ((t - time) / tail).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (
+        mix(size, size_end, local),
+        Vec4::new(
+            mix(color.x, color_end.x, local),
+            mix(color.y, color_end.y, local),
+            mix(color.z, color_end.z, local),
+            mix(color.w, color_end.w, local),
+        ),
+    )
 }
 
 /// The hash finalizer of the spawn RNG (shared constants with the shader).
@@ -211,6 +294,50 @@ pub fn hash_unit(seed: u32, stream: u32) -> f32 {
     let stream_hash = hash_u32(stream.wrapping_add(STREAM_GOLDEN));
     let hash = hash_u32(seed ^ stream_hash);
     (hash >> HASH_MANTISSA_SHIFT) as f32 * UNIT_SCALE
+}
+
+/// Tag of one event consumed by a sub-emitter: the parent birth, the child
+/// owner, the event kind and the parent's age at the event, hashed (the
+/// kernel's `event_tag`).
+///
+/// The age is what keeps the repeated events of one particle distinct: a
+/// bounce that survives records a collision every frame, and the child of the
+/// previous frame may still be alive. Every input is deterministic, so the
+/// tag is too even though the ring order is not.
+pub fn sub_emitter_event_tag(parent_birth: u32, child_owner: u32, kind: u32, age: f32) -> u32 {
+    hash_u32(
+        parent_birth
+            ^ child_owner.wrapping_mul(STREAM_GOLDEN)
+            ^ kind.wrapping_mul(STREAM_GOLDEN)
+            ^ age.to_bits(),
+    )
+}
+
+/// Birth id of child `index` of a parent event: the event tag offset by the
+/// index (the kernel's `spawn_children`).
+// qual:test_helper
+pub fn sub_emitter_birth(
+    parent_birth: u32,
+    child_owner: u32,
+    kind: u32,
+    age: f32,
+    index: u32,
+) -> u32 {
+    sub_emitter_event_tag(parent_birth, child_owner, kind, age).wrapping_add(index)
+}
+
+/// Seed of a child spawn: the child emitter's seed mixed with the event tag
+/// (the kernel's `spawn_children`), so a child never reuses its parent's
+/// randomness and the repeated events of one particle get fresh randomness.
+// qual:test_helper
+pub fn sub_emitter_seed(
+    child_seed: u32,
+    parent_birth: u32,
+    child_owner: u32,
+    kind: u32,
+    age: f32,
+) -> u32 {
+    child_seed ^ sub_emitter_event_tag(parent_birth, child_owner, kind, age)
 }
 
 /// `mix` of the shader: `start + (end - start) * factor`.
@@ -284,6 +411,10 @@ pub struct SpawnInput {
     pub atlas_columns: f32,
     /// Atlas grid rows.
     pub atlas_rows: f32,
+    /// Interior keys of the size/colour curve.
+    pub curve: LookCurve,
+    /// Trail length in history points (`0` keeps the point sprite).
+    pub trail_length: u32,
     /// Camera eye.
     pub camera: Vec3,
     /// Camera forward axis.
@@ -325,6 +456,8 @@ impl SpawnInput {
             frame_mode: flipbook.mode.kernel_id() as f32,
             atlas_columns: flipbook.columns as f32,
             atlas_rows: flipbook.rows as f32,
+            curve: LookCurve::from_keys(&emitter.curve),
+            trail_length: emitter.trail_length.min(MAX_TRAIL_POINTS),
             camera,
             forward,
         }
@@ -383,7 +516,52 @@ pub fn spawn(input: &SpawnInput, birth: u32) -> SimParticle {
             columns: input.atlas_columns,
             rows: input.atlas_rows,
         },
+        curve: input.curve,
+        trail_length: input.trail_length,
+        trail_count: if input.trail_length > 0 { 1 } else { 0 },
+        trail_head: 0,
+        trail: initial_trail(position),
         forward: input.forward,
+    }
+}
+
+/// The history ring of a spawn: entry 0 is `position` at age 0.
+// qual:allow(dry, duplicate) reason: "the host reference mirrors the kernel's ring on purpose: a parity gate must not share the code it checks"
+fn initial_trail(position: Vec3) -> [f32; TRAIL_WORDS as usize] {
+    let mut trail = [0.0; TRAIL_WORDS as usize];
+    trail[0] = position.x;
+    trail[1] = position.y;
+    trail[2] = position.z;
+    trail[3] = 0.0;
+    trail
+}
+
+/// Pushes the particle's current position and age into its history ring, if
+/// it has a trail: the ring wraps at [`MAX_TRAIL_POINTS`] and the count
+/// saturates at the trail length, so a long lifetime never grows it.
+///
+/// [`integrate`] does not call it: the simulate kernel pushes after the
+/// collision response, so [`collide`] callers push after it too and the newest
+/// entry is the drawn position.
+pub fn push_trail(particle: &mut SimParticle) {
+    if particle.trail_length == 0 {
+        return;
+    }
+    let position = particle.position;
+    let age = particle.age;
+    let head = if particle.trail_head + 1 < MAX_TRAIL_POINTS {
+        particle.trail_head + 1
+    } else {
+        0
+    };
+    particle.trail_head = head;
+    let slot = (head * TRAIL_WORDS_PER_POINT) as usize;
+    particle.trail[slot] = position.x;
+    particle.trail[slot + 1] = position.y;
+    particle.trail[slot + 2] = position.z;
+    particle.trail[slot + 3] = age;
+    if particle.trail_count < particle.trail_length {
+        particle.trail_count += 1;
     }
 }
 
@@ -487,6 +665,10 @@ fn turbulence(position: Vec3, center: Vec3, strength: f32, frequency: f32, phase
 }
 
 /// One semi-implicit Euler step, mirroring the simulate kernel.
+///
+/// The history ring is not advanced here: push it with [`push_trail`] after
+/// the step (and after [`collide`], when one runs), exactly like the kernel
+/// does after its collision response.
 pub fn integrate(particle: &mut SimParticle, env: &StepEnv) {
     let accel = env.gravity + env.wind + field_acceleration(particle.position, env.field);
     let vx = particle.velocity.x + (accel.x - particle.velocity.x * env.drag) * env.dt;
@@ -509,17 +691,20 @@ fn wrap_angle(angle: f32) -> f32 {
 }
 
 /// Applies the kernel's collision response to `particle` against a surface at
-/// `surface_depth` (a positive view depth) with `surface_normal`.
+/// `surface_depth` (a positive view depth) with `surface_normal`, returning
+/// whether the particle hit.
 ///
 /// The depth read and the surface reconstruction need the frame's depth
 /// buffer, which the CPU reference does not have: [`simulate`] stays
 /// depth-free, and this mirrors only the response math given the surface. The
 /// normal is the geometric normal of the surface, oriented toward the camera
 /// (the visible side); a degenerate one falls back to the backward view axis,
-/// like the kernel. [`ParticleCollision::None`] leaves the particle untouched;
-/// [`Kill`] makes the survivor check drop it;
+/// like the kernel. [`ParticleCollision::None`] leaves the particle untouched
+/// and reports no hit; [`Kill`] makes the survivor check drop it;
 /// [`Bounce`](ParticleCollision::Bounce) pushes it out along the normal and
-/// reflects its velocity.
+/// reflects its velocity. The hit flag mirrors the kernel's
+/// `collision_surface` probe: a particle in front of the surface (or with no
+/// collision mode) does not hit.
 ///
 /// [`Kill`]: ParticleCollision::Kill
 pub fn collide(
@@ -527,71 +712,105 @@ pub fn collide(
     surface_depth: f32,
     surface_normal: Vec3,
     collision: ParticleCollision,
-) {
+) -> bool {
     let depth = -particle.key;
     if depth <= surface_depth {
-        return;
+        return false;
     }
     match collision.sanitized() {
-        ParticleCollision::None => {}
-        ParticleCollision::Kill => particle.lifetime = particle.age,
+        ParticleCollision::None => false,
+        ParticleCollision::Kill => {
+            particle.lifetime = particle.age;
+            true
+        }
         ParticleCollision::Bounce {
             restitution,
             friction,
-        } => bounce(
-            particle,
-            surface_depth,
-            surface_normal,
-            restitution,
-            friction,
-        ),
+        } => {
+            super::reference_colliders::bounce(
+                particle,
+                surface_depth,
+                surface_normal,
+                restitution,
+                friction,
+            );
+            true
+        }
     }
 }
 
-/// Unit normal facing the camera, or the backward view axis when `normal` is
-/// degenerate.
-fn facing_normal(normal: Vec3, forward: Vec3) -> Vec3 {
-    let length2 = normal.x * normal.x + normal.y * normal.y + normal.z * normal.z;
-    if length2 <= MIN_NORMAL_LEN2 {
-        return -forward;
+/// Kind of a particle event the ring records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// The particle died: its lifetime ran out.
+    Death = 0,
+    /// The particle hit the scene depth (killed or bounced).
+    Collision = 1,
+}
+
+/// One event of the ring: the host mirror of the shader entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimEvent {
+    /// What happened.
+    pub kind: EventKind,
+    /// Birth id of the particle.
+    pub birth: u32,
+    /// Owner id of its emitter (0 for the single-emitter reference).
+    pub owner: u32,
+    /// World-space position at the event.
+    pub position: Vec3,
+}
+
+/// Bounded event ring with an honest drop counter: the host mirror of the GPU
+/// ring (the write cursor and the dropped count of the counter buffer).
+///
+/// Every pushed event advances the cursor; past the capacity the event is
+/// counted as dropped instead of overwriting an unread one, so
+/// `head = kept + dropped` always holds. A ring of capacity `0` records
+/// nothing at all (no cursor, no drop), exactly like the shader when the
+/// frame has no sub-emitters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventRing {
+    capacity: u32,
+    /// The write cursor: every produced event, kept or dropped.
+    pub head: u32,
+    /// The events kept, in push order.
+    pub events: Vec<SimEvent>,
+    /// The events dropped past the capacity.
+    pub dropped: u32,
+}
+
+impl EventRing {
+    /// An empty ring holding at most `capacity` events.
+    pub fn new(capacity: u32) -> Self {
+        Self {
+            capacity,
+            head: 0,
+            events: Vec::new(),
+            dropped: 0,
+        }
     }
-    let inverse = 1.0 / length2.sqrt();
-    let unit = normal * inverse;
-    if dot(unit, forward) > 0.0 {
-        -unit
-    } else {
-        unit
+
+    /// Appends `event`, or counts it as dropped when the ring is full.
+    ///
+    /// A zero-capacity ring is disabled: it records neither the event nor a
+    /// drop, mirroring the shader's `ring_capacity > 0` guard.
+    pub fn push(&mut self, event: SimEvent) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.head < self.capacity {
+            self.events.push(event);
+        } else {
+            self.dropped += 1;
+        }
+        self.head = self.head.wrapping_add(1);
     }
 }
 
-/// Bounce response: push the particle out along the surface normal by the
-/// penetration projected on it (capped at [`MAX_BOUNCE_CORRECTION`]), reflect
-/// its incoming normal speed by `restitution` and damp its tangential speed by
-/// `friction`.
-fn bounce(
-    particle: &mut SimParticle,
-    surface_depth: f32,
-    surface_normal: Vec3,
-    restitution: f32,
-    friction: f32,
-) {
-    let forward = particle.forward;
-    let depth = -particle.key;
-    let normal = facing_normal(surface_normal, forward);
-    // The particle and the surface point lie on one view ray, so the depth
-    // excess is the normal separation projected through `cos`.
-    let cos = dot(forward, normal);
-    let signed = (depth - surface_depth) * cos;
-    let penetration = if signed < 0.0 { -signed } else { 0.0 };
-    let correction = penetration.min(MAX_BOUNCE_CORRECTION);
-    particle.position += normal * correction;
-    let along = dot(particle.velocity, normal);
-    // Only the velocity into the surface reflects.
-    let push = if along < 0.0 { along } else { 0.0 };
-    let tangent = particle.velocity - normal * along;
-    particle.velocity = tangent * (1.0 - friction) - normal * (push * restitution);
-    particle.key -= cos * correction;
-}
+pub use super::reference_colliders::{
+    ColliderContact, collide_bodies, collider_contact, simulate_with_colliders,
+};
 
 /// Runs `frames` frames of one emitter on the CPU and returns the live list.
 ///
@@ -615,19 +834,94 @@ pub fn simulate(
     capacity: u32,
     frames: u32,
 ) -> Vec<SimParticle> {
+    simulate_events(
+        emitter,
+        origin,
+        direction,
+        settings,
+        camera,
+        forward,
+        capacity,
+        frames,
+        ornis_gpu_abi::particles::EVENT_CAPACITY,
+    )
+    .0
+}
+
+/// [`simulate`] that also mirrors the event accounting: every particle that
+/// leaves the list pushes a [`EventKind::Death`] event into a ring of
+/// `event_capacity` entries.
+///
+/// The depth-free reference never collides, so it records no collision
+/// events; [`collide`] reports a hit for a caller that mirrors that path. Each
+/// event carries the particle's birth id, its position and owner `0` (one
+/// emitter).
+// qual:allow(srp, max_parameters=9) reason: "simulate's inputs plus the event ring capacity; the ring itself is returned, not passed"
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_events(
+    emitter: &ParticleEmitter,
+    origin: Vec3,
+    direction: Vec3,
+    settings: ParticleSettings,
+    camera: Vec3,
+    forward: Vec3,
+    capacity: u32,
+    frames: u32,
+    event_capacity: u32,
+) -> (Vec<SimParticle>, EventRing) {
+    simulate_core(
+        emitter,
+        origin,
+        direction,
+        settings,
+        camera,
+        forward,
+        capacity,
+        frames,
+        &ParticleColliders::new(),
+        event_capacity,
+    )
+}
+
+/// Shared reference loop for [`simulate_with_colliders`] and [`simulate_events`].
+// qual:allow(srp, max_parameters=10) reason: "shared reference loop carrying the emitter placement, frame settings, view, capacity, colliders and event ring capacity"
+#[allow(clippy::too_many_arguments)]
+pub(super) fn simulate_core(
+    emitter: &ParticleEmitter,
+    origin: Vec3,
+    direction: Vec3,
+    settings: ParticleSettings,
+    camera: Vec3,
+    forward: Vec3,
+    capacity: u32,
+    frames: u32,
+    colliders: &ParticleColliders,
+    event_capacity: u32,
+) -> (Vec<SimParticle>, EventRing) {
     let emitter = emitter.sanitized();
     let settings = settings.sanitized();
     let spawn_input = SpawnInput::new(&emitter, origin, direction, camera, forward);
     let env = StepEnv::new(settings, camera, forward);
     let mut runtime = EmitterRuntime::default();
     let mut list: Vec<SimParticle> = Vec::new();
+    let mut events = EventRing::new(event_capacity);
     for _ in 0..frames {
+        events = EventRing::new(event_capacity);
         let mut next: Vec<SimParticle> = Vec::with_capacity(list.len());
         for particle in &list {
             let mut stepped = *particle;
             integrate(&mut stepped, &env);
+            collide_bodies(&mut stepped, colliders, settings.collision);
+            push_trail(&mut stepped);
             if stepped.age < stepped.lifetime {
                 next.push(stepped);
+            } else {
+                events.push(SimEvent {
+                    kind: EventKind::Death,
+                    birth: stepped.birth,
+                    owner: 0,
+                    position: stepped.position,
+                });
             }
         }
         let batch = runtime.advance(&emitter, settings.dt);
@@ -642,7 +936,7 @@ pub fn simulate(
         }
         list = next;
     }
-    list
+    (list, events)
 }
 
 /// Bitonic reference: sorts `list` far-to-near (ascending key) with the

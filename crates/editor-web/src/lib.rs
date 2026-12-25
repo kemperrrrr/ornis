@@ -1,8 +1,10 @@
 #![warn(missing_docs)]
 //! Dioxus web frontend of the Ornis editor.
 //!
-//! One wasm application with two roots picked from the page URL: the
-//! project launcher (`/`) and the single-project editor (`/editor`).
+//! One wasm application with three roots picked from the page URL: the
+//! project launcher (`/`), the single-project editor (`/editor`) and the
+//! game HUD demo (`/game`, or `?root=game` on a static server) that draws
+//! the `ornis-ui-web` overlay over the live 3D viewport.
 //! Built by `cargo xtask editor` (wasm-pack writes `editor-v2/pkg-web`);
 //! the WebGPU viewport stays a separate wasm module (`ornis-wasm`) that
 //! this app embeds and boots through the `viewport.js` glue.

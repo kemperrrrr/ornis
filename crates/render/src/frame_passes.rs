@@ -1703,36 +1703,47 @@ impl<M: CompositeMode, O: FrameResource> FramePass for Composite<M, O> {
             return;
         };
         let dt = frame.renderer.frame_dt_seconds();
-        if let Some(outline) = &self.outline
-            && !frame.renderer.external_output()
-        {
-            let flags = outline.state.snapshot();
-            // A missing depth view must not leave the frame unpainted:
-            // fall through to the plain composite below.
-            if !flags.is_empty()
-                && let Some(depth) = views.get::<Depth>()
+        let writes_target = std::any::TypeId::of::<O>() == std::any::TypeId::of::<Target>();
+        let record = || {
+            if let Some(outline) = &self.outline
+                && !frame.renderer.external_output()
             {
-                frame.renderer.render_composite_with_outline(
-                    frame.device,
-                    frame.queue,
-                    frame.encoder,
-                    inputs,
-                    crate::renderer::outline::OutlineCompositeInputs {
-                        depth,
-                        mesh: frame.mesh,
-                        instance_count: frame.instance_count,
-                        format: outline.format,
-                        sample_count: outline.sample_count,
-                        flags: &flags,
-                        dt_seconds: dt,
-                    },
-                );
-                return;
+                let flags = outline.state.snapshot();
+                // A missing depth view must not leave the frame unpainted:
+                // fall through to the plain composite below.
+                if !flags.is_empty()
+                    && let Some(depth) = views.get::<Depth>()
+                {
+                    frame.renderer.render_composite_with_outline(
+                        frame.device,
+                        frame.queue,
+                        frame.encoder,
+                        inputs,
+                        crate::renderer::outline::OutlineCompositeInputs {
+                            depth,
+                            mesh: frame.mesh,
+                            instance_count: frame.instance_count,
+                            format: outline.format,
+                            sample_count: outline.sample_count,
+                            flags: &flags,
+                            dt_seconds: dt,
+                        },
+                    );
+                    return;
+                }
             }
+            frame
+                .renderer
+                .render_composite(frame.device, frame.queue, frame.encoder, inputs, dt);
+        };
+        if writes_target {
+            record();
+        } else {
+            // Intermediate LdrLayer (FXAA/SMAA/TAA): fill the whole layer so
+            // the final anti-aliasing pass confines the image to the viewport
+            // once instead of twice.
+            frame.renderer.with_full_target(record);
         }
-        frame
-            .renderer
-            .render_composite(frame.device, frame.queue, frame.encoder, inputs, dt);
     }
 }
 

@@ -1,8 +1,8 @@
 //! GPU particle pass: translated from Rust through LLVM IR.
 //!
 //! The shaders live in `crates/gpu-particles`. One module holds every entry:
-//! the spawn/simulate/pad/sort/args compute kernels and the billboard
-//! vertex/fragment pair.
+//! the spawn/simulate/subevents/pad/sort/args compute kernels and the
+//! billboard, mesh and trail vertex stages plus their shared fragment stage.
 //!
 //! `xtask build-shaders --package ornis-gpu-particles --entry all --artifact
 //! crates/render/src/shaders/particles_generated.wgsl` writes the checked-in
@@ -16,6 +16,8 @@ use crate::particles::ParticleParams;
 pub const SIMULATE_ENTRY: &str = "cs_main_simulate";
 /// Compute entry point that appends the frame's spawns.
 pub const SPAWN_ENTRY: &str = "cs_main_spawn";
+/// Compute entry point that spawns children from the event ring.
+pub const SUBEVENTS_ENTRY: &str = "cs_main_subevents";
 /// Compute entry point that pads the list with sort sentinels.
 pub const PAD_ENTRY: &str = "cs_main_pad";
 /// Compute entry point that zeroes the frame's destination counter.
@@ -28,6 +30,8 @@ pub const ARGS_ENTRY: &str = "cs_main_args";
 pub const VS_ENTRY: &str = "vs_main";
 /// Mesh-particle vertex entry point.
 pub const VS_MESH_ENTRY: &str = "vs_main_mesh";
+/// Trail-ribbon vertex entry point.
+pub const VS_TRAIL_ENTRY: &str = "vs_main_trail";
 /// Billboard fragment entry point.
 pub const FS_ENTRY: &str = "fs_main";
 
@@ -35,7 +39,7 @@ pub const FS_ENTRY: &str = "fs_main";
 pub const PARAM_BYTES: u64 = ParticleParams::BYTE_SIZE as u64;
 
 /// Bindings of the simulation kernels.
-pub const COMPUTE_RESOURCES: [Resource; 6] = [
+pub const COMPUTE_RESOURCES: [Resource; 8] = [
     Resource {
         group: 0,
         binding: 0,
@@ -78,10 +82,26 @@ pub const COMPUTE_RESOURCES: [Resource; 6] = [
     },
     Resource {
         group: 0,
+        binding: 9,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        name: "events",
+        kind: ResourceKind::StorageRw("array<f32>"),
+        min_size: None,
+    },
+    Resource {
+        group: 0,
         binding: 6,
         visibility: wgpu::ShaderStages::COMPUTE,
         name: "depth",
         kind: ResourceKind::TextureDepth,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 10,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        name: "colliders",
+        kind: ResourceKind::StorageReadArray("f32"),
         min_size: None,
     },
 ];
@@ -183,6 +203,7 @@ mod tests {
         for entry in [
             SIMULATE_ENTRY,
             SPAWN_ENTRY,
+            SUBEVENTS_ENTRY,
             PAD_ENTRY,
             CLEAR_ENTRY,
             SORT_ENTRY,
@@ -200,6 +221,10 @@ mod tests {
         );
         assert_eq!(
             super::super::entry_stage(&module, VS_MESH_ENTRY),
+            Some(naga::ShaderStage::Vertex)
+        );
+        assert_eq!(
+            super::super::entry_stage(&module, VS_TRAIL_ENTRY),
             Some(naga::ShaderStage::Vertex)
         );
         assert_eq!(

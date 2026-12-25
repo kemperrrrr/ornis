@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1039) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
+// qual:allow(srp, file_length=2050) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
 //! Unit + GPU tests of the particle module.
 //!
 //! The pure tests run everywhere; the device tests skip (loudly, through
@@ -25,10 +25,11 @@ fn params_are_one_vec4_per_abi_column() {
 // qual:allow(test_quality, no_sut) reason: "a layout pin: the subject is the shared ABI constants, not a function"
 fn record_layout_is_one_power_of_two_record() {
     use ornis_gpu_abi::particles::{
-        AGE, ANGLE, BIRTH, BLEND, COLOR_END, COLOR_START, KEY, LIFETIME, POSITION, RECORD_WORDS,
-        SIZE_END, SIZE_START, STYLE, VELOCITY,
+        AGE, ANGLE, BIRTH, BLEND, COLOR_END, COLOR_START, KEY, LIFETIME, OWNER, POSITION,
+        RECORD_WORDS, SIZE_END, SIZE_START, STYLE, VELOCITY,
     };
-    assert_eq!(RECORD_WORDS, 30);
+    assert_eq!(OWNER, 30);
+    assert_eq!(RECORD_WORDS, 91);
     assert_eq!(POSITION, 0);
     assert_eq!(VELOCITY, 3);
     assert_eq!(AGE, 6);
@@ -46,10 +47,12 @@ fn record_layout_is_one_power_of_two_record() {
 
 #[test]
 // qual:allow(test_quality, no_sut) reason: "a layout pin: the subject is the shared ABI constants, not a function"
-fn rotation_and_flipbook_words_close_the_record() {
+fn rotation_flipbook_and_trail_words_close_the_record() {
     use ornis_gpu_abi::particles::{
-        ANGLE, ANGULAR_SPEED, ATLAS_COLUMNS, ATLAS_ROWS, FLIPBOOK_COUNT, FLIPBOOK_FRAME,
-        FLIPBOOK_MODE, FLIPBOOK_RATE, RECORD_WORDS,
+        ANGLE, ANGULAR_SPEED, ATLAS_COLUMNS, ATLAS_ROWS, CURVE_COUNT, CURVE_KEY_WORDS, CURVE_KEYS,
+        FLIPBOOK_COUNT, FLIPBOOK_FRAME, FLIPBOOK_MODE, FLIPBOOK_RATE, MAX_CURVE_KEYS,
+        MAX_TRAIL_POINTS, OWNER, RECORD_WORDS, TRAIL_BASE, TRAIL_COUNT, TRAIL_HEAD, TRAIL_LENGTH,
+        TRAIL_WORDS, TRAIL_WORDS_PER_POINT,
     };
     assert_eq!(ANGLE, 22);
     assert_eq!(ANGULAR_SPEED, ANGLE + 1);
@@ -59,7 +62,15 @@ fn rotation_and_flipbook_words_close_the_record() {
     assert_eq!(FLIPBOOK_MODE, FLIPBOOK_COUNT + 1);
     assert_eq!(ATLAS_COLUMNS, FLIPBOOK_MODE + 1);
     assert_eq!(ATLAS_ROWS, ATLAS_COLUMNS + 1);
-    assert_eq!(ATLAS_ROWS + 1, RECORD_WORDS);
+    assert_eq!(OWNER, ATLAS_ROWS + 1);
+    assert_eq!(CURVE_COUNT, OWNER + 1);
+    assert_eq!(CURVE_KEYS, CURVE_COUNT + 1);
+    assert_eq!(TRAIL_LENGTH, CURVE_KEYS + MAX_CURVE_KEYS * CURVE_KEY_WORDS);
+    assert_eq!(TRAIL_COUNT, TRAIL_LENGTH + 1);
+    assert_eq!(TRAIL_HEAD, TRAIL_COUNT + 1);
+    assert_eq!(TRAIL_BASE, TRAIL_HEAD + 1);
+    assert_eq!(TRAIL_WORDS, MAX_TRAIL_POINTS * TRAIL_WORDS_PER_POINT);
+    assert_eq!(TRAIL_BASE + TRAIL_WORDS, RECORD_WORDS);
 }
 
 #[test]
@@ -398,6 +409,177 @@ fn integration_advances_and_wraps_the_angle() {
 }
 
 #[test]
+fn trail_length_sanitizes_to_the_maximum() {
+    let clamped = ParticleEmitter {
+        trail_length: u32::MAX,
+        ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(clamped.trail_length, MAX_TRAIL_POINTS);
+    let inside = ParticleEmitter {
+        trail_length: 3,
+        ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(inside.trail_length, 3);
+    assert_eq!(
+        ParticleEmitter::default().trail_length,
+        0,
+        "trails are off by default"
+    );
+}
+
+#[test]
+fn spawn_starts_the_history_with_one_entry() {
+    let emitter = ParticleEmitter {
+        trail_length: 4,
+        ..Default::default()
+    };
+    let input = reference::SpawnInput::new(&emitter, Vec3::ZERO, Vec3::Y, Vec3::ZERO, Vec3::NEG_Z);
+    let particle = reference::spawn(&input, 0);
+    assert_eq!(particle.trail_length, 4);
+    assert_eq!(particle.trail_count, 1);
+    assert_eq!(particle.trail_head, 0);
+    assert_eq!(particle.trail[0], particle.position.x);
+    assert_eq!(particle.trail[1], particle.position.y);
+    assert_eq!(particle.trail[2], particle.position.z);
+    assert_eq!(particle.trail[3], 0.0, "the spawn entry is at age 0");
+}
+
+#[test]
+fn trail_ring_wraps_and_keeps_the_newest_entries() {
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        speed: [1.0, 1.0],
+        direction: Vec3::X,
+        spread_degrees: 0.0,
+        trail_length: 4,
+        ..Default::default()
+    };
+    let input = reference::SpawnInput::new(&emitter, Vec3::ZERO, Vec3::X, Vec3::ZERO, Vec3::NEG_Z);
+    let env = reference::StepEnv::new(
+        ParticleSettings {
+            gravity: Vec3::ZERO,
+            dt: 1.0,
+            ..Default::default()
+        },
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+    );
+    let mut particle = reference::spawn(&input, 0);
+    let mut positions = vec![particle.position];
+    // Six steps with a trail length of 4: the count saturates and the oldest
+    // two entries of the 8-entry ring are overwritten.
+    for _ in 0..6 {
+        reference::integrate(&mut particle, &env);
+        reference::push_trail(&mut particle);
+        positions.push(particle.position);
+    }
+    assert_eq!(particle.trail_count, 4, "the count saturates at the length");
+    let point = ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT as usize;
+    let mut previous_age = f32::INFINITY;
+    for index in 0..4u32 {
+        let slot =
+            ((particle.trail_head + MAX_TRAIL_POINTS - index) % MAX_TRAIL_POINTS) as usize * point;
+        let stored = Vec3::new(
+            particle.trail[slot],
+            particle.trail[slot + 1],
+            particle.trail[slot + 2],
+        );
+        let expected = positions[positions.len() - 1 - index as usize];
+        assert!(
+            (stored - expected).length() < 1.0e-5,
+            "entry {index}: {stored:?} vs {expected:?}"
+        );
+        let age = particle.trail[slot + 3];
+        assert!(age < previous_age, "entries run newest to oldest");
+        previous_age = age;
+    }
+}
+
+#[test]
+fn trail_ring_wraps_the_head_from_the_last_slot_to_zero() {
+    // A full-length trail fills the whole ring: eight pushes put the head on
+    // the last slot and the ninth wraps it to 0, overwriting the oldest point.
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        speed: [1.0, 1.0],
+        direction: Vec3::X,
+        spread_degrees: 0.0,
+        trail_length: MAX_TRAIL_POINTS,
+        ..Default::default()
+    };
+    let input = reference::SpawnInput::new(&emitter, Vec3::ZERO, Vec3::X, Vec3::ZERO, Vec3::NEG_Z);
+    let env = reference::StepEnv::new(
+        ParticleSettings {
+            gravity: Vec3::ZERO,
+            dt: 1.0,
+            ..Default::default()
+        },
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+    );
+    let mut particle = reference::spawn(&input, 0);
+    let mut positions = vec![particle.position];
+    // Seven pushes put the head on the last slot of the ring.
+    for _ in 0..(MAX_TRAIL_POINTS - 1) {
+        reference::integrate(&mut particle, &env);
+        reference::push_trail(&mut particle);
+        positions.push(particle.position);
+    }
+    assert_eq!(particle.trail_head, MAX_TRAIL_POINTS - 1);
+    // The eighth push wraps the head to 0, the ninth overwrites its
+    // neighbour: the oldest point is gone, the newest is entry 0.
+    for _ in 0..2 {
+        reference::integrate(&mut particle, &env);
+        reference::push_trail(&mut particle);
+        positions.push(particle.position);
+    }
+    assert_eq!(
+        particle.trail_head, 1,
+        "the head wrapped past the last slot"
+    );
+    assert_eq!(particle.trail_count, MAX_TRAIL_POINTS);
+    let point = ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT as usize;
+    for index in 0..MAX_TRAIL_POINTS {
+        let slot =
+            ((particle.trail_head + MAX_TRAIL_POINTS - index) % MAX_TRAIL_POINTS) as usize * point;
+        let stored = Vec3::new(
+            particle.trail[slot],
+            particle.trail[slot + 1],
+            particle.trail[slot + 2],
+        );
+        let expected = positions[positions.len() - 1 - index as usize];
+        assert!(
+            (stored - expected).length() < 1.0e-5,
+            "wrapped entry {index}: {stored:?} vs {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn zero_trail_length_keeps_the_history_empty() {
+    let emitter = ParticleEmitter {
+        spawn_rate: 0.0,
+        speed: [1.0, 1.0],
+        ..Default::default()
+    };
+    let input = reference::SpawnInput::new(&emitter, Vec3::ZERO, Vec3::Y, Vec3::ZERO, Vec3::NEG_Z);
+    let env = reference::StepEnv::new(ParticleSettings::default(), Vec3::ZERO, Vec3::NEG_Z);
+    let mut particle = reference::spawn(&input, 0);
+    for _ in 0..3 {
+        reference::integrate(&mut particle, &env);
+        reference::push_trail(&mut particle);
+    }
+    assert_eq!(particle.trail_length, 0);
+    assert_eq!(particle.trail_count, 0);
+    assert_eq!(
+        particle.trail,
+        [0.0; ornis_gpu_abi::particles::TRAIL_WORDS as usize]
+    );
+}
+
+#[test]
 fn simulate_spawns_a_burst_once() {
     let emitter = ParticleEmitter {
         spawn_rate: 0.0,
@@ -445,6 +627,11 @@ fn integration_matches_one_explicit_step() {
         angle: 0.0,
         angular_speed: 0.0,
         flipbook: reference::Flipbook::NONE,
+        curve: LookCurve::NONE,
+        trail_length: 0,
+        trail_count: 0,
+        trail_head: 0,
+        trail: [0.0; ornis_gpu_abi::particles::TRAIL_WORDS as usize],
         forward: Vec3::NEG_Z,
     };
     reference::integrate(&mut particle, &env);
@@ -724,6 +911,265 @@ fn collide_bounces_off_an_oblique_normal() {
 }
 
 #[test]
+fn collide_reports_the_hit_that_the_event_records() {
+    let mut killed = view_particle(3.0, Vec3::ZERO);
+    assert!(
+        reference::collide(&mut killed, 2.0, Vec3::Z, ParticleCollision::Kill),
+        "a kill behind the surface is a collision"
+    );
+    let mut front = view_particle(1.0, Vec3::ZERO);
+    assert!(
+        !reference::collide(&mut front, 2.0, Vec3::Z, ParticleCollision::Kill),
+        "a particle in front of the surface does not hit"
+    );
+    let mut bounced = view_particle(3.0, Vec3::new(0.0, 0.0, -1.0));
+    assert!(
+        reference::collide(
+            &mut bounced,
+            2.0,
+            Vec3::Z,
+            ParticleCollision::Bounce {
+                restitution: 0.5,
+                friction: 0.0,
+            },
+        ),
+        "a bounce is a collision too"
+    );
+}
+
+#[test]
+fn reference_events_record_every_death_with_no_drops() {
+    let emitter = ParticleEmitter {
+        spawn_rate: 120.0,
+        lifetime: [0.02, 0.02],
+        max_particles: 32,
+        ..Default::default()
+    };
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let (list, ring) = reference::simulate_events(
+        &emitter,
+        Vec3::ZERO,
+        Vec3::Y,
+        settings,
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+        64,
+        10,
+        1024,
+    );
+    assert!(!list.is_empty(), "the emitter spawned");
+    assert!(ring.head > 0, "particles died");
+    assert_eq!(ring.dropped, 0, "a ring this large drops nothing");
+    assert_eq!(ring.events.len(), ring.head as usize);
+    let mut births: Vec<u32> = ring.events.iter().map(|event| event.birth).collect();
+    births.sort_unstable();
+    births.dedup();
+    assert_eq!(
+        births.len(),
+        ring.events.len(),
+        "a particle dies exactly once"
+    );
+    for event in &ring.events {
+        assert_eq!(
+            event.kind,
+            reference::EventKind::Death,
+            "the depth-free reference dies by age"
+        );
+        assert_eq!(event.owner, 0, "one emitter, owner 0");
+        assert!(event.position.is_finite());
+    }
+}
+
+#[test]
+fn reference_event_ring_drops_past_capacity_and_counts_them() {
+    let emitter = ParticleEmitter {
+        spawn_rate: 240.0,
+        lifetime: [0.01, 0.01],
+        max_particles: 64,
+        ..Default::default()
+    };
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let (_, ring) = reference::simulate_events(
+        &emitter,
+        Vec3::ZERO,
+        Vec3::Y,
+        settings,
+        Vec3::ZERO,
+        Vec3::NEG_Z,
+        64,
+        12,
+        2,
+    );
+    assert!(ring.head > 2, "more deaths than the ring holds");
+    assert_eq!(ring.events.len(), 2, "the ring keeps its first entries");
+    assert_eq!(
+        ring.dropped,
+        ring.head - 2,
+        "every event past the capacity is counted, none is silently lost"
+    );
+}
+
+#[test]
+fn sub_emitter_is_off_by_default_and_sanitized() {
+    assert!(
+        ParticleEmitter::default().sub_emitter.is_none(),
+        "an emitter spawns no children by default"
+    );
+    let sub = SubEmitter {
+        on: SubEmitterEvent::Collision,
+        count: 999,
+        emitter: Box::new(ParticleEmitter {
+            spawn_rate: f32::NAN,
+            ..Default::default()
+        }),
+    };
+    let clean = sub.sanitized();
+    assert_eq!(clean.children(), MAX_SUB_EMITTER_CHILDREN);
+    assert_eq!(clean.emitter.spawn_rate, 0.0, "the child is sanitized too");
+    // The mask bit is the event kind id the shader stores.
+    assert_eq!(
+        SubEmitterEvent::Death.mask(),
+        1 << ornis_gpu_abi::particles::EVENT_DEATH
+    );
+    assert_eq!(
+        SubEmitterEvent::Collision.mask(),
+        1 << ornis_gpu_abi::particles::EVENT_COLLISION
+    );
+}
+
+#[test]
+fn sub_emitter_event_tag_separates_repeats_and_mixes_the_seed() {
+    use ornis_gpu_abi::particles::{EVENT_COLLISION, EVENT_DEATH};
+    let bounce = reference::sub_emitter_event_tag(7, 1, EVENT_COLLISION, 0.5);
+    let later = reference::sub_emitter_event_tag(7, 1, EVENT_COLLISION, 0.6);
+    assert_ne!(
+        bounce, later,
+        "a later event of the same particle gets another tag"
+    );
+    assert_ne!(
+        bounce,
+        reference::sub_emitter_event_tag(7, 1, EVENT_DEATH, 0.5),
+        "the event kind separates"
+    );
+    assert_ne!(
+        bounce,
+        reference::sub_emitter_event_tag(8, 1, EVENT_COLLISION, 0.5),
+        "the parent birth separates"
+    );
+    assert_ne!(
+        bounce,
+        reference::sub_emitter_event_tag(7, 2, EVENT_COLLISION, 0.5),
+        "the child owner separates"
+    );
+    assert_ne!(
+        reference::sub_emitter_birth(7, 1, EVENT_COLLISION, 0.5, 0),
+        reference::sub_emitter_birth(7, 1, EVENT_COLLISION, 0.6, 0),
+        "the child birth follows the tag"
+    );
+    assert_ne!(
+        reference::sub_emitter_seed(9, 7, 1, EVENT_COLLISION, 0.5),
+        reference::sub_emitter_seed(9, 7, 1, EVENT_COLLISION, 0.6),
+        "the child seed follows the tag"
+    );
+    assert_ne!(
+        reference::sub_emitter_seed(9, 7, 1, EVENT_COLLISION, 0.5),
+        9,
+        "the seed is mixed, not the emitter seed itself"
+    );
+    let first = reference::sub_emitter_birth(7, 1, EVENT_COLLISION, 0.5, 0);
+    let second = reference::sub_emitter_birth(7, 1, EVENT_COLLISION, 0.5, 1);
+    assert_eq!(
+        second,
+        first.wrapping_add(1),
+        "one event's children are consecutive"
+    );
+}
+
+#[test]
+fn event_ring_of_capacity_zero_records_nothing() {
+    let death = reference::SimEvent {
+        kind: reference::EventKind::Death,
+        birth: 3,
+        owner: 0,
+        position: Vec3::ZERO,
+    };
+    let mut ring = reference::EventRing::new(0);
+    ring.push(death);
+    assert_eq!(ring.head, 0, "a disabled ring does not advance the cursor");
+    assert_eq!(ring.dropped, 0, "and counts no drop");
+    assert!(ring.events.is_empty());
+    // A non-zero ring keeps its accounting: one kept, the rest dropped.
+    let mut ring = reference::EventRing::new(1);
+    for birth in 0..2 {
+        ring.push(reference::SimEvent { birth, ..death });
+    }
+    assert_eq!(ring.head, 2);
+    assert_eq!(ring.events.len(), 1);
+    assert_eq!(ring.dropped, 1);
+}
+
+#[test]
+fn emitter_owner_ids_are_stable_and_retired() {
+    let mut runtimes = EmitterRuntimes::default();
+    let first = Entity::new(1);
+    let second = Entity::new(2);
+    assert_eq!(runtimes.entry(first, 0).owner, 0);
+    assert_eq!(runtimes.entry(second, 0).owner, 1);
+    assert_eq!(runtimes.entry(second, 0).owner, 1, "re-asking keeps it");
+    assert_eq!(runtimes.entry(first, 0).owner, 0, "order does not matter");
+    assert_eq!(runtimes.entry(first, 1).owner, 2, "slots are distinct");
+    runtimes.retain_present(&[(second, 0)]);
+    assert_eq!(
+        runtimes.entry(first, 0).owner,
+        3,
+        "a removed emitter's id is retired, never reissued"
+    );
+    assert!(
+        runtimes.entry(second, 0).owner < SUB_EMITTER_OWNER_BASE,
+        "parent ids stay below the child range"
+    );
+}
+
+#[test]
+fn sub_emitter_children_reach_the_draw_gates() {
+    let parent = ParticleEmitter {
+        sub_emitter: Some(SubEmitter {
+            on: SubEmitterEvent::Death,
+            count: 1,
+            emitter: Box::new(ParticleEmitter {
+                style: ParticleStyle::Mesh,
+                blend: ParticleBlend::Alpha,
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    };
+    let placed = EmitterInstance::placed(Entity::new(1), parent, Vec3::ZERO, Quat::IDENTITY);
+    let mut state = ParticleState::default();
+    state.update(std::slice::from_ref(&placed), ParticleSettings::default());
+    assert!(state.draws_mesh(), "a mesh child needs the mesh pipeline");
+    assert!(state.blends_alpha(), "an alpha child needs the sort");
+    let plain = EmitterInstance::placed(
+        Entity::new(2),
+        ParticleEmitter::default(),
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let mut state = ParticleState::default();
+    state.update(std::slice::from_ref(&plain), ParticleSettings::default());
+    assert!(!state.draws_mesh());
+    assert!(!state.blends_alpha());
+}
+
+#[test]
 fn collide_falls_back_to_the_view_axis_on_a_degenerate_normal() {
     // A zero normal has no plane: the response uses the backward view axis
     // (+Z for a camera looking down -Z), so an incoming -Z velocity mirrors.
@@ -739,6 +1185,316 @@ fn collide_falls_back_to_the_view_axis_on_a_degenerate_normal() {
     );
     assert_eq!(particle.velocity, Vec3::new(1.0, 0.0, 2.0));
     assert_eq!(-particle.key, 2.0);
+}
+
+/// A free particle for the collider tests: no sentinel lifetime, a small
+/// sphere, the view axis of [`view_particle`].
+fn free_particle(position: Vec3, velocity: Vec3) -> reference::SimParticle {
+    let mut particle = reference::SimParticle::sentinel();
+    particle.position = position;
+    particle.velocity = velocity;
+    particle.age = 0.0;
+    particle.lifetime = 10.0;
+    particle.size_start = 0.2;
+    particle.size_end = 0.2;
+    particle.key = -position.dot(Vec3::NEG_Z);
+    particle.forward = Vec3::NEG_Z;
+    particle
+}
+
+/// The bounce factors: elastic normal, sliding tangent.
+fn elastic() -> ParticleCollision {
+    ParticleCollision::Bounce {
+        restitution: 1.0,
+        friction: 0.0,
+    }
+}
+
+#[test]
+fn colliders_cap_at_the_budget_and_count_drops() {
+    let mut colliders = ParticleColliders::new();
+    let capacity = ParticleColliders::capacity();
+    for index in 0..capacity + 5 {
+        let pushed = colliders.push(ParticleCollider::sphere(
+            Vec3::new(index as f32, 0.0, 0.0),
+            0.5,
+        ));
+        assert_eq!(pushed, index < capacity);
+    }
+    assert_eq!(colliders.len(), capacity);
+    assert_eq!(colliders.stats(0).dropped, 5);
+    assert_eq!(
+        colliders.upload_bytes(),
+        capacity as u64 * u64::from(ornis_gpu_abi::particles::COLLIDER_WORDS) * 4,
+        "the upload is the whole budget at most"
+    );
+    let stats = colliders.stats(1024);
+    assert_eq!(stats.colliders, capacity as u32);
+    assert_eq!(stats.dropped, 5);
+    assert_eq!(stats.query_budget, capacity as u64 * 1024);
+}
+
+#[test]
+fn collider_words_pack_each_shape() {
+    use ornis_gpu_abi::particles::{
+        COLLIDER_BOX, COLLIDER_CENTER, COLLIDER_EXTENT, COLLIDER_PLANE, COLLIDER_ROTATION,
+        COLLIDER_SPHERE, COLLIDER_WORDS,
+    };
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::sphere(Vec3::new(1.0, 2.0, 3.0), 0.5));
+    colliders.push(ParticleCollider::boxed(
+        Vec3::new(4.0, 5.0, 6.0),
+        Vec3::new(1.0, 2.0, 3.0),
+        glam::Quat::from_rotation_y(0.5),
+    ));
+    colliders.push(ParticleCollider::plane(Vec3::ZERO, Vec3::Y));
+    let words = colliders.words();
+    assert_eq!(words.len(), 3 * COLLIDER_WORDS as usize);
+    let sphere = &words[..COLLIDER_WORDS as usize];
+    assert_eq!(sphere[COLLIDER_CENTER as usize], 1.0);
+    assert_eq!(sphere[COLLIDER_CENTER as usize + 3], 0.5);
+    assert_eq!(sphere[COLLIDER_EXTENT as usize + 3], COLLIDER_SPHERE as f32);
+    let boxed = &words[COLLIDER_WORDS as usize..2 * COLLIDER_WORDS as usize];
+    assert_eq!(boxed[COLLIDER_EXTENT as usize], 1.0);
+    assert_eq!(boxed[COLLIDER_EXTENT as usize + 3], COLLIDER_BOX as f32);
+    assert!(boxed[COLLIDER_ROTATION as usize + 3].abs() > 0.0);
+    let plane = &words[2 * COLLIDER_WORDS as usize..];
+    assert_eq!(plane[COLLIDER_EXTENT as usize + 1], 1.0);
+    assert_eq!(plane[COLLIDER_EXTENT as usize + 3], COLLIDER_PLANE as f32);
+}
+
+#[test]
+fn particle_bounces_off_a_floor_collider() {
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(Vec3::ZERO, Vec3::Y));
+    let settings = ParticleSettings {
+        gravity: Vec3::new(0.0, -10.0, 0.0),
+        dt: 1.0 / 60.0,
+        collision: ParticleCollision::Bounce {
+            restitution: 0.5,
+            friction: 0.1,
+        },
+        ..Default::default()
+    };
+    let env = reference::StepEnv::new(settings, Vec3::ZERO, Vec3::NEG_Z);
+    let mut particle = free_particle(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -2.0, 0.0));
+    // qual:allow(dry, fragment) reason: "the three collider bounce tests walk the same loop with a different shape; the shape is the variable"
+    let mut bounced = false;
+    for _ in 0..120 {
+        reference::integrate(&mut particle, &env);
+        reference::collide_bodies(&mut particle, &colliders, settings.collision);
+        if particle.velocity.y > 0.0 {
+            bounced = true;
+        }
+        assert!(
+            particle.position.y >= -0.3,
+            "the floor never lets it through: {}",
+            particle.position.y
+        );
+    }
+    assert!(bounced, "the particle bounced off the floor");
+}
+
+#[test]
+fn particle_bounces_off_a_sphere_collider() {
+    // qual:allow(dry, fragment) reason: "the sphere and box cases are one bounce walk with a different collider; the pair is the point of the test"
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::sphere(Vec3::ZERO, 1.0));
+    let mut particle = free_particle(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, -6.0));
+    let mut bounced = false;
+    for _ in 0..60 {
+        // No gravity: the sphere alone turns the particle around.
+        reference::collide_bodies(&mut particle, &colliders, elastic());
+        if particle.velocity.z > 0.0 {
+            bounced = true;
+            break;
+        }
+        particle.position += particle.velocity * (1.0 / 60.0);
+    }
+    assert!(bounced, "the sphere reflected the incoming particle");
+    let out = particle.position;
+    assert!(
+        out.length() >= 1.0,
+        "the particle is pushed out of the sphere: {out:?}"
+    );
+}
+
+#[test]
+fn particle_bounces_off_a_box_collider() {
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::boxed(
+        Vec3::ZERO,
+        Vec3::splat(1.0),
+        glam::Quat::IDENTITY,
+    ));
+    let mut particle = free_particle(Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, -8.0));
+    let mut bounced = false;
+    for _ in 0..60 {
+        reference::collide_bodies(&mut particle, &colliders, elastic());
+        if particle.velocity.z > 0.0 {
+            bounced = true;
+            break;
+        }
+        particle.position += particle.velocity * (1.0 / 60.0);
+    }
+    assert!(bounced, "the box face reflected the incoming particle");
+    assert!(
+        particle.position.z >= 1.0,
+        "the particle is pushed out of the box: {:?}",
+        particle.position
+    );
+}
+
+#[test]
+fn box_inside_contact_exits_through_the_nearest_face() {
+    let collider = ParticleCollider::boxed(Vec3::ZERO, Vec3::ONE, glam::Quat::IDENTITY);
+    // Closest face is +Z (gap 0.7 against 0.8 and 0.9).
+    let contact = reference::collider_contact(&collider, Vec3::new(0.2, 0.1, 0.3), 0.05);
+    assert!(contact.hit);
+    assert_eq!(contact.normal, Vec3::Z);
+    assert!(
+        (contact.penetration - 0.75).abs() < 1.0e-6,
+        "the exit depth plus the radius: {}",
+        contact.penetration
+    );
+    // A rotated box turns the face normal with it.
+    let turned = ParticleCollider::boxed(
+        Vec3::ZERO,
+        Vec3::ONE,
+        glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+    );
+    let contact = reference::collider_contact(&turned, Vec3::new(0.3, 0.0, 0.2), 0.0);
+    assert!(contact.hit);
+    assert!(
+        (contact.normal - Vec3::X).length() < 1.0e-5,
+        "the local +Z face now faces world +X: {:?}",
+        contact.normal
+    );
+}
+
+#[test]
+fn colliders_apply_behind_the_camera_and_count_queries() {
+    // A wall behind the camera (camera at the origin looking down -Z): the
+    // depth path could never see it, the world-space collider does.
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::NEG_Z,
+    ));
+    colliders.push(ParticleCollider::sphere(Vec3::new(0.0, 5.0, 0.0), 0.5));
+    let mut particle = free_particle(Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, 4.0));
+    let tests = reference::collide_bodies(&mut particle, &colliders, elastic());
+    assert_eq!(tests, 2, "one test per collider");
+    assert!(
+        particle.velocity.z < 0.0,
+        "the off-screen wall reflected it: {:?}",
+        particle.velocity
+    );
+    assert_eq!(colliders.query_budget(1000), 2000);
+}
+
+#[test]
+fn a_body_visible_in_the_depth_buffer_does_not_cancel_the_depth_bounce() {
+    // The same floor is a depth surface at view depth 2 and an analytic
+    // plane. The depth path reflects the incoming -Z velocity to +Z; the
+    // analytic pass then finds the particle on the contact and must keep the
+    // outward speed instead of zeroing it and damping the tangent.
+    let bounce = ParticleCollision::Bounce {
+        restitution: 1.0,
+        friction: 0.5,
+    };
+    let mut particle = view_particle(3.0, Vec3::new(0.0, 0.0, -2.0));
+    particle.size_start = 0.2;
+    particle.size_end = 0.2;
+    reference::collide(&mut particle, 2.0, Vec3::Z, bounce);
+    let after_depth = particle.velocity;
+    assert!(
+        after_depth.z > 0.0,
+        "the depth path reflected it: {after_depth:?}"
+    );
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(Vec3::new(0.0, 0.0, -2.0), Vec3::Z));
+    reference::collide_bodies(&mut particle, &colliders, bounce);
+    assert_eq!(
+        particle.velocity, after_depth,
+        "the analytic pass keeps an outward normal velocity"
+    );
+}
+
+#[test]
+fn collider_narrowphase_guards_extreme_inputs() {
+    // A NaN local coordinate: both sides walk the faces in the same order, so
+    // the host picks the kernel's first axis and carries the NaN through.
+    let boxed = ParticleCollider::boxed(Vec3::ZERO, Vec3::ONE, glam::Quat::IDENTITY);
+    let contact = reference::collider_contact(&boxed, Vec3::new(f32::NAN, 0.0, 0.0), 0.1);
+    assert!(contact.hit, "the kernel forms a contact for a NaN point");
+    assert_eq!(contact.normal, Vec3::X, "the first axis survives NaN gaps");
+    assert!(contact.penetration.is_nan());
+    // A half-space normal is coerced to a unit vector when the set packs it.
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(
+        Vec3::ZERO,
+        Vec3::new(0.0, 2.0, 0.0),
+    ));
+    let words = colliders.words();
+    let normal_y = words[ornis_gpu_abi::particles::COLLIDER_EXTENT as usize + 1];
+    assert!(
+        (normal_y - 1.0).abs() < 1.0e-6,
+        "the packed half-space normal is unit: {normal_y}"
+    );
+    // The contact coerces a directly built non-unit normal too, like the
+    // kernel's defensive renormalization of the stored extent.
+    let tilted = ParticleCollider::plane(Vec3::ZERO, Vec3::new(0.0, 3.0, 0.0));
+    let contact = reference::collider_contact(&tilted, Vec3::new(0.0, -1.0, 0.0), 0.1);
+    assert!(contact.hit);
+    assert!((contact.normal - Vec3::Y).length() < 1.0e-6);
+    // An overflowed normal normalizes to zero and falls back to +Y.
+    let huge = ParticleCollider::plane(Vec3::ZERO, Vec3::new(3.0e38, 0.0, 0.0));
+    let contact = reference::collider_contact(&huge, Vec3::new(0.0, -1.0, 0.0), 0.1);
+    assert!(contact.hit);
+    assert_eq!(contact.normal, Vec3::Y);
+    // A sphere offset below MIN_JITTER_LEN2 falls back to +Y like the kernel.
+    let sphere = ParticleCollider::sphere(Vec3::ZERO, 1.0);
+    let contact = reference::collider_contact(&sphere, Vec3::new(1.0e-8, 0.0, 0.0), 0.1);
+    assert!(contact.hit);
+    assert_eq!(contact.normal, Vec3::Y);
+}
+
+#[test]
+fn collider_kill_ends_the_lifetime() {
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::sphere(Vec3::ZERO, 1.0));
+    let mut particle = free_particle(Vec3::ZERO, Vec3::ZERO);
+    particle.age = 0.5;
+    reference::collide_bodies(&mut particle, &colliders, ParticleCollision::Kill);
+    assert_eq!(
+        particle.lifetime, particle.age,
+        "the survivor check drops it"
+    );
+}
+
+#[test]
+fn collider_sanitizes_broken_values() {
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider {
+        shape: ParticleColliderShape::Sphere { radius: f32::NAN },
+        position: Vec3::new(f32::NAN, 1.0, 0.0),
+        rotation: glam::Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+    });
+    colliders.push(ParticleCollider::plane(
+        Vec3::ZERO,
+        Vec3::new(f32::NAN, 0.0, 0.0),
+    ));
+    let words = colliders.words();
+    assert_eq!(words[0], 0.0, "a non-finite position degrades to zero");
+    assert_eq!(words[3], 0.0, "a non-finite radius degrades to zero");
+    assert_eq!(
+        &words[8..12],
+        [0.0, 0.0, 0.0, 1.0].as_slice(),
+        "a degenerate rotation is the identity"
+    );
+    assert_eq!(words[16], 0.0);
+    assert_eq!(words[17], 1.0, "a degenerate plane normal falls back to +Y");
 }
 
 #[test]
@@ -1019,7 +1775,21 @@ fn particle_effect_round_trips_through_ron() {
                 emitter: ParticleEmitter {
                     spawn_rate: 120.0,
                     lifetime: [0.4, 1.2],
+                    curve: vec![ParticleCurveKey {
+                        time: 0.5,
+                        size: 0.1,
+                        color: Vec4::new(1.0, 0.5, 0.0, 1.0),
+                    }],
                     seed: 7,
+                    sub_emitter: Some(SubEmitter {
+                        on: SubEmitterEvent::Death,
+                        count: 2,
+                        emitter: Box::new(ParticleEmitter {
+                            spawn_rate: 30.0,
+                            seed: 3,
+                            ..Default::default()
+                        }),
+                    }),
                     ..Default::default()
                 },
                 offset: Vec3::new(0.0, 0.5, 0.0),
@@ -1121,4 +1891,146 @@ fn an_effect_places_its_emitters_under_slots_after_the_component() {
     assert_eq!(out[1].slot, 1);
     assert_eq!(out[2].slot, 2);
     assert_eq!(out[2].origin, Vec3::new(1.0, 2.0, 0.0));
+}
+
+/// A reference particle with a non-trivial look and `age`/`lifetime`.
+fn curve_particle(age: f32, lifetime: f32) -> reference::SimParticle {
+    reference::SimParticle {
+        age,
+        lifetime,
+        size_start: 1.0,
+        size_end: 3.0,
+        color_start: Vec4::new(1.0, 0.0, 0.0, 1.0),
+        color_end: Vec4::new(0.0, 0.0, 1.0, 0.0),
+        ..reference::SimParticle::sentinel()
+    }
+}
+
+#[test]
+fn two_key_default_is_the_linear_endpoint_pair() {
+    // Acceptance pin: no interior keys keeps the old endpoint mix, bit for
+    // bit, on every route (size and each colour lane).
+    let base = curve_particle(0.0, 4.0);
+    for step in 0..=20 {
+        let mut probe = base;
+        probe.age = step as f32 * 0.2;
+        let fraction = probe.age_fraction();
+        let old_size = probe.size_start + (probe.size_end - probe.size_start) * fraction;
+        assert_eq!(
+            probe.size().to_bits(),
+            old_size.to_bits(),
+            "size at {fraction}"
+        );
+        let old_color = Vec4::new(
+            probe.color_start.x + (probe.color_end.x - probe.color_start.x) * fraction,
+            probe.color_start.y + (probe.color_end.y - probe.color_start.y) * fraction,
+            probe.color_start.z + (probe.color_end.z - probe.color_start.z) * fraction,
+            probe.color_start.w + (probe.color_end.w - probe.color_start.w) * fraction,
+        );
+        assert_eq!(
+            probe.color().to_array().map(f32::to_bits),
+            old_color.to_array().map(f32::to_bits),
+            "colour at {fraction}"
+        );
+    }
+}
+
+#[test]
+fn multi_key_curve_bends_the_profile_between_its_keys() {
+    let mut particle = curve_particle(0.0, 1.0);
+    particle.curve = LookCurve::from_keys(&[ParticleCurveKey {
+        time: 0.5,
+        size: 0.0,
+        color: Vec4::new(0.0, 1.0, 0.0, 1.0),
+    }]);
+    // At the interior key the profile is exactly the key.
+    particle.age = 0.5;
+    assert_eq!(particle.size(), 0.0);
+    assert_eq!(particle.color(), Vec4::new(0.0, 1.0, 0.0, 1.0));
+    // Halfway from the start endpoint to the key: not the linear endpoint
+    // value (which would be 2.0 at t = 0.25).
+    particle.age = 0.25;
+    assert_eq!(particle.size(), 0.5);
+    assert_eq!(particle.color(), Vec4::new(0.5, 0.5, 0.0, 1.0));
+    assert_ne!(
+        particle.size(),
+        particle.size_start + (particle.size_end - particle.size_start) * 0.25
+    );
+    // Past the key the profile heads to the end endpoint.
+    particle.age = 0.75;
+    assert_eq!(particle.size(), 1.5);
+}
+
+#[test]
+fn curve_sanitizes_orders_clamps_and_caps() {
+    let emitter = ParticleEmitter {
+        curve: vec![
+            ParticleCurveKey {
+                time: 0.9,
+                size: -1.0,
+                color: Vec4::new(-1.0, f32::NAN, 2.0, 1.0),
+            },
+            ParticleCurveKey {
+                time: f32::NAN,
+                size: 1.0,
+                color: Vec4::ONE,
+            },
+            ParticleCurveKey {
+                time: 0.2,
+                size: 2.0,
+                color: Vec4::ONE,
+            },
+            ParticleCurveKey {
+                time: 0.2,
+                size: 3.0,
+                color: Vec4::ONE,
+            },
+            ParticleCurveKey {
+                time: 1.5,
+                size: 4.0,
+                color: Vec4::ONE,
+            },
+            ParticleCurveKey {
+                time: 0.5,
+                size: 5.0,
+                color: Vec4::ONE,
+            },
+        ],
+        ..Default::default()
+    }
+    .sanitized();
+    let times: Vec<f32> = emitter.curve.iter().map(|key| key.time).collect();
+    assert_eq!(
+        times,
+        vec![0.2, 0.5, 0.9],
+        "the non-finite time (0) and the clamped endpoint (1) are dropped, the list is ordered, deduplicated and capped"
+    );
+    assert_eq!(emitter.curve[0].size, 2.0, "the first key at a time wins");
+    assert_eq!(emitter.curve[2].size, 0.0, "a negative size clamps");
+    assert_eq!(
+        emitter.curve[2].color,
+        Vec4::new(0.0, 0.0, 2.0, 1.0),
+        "negative lanes clamp, HDR is kept, NaN degrades"
+    );
+    assert_eq!(LookCurve::from_keys(&emitter.curve).count, 3);
+}
+
+#[test]
+fn curve_caps_at_the_record_capacity() {
+    use ornis_gpu_abi::particles::MAX_CURVE_KEYS;
+    let keys: Vec<ParticleCurveKey> = (1..=6)
+        .map(|index| ParticleCurveKey {
+            time: index as f32 * 0.1,
+            size: index as f32,
+            color: Vec4::ONE,
+        })
+        .collect();
+    let curve = LookCurve::from_keys(&keys);
+    assert_eq!(curve.count, MAX_CURVE_KEYS, "the record has a fixed region");
+    let times: Vec<f32> = curve.keys().iter().map(|key| key.time).collect();
+    assert_eq!(
+        times,
+        vec![0.1, 0.2, 0.3, 0.4],
+        "the earliest keys by time survive the cap"
+    );
 }

@@ -1,22 +1,28 @@
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
+// qual:allow(srp, file_length=1490) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 //! The particle GPU pass: ping-pong list buffers, pipelines and recording.
 //!
-//! One recording of a frame records five kinds of compute work into the
-//! frame encoder and then one indirect draw:
+//! One recording of a frame records the frame's compute work into the frame
+//! encoder and then the indirect draws:
 //!
-//! 1. `clear` zeroes the destination counter word,
-//! 2. `simulate` integrates the source list and appends the survivors,
+//! 1. `clear` zeroes the destination counter word and the event ring,
+//! 2. `simulate` integrates the source list, appends the survivors and
+//!    records a death or collision event per particle that left,
 //! 3. `spawn` appends each emitter's new particles (its own parameter block),
-//! 4. `args` publishes the clamped live count as the draw-indirect record,
-//! 5. when any emitter blends alpha, `pad` and the bitonic `sort` stages
-//!    reorder the list far-to-near.
+//! 4. `subevents` runs once per sub-emitter and spawns its children from its
+//!    parent's events,
+//! 5. `args` publishes the clamped live count as the draw-indirect records
+//!    (rank windows of the billboard and ribbon draws, one mesh record),
+//! 6. when any drawn emitter blends alpha, `pad` and the bitonic `sort`
+//!    stages reorder the list far-to-near.
+//!
+//! The draws alternate the ribbon and the sprite over the sorted windows, so
+//! alpha blending composites in depth order instead of style-major.
 //!
 //! The two list buffers alternate per frame generation: a recording reads
 //! one and writes the other, so recording the same generation twice (two
 //! views of one frame) writes the same result twice instead of advancing the
 //! simulation again.
 
-// qual:allow(srp, file_length=1189) reason: "one subsystem: the particle pass, its pipelines, bind groups, parameter packing and the renderer hooks that record it"
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
 use glam::Mat4;
 use glam::Vec3;
@@ -25,13 +31,17 @@ use wgpu::util::DeviceExt as _;
 
 use super::EmitterInstance;
 use super::EmitterRuntimes;
+use super::LookCurve;
 use super::MIN_CAPACITY;
 use super::ParticleBlend;
+use super::ParticleColliderStats;
+use super::ParticleColliders;
 use super::ParticleField;
 use super::ParticleForces;
 use super::ParticleParams;
 use super::ParticleSettings;
 use super::ParticleStyle;
+use super::SUB_EMITTER_OWNER_BASE;
 use super::SpawnBatch;
 use crate::mesh::Mesh;
 use crate::renderer::CameraUniform;
@@ -43,12 +53,24 @@ use crate::shaders::particles_generated as shader;
 
 /// Bytes between uniform parameter blocks: the wgpu default
 /// `min_uniform_buffer_offset_alignment` (256) rounded up to cover the
-/// parameter block (`PARAM_COLUMNS` `vec4`s).
-const PARAM_STRIDE: u64 = 512;
+/// parameter block (`PARAM_COLUMNS` `vec4`s; the look curve is the widest
+/// part).
+const PARAM_STRIDE: u64 = 768;
+const _: () = assert!(ParticleParams::BYTE_SIZE as u64 <= PARAM_STRIDE);
 
-/// Parameter blocks one recording needs on top of its emitters: the frame
-/// block (index 0), the deferred billboard block, the mesh block and the
-/// forward additive/alpha blocks (the last four indices of a slot).
+/// Uniform offset alignment wgpu guarantees (`min_uniform_buffer_offset_alignment`
+/// limit, 256 on every backend the engine runs).
+const UNIFORM_ALIGN: u64 = 256;
+
+// One parameter block must fit inside a stride (the dynamic offset indexes
+// whole blocks), and a stride must be a multiple of the offset alignment.
+const _: () = assert!(ParticleParams::BYTE_SIZE as u64 <= PARAM_STRIDE);
+const _: () = assert!(PARAM_STRIDE.is_multiple_of(UNIFORM_ALIGN));
+
+/// Parameter blocks one recording needs on top of its emitters and
+/// sub-emitters: the frame block (index 0), the deferred billboard block, the
+/// mesh block and the forward additive/alpha blocks (the last four indices of
+/// a slot).
 const FIXED_BLOCKS: usize = 5;
 
 /// Distance of the deferred billboard draw block from the end of a slot.
@@ -64,12 +86,25 @@ const ALPHA_BLOCK: usize = 1;
 /// upload ring's contract).
 const UPLOAD_SLOTS: usize = 4;
 
-/// Counter buffer bytes: the two ping-pong list counts.
+/// Counter buffer bytes: the two ping-pong list counts and the event ring's
+/// cursor and drop count.
 const COUNTER_BYTES: u64 = abi::COUNTER_WORDS as u64 * WORD_BYTES;
 
-/// Indirect args bytes: the draw window pairs of the billboard and indexed
-/// mesh records (see [`ornis_gpu_abi::particles::ARGS_WORDS`]).
+/// Event ring bytes: [`EVENT_CAPACITY`](abi::EVENT_CAPACITY) entries of
+/// [`EVENT_WORDS`](abi::EVENT_WORDS) words.
+const EVENT_BYTES: u64 = abi::EVENT_CAPACITY as u64 * abi::EVENT_WORDS as u64 * WORD_BYTES;
+
+/// Indirect args bytes: the draw window pairs of the billboard, trail and
+/// indexed mesh records (see [`ornis_gpu_abi::particles::ARGS_WORDS`]).
 const ARGS_BYTES: u64 = abi::ARGS_WORDS as u64 * WORD_BYTES;
+
+/// Collider bytes of one recording: the analytic collider budget.
+const COLLIDER_BYTES: u64 = abi::MAX_COLLIDERS as u64 * abi::COLLIDER_WORDS as u64 * WORD_BYTES;
+
+/// Bytes of the collider ring: one slice per recording slot, like the
+/// parameter blocks. Without the ring a second recording encoded before the
+/// first one is submitted would overwrite the colliders its dispatches read.
+const COLLIDER_RING_BYTES: u64 = UPLOAD_SLOTS as u64 * COLLIDER_BYTES;
 
 /// Bytes of one `f32` word.
 const WORD_BYTES: u64 = 4;
@@ -134,21 +169,64 @@ fn sort_shift_stages(capacity: u32) -> Vec<(u32, u32)> {
     stages
 }
 
-/// GPU list capacity: the sum of the emitters' limits, rounded up to a
+/// GPU list capacity: the sum of the emitters' limits (plus the limit of a
+/// sub-emitter's child, whose event spawns share the list), rounded up to a
 /// power of two (the sort needs one) and at least [`MIN_CAPACITY`].
 fn capacity_of(emitters: &[EmitterFrame]) -> u32 {
     let total = emitters.iter().fold(0u32, |sum, emitter| {
+        let child = emitter
+            .instance
+            .emitter
+            .sub_emitter
+            .as_ref()
+            .map_or(0, |sub| sub.emitter.max_particles);
         sum.saturating_add(emitter.instance.emitter.max_particles)
+            .saturating_add(child)
     });
     total.max(1).next_power_of_two().max(MIN_CAPACITY)
 }
 
 /// One emitter of the current generation: its extracted instance, its spawn
-/// reservation and the emitter-specific parameter columns.
+/// reservation, its stable owner id and the emitter-specific parameter
+/// columns.
 struct EmitterFrame {
     instance: EmitterInstance,
     batch: SpawnBatch,
+    /// Stable owner id of the emitter: it attributes events to it across
+    /// frames, unlike the emitter's position in this frame's list.
+    owner: u32,
     params: ParticleParams,
+}
+
+/// One emitter frame: the instance, its reservation and owner id, parameters
+/// packed.
+fn emitter_frame(instance: EmitterInstance, batch: SpawnBatch, owner: u32) -> EmitterFrame {
+    let params = emitter_params(&instance);
+    EmitterFrame {
+        instance,
+        batch,
+        owner,
+        params,
+    }
+}
+
+/// One sub-emitter of the current generation: the parent's owner id, the
+/// event filter, the children per event and the child emitter's block.
+struct SubEmitterFrame {
+    /// Stable owner id of the parent emitter (see [`EmitterFrame::owner`]).
+    parent: u32,
+    /// Mask of the event kinds that spawn children.
+    kinds: u32,
+    /// Children spawned per event.
+    count: u32,
+    /// Owner id stamped on the children:
+    /// [`SUB_EMITTER_OWNER_BASE`](super::SUB_EMITTER_OWNER_BASE) plus the
+    /// parent's, above every parent id so a child's events never re-trigger a
+    /// parent.
+    child_owner: u32,
+    /// The child emitter as an emitter frame; its spawn batch is unused (the
+    /// children come from events, not from the frame reservation).
+    frame: EmitterFrame,
 }
 
 /// The camera values the particle kernels read, snapshotted from the camera
@@ -202,10 +280,16 @@ pub(crate) struct ParticleGpu {
     slot_blocks: usize,
     /// Ping-pong list buffers (`capacity` records each).
     lists: [wgpu::Buffer; 2],
-    /// Ping-pong list counts.
+    /// Ping-pong list counts and the event ring's cursor/drops.
     counters: wgpu::Buffer,
     /// Draw-indirect record.
     args: wgpu::Buffer,
+    /// Analytic colliders the simulate kernel walks (bounded by
+    /// [`ornis_gpu_abi::particles::MAX_COLLIDERS`]), ringed per recording slot
+    /// like [`Self::params`].
+    colliders: wgpu::Buffer,
+    /// Event ring: one bounded entry per particle death or collision hit.
+    events: wgpu::Buffer,
     /// Parameter blocks: the recording ring first, then the static sort stages.
     params: wgpu::Buffer,
     /// Bitonic stages of this capacity.
@@ -224,11 +308,12 @@ impl ParticleGpu {
         ((UPLOAD_SLOTS * self.slot_blocks) as u32 + stage) as u64 * PARAM_STRIDE
     }
 
-    /// Allocates the buffers and pipelines of `capacity` for at most
-    /// `emitters` emitters per recording and uploads the static sort blocks.
+    /// Allocates the buffers and pipelines of `capacity` for `blocks` parameter
+    /// blocks per recording (emitters and sub-emitters) and uploads the static
+    /// sort blocks.
     // qual:allow(dry, boilerplate) reason: "wgpu descriptors and buffer initializers are struct literals with one non-default field each"
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, capacity: u32, emitters: usize) -> Self {
-        let slot_blocks = emitters + FIXED_BLOCKS;
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, capacity: u32, blocks: usize) -> Self {
+        let slot_blocks = blocks + FIXED_BLOCKS;
         let state_bytes = capacity as u64 * abi::RECORD_WORDS as u64 * WORD_BYTES;
         let list = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -253,6 +338,19 @@ impl ParticleGpu {
             contents: &[0u8; ARGS_BYTES as usize],
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let colliders = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle colliders"),
+            size: COLLIDER_RING_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let events = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("particle events"),
+            contents: &[0u8; EVENT_BYTES as usize],
+            usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         });
@@ -283,6 +381,8 @@ impl ParticleGpu {
             lists,
             counters,
             args,
+            colliders,
+            events,
             params,
             stages,
             pipelines,
@@ -319,12 +419,13 @@ struct ParticlePipelines {
     draw: [DrawSet; 2],
 }
 
-/// The compute layout and its six kernels of one depth sample count.
+/// The compute layout and its seven kernels of one depth sample count.
 struct ComputeSet {
     layout: wgpu::BindGroupLayout,
     clear: wgpu::ComputePipeline,
     simulate: wgpu::ComputePipeline,
     spawn: wgpu::ComputePipeline,
+    subevents: wgpu::ComputePipeline,
     pad: wgpu::ComputePipeline,
     sort: wgpu::ComputePipeline,
     args: wgpu::ComputePipeline,
@@ -344,6 +445,11 @@ struct DrawSet {
     /// no radial coverage of its own, and the additive emitters still get
     /// their `alpha = 0` colour. Only alpha emitters need the sort.
     mesh: wgpu::RenderPipeline,
+    /// Trail ribbon of the deferred layer and of alpha particles: the same
+    /// premultiplied blend as the billboard, expanded by the trail stage.
+    trail: wgpu::RenderPipeline,
+    /// Trail ribbon of additive particles on the forward layer.
+    trail_additive: wgpu::RenderPipeline,
 }
 
 impl ParticlePipelines {
@@ -369,6 +475,7 @@ impl ParticlePipelines {
                 clear: pipeline("particle clear", shader::CLEAR_ENTRY),
                 simulate: pipeline("particle simulate", shader::SIMULATE_ENTRY),
                 spawn: pipeline("particle spawn", shader::SPAWN_ENTRY),
+                subevents: pipeline("particle subevents", shader::SUBEVENTS_ENTRY),
                 pad: pipeline("particle pad", shader::PAD_ENTRY),
                 sort: pipeline("particle sort", shader::SORT_ENTRY),
                 args: pipeline("particle args", shader::ARGS_ENTRY),
@@ -399,6 +506,20 @@ impl ParticlePipelines {
                     alpha_blend(),
                     DrawVertex::Mesh,
                 ),
+                trail: create_draw_pipeline(
+                    device,
+                    &layout,
+                    module,
+                    alpha_blend(),
+                    DrawVertex::Trail,
+                ),
+                trail_additive: create_draw_pipeline(
+                    device,
+                    &layout,
+                    module,
+                    additive_blend(),
+                    DrawVertex::Trail,
+                ),
                 layout,
             }
         };
@@ -422,9 +543,28 @@ impl ParticlePipelines {
     }
 }
 
+/// A buffer slice binding of `size` bytes at `offset`: the one construction of
+/// a [`wgpu::BufferBinding`] the compute group uses.
+fn slice_binding(buffer: &wgpu::Buffer, offset: u64, size: u64) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer,
+        offset,
+        size: std::num::NonZeroU64::new(size),
+    })
+}
+
+/// One recording's analytic collider storage: the ring buffer and the byte
+/// offset of its slot.
+struct ColliderSlice<'a> {
+    /// Ringed collider buffer.
+    buffer: &'a wgpu::Buffer,
+    /// Byte offset of this recording's slot.
+    offset: u64,
+}
+
 impl ComputeSet {
     /// The compute bind group of one list parity over the frame's depth.
-    // qual:allow(srp, max_parameters=7) reason: "one argument per binding of the compute group"
+    // qual:allow(srp, max_parameters=9) reason: "one argument per binding of the compute group"
     #[allow(clippy::too_many_arguments)]
     fn group(
         &self,
@@ -434,6 +574,8 @@ impl ComputeSet {
         dst: &wgpu::Buffer,
         counters: &wgpu::Buffer,
         args: &wgpu::Buffer,
+        events: &wgpu::Buffer,
+        colliders: ColliderSlice<'_>,
         depth: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         let entries = shader::COMPUTE_RESOURCES
@@ -441,15 +583,15 @@ impl ComputeSet {
             .map(|resource| wgpu::BindGroupEntry {
                 binding: resource.binding,
                 resource: match resource.name {
-                    "params" => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: params,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(shader::PARAM_BYTES),
-                    }),
+                    "params" => slice_binding(params, 0, shader::PARAM_BYTES),
                     "src" => src.as_entire_binding(),
                     "dst" => dst.as_entire_binding(),
                     "counters" => counters.as_entire_binding(),
                     "args" => args.as_entire_binding(),
+                    "events" => events.as_entire_binding(),
+                    "colliders" => {
+                        slice_binding(colliders.buffer, colliders.offset, COLLIDER_BYTES)
+                    }
                     _ => wgpu::BindingResource::TextureView(depth),
                 },
             })
@@ -548,6 +690,9 @@ enum DrawVertex {
     Billboard,
     /// The frame's shared mesh: indexed, the g-buffer vertex layout.
     Mesh,
+    /// Trail ribbon: two vertices per history point of the particle, no
+    /// buffer (the record holds the history).
+    Trail,
 }
 
 impl DrawVertex {
@@ -556,13 +701,14 @@ impl DrawVertex {
         match self {
             Self::Billboard => shader::VS_ENTRY,
             Self::Mesh => shader::VS_MESH_ENTRY,
+            Self::Trail => shader::VS_TRAIL_ENTRY,
         }
     }
 
     /// Primitive topology the entry emits.
     fn topology(self) -> wgpu::PrimitiveTopology {
         match self {
-            Self::Billboard => wgpu::PrimitiveTopology::TriangleStrip,
+            Self::Billboard | Self::Trail => wgpu::PrimitiveTopology::TriangleStrip,
             Self::Mesh => wgpu::PrimitiveTopology::TriangleList,
         }
     }
@@ -586,7 +732,7 @@ fn create_draw_pipeline(
     // billboard stage takes no vertex buffer.
     let mesh_buffers = [Some(crate::mesh::Vertex::desc())];
     let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = match vertex {
-        DrawVertex::Billboard => &[],
+        DrawVertex::Billboard | DrawVertex::Trail => &[],
         DrawVertex::Mesh => &mesh_buffers,
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -636,10 +782,21 @@ pub(crate) struct ParticleState {
     settings: ParticleSettings,
     /// Emitters of that generation.
     emitters: Vec<EmitterFrame>,
+    /// Analytic physics colliders the simulate kernel tests this generation.
+    colliders: ParticleColliders,
+    /// Bounded collider work of the last recording.
+    collider_stats: ParticleColliderStats,
+    /// Sub-emitters of that generation, after the emitter blocks.
+    subs: Vec<SubEmitterFrame>,
     /// Spawn accounting per entity, kept across frames.
     runtimes: EmitterRuntimes,
     /// GPU resources, created on the first draw and rebuilt on growth.
     gpu: Option<ParticleGpu>,
+    /// Whether the trail draw was enabled at least once: sticky, because the
+    /// live list may still hold ribbon particles after the emitter that
+    /// spawned them stops asking for a trail (disabled, or `trail_length`
+    /// back to `0`). Only a fresh state starts without it.
+    trail: bool,
     /// Next parameter ring slot.
     next_slot: usize,
     /// Host-provided sprite base-colour view; `None` binds the white
@@ -656,9 +813,10 @@ pub(crate) struct ParticleState {
 impl ParticleState {
     /// Replaces the frame's emitters and advances their spawn accounting.
     ///
-    /// Emitters that disappeared lose their runtime; disabled ones keep it
-    /// but spawn nothing. An empty enabled set records no work, so the frame
-    /// stays bit-identical to one without the pass.
+    /// Emitters that disappeared lose their runtime (and its owner id is
+    /// retired, see [`EmitterRuntimes`]); disabled ones keep it but spawn
+    /// nothing. An empty enabled set records no work, so the frame stays
+    /// bit-identical to one without the pass.
     pub(crate) fn update(&mut self, emitters: &[EmitterInstance], settings: ParticleSettings) {
         let present = emitters
             .iter()
@@ -667,18 +825,46 @@ impl ParticleState {
         self.runtimes.retain_present(&present);
         let settings = settings.sanitized();
         self.emitters.clear();
+        self.subs.clear();
         for instance in emitters {
             if !instance.emitter.enabled {
                 continue;
             }
-            let batch = self
-                .runtimes
-                .entry(instance.entity, instance.slot)
-                .advance(&instance.emitter, settings.dt);
-            self.emitters.push(EmitterFrame {
-                instance: instance.clone(),
-                batch,
-                params: emitter_params(instance),
+            if instance.emitter.trail_length > 0 {
+                self.trail = true;
+            }
+            let runtime = self.runtimes.entry(instance.entity, instance.slot);
+            let batch = runtime.advance(&instance.emitter, settings.dt);
+            let owner = runtime.owner;
+            self.emitters
+                .push(emitter_frame(instance.clone(), batch, owner));
+        }
+        // A sub-emitter consumes its parent's events: the parent's stable
+        // owner id identifies it, and the child owner ids live in the range
+        // above every parent so a child's own events attribute to nothing.
+        for frame in &self.emitters {
+            let Some(sub) = &frame.instance.emitter.sub_emitter else {
+                continue;
+            };
+            if !sub.emitter.enabled || sub.children() == 0 {
+                continue;
+            }
+            if sub.emitter.trail_length > 0 {
+                self.trail = true;
+            }
+            let child = EmitterInstance::placed(
+                frame.instance.entity,
+                (*sub.emitter).clone(),
+                frame.instance.origin,
+                frame.instance.rotation,
+            );
+            let child_owner = SUB_EMITTER_OWNER_BASE + frame.owner;
+            self.subs.push(SubEmitterFrame {
+                parent: frame.owner,
+                kinds: sub.on.mask(),
+                count: sub.children(),
+                child_owner,
+                frame: emitter_frame(child, SpawnBatch::default(), child_owner),
             });
         }
         if self.emitters.is_empty() {
@@ -693,6 +879,77 @@ impl ParticleState {
         self.emitters.is_empty()
     }
 
+    /// Whether any drawn source - a top-level emitter or a sub-emitter child -
+    /// uses the mesh style (the mesh pipeline is only recorded then).
+    pub(crate) fn draws_mesh(&self) -> bool {
+        self.emitters
+            .iter()
+            .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Mesh)
+            || self
+                .subs
+                .iter()
+                .any(|sub| sub.frame.instance.emitter.style == ParticleStyle::Mesh)
+    }
+
+    /// Whether any drawn source - a top-level emitter or a sub-emitter child -
+    /// uses the billboard style.
+    pub(crate) fn draws_billboard(&self) -> bool {
+        self.emitters
+            .iter()
+            .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Billboard)
+            || self
+                .subs
+                .iter()
+                .any(|sub| sub.frame.instance.emitter.style == ParticleStyle::Billboard)
+    }
+
+    /// Whether any drawn source blends premultiplied alpha, which needs the
+    /// far-to-near sort.
+    pub(crate) fn blends_alpha(&self) -> bool {
+        self.emitters
+            .iter()
+            .any(|emitter| emitter.instance.emitter.blend == ParticleBlend::Alpha)
+            || self
+                .subs
+                .iter()
+                .any(|sub| sub.frame.instance.emitter.blend == ParticleBlend::Alpha)
+    }
+
+    /// Event ring capacity of the frame: zero without sub-emitters, so a frame
+    /// that cannot consume events records none.
+    fn event_capacity(&self) -> f32 {
+        if self.subs.is_empty() {
+            0.0
+        } else {
+            abi::EVENT_CAPACITY as f32
+        }
+    }
+
+    /// Rebuilds the GPU resources for the current capacity and block count.
+    ///
+    /// The flip of the caller points `parity` at the half the last recording
+    /// wrote: the live list and its count migrate into the rebuilt buffers
+    /// instead of restarting empty.
+    fn rebuild_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        parity: usize,
+    ) {
+        let capacity = capacity_of(&self.emitters);
+        let next = ParticleGpu::new(
+            device,
+            queue,
+            capacity,
+            self.emitters.len() + self.subs.len(),
+        );
+        if let Some(old) = self.gpu.take() {
+            next.migrate_live_list(encoder, &old, parity);
+        }
+        self.gpu = Some(next);
+    }
+
     /// Sets the sprite base-colour texture and sampler; `None` unbinds them
     /// and the draw uses the white fallback.
     pub(crate) fn set_texture(
@@ -702,6 +959,17 @@ impl ParticleState {
     ) {
         self.texture = texture;
         self.sampler = sampler;
+    }
+
+    /// Replaces the analytic collider set the simulate kernel tests.
+    pub(crate) fn set_colliders(&mut self, colliders: ParticleColliders) {
+        self.colliders = colliders;
+    }
+
+    /// Bounded collider work of the last recording: colliders uploaded, the
+    /// drops of the budget, the uploaded bytes and the worst-case query count.
+    pub(crate) fn collider_stats(&self) -> ParticleColliderStats {
+        self.collider_stats
     }
 
     /// This frame's sprite view and sampler: the host texture or the lazily
@@ -744,23 +1012,20 @@ impl ParticleState {
         let sprite = self.sprite(device, queue);
         let capacity = capacity_of(&self.emitters);
         let index_count = mesh.map_or(0, |mesh| mesh.num_indices);
-        // The mesh draw needs both a mesh-style emitter and an indexed mesh:
-        // the shared mesh is the only geometry a mesh particle can instance.
-        let draw_mesh = index_count > 0
-            && self
-                .emitters
-                .iter()
-                .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Mesh);
-        let alpha = self
-            .emitters
-            .iter()
-            .any(|emitter| emitter.instance.emitter.blend == ParticleBlend::Alpha);
-        let billboard = self
-            .emitters
-            .iter()
-            .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Billboard);
-        let plan = DrawPlan::new(alpha, billboard, draw_mesh);
-        let slot_blocks = self.emitters.len() + FIXED_BLOCKS;
+        // The mesh draw needs both a mesh-style emitter (top-level or a
+        // sub-emitter child) and an indexed mesh: the shared mesh is the only
+        // geometry a mesh particle can instance.
+        let draw_mesh = index_count > 0 && self.draws_mesh();
+        // The ribbon draw stays on once a trail emitter existed: the live list
+        // can outlive the emitter's trail setting (it keeps drawing sprites of
+        // particles whose record still carries a history), so disabling the
+        // emitter or setting `trail_length` back to `0` must not cut the
+        // ribbons of those particles (see [`ParticleState::trail`]).
+        let draw_trail = self.trail;
+        let alpha = self.blends_alpha();
+        let billboard = self.draws_billboard();
+        let plan = DrawPlan::new(alpha, billboard, draw_mesh, draw_trail);
+        let slot_blocks = self.emitters.len() + self.subs.len() + FIXED_BLOCKS;
         let current = self.gpu.as_ref().map(|gpu| (gpu.capacity, gpu.slot_blocks));
         // The list ping-pong advances once per recorded generation, not per
         // `set_particles`: a frame that never records (4x plan, forward-only
@@ -773,14 +1038,7 @@ impl ParticleState {
         }
         let parity = self.parity;
         if current != Some((capacity, slot_blocks)) {
-            let next = ParticleGpu::new(device, queue, capacity, self.emitters.len());
-            if let Some(old) = self.gpu.take() {
-                // The flip above points `parity` at the half the last
-                // recording wrote: migrate the live list and its count into
-                // the rebuilt buffers instead of restarting empty.
-                next.migrate_live_list(encoder, &old, parity);
-            }
-            self.gpu = Some(next);
+            self.rebuild_gpu(device, queue, encoder, parity);
         }
         let Some(gpu) = self.gpu.as_ref() else {
             return;
@@ -788,9 +1046,19 @@ impl ParticleState {
         let slot = self.next_slot;
         self.next_slot = (slot + 1) % UPLOAD_SLOTS;
         let counter_write = if parity == 0 { 1.0 } else { 0.0 };
-        let mut frame = frame_params(&self.settings, capacity, counter_write, index_count, camera);
+        let mut frame = frame_params(
+            &self.settings,
+            capacity,
+            counter_write,
+            index_count,
+            self.event_capacity(),
+            camera,
+            &self.colliders,
+        );
         frame.set_lane(abi::COL_DRAW, 0, f32::from_bits(plan.windows));
-        upload_blocks(queue, gpu, slot, &frame, &self.emitters);
+        upload_blocks(queue, gpu, slot, &frame, &self.emitters, &self.subs);
+        upload_colliders(queue, gpu, slot, &self.colliders);
+        self.collider_stats = self.colliders.stats(capacity);
         record_compute(
             self,
             gpu,
@@ -819,14 +1087,35 @@ impl ParticleState {
     }
 }
 
+/// Uploads one recording's collider words into its ring slot: one bounded
+/// write of at most `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes.
+fn upload_colliders(
+    queue: &wgpu::Queue,
+    gpu: &ParticleGpu,
+    slot: usize,
+    colliders: &ParticleColliders,
+) {
+    let words = colliders.words();
+    if !words.is_empty() {
+        queue.write_buffer(
+            &gpu.colliders,
+            slot as u64 * COLLIDER_BYTES,
+            bytemuck::cast_slice(&words),
+        );
+    }
+}
+
 /// Uploads the parameter blocks of one recording: the frame block, one merged
-/// spawn block per emitter and the four draw blocks.
+/// spawn block per emitter, one block per sub-emitter and the four draw
+/// blocks.
+// qual:allow(srp, max_parameters=6) reason: "one argument per upload input: queue, gpu state, ring slot, frame block, emitter blocks and sub-emitter blocks"
 fn upload_blocks(
     queue: &wgpu::Queue,
     gpu: &ParticleGpu,
     slot: usize,
     frame: &ParticleParams,
     emitters: &[EmitterFrame],
+    subs: &[SubEmitterFrame],
 ) {
     // The frame block carries the whole spawn reservation; each emitter block
     // carries its cumulative offset, so the spawn slots of a frame are a
@@ -841,8 +1130,19 @@ fn upload_blocks(
     for (index, emitter) in emitters.iter().enumerate() {
         let mut block = merge_emitter(&frame_block, emitter);
         block.set_lane(abi::COL_SPAWN, 0, f32::from_bits(spawn_offset));
+        block.set_lane(abi::COL_SPAWN, 2, emitter.owner as f32);
         upload_block(queue, gpu, slot, index + 1, &block);
         spawn_offset = spawn_offset.saturating_add(emitter.batch.count);
+    }
+    // The sub-emitter blocks follow the emitter blocks: their kernel reads the
+    // ring and spawns at the parent's owner id with the child's own fields.
+    for (index, sub) in subs.iter().enumerate() {
+        let mut block = merge_emitter(&frame_block, &sub.frame);
+        block.set_lane(abi::COL_EVENT, 0, sub.parent as f32);
+        block.set_lane(abi::COL_EVENT, 1, sub.kinds as f32);
+        block.set_lane(abi::COL_EVENT, 2, sub.count as f32);
+        block.set_lane(abi::COL_EVENT_CHILD, 0, sub.child_owner as f32);
+        upload_block(queue, gpu, slot, 1 + emitters.len() + index, &block);
     }
     // The four draw blocks sit at the end of the slot, so their indices do
     // not move with the emitter count. Each pipeline draws one style: the
@@ -924,19 +1224,24 @@ fn ensure_linear_sampler(slot: &mut Option<wgpu::Sampler>, device: &wgpu::Device
     sampler
 }
 
-/// Fill the frame-wide parameter block: timing, forces, camera and the
-/// destination counter word.
+/// Fill the frame-wide parameter block: timing, forces, camera, the
+/// destination counter word, the event ring capacity and the analytic collider
+/// bound.
+// qual:allow(srp, max_parameters=7) reason: "one argument per uniform source: settings, list bounds, draw counts, event capacity, camera and the collider set"
 fn frame_params(
     settings: &ParticleSettings,
     capacity: u32,
     counter_write: f32,
     index_count: u32,
+    event_capacity: f32,
     camera: &ParticleCamera,
+    colliders: &ParticleColliders,
 ) -> ParticleParams {
     let mut params = ParticleParams::new();
     params.set_lane(abi::COL_FRAME, 0, settings.dt);
     params.set_lane(abi::COL_LIST, 0, capacity as f32);
     params.set_lane(abi::COL_LIST, 1, counter_write);
+    params.set_lane(abi::COL_EVENT, abi::LANE_W, event_capacity);
     params.set_lane(abi::COL_STEP, 0, settings.drag);
     params.set_vec3(abi::COL_GRAVITY, 0, settings.gravity);
     params.set_lane(abi::COL_GRAVITY, abi::LANE_W, settings.soft_distance);
@@ -946,6 +1251,8 @@ fn frame_params(
     params.set_lane(abi::COL_COLLISION, 0, mode);
     params.set_lane(abi::COL_COLLISION, 1, restitution);
     params.set_lane(abi::COL_COLLISION, 2, friction);
+    params.set_lane(abi::COL_COLLIDERS, 0, colliders.len() as f32);
+    params.set_lane(abi::COL_COLLIDERS, 1, abi::MAX_COLLIDERS as f32);
     pack_field(&mut params, settings.field);
     // Draw mode of the frame block: `-1` draws every particle (the draw
     // blocks narrow it per style and blend mode); lane 1 is the index count
@@ -1011,8 +1318,20 @@ fn emitter_params(instance: &EmitterInstance) -> ParticleParams {
         0,
         emitter.flipbook.mode.kernel_id() as f32,
     );
+    params.set_lane(abi::COL_TRAIL, 0, emitter.trail_length as f32);
     params.set_column(abi::COL_COLOR_START, emitter.color_start.to_array());
     params.set_column(abi::COL_COLOR_END, emitter.color_end.to_array());
+    let curve = LookCurve::from_keys(&emitter.curve);
+    params.set_lane(abi::COL_CURVE, 0, curve.count as f32);
+    for (index, key) in curve.keys.iter().enumerate() {
+        let column = abi::COL_CURVE_KEY + index * abi::CURVE_KEY_COLUMNS;
+        params.set_lane(column, 0, key.time);
+        params.set_lane(column, 1, key.size);
+        params.set_lane(column, 2, key.color.x);
+        params.set_lane(column, abi::LANE_W, key.color.y);
+        params.set_lane(column + 1, 0, key.color.z);
+        params.set_lane(column + 1, 1, key.color.w);
+    }
     params.set_lane(abi::COL_VIEW, 0, emitter.style.kernel_id() as f32);
     params.set_lane(abi::COL_VIEW, abi::LANE_W, emitter.blend.alpha_flag());
     params
@@ -1042,8 +1361,13 @@ fn merge_emitter(frame: &ParticleParams, emitter: &EmitterFrame) -> ParticlePara
         abi::COL_FLIPBOOK_MODE,
         overlay.column(abi::COL_FLIPBOOK_MODE),
     );
+    params.set_column(abi::COL_TRAIL, overlay.column(abi::COL_TRAIL));
     params.set_column(abi::COL_COLOR_START, overlay.column(abi::COL_COLOR_START));
     params.set_column(abi::COL_COLOR_END, overlay.column(abi::COL_COLOR_END));
+    for offset in 0..abi::CURVE_COLUMNS {
+        let column = abi::COL_CURVE + offset;
+        params.set_column(column, overlay.column(column));
+    }
     params.set_lane(abi::COL_VIEW, 0, overlay.lane(abi::COL_VIEW, 0));
     params.set_lane(
         abi::COL_VIEW,
@@ -1100,6 +1424,11 @@ fn record_compute(
         &gpu.lists[1 - parity],
         &gpu.counters,
         &gpu.args,
+        &gpu.events,
+        ColliderSlice {
+            buffer: &gpu.colliders,
+            offset: slot as u64 * COLLIDER_BYTES,
+        },
         depth,
     );
     let groups = capacity_groups(gpu.capacity);
@@ -1134,6 +1463,20 @@ fn record_compute(
             emitter.batch.count.div_ceil(WORKGROUP),
         );
     }
+    // The sub-emitter pass runs after every regular spawn (their slots are a
+    // prefix) and before args (which counts the children it appended).
+    let event_groups = capacity_groups(abi::EVENT_CAPACITY);
+    for (index, _) in state.subs.iter().enumerate() {
+        let offset = gpu.ring_offset(slot, state.emitters.len() + 1 + index) as u32;
+        dispatch_once(
+            encoder,
+            "particle subevents",
+            &compute.subevents,
+            &group,
+            offset,
+            event_groups,
+        );
+    }
     dispatch_once(
         encoder,
         "particle args",
@@ -1142,28 +1485,39 @@ fn record_compute(
         frame_offset,
         1,
     );
-    let alpha = plan.alpha;
-    if alpha {
+    if plan.alpha {
+        record_sort(encoder, gpu, compute, &group, frame_offset);
+    }
+}
+
+/// Records the sentinel padding and the bitonic stages of an alpha frame.
+fn record_sort(
+    encoder: &mut wgpu::CommandEncoder,
+    gpu: &ParticleGpu,
+    compute: &ComputeSet,
+    group: &wgpu::BindGroup,
+    frame_offset: u32,
+) {
+    let groups = capacity_groups(gpu.capacity);
+    dispatch_once(
+        encoder,
+        "particle pad",
+        &compute.pad,
+        group,
+        frame_offset,
+        groups,
+    );
+    let pairs = (gpu.capacity / 2).div_ceil(WORKGROUP);
+    for stage in 0..gpu.stages {
+        let offset = gpu.sort_offset(stage) as u32;
         dispatch_once(
             encoder,
-            "particle pad",
-            &compute.pad,
-            &group,
-            frame_offset,
-            groups,
+            "particle sort",
+            &compute.sort,
+            group,
+            offset,
+            pairs,
         );
-        let pairs = (gpu.capacity / 2).div_ceil(WORKGROUP);
-        for stage in 0..gpu.stages {
-            let offset = gpu.sort_offset(stage) as u32;
-            dispatch_once(
-                encoder,
-                "particle sort",
-                &compute.sort,
-                &group,
-                offset,
-                pairs,
-            );
-        }
     }
 }
 
@@ -1195,22 +1549,24 @@ struct DrawPlan {
     /// Draw the shared mesh instances: a mesh-style emitter and an indexed
     /// shared mesh are both present.
     mesh: bool,
-    /// Rank windows the alpha billboard/mesh pair alternates over: `1` when
-    /// the list order is irrelevant,
-    /// [`DRAW_WINDOWS`](ornis_gpu_abi::particles::DRAW_WINDOWS) when billboard
-    /// and mesh particles both blend alpha.
+    /// Draw trail ribbons: at least one trail emitter has spawned into the
+    /// live list.
+    trail: bool,
+    /// Rank windows the draws alternate over: `1` when the list order is
+    /// irrelevant, [`DRAW_WINDOWS`](ornis_gpu_abi::particles::DRAW_WINDOWS)
+    /// when billboard, ribbon or mesh draws need depth interleaving.
     windows: u32,
 }
 
 impl DrawPlan {
-    /// Plans the draws of a list with `billboard`/`mesh` styles, `alpha` when
-    /// any emitter blends alpha.
+    /// Plans the draws of a list with `billboard`/`mesh`/`trail` draws,
+    /// `alpha` when any emitter blends alpha.
     ///
-    /// Only a frame with both styles and alpha blending needs the depth
-    /// interleave: additive blending is order-independent, and one style
-    /// draws in the sorted order as a single pair.
-    fn new(alpha: bool, billboard: bool, mesh: bool) -> Self {
-        let windows = if alpha && billboard && mesh {
+    /// Billboard and mesh interleave when alpha blending is active; ribbons
+    /// and sprites interleave whenever both are active (live alpha particles
+    /// of a disabled emitter may still carry a trail history).
+    fn new(alpha: bool, billboard: bool, mesh: bool, trail: bool) -> Self {
+        let windows = if (alpha && mesh && (billboard || trail)) || (trail && billboard) {
             abi::DRAW_WINDOWS
         } else {
             1
@@ -1218,6 +1574,7 @@ impl DrawPlan {
         Self {
             alpha,
             mesh,
+            trail,
             windows,
         }
     }
@@ -1272,17 +1629,24 @@ impl DrawBindings<'_> {
     }
 }
 
-/// Draws one window of the alpha interleave: the billboard record, then the
-/// mesh record when the shared mesh draws.
-// qual:allow(srp, max_parameters=6) reason: "one argument per draw input: the pass, the gpu state, the pipeline set, the two bind groups and the window"
-fn draw_alpha_pair(
+/// Draws one window of the alpha interleave: the trail ribbon first (when
+/// active, so a particle's head sprite blends over its own tail), then the
+/// billboard record, then the mesh record when the shared mesh draws.
+// qual:allow(srp, max_parameters=7) reason: "one argument per draw input: the pass, the gpu state, the pipeline set, the two bind groups, the trail flag and the window"
+fn draw_alpha_window(
     pass: &mut wgpu::RenderPass<'_>,
     gpu: &ParticleGpu,
     variant: &DrawSet,
     alpha_group: &wgpu::BindGroup,
     mesh_group: Option<&wgpu::BindGroup>,
+    draw_trail: bool,
     window: u32,
 ) {
+    if draw_trail {
+        pass.set_pipeline(&variant.trail);
+        pass.set_bind_group(0, alpha_group, &[]);
+        pass.draw_indirect(&gpu.args, record_offset(window, abi::ARGS_TRAIL));
+    }
     pass.set_pipeline(&variant.alpha);
     pass.set_bind_group(0, alpha_group, &[]);
     pass.draw_indirect(&gpu.args, record_offset(window, abi::ARGS_BILLBOARD));
@@ -1293,9 +1657,9 @@ fn draw_alpha_pair(
     }
 }
 
-/// Records the indirect billboard draws over the destination list and, when
-/// planned, the indexed mesh draws from the frame's shared geometry,
-/// alternating the two styles over the rank windows of the sorted list.
+/// Records the indirect billboard, trail ribbon and indexed mesh draws over
+/// the destination list, alternating them over the rank windows of the sorted
+/// list.
 // qual:allow(srp, max_parameters=12) reason: "one argument per draw input: the gpu state, device, encoder, ring slot, parity, depth, target, sample count, layer, sprite binding, shared mesh and the draw plan"
 #[allow(clippy::too_many_arguments)]
 fn record_draw(
@@ -1350,12 +1714,13 @@ fn record_draw(
         ParticleLayer::Deferred => {
             let alpha_group = bindings.group(&variant.layout, gpu.slot_blocks - DEFERRED_BLOCK);
             for window in 0..plan.windows {
-                draw_alpha_pair(
+                draw_alpha_window(
                     &mut pass,
                     gpu,
                     variant,
                     &alpha_group,
                     mesh_group.as_ref(),
+                    plan.trail,
                     window,
                 );
             }
@@ -1363,6 +1728,13 @@ fn record_draw(
         ParticleLayer::Forward => {
             // Additive particles are order-independent: every window once.
             let additive_group = bindings.group(&variant.layout, gpu.slot_blocks - ADDITIVE_BLOCK);
+            if plan.trail {
+                pass.set_pipeline(&variant.trail_additive);
+                pass.set_bind_group(0, &additive_group, &[]);
+                for window in 0..plan.windows {
+                    pass.draw_indirect(&gpu.args, record_offset(window, abi::ARGS_TRAIL));
+                }
+            }
             pass.set_pipeline(&variant.additive);
             pass.set_bind_group(0, &additive_group, &[]);
             for window in 0..plan.windows {
@@ -1370,12 +1742,13 @@ fn record_draw(
             }
             let alpha_group = bindings.group(&variant.layout, gpu.slot_blocks - ALPHA_BLOCK);
             for window in 0..plan.windows {
-                draw_alpha_pair(
+                draw_alpha_window(
                     &mut pass,
                     gpu,
                     variant,
                     &alpha_group,
                     mesh_group.as_ref(),
+                    plan.trail,
                     window,
                 );
             }
@@ -1394,6 +1767,27 @@ impl Renderer3D {
         let settings = forces.settings(self.frame_dt_seconds());
         let mut state = write_lock(&self.particle_state);
         state.update(emitters, settings);
+    }
+
+    /// Replaces the analytic physics colliders the particle simulation tests.
+    ///
+    /// The set is bounded ([`MAX_COLLIDERS`](ornis_gpu_abi::particles::MAX_COLLIDERS)):
+    /// the kernel walks at most that many per particle and the host uploads at
+    /// most `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per frame. An empty set
+    /// (the default) disables the physics collision path without touching the
+    /// depth collision. Unlike the depth path, the test is world-space: a
+    /// collider outside the camera still counts.
+    pub fn set_particle_colliders(&self, colliders: &ParticleColliders) {
+        write_lock(&self.particle_state).set_colliders(colliders.clone());
+    }
+
+    /// Bounded collider work of the last recorded particle frame: colliders
+    /// uploaded, budget drops, uploaded bytes and the worst-case query count
+    /// (`list capacity · colliders`). The exact GPU query count is the
+    /// [`QUERY_COUNTER`](ornis_gpu_abi::particles::QUERY_COUNTER) word of the
+    /// counter buffer.
+    pub fn particle_collider_stats(&self) -> ParticleColliderStats {
+        read_lock(&self.particle_state).collider_stats()
     }
 
     /// Sets the base-colour texture the particle sprites sample.
@@ -1547,6 +1941,12 @@ impl ParticleGpu {
         &self.args
     }
 
+    /// Event ring of the last recording.
+    // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
+    pub(crate) fn events(&self) -> &wgpu::Buffer {
+        &self.events
+    }
+
     /// List capacity in records.
     // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
     pub(crate) fn capacity(&self) -> u32 {
@@ -1564,5 +1964,10 @@ impl ParticleState {
     /// List half the last recording wrote (`1 - parity`).
     pub(crate) fn written_list(&self) -> usize {
         1 - self.parity
+    }
+
+    /// Whether the ribbon draw stays enabled (see [`Self::trail`]).
+    pub(crate) fn draws_trail(&self) -> bool {
+        self.trail
     }
 }

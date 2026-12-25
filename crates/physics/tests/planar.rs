@@ -2,9 +2,10 @@
 //!
 //! (a) drop-settle in the plane on SI, (a') tilt lock across a half turn,
 //! (a'') snap and unsupported paths, (b) Strong-Confluence 1 vs 32 threads
-//! (nightly, `#[ignore]`), (d) the AVBD known limit (`known_limit_*`,
-//! expected to fail). Canonical snapshots are exercised by the existing
-//! `si_step` / `avbd_engine` suites and stay untouched here.
+//! (nightly, `#[ignore]`), (d) the AVBD planar drop-settle (formerly a known
+//! limit, now closed by the anchored SixDof projection). Canonical snapshots
+//! are exercised by the existing `si_step` / `avbd_engine` suites and stay
+//! untouched here.
 
 use std::f32::consts::PI;
 
@@ -468,25 +469,69 @@ fn planar_si_confluence_one_vs_many_threads() {
     assert_eq!(run(1), run(32));
 }
 
-// EXPECTED TO FAIL is named `known_limit_*` and stays `#[ignore]`d. Determinism
-// Nightly runs `--ignored --skip regenerate --skip known_limit_`, so a plain
-// `#[ignore]` means "slow but must pass" (gates), never "known broken".
+// The former AVBD known limit is closed by the anchored SixDof projection
+// inlined in `AvbdEngine::step_inner`: the penalty race leaves a residual
+// swing whose BDF1 read is a nonzero off-normal spin, and the projection
+// puts the pose exactly on the plane-lock manifold. It keeps its historical
+// `known_limit_*` name as the issue's identifier; it is a plain gate now.
 #[test]
-#[ignore = "K1, AVBD — известный лимит (в этом срезе не чинится): \
-    1) пошаговый гейт off-normal spin (1e-3 рад/с) не выдерживается: \
-    мягкий penalty-lock оставляет остаток наклона, и его BDF1-скорость \
-    не масштабируется жёсткостью (замерено: 1.34e-3 при pen 1e5, \
-    1.00e-3 при pen 1e6) — нужен жёсткий проекционный lock или другая \
-    стабилизация; \
-    2) часть тел к 600-му шагу не успокоилась (|v| до 0.15 м/с при \
-    пороге 0.05). Взрыв сцены устранён: locked-оси SixDof меряют \
-    twist-независимый swing, манифолд hull/цилиндра многоточечный, сцена \
-    остаётся в плоскости (max tilt 0.004, max |v| около 2) и не \
-    проваливается в пол."]
 fn known_limit_avbd_planar_drop_settle_stays_in_plane() {
     let mut e = AvbdEngine::new(G);
     let plane = MotionPlane::XY;
     let bodies = drop_settle_scene(&mut e);
     run_drop_settle(&mut e, &bodies, &plane, DROP_STEPS);
     assert_drop_settle_rest(&e, &bodies, &plane, |_| false);
+}
+
+/// The anchored AVBD projection removes only the swing: a fast free twist
+/// about the plane normal survives, on XY and on an arbitrary tilted plane,
+/// while a small initial tilt is projected away.
+#[test]
+fn planar_avbd_projection_keeps_free_twist() {
+    let tilted = MotionPlane::new(
+        Vec3::new(0.3, -0.2, 0.5),
+        UnitVec3::try_from(Vec3::new(1.0, 2.0, 3.0).normalize()).expect("unit normal"),
+    );
+    for plane in [MotionPlane::XY, tilted] {
+        let normal = plane.normal();
+        let mut e = AvbdEngine::new(Vec3::ZERO);
+        let anchor = add_plane_anchor(&mut e, plane);
+        let body = planar_body(
+            &plane,
+            &PlanarShape::Rect {
+                half_extents: Vec2::new(0.5, 0.3),
+            },
+            PlanarPose {
+                position: Vec2::new(1.0, 2.0),
+                angle: 0.0,
+            },
+            PLANAR_THICKNESS,
+            1.0,
+        )
+        .expect("rect builds");
+        let h = e.add_body(body);
+        constrain_to_plane(&mut e, anchor, h).expect("plane lock");
+        let q0 = e.get_body(h).expect("body live").orientation;
+        let tangent = normal.any_orthonormal_vector();
+        {
+            let b = e.get_body_mut(h).expect("body live");
+            b.orientation = Quat::from_axis_angle(tangent, SNAP_TILT) * b.orientation;
+            b.angular_velocity = normal * TWIST_TARGET;
+        }
+        for step in 0..HALF_TURN_STEPS {
+            e.step(DT);
+            let b = e.get_body(h).expect("body live");
+            let t = tilt(normal, q0, b);
+            assert!(
+                t < TILT_LOCK_TOLERANCE,
+                "normal {normal:?} step {step}: tilt drifted under fast twist, {t}"
+            );
+        }
+        let b = e.get_body(h).expect("body live");
+        let twist = b.angular_velocity.dot(normal);
+        assert!(
+            (twist - TWIST_TARGET).abs() < TWIST_TOLERANCE,
+            "normal {normal:?}: twist about the normal must stay free, {twist}"
+        );
+    }
 }

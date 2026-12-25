@@ -48,6 +48,9 @@ pub mod flags;
 pub mod frame_exec;
 /// Typed pass implementations wired into the frame plan.
 pub mod frame_passes;
+/// Shared golden-frame helpers of the in-crate 2D pixel gates.
+#[cfg(test)]
+mod golden_test;
 /// GPU frustum culling with `draw_indexed_indirect` submits (CPU
 /// reference compaction, indirect-args layout, compute-shader source,
 /// [`gpu_culling::Culler`] buffer owner). The gbuffer pass exposes an
@@ -105,6 +108,9 @@ pub mod normal_map;
 pub mod particles;
 /// Opt-in per-node GPU timestamps for the frame plan (#162).
 pub mod pass_profiler;
+/// Video recording of the final presented image (#493): GPU readback ring,
+/// constant-rate pacing and the H.264/MP4 sink.
+pub mod recording;
 /// Backend-neutral rendering trait plus its factory.
 pub mod render_backend;
 /// Camera output textures and multi-camera draw order (render to texture).
@@ -119,12 +125,20 @@ pub mod shaders;
 /// Phase D GPU skinning: joint-palette layout, skinned vertex stage and
 /// palette upload bytes (CPU-skinned extraction stays the fallback).
 pub mod skinning;
+/// 2D sprite rendering: atlas frames, layer-sorted batching, pixel-art
+/// filtering and alpha/additive blending.
+pub mod sprite2d;
 /// Typed plan systems + single declaration registry (d3).
 pub mod system;
 /// Compressed-format selection and material mip-chain upload.
 pub mod texture_upload;
 /// glTF texture image upload (`LoadedImage` → `wgpu` texture + sampler).
 pub mod textures;
+/// 2D tile maps: layered grids over one tile set with partial updates and
+/// streaming visible-window geometry.
+pub mod tilemap;
+/// Shared inset math of sprite-frame and tile UV rectangles.
+mod uv_inset;
 /// Shared CPU texture representations used by import and rendering.
 pub use ornis_texture::{Ktx2Image, TextureEncoding, TextureImage};
 /// Transient pool — the dynamic half of the dissolved frame-plan shell
@@ -141,6 +155,12 @@ pub use ao::{
     linear_view_depth, ssao_sample,
 };
 pub use color_grading::{ColorGrading, Lut3d, LutError, Tonemapper, Vignette, WhiteBalance};
+pub use recording::{
+    CaptureGate, FramePacer, FrameRate, FrameSize, RecordingError, RecordingSettings,
+    RecordingSummary, RgbaFrame, VideoSink,
+};
+#[cfg(not(target_family = "wasm"))]
+pub use recording::{VideoRecorder, VideoRecorderSlot};
 /// Whether GPU-gated tests and benches must fail instead of skipping on
 /// adapter-less hosts: set when `ORNIS_REQUIRE_GPU` is non-empty and not
 /// `"0"` (the CI GPU lane exports it, so a missing adapter surfaces as red

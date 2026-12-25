@@ -56,6 +56,43 @@
 //!
 //! [`DRAW_WINDOWS`]: ornis_gpu_abi::particles::DRAW_WINDOWS
 //!
+//! # Trails
+//!
+//! [`ParticleEmitter::trail_length`] turns a particle's recent path into a
+//! ribbon: the simulation keeps a ring of the last
+//! [`MAX_TRAIL_POINTS`]
+//! positions (with the age each was recorded at) inside the record, and a
+//! second vertex stage expands it into a triangle strip. The ring lives in the
+//! record on purpose: records travel through compaction and sorting, so the
+//! history needs no identity mapping of its own, and one particle's trail
+//! costs a fixed ring of `MAX_TRAIL_POINTS × 4` words whatever its lifetime
+//! (the list memory is `capacity × RECORD_WORDS`). A long lifetime wraps the
+//! ring instead of growing it, and a trail length past the maximum is clamped.
+//!
+//! `trail_length` counts history points, not segments: `n` points span `n - 1`
+//! ribbon segments, so a full trail is eight points (seven segments).
+//!
+//! The ribbon is one instance per particle, drawn with the particle's sort key
+//! and the same premultiplied fragment stage as the sprite: additive emitters
+//! need no order, alpha emitters are ordered per particle (the quads of one
+//! ribbon are not sorted against each other). The billboard and trail draws
+//! alternate over rank windows of the sorted list, so a particle's ribbon and
+//! sprite composite in far-to-near order (exact while a window holds one
+//! particle, bounded otherwise).
+//!
+//! The ribbon stage draws billboard-style particles only: a mesh-style emitter
+//! instances the frame's shared mesh instead, so its history is recorded but
+//! never drawn as a ribbon. With `trail_length == 0` the ring is never
+//! advanced and the ribbon stage is not recorded, so the frame is
+//! bit-identical to one without trails.
+//!
+//! The ribbon draw is sticky once a trail emitter existed: live particles keep
+//! their history in the record, so disabling the emitter or setting
+//! `trail_length` back to `0` does not cut the ribbons of particles that are
+//! still drawing their sprites (the record decides what a particle draws).
+//! Re-enabling the trail resumes from the kept history; only a fresh
+//! `ParticleState` starts without the ribbon draw.
+//!
 //! # Depth collision
 //!
 //! [`ParticleCollision`] (a [`ParticleForces`] field) resolves particles
@@ -66,13 +103,56 @@
 //! mirrors the response in [`reference::collide`] for a known surface depth and
 //! normal.
 //!
+//! # Physics colliders
+//!
+//! The same step also tests a bounded set of analytic colliders
+//! ([`ParticleColliders`]: sphere, oriented box and half-space) uploaded from
+//! the physics world into a storage buffer. The test is world-space, so bodies
+//! outside the camera frustum or hidden behind others still contact particles
+//! (unlike the depth path, which only sees what the camera sees). The budget is
+//! [`MAX_COLLIDERS`](ornis_gpu_abi::particles::MAX_COLLIDERS): the kernel walks
+//! at most that many per particle, the host uploads at most
+//! `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per recording (into a per-slot
+//! ring like the parameter blocks), and the recording's query count lands in
+//! the GPU counter word
+//! ([`QUERY_COUNTER`](ornis_gpu_abi::particles::QUERY_COUNTER), one atomic per
+//! workgroup). The response only acts on a velocity moving into the contact:
+//! an outward velocity, already reflected by the depth path off the same body,
+//! keeps its speed. The CPU reference mirrors the narrowphase and response in
+//! [`reference::collider_contact`] and [`reference::collide_bodies`], and
+//! [`reference::simulate_with_colliders`] runs the whole loop. The test is per
+//! step (no continuous collision), so a particle traveling farther than a
+//! collider's thickness in one step can tunnel, like the depth path.
+//!
+//! # Events and sub-emitters
+//!
+//! The simulate kernel appends every particle death and depth hit to a
+//! bounded event ring (kind, birth id, emitter owner id, position, age); a
+//! frame without sub-emitters records no event at all. [`SubEmitter`] (an
+//! optional field of [`ParticleEmitter`]) consumes its parent's events in the
+//! same frame and spawns children at the event position with a seed mixed from
+//! the parent event. The ring counts the events it cannot keep in a drop
+//! counter instead of overwriting them silently; [`reference::EventRing`]
+//! mirrors the accounting on the CPU. One ring serves every sub-emitter of the
+//! frame, so a busy parent can starve a quiet one (the drops make it visible,
+//! not impossible).
+//!
+//! Owner ids are stable per emitter, not frame-list indices: a record outlives
+//! the frame, so growing, reordering or disabling the emitter list must not
+//! hand an old particle's events to another emitter. Children are stamped in a
+//! separate high id range, so their events never re-trigger a parent.
+//!
 //! # Off mode
 //!
 //! With no emitters (or all disabled) the pass records nothing: the frame is
 //! bit-identical to a build without the particle pass, which the tests pin.
+//! An emitter without a [`SubEmitter`] records no event either, so adding the
+//! feature leaves its frame unchanged.
 
+pub mod colliders;
 pub mod params;
 pub mod reference;
+mod reference_colliders;
 
 mod gpu;
 
@@ -83,14 +163,22 @@ mod tests;
 pub(crate) use gpu::ParticleLayer;
 pub(crate) use gpu::ParticleState;
 
+pub use colliders::ParticleCollider;
+pub use colliders::ParticleColliderShape;
+pub use colliders::ParticleColliderStats;
+pub use colliders::ParticleColliders;
 pub use params::ParticleParams;
 pub use reference::SimParticle;
 pub use reference::collide;
+pub use reference::collide_bodies;
+pub use reference::collider_contact;
 pub use reference::integrate;
 pub use reference::simulate;
+pub use reference::simulate_with_colliders;
 pub use reference::soft_fade;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use glam::Quat;
 use glam::Vec3;
@@ -102,7 +190,9 @@ use ornis_gpu_abi::particles::COLLISION_NONE;
 use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
 use ornis_gpu_abi::particles::FIELD_NONE;
 use ornis_gpu_abi::particles::FIELD_TURBULENCE;
+use ornis_gpu_abi::particles::MAX_CURVE_KEYS;
 use ornis_gpu_abi::particles::MAX_FIELD_FREQUENCY;
+use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
 use ornis_gpu_abi::particles::MIN_FIELD_FREQUENCY;
 use ornis_gpu_abi::particles::MIN_FIELD_RADIUS;
 use ornis_macros::RegisterComponent;
@@ -120,6 +210,15 @@ pub const MAX_PARTICLES_LIMIT: u32 = 65_536;
 
 /// Smallest GPU list capacity; the sort pads to a power of two at least this.
 pub const MIN_CAPACITY: u32 = 64;
+
+/// First owner id of a sub-emitter child.
+///
+/// Top-level emitters get dense owner ids below it and a child's id is
+/// `SUB_EMITTER_OWNER_BASE + parent owner`, so a child's events never match a
+/// parent (the owner chain cannot loop). Both ranges stay below `2^24`, the
+/// largest integer an `f32` represents exactly (the owner word is stored
+/// numerically, not bitcast).
+pub(crate) const SUB_EMITTER_OWNER_BASE: u32 = 1 << 23;
 
 /// Shortest lifetime the simulation accepts, in seconds.
 const MIN_LIFETIME: f32 = 1.0e-3;
@@ -451,6 +550,157 @@ impl ParticleFlipbook {
     }
 }
 
+/// Largest number of children one event spawns, a bound on the per-event loop.
+pub const MAX_SUB_EMITTER_CHILDREN: u32 = 16;
+
+/// Parent event a [`SubEmitter`] reacts to.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SubEmitterEvent {
+    /// The parent particle died: its lifetime ran out.
+    #[default]
+    Death = 0,
+    /// The parent particle hit the scene depth (killed or bounced).
+    Collision = 1,
+}
+
+impl SubEmitterEvent {
+    /// Kind id the shader stores in the event entry.
+    pub fn kernel_id(self) -> u32 {
+        self as u32
+    }
+
+    /// Bit of the shader's event-kind mask that selects this event.
+    pub fn mask(self) -> u32 {
+        1 << self.kernel_id()
+    }
+}
+
+/// A child emitter driven by its parent's events.
+///
+/// When a particle of the parent emitter dies (or collides, per [`Self::on`])
+/// the GPU event ring records the event, and the sub-emitter spawn kernel
+/// spawns [`Self::count`] children of [`Self::emitter`] at the event position.
+/// The child birth and seed are hashed from the event (parent birth, child
+/// owner, kind and age), so a child never reproduces its parent's randomness
+/// and the repeated events of one particle never reuse a live child's ids.
+///
+/// Only the event-driven spawns run: the child emitter's
+/// [`ParticleEmitter::spawn_rate`] and [`ParticleEmitter::burst`] are ignored,
+/// and its [`ParticleEmitter::max_particles`] only contributes to the GPU list
+/// capacity - it is not a live per-emitter cap, exactly like a top-level
+/// emitter's limit (the shared list is the only bound).
+///
+/// One level is expanded: the child emitter's own `sub_emitter` is sanitized
+/// but not run (its events carry an owner id outside every parent range).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubEmitter {
+    /// Parent event that spawns the children.
+    pub on: SubEmitterEvent,
+    /// Children spawned per event (`0` disables, capped at
+    /// [`MAX_SUB_EMITTER_CHILDREN`]).
+    pub count: u32,
+    /// The child emitter, placed at the event position.
+    pub emitter: Box<ParticleEmitter>,
+}
+
+impl SubEmitter {
+    /// A copy with the count capped and the child emitter sanitized.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            on: self.on,
+            count: self.count.min(MAX_SUB_EMITTER_CHILDREN),
+            emitter: Box::new(self.emitter.sanitized()),
+        }
+    }
+
+    /// The number of children one event spawns (0 disables the sub-emitter).
+    pub fn children(&self) -> u32 {
+        self.count.min(MAX_SUB_EMITTER_CHILDREN)
+    }
+}
+
+/// One key of a particle's size/colour curve, at an age fraction.
+///
+/// The curve is the piecewise linear profile through the emitter's start
+/// endpoint at time `0`, these interior keys and its end endpoint at time `1`.
+/// Values are sanitized on use: the time is clamped to `[0, 1]` and only keys
+/// strictly inside `(0, 1)` survive (a key at an endpoint would replace it or
+/// be discarded by it), keys are ordered by time (the first key at a time
+/// wins, at most [`MAX_CURVE_KEYS`]
+/// survive), the size is non-negative and the colour lanes are finite and
+/// non-negative (HDR colour is kept; only negatives clamp).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ParticleCurveKey {
+    /// Age fraction of the key.
+    pub time: f32,
+    /// Billboard size at the key.
+    pub size: f32,
+    /// Linear RGBA at the key.
+    #[serde(with = "wire_vec4")]
+    pub color: Vec4,
+}
+
+impl ParticleCurveKey {
+    /// The neutral key at time zero with a zero look.
+    pub const NONE: Self = Self {
+        time: 0.0,
+        size: 0.0,
+        color: Vec4::ZERO,
+    };
+
+    /// A copy with a finite time in `[0, 1]` and a finite non-negative look.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            time: finite_or(self.time, 0.0, 0.0).min(1.0),
+            size: finite_or(self.size, 0.0, 0.0),
+            color: finite_vec4(self.color, Vec4::ZERO).max(Vec4::ZERO),
+        }
+    }
+}
+
+/// Fixed-capacity interior keys of one look curve, sanitized for packing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LookCurve {
+    /// Keys in force (`0..=MAX_CURVE_KEYS`).
+    pub count: u32,
+    /// The keys ordered by time; entries past `count` are
+    /// [`ParticleCurveKey::NONE`].
+    pub keys: [ParticleCurveKey; MAX_CURVE_KEYS as usize],
+}
+
+impl LookCurve {
+    /// No interior keys: the 2-key linear endpoint pair of a default emitter.
+    pub const NONE: Self = Self {
+        count: 0,
+        keys: [ParticleCurveKey::NONE; MAX_CURVE_KEYS as usize],
+    };
+
+    /// The sanitized keys of `keys`: interior times only (`(0, 1)`), ordered
+    /// by time, deduplicated and capped at
+    /// [`MAX_CURVE_KEYS`].
+    #[must_use]
+    pub fn from_keys(keys: &[ParticleCurveKey]) -> Self {
+        let sanitized = sanitize_curve_keys(keys);
+        let mut slots = [ParticleCurveKey::NONE; MAX_CURVE_KEYS as usize];
+        for (slot, key) in slots.iter_mut().zip(&sanitized) {
+            *slot = *key;
+        }
+        Self {
+            count: sanitized.len() as u32,
+            keys: slots,
+        }
+    }
+
+    /// The keys in force (the count clamped to the packed capacity).
+    #[must_use]
+    pub fn keys(&self) -> &[ParticleCurveKey] {
+        let count = (self.count as usize).min(self.keys.len());
+        &self.keys[..count]
+    }
+}
+
 /// The ECS particle emitter.
 ///
 /// The entity transform places the emitter: its translation is the spawn
@@ -494,6 +744,11 @@ pub struct ParticleEmitter {
     /// Linear RGBA at death.
     #[serde(with = "wire_vec4")]
     pub color_end: Vec4,
+    /// Interior keys of the size/colour curve between the endpoints: with
+    /// none the look is the plain linear [`Self::size`] /
+    /// [`Self::color_start`]→[`Self::color_end`] pair.
+    #[serde(default)]
+    pub curve: Vec<ParticleCurveKey>,
     /// Compositing mode.
     pub blend: ParticleBlend,
     /// Draw style: camera-facing billboards or instances of the frame mesh.
@@ -501,6 +756,21 @@ pub struct ParticleEmitter {
     /// Sprite-sheet animation of the particle texture.
     #[serde(default)]
     pub flipbook: ParticleFlipbook,
+    /// Child emitter spawned on this emitter's particle events; `None` (the
+    /// default) spawns nothing and leaves the frame unchanged.
+    #[serde(default)]
+    pub sub_emitter: Option<SubEmitter>,
+    /// Trail length in history points: `0` (the default) draws the point
+    /// sprite only, a value draws a ribbon through the last `n` recorded
+    /// positions as well, clamped to
+    /// [`MAX_TRAIL_POINTS`].
+    /// `n` points span `n - 1` ribbon segments.
+    ///
+    /// The history is sampled once per simulation step and lives in the
+    /// particle record (a fixed ring), so one particle's trail memory is
+    /// bounded by the maximum whatever its lifetime.
+    #[serde(default)]
+    pub trail_length: u32,
     /// Hash seed of the spawns.
     pub seed: u32,
     /// Upper bound of live particles of this emitter.
@@ -524,9 +794,12 @@ impl Default for ParticleEmitter {
             size: [0.05, 0.02],
             color_start: Vec4::ONE,
             color_end: Vec4::new(1.0, 1.0, 1.0, 0.0),
+            curve: Vec::new(),
             blend: ParticleBlend::Additive,
             style: ParticleStyle::Billboard,
             flipbook: ParticleFlipbook::default(),
+            sub_emitter: None,
+            trail_length: 0,
             seed: 0,
             max_particles: DEFAULT_MAX_PARTICLES,
             enabled: true,
@@ -553,7 +826,10 @@ impl ParticleEmitter {
         ];
         copy.color_start = finite_vec4(copy.color_start, Vec4::ONE);
         copy.color_end = finite_vec4(copy.color_end, Vec4::new(1.0, 1.0, 1.0, 0.0));
+        copy.curve = sanitize_curve_keys(&copy.curve);
         copy.flipbook = copy.flipbook.sanitized();
+        copy.sub_emitter = copy.sub_emitter.as_ref().map(SubEmitter::sanitized);
+        copy.trail_length = copy.trail_length.min(MAX_TRAIL_POINTS);
         copy.max_particles = if copy.max_particles == 0 {
             DEFAULT_MAX_PARTICLES
         } else {
@@ -734,6 +1010,8 @@ pub struct EmitterInstance {
     pub origin: Vec3,
     /// World-space emission direction (the entity rotation applied).
     pub direction: Vec3,
+    /// World rotation of the entity: a sub-emitter places its child with it.
+    pub rotation: Quat,
 }
 
 impl EmitterInstance {
@@ -747,6 +1025,7 @@ impl EmitterInstance {
             emitter,
             origin,
             direction,
+            rotation,
         }
     }
 
@@ -769,7 +1048,7 @@ pub struct SpawnBatch {
 }
 
 /// Per-emitter CPU state that survives frames: the fractional spawn carry,
-/// the next birth id and the last reserved burst.
+/// the next birth id, the last reserved burst and the stable owner id.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct EmitterRuntime {
     /// Fractional particle carried into the next frame.
@@ -778,6 +1057,9 @@ pub struct EmitterRuntime {
     next_birth: u32,
     /// Authored burst value the last reservation consumed.
     last_burst: u32,
+    /// Stable owner id stamped into the emitter's records (see
+    /// [`EmitterRuntimes::entry`]).
+    pub(crate) owner: u32,
 }
 
 impl EmitterRuntime {
@@ -816,15 +1098,35 @@ impl EmitterRuntime {
 
 /// Runtime state of every emitter of the scene, keyed by entity and slot
 /// (see [`EmitterInstance::slot`]).
+///
+/// A runtime also carries the emitter's stable owner id, assigned once from a
+/// monotonic counter when the `(entity, slot)` first appears: an emitter keeps
+/// its id across frames however the frame's list grows, reorders or disables
+/// entries. A removed emitter's id is retired (never reissued until the
+/// counter wraps), so records it left behind cannot attribute their events to
+/// a later emitter.
 #[derive(Debug, Default)]
 pub struct EmitterRuntimes {
     entries: HashMap<(Entity, u32), EmitterRuntime>,
+    /// Next owner id to hand out; wrapped into the parent range.
+    next_owner: u32,
 }
 
 impl EmitterRuntimes {
-    /// Runtime of `(entity, slot)`, created at zero on first use.
+    /// Runtime of `(entity, slot)`, created on first use with the next stable
+    /// owner id (below `SUB_EMITTER_OWNER_BASE`).
     pub fn entry(&mut self, entity: Entity, slot: u32) -> &mut EmitterRuntime {
-        self.entries.entry((entity, slot)).or_default()
+        let owner = self.next_owner % SUB_EMITTER_OWNER_BASE;
+        match self.entries.entry((entity, slot)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                self.next_owner = self.next_owner.wrapping_add(1);
+                entry.insert(EmitterRuntime {
+                    owner,
+                    ..EmitterRuntime::default()
+                })
+            }
+        }
     }
 
     /// Runtime of `(entity, slot)` if it ran before.
@@ -1045,6 +1347,28 @@ fn finite_or(value: f32, fallback: f32, min: f32) -> f32 {
     } else {
         fallback
     }
+}
+
+/// Sanitizes `keys` into a time-ordered, deduplicated, capped list of interior
+/// keys.
+///
+/// Every key is sanitized ([`ParticleCurveKey::sanitized`]) and keys at the
+/// endpoint times `0`/`1` are dropped: the endpoints own those values (a key at
+/// `0` would replace the start, a key at `1` is always discarded by the end),
+/// so a curve only ever carries keys strictly inside `(0, 1)`. The list is
+/// sorted by time, the first key at a repeated time wins, and at most
+/// [`MAX_CURVE_KEYS`](ornis_gpu_abi::particles::MAX_CURVE_KEYS) remain: the
+/// record's fixed curve region.
+fn sanitize_curve_keys(keys: &[ParticleCurveKey]) -> Vec<ParticleCurveKey> {
+    let mut sanitized: Vec<ParticleCurveKey> = keys
+        .iter()
+        .map(|key| key.sanitized())
+        .filter(|key| key.time > 0.0 && key.time < 1.0)
+        .collect();
+    sanitized.sort_by(|a, b| a.time.total_cmp(&b.time));
+    sanitized.dedup_by(|later, earlier| later.time <= earlier.time);
+    sanitized.truncate(MAX_CURVE_KEYS as usize);
+    sanitized
 }
 
 /// Orders a range pair and raises both ends to `min`.
