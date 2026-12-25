@@ -221,9 +221,13 @@ fn selection_changes_with_pose_and_falls_back_on_invalid_inputs() {
 #[test]
 fn pose_dependent_cut_witness_probe() {
     let (model, skeleton) = mannequin();
+    report_witness_poses(&model, &skeleton);
+}
+
+fn report_witness_poses(model: &ornis_gltf::Model, skeleton: &super::super::Skeleton) {
     let meshes: Vec<_> = model.primitives.iter().map(|p| &p.mesh).collect();
     let (fixtures, extent) = mannequin_fixtures(&meshes);
-    for (name, palette) in sampled_poses(&model, &skeleton)
+    for (name, palette) in sampled_poses(model, skeleton)
         .into_iter()
         .filter(|(name, _)| name == "rest" || name.ends_with("@0.37"))
     {
