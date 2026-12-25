@@ -1,5 +1,7 @@
 //! A necessary, index-exact boundary check for every traced reduction.
 //! This cannot prove geometric coverage, non-intersection, or skinning parity.
+mod cause;
+
 use ornis_assets::cluster_dag::{ClusterDag, DagProvenance};
 use ornis_gltf::LoadedMesh;
 use std::collections::BTreeMap;
@@ -113,6 +115,7 @@ pub(super) struct Audit {
     pub changed: usize,
     pub changed_same_position: usize,
     pub changed_same_skin: usize,
+    pub first_change: Option<String>,
     results: Vec<Result<(), Failure>>,
 }
 
@@ -162,6 +165,10 @@ pub(super) fn measure(
             (Ok(a), Ok(b)) if a == b => Ok(()),
             (Ok(a), Ok(b)) => {
                 report.changed += 1;
+                if report.first_change.is_none() {
+                    report.first_change =
+                        mesh.map(|mesh| cause::describe(dag, &outputs, mesh, a, b));
+                }
                 let position =
                     |i: u32| mesh?.positions.get(i as usize).map(|p| p.map(f32::to_bits));
                 let skin = |i: u32| {

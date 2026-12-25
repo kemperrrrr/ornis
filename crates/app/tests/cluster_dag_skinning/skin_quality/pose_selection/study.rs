@@ -286,9 +286,10 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
         .map(|(f, p)| assess(f, p, extent, &mut timing))
         .collect();
     let mut choices = Vec::new();
+    let mut trace_choices = Vec::new();
     for (index, (candidates, hypothetical, lineage, detail)) in results.iter().enumerate() {
         let mut budgets = String::new();
-        for fraction in BUDGETS {
+        for (budget_index, fraction) in BUDGETS.into_iter().enumerate() {
             let choice = choose(
                 candidates,
                 f64::from(extent) * fraction,
@@ -324,6 +325,9 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
             if fraction == 0.01 {
                 choices.push(choice);
             }
+            if budget_index == 2 {
+                trace_choices.push(traced);
+            }
         }
         note(
             "Expanded pose selection",
@@ -346,6 +350,13 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
             timing.sample.as_secs_f64() * 1000.0,
             timing.oracle.as_secs_f64() * 1000.0,
             seam_time.as_secs_f64() * 1000.0
+        ),
+    );
+    note(
+        "Expanded pose trace-only seams",
+        &format!(
+            "{label} budget=0.020 selected={trace_choices:?} {}",
+            seam_report(fixtures, &posed, &trace_choices)
         ),
     );
     let far = vec![Choice::Cut(2); fixtures.len()];
@@ -406,7 +417,7 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str], indexe
         note(
             "Provenance fixture",
             &format!(
-                "model={label} p{primitive} indexed={indexed} leaves_match={} groups={} exact_boundaries={} first_failure={:?} before_invalid={} after_invalid={} changed={} changed_same_position={} changed_same_skin={}",
+                "model={label} p{primitive} indexed={indexed} leaves_match={} groups={} exact_boundaries={} first_failure={:?} before_invalid={} after_invalid={} changed={} changed_same_position={} changed_same_skin={} first_change={:?}",
                 fixture.leaves_match,
                 report.groups,
                 report.passed,
@@ -415,7 +426,8 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str], indexe
                 report.after_invalid,
                 report.changed,
                 report.changed_same_position,
-                report.changed_same_skin
+                report.changed_same_skin,
+                report.first_change
             ),
         );
     }
