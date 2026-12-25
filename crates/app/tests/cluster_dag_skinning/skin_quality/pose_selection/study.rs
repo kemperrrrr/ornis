@@ -345,6 +345,14 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
 }
 
 #[test]
+fn triangle_identity_check_preserves_multiplicity() {
+    let a = [[0, 1, 2], [2, 3, 0]];
+    assert!(same_indexed_triangles(&a, &[[3, 0, 2], [2, 1, 0]]));
+    assert!(!same_indexed_triangles(&a, &[[0, 1, 2], [0, 1, 2]]));
+    assert!(!same_indexed_triangles(&a, &[[0, 1, 2]]));
+}
+
+#[test]
 fn centroid_plane_probe_handles_flat_and_degenerate_faces() {
     let points = [Vec3::ZERO, Vec3::X, Vec3::Y];
     let (residual, degenerates) = centroid_plane_residual(&[[0, 1, 2], [0, 0, 0]], &points);

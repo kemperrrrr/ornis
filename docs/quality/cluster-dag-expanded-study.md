@@ -35,9 +35,10 @@ Rigged Figure is by Cesium, CC BY 4.0; the same Khronos source revision,
 Source and license: <https://github.com/KhronosGroup/glTF-Sample-Assets/tree/6927e3f720516e33929f0361d564a2c075f4b3d2/Models/RiggedFigure>.
 The upstream license and metadata are retained beside the fixture.
 
-At the 1% selection, the probe reports the same exact-edge and split-edge
-heuristics used in the previous study, against the posed original surface. For
-the mannequin it also forces near/far choices across the two primitives. Raw
+At the 1% selection and at forced far cuts, the probe reports the same
+exact-edge and split-edge heuristics used in the previous study, against the
+posed original surface. For the mannequin it also forces near/far choices
+across the two primitives. Raw
 unmatched edge counts, same-material cluster pairs and cross-material pairs
 are reported separately; these are diagnostic counts, not proof of cracks or
 watertightness. In particular the raw edge and junction matching assumptions,
@@ -92,7 +93,8 @@ the mannequin's first primitive chose near in all 16; its second chose near in
 near. At 5%, both chose middle except the first primitive at Dance@0.50, where
 it chose near. These are experimental, uncertified choices.
 
-Fox had 576 triangles in each of its three cuts, and both directional witness
+Fox had 576 triangles in each of its three cuts, with the same multiset of
+source vertex-index triples (winding disregarded); both directional witness
 estimates printed as zero in every pose. Consequently every budget chose the
 first cut: this fixture tests another skinned asset, **not effective reduction**
 or pose-dependent LOD switching. Its source-to-cut sample sometimes reported
@@ -121,3 +123,31 @@ These elapsed times were from one shared runner, without warmup or repetition;
 they are a scope/cost signal only. The numbers do not include palette sampling
 or static DAG build, and sampled checks and seam diagnostics are not part of a
 hypothetical selection algorithm. They do not establish GPU performance.
+
+## Indexed rig and numerical self-check
+
+In [job 160022732880](https://github.com/kemperrrrr/ornis/actions/runs/51763070805/job/160022732880),
+Rigged Figure had 256 original triangles; near and middle contained the same
+index triples, while far contained 128. At rest its directional far witness
+was 0.308563 / 0.412813 object units, versus sampled 0.058177 / 0.092210.
+All four budgets selected near in rest and the four clip samples; none chose
+the simplified far cut. This establishes an actual second simplified fixture,
+but not successful simplification under the chosen budgets.
+
+For Fox, the new comparison reports a maximum f32 sampled self-distance of
+0.001587 even though each cut has exactly the original index triples. An
+independent f64 centroid-to-own-triangle-plane calculation had maximum
+residual 5.265e-15 across the 16 poses, with no sampled degenerate triangles.
+The two procedures do not use identical sample sets, and the plane residual
+is itself non-certified; nevertheless the exact self-distance is zero and
+the f32 result is plainly not a reliable exact oracle. The self check does
+not validate nearest-surface measurements between different triangles.
+
+The same run included forced far cuts on all three models. On Rigged Figure's
+far cut it found 26 exact cross-cluster pairs, no gaps above `1e-4`, no raw
+boundary delta, and no unmatched edges or split-edge candidates in all five
+sampled poses. The other forced and selected cuts likewise reported no gaps or
+unmatched edges. These tests do not cover dynamically mixed cuts inside one
+primitive, and zero unmatched edges means the split-edge search never exercised
+a candidate in these assets. The synthetic split-edge tests remain the only
+positive T-junction exercise, not a guarantee for production.
