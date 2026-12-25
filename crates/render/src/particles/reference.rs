@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=720) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
+// qual:allow(srp, file_length=745) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
 // qual:allow(srp, max_independent_clusters=4) reason: "the field math, the bounce, the facing normal and the trail ring are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
@@ -9,7 +9,9 @@
 //! so a divergence in either implementation fails the gate.
 //!
 //! Depth collision is GPU-only (the reference has no depth buffer); [`collide`]
-//! mirrors its response math for a known surface depth and normal.
+//! mirrors its response math for a known surface depth and normal. Analytic
+//! physics colliders are mirrored fully ([`collider_contact`],
+//! [`collide_bodies`]) because their world-space test needs no depth buffer.
 
 use glam::Vec3;
 use glam::Vec4;
@@ -20,11 +22,9 @@ use ornis_gpu_abi::particles::HASH_MUL_B;
 use ornis_gpu_abi::particles::HASH_SHIFT_A;
 use ornis_gpu_abi::particles::HASH_SHIFT_B;
 use ornis_gpu_abi::particles::HASH_SHIFT_C;
-use ornis_gpu_abi::particles::MAX_BOUNCE_CORRECTION;
 use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
 use ornis_gpu_abi::particles::MIN_FIELD_DISTANCE2;
 use ornis_gpu_abi::particles::MIN_JITTER_LEN2;
-use ornis_gpu_abi::particles::MIN_NORMAL_LEN2;
 use ornis_gpu_abi::particles::SENTINEL_KEY;
 use ornis_gpu_abi::particles::STREAM_ANGLE;
 use ornis_gpu_abi::particles::STREAM_ANGULAR_SPEED;
@@ -41,13 +41,10 @@ use ornis_gpu_abi::particles::TRAIL_WORDS;
 use ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT;
 use ornis_gpu_abi::particles::UNIT_SCALE;
 
-use crate::particles::EmitterRuntime;
-use crate::particles::LookCurve;
-use crate::particles::ParticleCollision;
-use crate::particles::ParticleCurveKey;
-use crate::particles::ParticleEmitter;
-use crate::particles::ParticleField;
-use crate::particles::ParticleSettings;
+use crate::particles::{
+    EmitterRuntime, LookCurve, ParticleColliders, ParticleCollision, ParticleCurveKey,
+    ParticleEmitter, ParticleField, ParticleSettings,
+};
 
 /// Flipbook playback state of one reference particle (the host mirror of the
 /// shader record's flipbook words).
@@ -730,7 +727,7 @@ pub fn collide(
             restitution,
             friction,
         } => {
-            bounce(
+            super::reference_colliders::bounce(
                 particle,
                 surface_depth,
                 surface_normal,
@@ -811,50 +808,9 @@ impl EventRing {
     }
 }
 
-/// Unit normal facing the camera, or the backward view axis when `normal` is
-/// degenerate.
-fn facing_normal(normal: Vec3, forward: Vec3) -> Vec3 {
-    let length2 = normal.x * normal.x + normal.y * normal.y + normal.z * normal.z;
-    if length2 <= MIN_NORMAL_LEN2 {
-        return -forward;
-    }
-    let inverse = 1.0 / length2.sqrt();
-    let unit = normal * inverse;
-    if dot(unit, forward) > 0.0 {
-        -unit
-    } else {
-        unit
-    }
-}
-
-/// Bounce response: push the particle out along the surface normal by the
-/// penetration projected on it (capped at [`MAX_BOUNCE_CORRECTION`]), reflect
-/// its incoming normal speed by `restitution` and damp its tangential speed by
-/// `friction`.
-fn bounce(
-    particle: &mut SimParticle,
-    surface_depth: f32,
-    surface_normal: Vec3,
-    restitution: f32,
-    friction: f32,
-) {
-    let forward = particle.forward;
-    let depth = -particle.key;
-    let normal = facing_normal(surface_normal, forward);
-    // The particle and the surface point lie on one view ray, so the depth
-    // excess is the normal separation projected through `cos`.
-    let cos = dot(forward, normal);
-    let signed = (depth - surface_depth) * cos;
-    let penetration = if signed < 0.0 { -signed } else { 0.0 };
-    let correction = penetration.min(MAX_BOUNCE_CORRECTION);
-    particle.position += normal * correction;
-    let along = dot(particle.velocity, normal);
-    // Only the velocity into the surface reflects.
-    let push = if along < 0.0 { along } else { 0.0 };
-    let tangent = particle.velocity - normal * along;
-    particle.velocity = tangent * (1.0 - friction) - normal * (push * restitution);
-    particle.key -= cos * correction;
-}
+pub use super::reference_colliders::{
+    ColliderContact, collide_bodies, collider_contact, simulate_with_colliders,
+};
 
 /// Runs `frames` frames of one emitter on the CPU and returns the live list.
 ///
@@ -913,18 +869,49 @@ pub fn simulate_events(
     frames: u32,
     event_capacity: u32,
 ) -> (Vec<SimParticle>, EventRing) {
+    simulate_core(
+        emitter,
+        origin,
+        direction,
+        settings,
+        camera,
+        forward,
+        capacity,
+        frames,
+        &ParticleColliders::new(),
+        event_capacity,
+    )
+}
+
+/// Shared reference loop for [`simulate_with_colliders`] and [`simulate_events`].
+// qual:allow(srp, max_parameters=10) reason: "shared reference loop carrying the emitter placement, frame settings, view, capacity, colliders and event ring capacity"
+#[allow(clippy::too_many_arguments)]
+pub(super) fn simulate_core(
+    emitter: &ParticleEmitter,
+    origin: Vec3,
+    direction: Vec3,
+    settings: ParticleSettings,
+    camera: Vec3,
+    forward: Vec3,
+    capacity: u32,
+    frames: u32,
+    colliders: &ParticleColliders,
+    event_capacity: u32,
+) -> (Vec<SimParticle>, EventRing) {
     let emitter = emitter.sanitized();
     let settings = settings.sanitized();
     let spawn_input = SpawnInput::new(&emitter, origin, direction, camera, forward);
     let env = StepEnv::new(settings, camera, forward);
     let mut runtime = EmitterRuntime::default();
-    let mut events = EventRing::new(event_capacity);
     let mut list: Vec<SimParticle> = Vec::new();
+    let mut events = EventRing::new(event_capacity);
     for _ in 0..frames {
+        events = EventRing::new(event_capacity);
         let mut next: Vec<SimParticle> = Vec::with_capacity(list.len());
         for particle in &list {
             let mut stepped = *particle;
             integrate(&mut stepped, &env);
+            collide_bodies(&mut stepped, colliders, settings.collision);
             push_trail(&mut stepped);
             if stepped.age < stepped.lifetime {
                 next.push(stepped);

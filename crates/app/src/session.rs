@@ -117,7 +117,7 @@ use ornis_assets::scene::{
     select_ambient,
 };
 use ornis_audio::{AudioPlugin, bridge::install_gameplay_audio_bridge};
-use ornis_render::particles::{ParticleEffect, ParticleEffectRef};
+use ornis_render::particles::{ParticleColliders, ParticleEffect, ParticleEffectRef};
 
 use editor_backend::ipc::{GameEvent, UiCommand};
 use editor_backend::remote::{ScenePath, ScenePathError, SceneRoots};
@@ -2300,6 +2300,9 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     let _ = resources.insert(snapshot.environment);
     let _ = resources.insert(Mutex::new(PhysicsRuntime::new(gravity)));
     let _ = resources.insert(ornis_core::Gravity(gravity));
+    // Play-era colliders must not leak into the restored world: the next
+    // fixed step republishes them from the re-bound bodies.
+    let _ = resources.insert(Mutex::new(ParticleColliders::new()));
     let _ = resources.insert(FixedStructuralQueue::new());
     let _ = resources.insert(FrameStructuralQueue::new());
     let _ = resources.insert(snapshot.time);

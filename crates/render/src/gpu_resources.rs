@@ -1315,6 +1315,38 @@ fn resolve_particle_texture(
     }
 }
 
+/// Hands the frame's particle emitters, forces and analytic colliders to the
+/// renderer.
+///
+/// Forces: an explicit [`ParticleForces`](crate::particles::ParticleForces)
+/// resource wins over the effect's, then the physics world's gravity fills
+/// the default. Colliders are the bounded set the physics sync-out published
+/// (absent without a physics domain), cloned out of its lock before the
+/// particle state locks.
+fn submit_particles(
+    resources: &Resources,
+    renderer: &crate::renderer::Renderer3D,
+    emitters: &[crate::particles::EmitterInstance],
+    effect_forces: Option<crate::particles::ParticleForces>,
+) {
+    let explicit_forces = resources.get::<crate::particles::ParticleForces>().copied();
+    let physics_gravity = resources
+        .get::<ornis_core::Gravity>()
+        .map(|gravity| gravity.get());
+    let forces = crate::particles::ParticleForces::resolved(
+        explicit_forces.or(effect_forces),
+        physics_gravity,
+    );
+    renderer.set_particles(emitters, forces);
+    // Always publish: without the resource (or a physics domain) the empty set
+    // clears the previous frame's colliders instead of keeping them stale.
+    let colliders = resources
+        .get::<Mutex<crate::particles::ParticleColliders>>()
+        .map(|colliders| colliders.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default();
+    renderer.set_particle_colliders(&colliders);
+}
+
 impl System for RenderSubmit {
     fn name(&self) -> &'static str {
         "render_submit"
@@ -1350,6 +1382,7 @@ impl System for RenderSubmit {
             .reads::<crate::particles::ParticleForces>()
             .reads::<ornis_core::Gravity>()
             .reads::<crate::particles::ParticleTexture>()
+            .reads::<Mutex<crate::particles::ParticleColliders>>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<GpuCustomMeshes>()
             .writes::<GpuTexturedMaterials>()
@@ -1488,21 +1521,14 @@ impl System for RenderSubmit {
         fs.renderer
             .set_camera(&queue.0, &view_proj.to_cols_array_2d(), cam_pos.to_array());
         // Particle emitters extracted this frame advance their spawn
-        // accounting once per submit; the forces are an optional resource.
-        // Without one, an effect's authored forces fill in next (frame-level:
-        // the simulation reads one force set), then the physics world's
-        // gravity so particles fall like the bodies do; without any, the
-        // built-in default stays.
-        let explicit_forces = resources.get::<crate::particles::ParticleForces>().copied();
-        let physics_gravity = resources
-            .get::<ornis_core::Gravity>()
-            .map(|gravity| gravity.get());
-        let particle_forces = crate::particles::ParticleForces::resolved(
-            explicit_forces.or(extracted.particle_forces),
-            physics_gravity,
+        // accounting once per submit; the forces and the bounded physics
+        // collider set are optional resources (see [`submit_particles`]).
+        submit_particles(
+            resources,
+            &fs.renderer,
+            &extracted.emitters,
+            extracted.particle_forces,
         );
-        fs.renderer
-            .set_particles(&extracted.emitters, particle_forces);
         // Sprite texture of this frame: the base-colour map of the material
         // the optional `ParticleTexture` resource names, resolved like the
         // decal maps (after this frame's eviction). Absent, the renderer

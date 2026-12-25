@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=330) reason: "one kernel crate root: the parameter struct, the shared vector helpers and the spawn/integrate/trail math the host reference calls"
+// qual:allow(srp, file_length=335) reason: "one kernel crate root: the parameter struct, the shared vector helpers and the spawn/integrate/trail math the host reference calls"
 //! GPU particle system kernels for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One ping-pong list of self-contained particle records is advanced every
@@ -50,6 +50,7 @@ use ornis_gpu_shader::fract;
 use ornis_gpu_shader::mix;
 use ornis_gpu_shader::normalize_lane;
 
+pub mod collide;
 pub mod draw;
 pub mod events;
 mod particle;
@@ -101,7 +102,6 @@ pub fn column<const C: usize>(params: Params) -> (f32, f32, f32, f32) {
 
 /// Add two vectors lane by lane.
 #[inline(always)]
-// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn vec_add(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(a.x + b.x, a.y + b.y, a.z + b.z)
 }
@@ -160,7 +160,6 @@ pub fn vec_unit_or(a: Vec3, fallback: Vec3) -> Vec3 {
 /// Negated view-space depth of `position`: the ascending sort key that puts
 /// the farthest particle first (back-to-front for alpha blending).
 #[inline(always)]
-// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn view_key(position: Vec3, camera: Vec3, forward: Vec3) -> f32 {
     -vec_dot(vec_sub(position, camera), forward)
 }

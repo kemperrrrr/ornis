@@ -103,6 +103,27 @@
 //! mirrors the response in [`reference::collide`] for a known surface depth and
 //! normal.
 //!
+//! # Physics colliders
+//!
+//! The same step also tests a bounded set of analytic colliders
+//! ([`ParticleColliders`]: sphere, oriented box and half-space) uploaded from
+//! the physics world into a storage buffer. The test is world-space, so bodies
+//! outside the camera frustum or hidden behind others still contact particles
+//! (unlike the depth path, which only sees what the camera sees). The budget is
+//! [`MAX_COLLIDERS`](ornis_gpu_abi::particles::MAX_COLLIDERS): the kernel walks
+//! at most that many per particle, the host uploads at most
+//! `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per recording (into a per-slot
+//! ring like the parameter blocks), and the recording's query count lands in
+//! the GPU counter word
+//! ([`QUERY_COUNTER`](ornis_gpu_abi::particles::QUERY_COUNTER), one atomic per
+//! workgroup). The response only acts on a velocity moving into the contact:
+//! an outward velocity, already reflected by the depth path off the same body,
+//! keeps its speed. The CPU reference mirrors the narrowphase and response in
+//! [`reference::collider_contact`] and [`reference::collide_bodies`], and
+//! [`reference::simulate_with_colliders`] runs the whole loop. The test is per
+//! step (no continuous collision), so a particle traveling farther than a
+//! collider's thickness in one step can tunnel, like the depth path.
+//!
 //! # Events and sub-emitters
 //!
 //! The simulate kernel appends every particle death and depth hit to a
@@ -128,8 +149,10 @@
 //! An emitter without a [`SubEmitter`] records no event either, so adding the
 //! feature leaves its frame unchanged.
 
+pub mod colliders;
 pub mod params;
 pub mod reference;
+mod reference_colliders;
 
 mod gpu;
 
@@ -140,11 +163,18 @@ mod tests;
 pub(crate) use gpu::ParticleLayer;
 pub(crate) use gpu::ParticleState;
 
+pub use colliders::ParticleCollider;
+pub use colliders::ParticleColliderShape;
+pub use colliders::ParticleColliderStats;
+pub use colliders::ParticleColliders;
 pub use params::ParticleParams;
 pub use reference::SimParticle;
 pub use reference::collide;
+pub use reference::collide_bodies;
+pub use reference::collider_contact;
 pub use reference::integrate;
 pub use reference::simulate;
+pub use reference::simulate_with_colliders;
 pub use reference::soft_fade;
 
 use std::collections::HashMap;

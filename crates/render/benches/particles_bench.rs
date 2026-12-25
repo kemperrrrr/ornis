@@ -1,4 +1,5 @@
-// qual:allow(srp, file_length=390) reason: "one criterion bench: device setup, one cell timer and the printed table"
+// qual:allow(srp, file_length=482) reason: "one criterion bench: device setup, one cell timer and the printed table"
+// qual:allow(srp, max_independent_clusters=4) reason: "device setup, the emitter scene, the cell timer and the collider-cost timer are the four phases of one bench binary"
 //! Particle record cost bench: N emitters × K particles, billboard/mesh,
 //! sorted or not.
 //!
@@ -28,6 +29,8 @@ use ornis_core::Entity;
 use ornis_render::particles::EmitterInstance;
 use ornis_render::particles::EmitterShape;
 use ornis_render::particles::ParticleBlend;
+use ornis_render::particles::ParticleCollider;
+use ornis_render::particles::ParticleColliders;
 use ornis_render::particles::ParticleEmitter;
 use ornis_render::particles::ParticleForces;
 use ornis_render::particles::ParticleStyle;
@@ -70,6 +73,16 @@ const CRITERION_SAMPLES: usize = 10;
 const WARM_UP: Duration = Duration::from_millis(300);
 /// Criterion measurement window.
 const MEASUREMENT: Duration = Duration::from_secs(1);
+/// Particles of the collider-cost cell.
+const COLLIDER_PARTICLES: u32 = 1024;
+/// Radius of one bench collider.
+const COLLIDER_RADIUS: f32 = 0.25;
+/// Half the spacing of the collider row (it is centred on the emitter).
+const COLLIDER_HALF_SPACING: f32 = 0.5;
+/// Restitution of the collider-cost cell.
+const COLLIDER_RESTITUTION: f32 = 0.5;
+/// Friction of the collider-cost cell.
+const COLLIDER_FRICTION: f32 = 0.1;
 
 /// One matrix cell: how many emitters, how many particles each, drawn how.
 #[derive(Clone, Copy)]
@@ -318,9 +331,11 @@ impl Setup {
         encoder: &mut wgpu::CommandEncoder,
         emitters: &[EmitterInstance],
         forces: ParticleForces,
+        colliders: &ParticleColliders,
     ) {
         self.renderer.set_frame_time(DT);
         self.renderer.set_particles(emitters, forces);
+        self.renderer.set_particle_colliders(colliders);
         self.renderer.record_particles_for_bench(
             &self.device,
             &self.queue,
@@ -333,7 +348,12 @@ impl Setup {
 
     /// Mean particle-pass GPU time over [`GPU_FRAMES`] submitted frames, or
     /// `None` when the device has no timestamp queries.
-    fn gpu_ms(&self, emitters: &[EmitterInstance], forces: ParticleForces) -> Option<f64> {
+    fn gpu_ms(
+        &self,
+        emitters: &[EmitterInstance],
+        forces: ParticleForces,
+        colliders: &ParticleColliders,
+    ) -> Option<f64> {
         let queries = self.queries.as_ref()?;
         let resolve = self.resolve.as_ref()?;
         let mut total = 0.0f64;
@@ -342,7 +362,7 @@ impl Setup {
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
             encoder.write_timestamp(queries, 0);
-            self.record(&mut encoder, emitters, forces);
+            self.record(&mut encoder, emitters, forces, colliders);
             encoder.write_timestamp(queries, 1);
             encoder.resolve_query_set(queries, 0..2, resolve, 0);
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -379,6 +399,7 @@ fn bench_cell(
     cell: Cell,
 ) -> Row {
     let instances = cell_emitters(cell);
+    let colliders = ParticleColliders::new();
     let samples = RefCell::new(Vec::new());
     group.bench_function(cell.label(), |b| {
         b.iter_custom(|iters| {
@@ -388,7 +409,7 @@ fn bench_cell(
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
                 let start = Instant::now();
-                setup.record(&mut encoder, &instances, forces);
+                setup.record(&mut encoder, &instances, forces, &colliders);
                 let elapsed = start.elapsed();
                 std::hint::black_box(encoder.finish());
                 total += elapsed;
@@ -402,7 +423,88 @@ fn bench_cell(
     Row {
         cell,
         record_ms: median(&mut samples.borrow_mut()),
-        gpu_ms: setup.gpu_ms(&instances, forces),
+        gpu_ms: setup.gpu_ms(&instances, forces, &colliders),
+    }
+}
+
+/// Cost of the analytic collider path: the same emitter at the empty set and
+/// at the full budget, so the per-frame upload and the per-particle tests show
+/// up as one delta.
+#[allow(dead_code)]
+fn bench_collider_cost(c: &mut Criterion) {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let forces = ParticleForces {
+        gravity: Vec3::ZERO,
+        collision: ornis_render::particles::ParticleCollision::Bounce {
+            restitution: COLLIDER_RESTITUTION,
+            friction: COLLIDER_FRICTION,
+        },
+        ..Default::default()
+    };
+    let cell = Cell {
+        emitters: 1,
+        particles: COLLIDER_PARTICLES,
+        style: ParticleStyle::Billboard,
+        sorted: false,
+    };
+    let instances = cell_emitters(cell);
+    let empty = ParticleColliders::new();
+    let mut full = ParticleColliders::new();
+    for index in 0..ParticleColliders::capacity() {
+        let x = index as f32 - ParticleColliders::capacity() as f32 * COLLIDER_HALF_SPACING;
+        full.push(ParticleCollider::sphere(
+            Vec3::new(x, 0.0, 0.0),
+            COLLIDER_RADIUS,
+        ));
+    }
+    let mut group = c.benchmark_group("particle_colliders");
+    group.sample_size(CRITERION_SAMPLES);
+    group.warm_up_time(WARM_UP);
+    group.measurement_time(MEASUREMENT);
+    let mut rows = Vec::new();
+    for (label, colliders) in [("none", &empty), ("budget", &full)] {
+        let samples = RefCell::new(Vec::new());
+        group.bench_function(label, |b| {
+            b.iter_custom(|iters| {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    let mut encoder = setup
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                    let start = Instant::now();
+                    setup.record(&mut encoder, &instances, forces, colliders);
+                    let elapsed = start.elapsed();
+                    std::hint::black_box(encoder.finish());
+                    total += elapsed;
+                    samples
+                        .borrow_mut()
+                        .push(elapsed.as_secs_f64() * MILLIS_PER_SECOND);
+                }
+                total
+            })
+        });
+        rows.push((
+            label,
+            median(&mut samples.borrow_mut()),
+            setup.gpu_ms(&instances, forces, colliders),
+        ));
+    }
+    group.finish();
+    println!();
+    println!(
+        "collider cost (one emitter, {} particles, budget {})",
+        cell.particles,
+        ParticleColliders::capacity()
+    );
+    println!("| colliders | record ms | gpu ms |");
+    println!("|---|---:|---:|");
+    for (label, record_ms, gpu_ms) in rows {
+        println!(
+            "| {label} | {record_ms:.3} | {} |",
+            gpu_ms.map_or_else(|| "—".to_string(), |ms| format!("{ms:.3}")),
+        );
     }
 }
 
@@ -461,5 +563,5 @@ fn bench_particles(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_particles);
+criterion_group!(benches, bench_particles, bench_collider_cost);
 criterion_main!(benches);

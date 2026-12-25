@@ -17,6 +17,7 @@ use ornis_gpu_abi::particles::COL_LIST;
 use ornis_gpu_abi::particles::EVENT_DROPS;
 use ornis_gpu_abi::particles::EVENT_HEAD;
 use ornis_gpu_abi::particles::KEY;
+use ornis_gpu_abi::particles::QUERY_COUNTER;
 use ornis_gpu_abi::particles::RECORD_WORDS;
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::ReadWrite;
@@ -46,9 +47,10 @@ fn capacity(params: Params) -> u32 {
     capacity as u32
 }
 
-/// Zeroes the destination counter word and the event ring of this frame, so
-/// the simulate and spawn dispatches of the same recording start from an
-/// empty list and an empty ring.
+/// Zeroes the destination counter word, the event ring and the collider
+/// query counter of this frame, so the simulate and spawn dispatches of the
+/// same recording start from an empty list, an empty ring and a zero query
+/// count.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
 #[gpu_entry(compute(threads(1)))]
 pub fn cs_main_clear(
@@ -62,6 +64,8 @@ pub fn cs_main_clear(
     counters.atomic_add(EVENT_HEAD, 0u32.wrapping_sub(head));
     let drops = counters.atomic_add(EVENT_DROPS, 0);
     counters.atomic_add(EVENT_DROPS, 0u32.wrapping_sub(drops));
+    let queries = counters.atomic_add(QUERY_COUNTER, 0);
+    counters.atomic_add(QUERY_COUNTER, 0u32.wrapping_sub(queries));
 }
 
 /// Overwrites every slot past the live count with a sentinel key, so the

@@ -348,6 +348,41 @@ impl Particle {
     pub fn size(&self) -> f32 {
         self.look().0
     }
+
+    /// The record with a replaced motion state; curves, trail and ids are kept.
+    #[inline(always)]
+    #[must_use]
+    pub fn with_motion(self, position: Vec3, velocity: Vec3, lifetime: f32, key: f32) -> Self {
+        Self {
+            position,
+            velocity,
+            age: self.age,
+            lifetime,
+            size_start: self.size_start,
+            size_end: self.size_end,
+            start_red: self.start_red,
+            start_green: self.start_green,
+            start_blue: self.start_blue,
+            start_alpha: self.start_alpha,
+            end_red: self.end_red,
+            end_green: self.end_green,
+            end_blue: self.end_blue,
+            end_alpha: self.end_alpha,
+            birth: self.birth,
+            key,
+            blend: self.blend,
+            style: self.style,
+            angle: self.angle,
+            angular_speed: self.angular_speed,
+            flipbook: self.flipbook,
+            owner: self.owner,
+            curve: self.curve,
+            trail_length: self.trail_length,
+            trail_count: self.trail_count,
+            trail_head: self.trail_head,
+            trail: self.trail,
+        }
+    }
 }
 
 /// The history ring of a spawn: entry 0 is `position` at age 0, every other

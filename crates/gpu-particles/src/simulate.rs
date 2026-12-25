@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=600) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
+// qual:allow(srp, file_length=625) reason: "one kernel module: spawn, simulate, the force field, the depth collision and its normal reconstruction"
 // qual:allow(srp, max_independent_clusters=9) reason: "the collision helpers (projection, world tap, neighbour pick, surface depth and normal) are one reconstruction, split only for the translator; the field helpers and the curve unpack are separate small formulas"
 //! Spawn and simulate kernels.
 //!
@@ -14,9 +14,11 @@
 //! birth) order. The args kernel publishes the clamped live count.
 //!
 //! The simulate kernel also resolves the frame's depth collision (kill or
-//! bounce) against the scene depth buffer, after the integration step, and
-//! appends a death or collision entry to the event ring (see
-//! [`crate::events`]).
+//! bounce) against the scene depth buffer, then the bounded analytic physics
+//! colliders, after the integration step, and appends a death or collision
+//! entry to the event ring (see [`crate::events`]). When both paths see the
+//! same body, the analytic pass keeps the outward velocity the depth bounce
+//! produced.
 //!
 //! The per-particle math lives in [`spawn_particle`]
 //! and [`integrate_particle`], which the host
@@ -24,6 +26,7 @@
 
 use ornis_gpu_abi::particles::COL_ANGULAR;
 use ornis_gpu_abi::particles::COL_CAMERA;
+use ornis_gpu_abi::particles::COL_COLLIDERS;
 use ornis_gpu_abi::particles::COL_COLLISION;
 use ornis_gpu_abi::particles::COL_COLOR_END;
 use ornis_gpu_abi::particles::COL_COLOR_START;
@@ -57,9 +60,12 @@ use ornis_gpu_abi::particles::EVENT_DEATH;
 use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
 use ornis_gpu_abi::particles::FIELD_TURBULENCE;
 use ornis_gpu_abi::particles::MAX_BOUNCE_CORRECTION;
+use ornis_gpu_abi::particles::MAX_COLLIDERS;
 use ornis_gpu_abi::particles::MIN_FIELD_DISTANCE2;
 use ornis_gpu_abi::particles::MIN_NORMAL_LEN2;
+use ornis_gpu_abi::particles::QUERY_COUNTER;
 use ornis_gpu_abi::particles::RECORD_WORDS;
+use ornis_gpu_abi::particles::WORKGROUP_SIZE;
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::DepthTexture2d;
 use ornis_gpu_shader::ReadOnly;
@@ -79,6 +85,9 @@ use crate::ParticleParams;
 use crate::SpawnDesc;
 use crate::StepDesc;
 use crate::ZERO;
+use crate::collide::CollisionDesc;
+use crate::collide::ViewDesc;
+use crate::collide::collide_bodies;
 use crate::column;
 use crate::events::push_event;
 use crate::integrate_particle;
@@ -196,6 +205,25 @@ fn read_word(params: Params) -> u32 {
 fn capacity(params: Params) -> u32 {
     let (capacity, _, _, _) = column::<{ COL_LIST }>(params);
     capacity as u32
+}
+
+/// Active collider count of the recording, clamped to the buffer budget.
+///
+/// The uniform is host data: the declared count is clamped by the buffer's
+/// advertised capacity and by [`MAX_COLLIDERS`], so a corrupt lane can never
+/// walk past the uploaded storage.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
+fn collider_budget(params: Params) -> u32 {
+    let (declared_lane, max_lane, _, _) = column::<{ COL_COLLIDERS }>(params);
+    let declared = declared_lane as u32;
+    let max_colliders = max_lane as u32;
+    let capped = if max_colliders < MAX_COLLIDERS {
+        max_colliders
+    } else {
+        MAX_COLLIDERS
+    };
+    if declared < capped { declared } else { capped }
 }
 
 /// Camera eye and forward axis, the pair the sort key needs.
@@ -423,46 +451,6 @@ fn surface_under(params: Params, depth: DepthTexture2d<0, 6>, position: Vec3) ->
     )
 }
 
-/// The record with a replaced motion state; the curves and the id are kept.
-#[inline(always)]
-fn with_motion(
-    particle: Particle,
-    position: Vec3,
-    velocity: Vec3,
-    lifetime: f32,
-    key: f32,
-) -> Particle {
-    Particle {
-        position,
-        velocity,
-        age: particle.age,
-        lifetime,
-        size_start: particle.size_start,
-        size_end: particle.size_end,
-        start_red: particle.start_red,
-        start_green: particle.start_green,
-        start_blue: particle.start_blue,
-        start_alpha: particle.start_alpha,
-        end_red: particle.end_red,
-        end_green: particle.end_green,
-        end_blue: particle.end_blue,
-        end_alpha: particle.end_alpha,
-        birth: particle.birth,
-        key,
-        blend: particle.blend,
-        style: particle.style,
-        angle: particle.angle,
-        angular_speed: particle.angular_speed,
-        flipbook: particle.flipbook,
-        owner: particle.owner,
-        curve: particle.curve,
-        trail_length: particle.trail_length,
-        trail_count: particle.trail_count,
-        trail_head: particle.trail_head,
-        trail: particle.trail,
-    }
-}
-
 /// The scene surface the particle is behind: the positive view depth of the
 /// surface under it, or [`NO_SURFACE`] when it does not collide.
 ///
@@ -515,8 +503,7 @@ fn collide_particle(
     }
     if mode == COLLISION_KILL as f32 {
         // Kill: the survivor check (`age < lifetime`) drops the particle.
-        return with_motion(
-            particle,
+        return particle.with_motion(
             particle.position,
             particle.velocity,
             particle.age,
@@ -552,8 +539,7 @@ fn collide_particle(
         vec_scale(tangent, 1.0 - friction),
         vec_scale(normal, push * restitution),
     );
-    with_motion(
-        particle,
+    particle.with_motion(
         position,
         velocity,
         particle.lifetime,
@@ -565,6 +551,8 @@ fn collide_particle(
 /// records an event when it died or hit and appends it while it is alive.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
 // qual:allow(srp, max_parameters=7) reason: "one parameter per binding the simulate entry declares; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_simulate(i32)`"
+// qual:allow(srp, max_parameters=8) reason: "compute entry point: invocation id plus one parameter per shader binding"
+#[allow(clippy::too_many_arguments)]
 #[gpu_entry(compute(threads(64)))]
 pub fn cs_main_simulate(
     id: u32,
@@ -573,6 +561,7 @@ pub fn cs_main_simulate(
     #[gpu(storage_buffer, group = 0, binding = 2)] dst: Storage<f32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 3)] counters: Storage<AtomicU32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 9)] events: Storage<f32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 10, read_only)] colliders: Storage<f32, ReadOnly>,
     #[gpu(depth_texture_2d, group = 0, binding = 6)] depth: DepthTexture2d,
 ) {
     let (dt, _, _, _) = column::<{ COL_FRAME }>(params);
@@ -582,6 +571,8 @@ pub fn cs_main_simulate(
     let (field_kind, field_x, field_y, field_z) = column::<{ COL_FIELD }>(params);
     let (field_strength, field_radius, field_frequency, field_phase) =
         column::<{ COL_FIELD_PARAMS }>(params);
+    let (collision_mode, restitution, friction, _) = column::<{ COL_COLLISION }>(params);
+    let collider_count = collider_budget(params);
     let (camera, forward) = camera_axes(params);
     let count = counters.atomic_add(read_word(params), 0);
     let limit = capacity(params);
@@ -609,35 +600,63 @@ pub fn cs_main_simulate(
         };
         let next = integrate_particle(previous, step);
         // Whether the lifetime ran out before the collision response: the
-        // response is what turns a depth kill into a death (it sets the
-        // lifetime to the age), so the pre-collision state is what tells an
-        // age expiry from a kill.
+        // response is what turns a kill into a death (it sets the lifetime to
+        // the age), so the pre-collision state is what tells an age expiry
+        // from a kill.
         let expired = next.age >= next.lifetime;
         let surface = collision_surface(next, params, depth);
         let collided = collide_particle(next, params, depth, surface);
+        let body = collide_bodies(
+            collided,
+            colliders,
+            collider_count,
+            CollisionDesc {
+                mode: collision_mode as u32,
+                restitution,
+                friction,
+            },
+            ViewDesc { camera, forward },
+        );
+        // One atomic per workgroup instead of per particle: lane 0 adds the
+        // collider tests of the whole group, the number of walking threads
+        // (`walked`, capped by the live count) times the collider count. The
+        // clear dispatch zeroed the word, so the frame total stays exact.
+        // No tests run without a response mode (the collider walk is
+        // skipped); the mask needs the workgroup size to be a power of two.
+        let lane = id & (WORKGROUP_SIZE - 1);
+        if lane == 0 && collision_mode != COLLISION_NONE as f32 && collider_count > 0 {
+            let remaining = live - (id - lane);
+            let walked = if remaining < WORKGROUP_SIZE {
+                remaining
+            } else {
+                WORKGROUP_SIZE
+            };
+            counters.atomic_add(QUERY_COUNTER, walked * collider_count);
+        }
         // The history records the resolved position: a bounced particle's
         // newest entry is where it is drawn, not the pre-collision point.
-        let collided = crate::push_trail(collided);
-        if collided.age < collided.lifetime {
+        let bounced = crate::push_trail(body.particle);
+        let hit = surface > 0.0 || body.hit > 0.0;
+        if bounced.age < bounced.lifetime {
             // A bounce that survived is still a collision event.
-            if surface > 0.0 {
-                push_event(EVENT_COLLISION, collided, params, events, counters);
+            if hit {
+                push_event(EVENT_COLLISION, bounced, params, events, counters);
             }
             let slot = counters.atomic_add(write_word(params), 1);
             if slot < limit {
-                store_dst(dst, slot * RECORD_WORDS, collided);
+                store_dst(dst, slot * RECORD_WORDS, bounced);
             }
         } else {
             // Lifetime first: a particle whose lifetime ran out is a death
-            // even when it also hit the surface this step (a bounce keeps the
-            // lifetime), so only a kill by the depth surface is a collision.
+            // even when it also hit a surface or collider this step (a bounce
+            // keeps the lifetime), so only a collision kill is a collision.
             // Two calls with a literal kind instead of one select: the
             // translator rejects the `uitofp i1` LLVM folds a select of
             // `0`/`1` into.
-            if surface > 0.0 && !expired {
-                push_event(EVENT_COLLISION, collided, params, events, counters);
+            if hit && !expired {
+                push_event(EVENT_COLLISION, bounced, params, events, counters);
             } else {
-                push_event(EVENT_DEATH, collided, params, events, counters);
+                push_event(EVENT_DEATH, bounced, params, events, counters);
             }
         }
     }

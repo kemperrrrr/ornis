@@ -159,7 +159,7 @@ pub const STYLE_ALL: f32 = -1.0;
 /// the shader unpacks with `vec4_lane`, so the WGSL uniform layout (16-byte
 /// aligned vectors) and the plain `[[f32; 4]; N]` host struct agree by
 /// construction.
-pub const PARAM_COLUMNS: usize = COL_EVENT_CHILD + 1;
+pub const PARAM_COLUMNS: usize = COL_COLLIDERS + 1;
 /// `(dt, spawn_count, first_birth, seed)`.
 pub const COL_FRAME: usize = 0;
 /// `(capacity, counter_write, sort_k_shift, sort_j_shift)`.
@@ -334,6 +334,14 @@ pub const EVENT_CAPACITY: u32 = 256;
 pub const EVENT_HEAD: u32 = 2;
 /// Counter word of the events dropped past the ring capacity.
 pub const EVENT_DROPS: u32 = 3;
+/// `(collider_count, max_colliders, reserved, reserved)` of the analytic
+/// physics colliders the simulate kernel tests.
+///
+/// `collider_count` bounds the collider-buffer walk; `max_colliders` is the
+/// buffer's capacity. The kernel clamps the declared count by both lanes and
+/// by [`MAX_COLLIDERS`], so a corrupt uniform can never walk past the
+/// uploaded storage. Lanes 2 and 3 are reserved and zero.
+pub const COL_COLLIDERS: usize = COL_EVENT_CHILD + 1;
 
 /// Field kind that adds no acceleration.
 pub const FIELD_NONE: u32 = 0;
@@ -372,6 +380,45 @@ pub const COLLISION_BOUNCE: u32 = 2;
 /// or the surface moved). Capping the correction keeps such a particle from
 /// teleporting through the wall to the near side.
 pub const MAX_BOUNCE_CORRECTION: f32 = 1.0;
+
+/// `f32` words of one analytic collider in the collider storage buffer.
+///
+/// The buffer is a plain `array<f32>`: one collider is [`COLLIDER_WORDS`]
+/// consecutive words, laid out by the [`COLLIDER_CENTER`],
+/// [`COLLIDER_EXTENT`] and [`COLLIDER_ROTATION`] offsets.
+pub const COLLIDER_WORDS: u32 = 12;
+/// First word of a collider: `(center.x, center.y, center.z, radius)`.
+///
+/// `radius` is the sphere radius of a [`COLLIDER_SPHERE`] and unused (`0`)
+/// by the other kinds.
+pub const COLLIDER_CENTER: u32 = 0;
+/// First word of a collider: `(extent.x, extent.y, extent.z, kind)`.
+///
+/// `extent` is the box half extents of a [`COLLIDER_BOX`] and the outward
+/// unit normal of a [`COLLIDER_PLANE`] (the center is then a point on the
+/// plane).
+pub const COLLIDER_EXTENT: u32 = 4;
+/// First word of a collider's world rotation quaternion (x, y, z, w).
+///
+/// Only a [`COLLIDER_BOX`] reads it; the other kinds store the identity.
+pub const COLLIDER_ROTATION: u32 = 8;
+
+/// Analytic sphere collider.
+pub const COLLIDER_SPHERE: u32 = 1;
+/// Oriented box collider (rotation quaternion, half extents).
+pub const COLLIDER_BOX: u32 = 2;
+/// Half-space (infinite plane): the extent is the outward unit normal, the
+/// free side is `dot(x - center, normal) > 0`.
+pub const COLLIDER_PLANE: u32 = 3;
+
+/// Budget of analytic colliders the particle simulation tests per step.
+///
+/// The simulate kernel walks one bounded loop per particle over this many
+/// colliders (it clamps the uniform count to it); the host uploads at most
+/// `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per recording. Bodies past the
+/// budget are dropped (and counted), so the per-frame cost stays bounded no
+/// matter how large the physics world grows.
+pub const MAX_COLLIDERS: u32 = 64;
 
 /// Hardware depth the frame plans clear the scene depth to.
 ///
@@ -454,12 +501,23 @@ pub const ARGS_TRAIL_FIRST_INSTANCE: u32 = ARGS_TRAIL + 3;
 
 /// `u32` words of the ping-pong counters and the event ring.
 ///
-/// Word `0` and word `1` alternate as the source and destination list counts:
-/// a frame reads one and clears/writes the other, so two lists can live in the
-/// same buffer pair without a CPU-side reset racing the recorded dispatches.
+/// Words `0` and `1` alternate as the source and destination list counts:
+/// a frame reads one and clears/writes the other, so two lists can live in
+/// the same buffer pair without a CPU-side reset racing the recorded dispatches.
 /// Words [`EVENT_HEAD`] and [`EVENT_DROPS`] are the event ring's write cursor
-/// and dropped count, reset by the same clear.
-pub const COUNTER_WORDS: u32 = 4;
+/// and dropped count, and word [`QUERY_COUNTER`] accumulates the collider
+/// queries of one recording; all three are reset by the same clear dispatch.
+pub const COUNTER_WORDS: u32 = 5;
+/// Counter word of a recording's collider query count.
+///
+/// The clear dispatch zeroes it, then the simulate kernel adds the active
+/// collider count once per workgroup of walking particles (lane 0 adds the
+/// tests of its whole group), so the word is exactly the number of analytic
+/// particle-collider tests of that recording. It is one word of the shared
+/// counter buffer, not one per ping-pong half: a frame that records more
+/// than once ends with the total of its last recording. Tests and the bench
+/// read it back to check the budget.
+pub const QUERY_COUNTER: u32 = 4;
 
 /// Threads per compute workgroup of the particle kernels.
 pub const WORKGROUP_SIZE: u32 = 64;

@@ -81,6 +81,9 @@ pub mod gpu;
 pub mod invariants;
 pub mod joint;
 pub mod math;
+/// Bounded analytic collider snapshot of the world for the particle
+/// simulation ([`particle_colliders::collect_particle_colliders`]).
+pub mod particle_colliders;
 /// K1 planar (2D) motion as degenerate 3D: [`planar::MotionPlane`], thin
 /// 2D shapes and the plane lock over [`joint::JointKind::SixDof`].
 pub mod planar;

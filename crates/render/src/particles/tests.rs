@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1610) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
+// qual:allow(srp, file_length=2050) reason: "one test module: the unit tests of every particle helper plus the device parity suite"
 //! Unit + GPU tests of the particle module.
 //!
 //! The pure tests run everywhere; the device tests skip (loudly, through
@@ -1185,6 +1185,316 @@ fn collide_falls_back_to_the_view_axis_on_a_degenerate_normal() {
     );
     assert_eq!(particle.velocity, Vec3::new(1.0, 0.0, 2.0));
     assert_eq!(-particle.key, 2.0);
+}
+
+/// A free particle for the collider tests: no sentinel lifetime, a small
+/// sphere, the view axis of [`view_particle`].
+fn free_particle(position: Vec3, velocity: Vec3) -> reference::SimParticle {
+    let mut particle = reference::SimParticle::sentinel();
+    particle.position = position;
+    particle.velocity = velocity;
+    particle.age = 0.0;
+    particle.lifetime = 10.0;
+    particle.size_start = 0.2;
+    particle.size_end = 0.2;
+    particle.key = -position.dot(Vec3::NEG_Z);
+    particle.forward = Vec3::NEG_Z;
+    particle
+}
+
+/// The bounce factors: elastic normal, sliding tangent.
+fn elastic() -> ParticleCollision {
+    ParticleCollision::Bounce {
+        restitution: 1.0,
+        friction: 0.0,
+    }
+}
+
+#[test]
+fn colliders_cap_at_the_budget_and_count_drops() {
+    let mut colliders = ParticleColliders::new();
+    let capacity = ParticleColliders::capacity();
+    for index in 0..capacity + 5 {
+        let pushed = colliders.push(ParticleCollider::sphere(
+            Vec3::new(index as f32, 0.0, 0.0),
+            0.5,
+        ));
+        assert_eq!(pushed, index < capacity);
+    }
+    assert_eq!(colliders.len(), capacity);
+    assert_eq!(colliders.stats(0).dropped, 5);
+    assert_eq!(
+        colliders.upload_bytes(),
+        capacity as u64 * u64::from(ornis_gpu_abi::particles::COLLIDER_WORDS) * 4,
+        "the upload is the whole budget at most"
+    );
+    let stats = colliders.stats(1024);
+    assert_eq!(stats.colliders, capacity as u32);
+    assert_eq!(stats.dropped, 5);
+    assert_eq!(stats.query_budget, capacity as u64 * 1024);
+}
+
+#[test]
+fn collider_words_pack_each_shape() {
+    use ornis_gpu_abi::particles::{
+        COLLIDER_BOX, COLLIDER_CENTER, COLLIDER_EXTENT, COLLIDER_PLANE, COLLIDER_ROTATION,
+        COLLIDER_SPHERE, COLLIDER_WORDS,
+    };
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::sphere(Vec3::new(1.0, 2.0, 3.0), 0.5));
+    colliders.push(ParticleCollider::boxed(
+        Vec3::new(4.0, 5.0, 6.0),
+        Vec3::new(1.0, 2.0, 3.0),
+        glam::Quat::from_rotation_y(0.5),
+    ));
+    colliders.push(ParticleCollider::plane(Vec3::ZERO, Vec3::Y));
+    let words = colliders.words();
+    assert_eq!(words.len(), 3 * COLLIDER_WORDS as usize);
+    let sphere = &words[..COLLIDER_WORDS as usize];
+    assert_eq!(sphere[COLLIDER_CENTER as usize], 1.0);
+    assert_eq!(sphere[COLLIDER_CENTER as usize + 3], 0.5);
+    assert_eq!(sphere[COLLIDER_EXTENT as usize + 3], COLLIDER_SPHERE as f32);
+    let boxed = &words[COLLIDER_WORDS as usize..2 * COLLIDER_WORDS as usize];
+    assert_eq!(boxed[COLLIDER_EXTENT as usize], 1.0);
+    assert_eq!(boxed[COLLIDER_EXTENT as usize + 3], COLLIDER_BOX as f32);
+    assert!(boxed[COLLIDER_ROTATION as usize + 3].abs() > 0.0);
+    let plane = &words[2 * COLLIDER_WORDS as usize..];
+    assert_eq!(plane[COLLIDER_EXTENT as usize + 1], 1.0);
+    assert_eq!(plane[COLLIDER_EXTENT as usize + 3], COLLIDER_PLANE as f32);
+}
+
+#[test]
+fn particle_bounces_off_a_floor_collider() {
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(Vec3::ZERO, Vec3::Y));
+    let settings = ParticleSettings {
+        gravity: Vec3::new(0.0, -10.0, 0.0),
+        dt: 1.0 / 60.0,
+        collision: ParticleCollision::Bounce {
+            restitution: 0.5,
+            friction: 0.1,
+        },
+        ..Default::default()
+    };
+    let env = reference::StepEnv::new(settings, Vec3::ZERO, Vec3::NEG_Z);
+    let mut particle = free_particle(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, -2.0, 0.0));
+    // qual:allow(dry, fragment) reason: "the three collider bounce tests walk the same loop with a different shape; the shape is the variable"
+    let mut bounced = false;
+    for _ in 0..120 {
+        reference::integrate(&mut particle, &env);
+        reference::collide_bodies(&mut particle, &colliders, settings.collision);
+        if particle.velocity.y > 0.0 {
+            bounced = true;
+        }
+        assert!(
+            particle.position.y >= -0.3,
+            "the floor never lets it through: {}",
+            particle.position.y
+        );
+    }
+    assert!(bounced, "the particle bounced off the floor");
+}
+
+#[test]
+fn particle_bounces_off_a_sphere_collider() {
+    // qual:allow(dry, fragment) reason: "the sphere and box cases are one bounce walk with a different collider; the pair is the point of the test"
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::sphere(Vec3::ZERO, 1.0));
+    let mut particle = free_particle(Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 0.0, -6.0));
+    let mut bounced = false;
+    for _ in 0..60 {
+        // No gravity: the sphere alone turns the particle around.
+        reference::collide_bodies(&mut particle, &colliders, elastic());
+        if particle.velocity.z > 0.0 {
+            bounced = true;
+            break;
+        }
+        particle.position += particle.velocity * (1.0 / 60.0);
+    }
+    assert!(bounced, "the sphere reflected the incoming particle");
+    let out = particle.position;
+    assert!(
+        out.length() >= 1.0,
+        "the particle is pushed out of the sphere: {out:?}"
+    );
+}
+
+#[test]
+fn particle_bounces_off_a_box_collider() {
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::boxed(
+        Vec3::ZERO,
+        Vec3::splat(1.0),
+        glam::Quat::IDENTITY,
+    ));
+    let mut particle = free_particle(Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, -8.0));
+    let mut bounced = false;
+    for _ in 0..60 {
+        reference::collide_bodies(&mut particle, &colliders, elastic());
+        if particle.velocity.z > 0.0 {
+            bounced = true;
+            break;
+        }
+        particle.position += particle.velocity * (1.0 / 60.0);
+    }
+    assert!(bounced, "the box face reflected the incoming particle");
+    assert!(
+        particle.position.z >= 1.0,
+        "the particle is pushed out of the box: {:?}",
+        particle.position
+    );
+}
+
+#[test]
+fn box_inside_contact_exits_through_the_nearest_face() {
+    let collider = ParticleCollider::boxed(Vec3::ZERO, Vec3::ONE, glam::Quat::IDENTITY);
+    // Closest face is +Z (gap 0.7 against 0.8 and 0.9).
+    let contact = reference::collider_contact(&collider, Vec3::new(0.2, 0.1, 0.3), 0.05);
+    assert!(contact.hit);
+    assert_eq!(contact.normal, Vec3::Z);
+    assert!(
+        (contact.penetration - 0.75).abs() < 1.0e-6,
+        "the exit depth plus the radius: {}",
+        contact.penetration
+    );
+    // A rotated box turns the face normal with it.
+    let turned = ParticleCollider::boxed(
+        Vec3::ZERO,
+        Vec3::ONE,
+        glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+    );
+    let contact = reference::collider_contact(&turned, Vec3::new(0.3, 0.0, 0.2), 0.0);
+    assert!(contact.hit);
+    assert!(
+        (contact.normal - Vec3::X).length() < 1.0e-5,
+        "the local +Z face now faces world +X: {:?}",
+        contact.normal
+    );
+}
+
+#[test]
+fn colliders_apply_behind_the_camera_and_count_queries() {
+    // A wall behind the camera (camera at the origin looking down -Z): the
+    // depth path could never see it, the world-space collider does.
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::NEG_Z,
+    ));
+    colliders.push(ParticleCollider::sphere(Vec3::new(0.0, 5.0, 0.0), 0.5));
+    let mut particle = free_particle(Vec3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, 4.0));
+    let tests = reference::collide_bodies(&mut particle, &colliders, elastic());
+    assert_eq!(tests, 2, "one test per collider");
+    assert!(
+        particle.velocity.z < 0.0,
+        "the off-screen wall reflected it: {:?}",
+        particle.velocity
+    );
+    assert_eq!(colliders.query_budget(1000), 2000);
+}
+
+#[test]
+fn a_body_visible_in_the_depth_buffer_does_not_cancel_the_depth_bounce() {
+    // The same floor is a depth surface at view depth 2 and an analytic
+    // plane. The depth path reflects the incoming -Z velocity to +Z; the
+    // analytic pass then finds the particle on the contact and must keep the
+    // outward speed instead of zeroing it and damping the tangent.
+    let bounce = ParticleCollision::Bounce {
+        restitution: 1.0,
+        friction: 0.5,
+    };
+    let mut particle = view_particle(3.0, Vec3::new(0.0, 0.0, -2.0));
+    particle.size_start = 0.2;
+    particle.size_end = 0.2;
+    reference::collide(&mut particle, 2.0, Vec3::Z, bounce);
+    let after_depth = particle.velocity;
+    assert!(
+        after_depth.z > 0.0,
+        "the depth path reflected it: {after_depth:?}"
+    );
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(Vec3::new(0.0, 0.0, -2.0), Vec3::Z));
+    reference::collide_bodies(&mut particle, &colliders, bounce);
+    assert_eq!(
+        particle.velocity, after_depth,
+        "the analytic pass keeps an outward normal velocity"
+    );
+}
+
+#[test]
+fn collider_narrowphase_guards_extreme_inputs() {
+    // A NaN local coordinate: both sides walk the faces in the same order, so
+    // the host picks the kernel's first axis and carries the NaN through.
+    let boxed = ParticleCollider::boxed(Vec3::ZERO, Vec3::ONE, glam::Quat::IDENTITY);
+    let contact = reference::collider_contact(&boxed, Vec3::new(f32::NAN, 0.0, 0.0), 0.1);
+    assert!(contact.hit, "the kernel forms a contact for a NaN point");
+    assert_eq!(contact.normal, Vec3::X, "the first axis survives NaN gaps");
+    assert!(contact.penetration.is_nan());
+    // A half-space normal is coerced to a unit vector when the set packs it.
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::plane(
+        Vec3::ZERO,
+        Vec3::new(0.0, 2.0, 0.0),
+    ));
+    let words = colliders.words();
+    let normal_y = words[ornis_gpu_abi::particles::COLLIDER_EXTENT as usize + 1];
+    assert!(
+        (normal_y - 1.0).abs() < 1.0e-6,
+        "the packed half-space normal is unit: {normal_y}"
+    );
+    // The contact coerces a directly built non-unit normal too, like the
+    // kernel's defensive renormalization of the stored extent.
+    let tilted = ParticleCollider::plane(Vec3::ZERO, Vec3::new(0.0, 3.0, 0.0));
+    let contact = reference::collider_contact(&tilted, Vec3::new(0.0, -1.0, 0.0), 0.1);
+    assert!(contact.hit);
+    assert!((contact.normal - Vec3::Y).length() < 1.0e-6);
+    // An overflowed normal normalizes to zero and falls back to +Y.
+    let huge = ParticleCollider::plane(Vec3::ZERO, Vec3::new(3.0e38, 0.0, 0.0));
+    let contact = reference::collider_contact(&huge, Vec3::new(0.0, -1.0, 0.0), 0.1);
+    assert!(contact.hit);
+    assert_eq!(contact.normal, Vec3::Y);
+    // A sphere offset below MIN_JITTER_LEN2 falls back to +Y like the kernel.
+    let sphere = ParticleCollider::sphere(Vec3::ZERO, 1.0);
+    let contact = reference::collider_contact(&sphere, Vec3::new(1.0e-8, 0.0, 0.0), 0.1);
+    assert!(contact.hit);
+    assert_eq!(contact.normal, Vec3::Y);
+}
+
+#[test]
+fn collider_kill_ends_the_lifetime() {
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider::sphere(Vec3::ZERO, 1.0));
+    let mut particle = free_particle(Vec3::ZERO, Vec3::ZERO);
+    particle.age = 0.5;
+    reference::collide_bodies(&mut particle, &colliders, ParticleCollision::Kill);
+    assert_eq!(
+        particle.lifetime, particle.age,
+        "the survivor check drops it"
+    );
+}
+
+#[test]
+fn collider_sanitizes_broken_values() {
+    let mut colliders = ParticleColliders::new();
+    colliders.push(ParticleCollider {
+        shape: ParticleColliderShape::Sphere { radius: f32::NAN },
+        position: Vec3::new(f32::NAN, 1.0, 0.0),
+        rotation: glam::Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+    });
+    colliders.push(ParticleCollider::plane(
+        Vec3::ZERO,
+        Vec3::new(f32::NAN, 0.0, 0.0),
+    ));
+    let words = colliders.words();
+    assert_eq!(words[0], 0.0, "a non-finite position degrades to zero");
+    assert_eq!(words[3], 0.0, "a non-finite radius degrades to zero");
+    assert_eq!(
+        &words[8..12],
+        [0.0, 0.0, 0.0, 1.0].as_slice(),
+        "a degenerate rotation is the identity"
+    );
+    assert_eq!(words[16], 0.0);
+    assert_eq!(words[17], 1.0, "a degenerate plane normal falls back to +Y");
 }
 
 #[test]
