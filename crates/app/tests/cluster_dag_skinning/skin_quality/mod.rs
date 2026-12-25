@@ -14,7 +14,7 @@ use ornis_app::anim_wiring::skeleton_from_loaded;
 use ornis_assets::cluster_dag::{ClusterDag, DagAttributes, DagView};
 use ornis_gltf::LoadedMesh;
 
-use super::{sampled_poses, skin};
+use super::{Skeleton, sampled_poses, skin};
 use seams::MeshView;
 use surface::Surface;
 
@@ -28,6 +28,26 @@ struct Fixture<'a> {
     mesh: &'a LoadedMesh,
     source: Vec<[u32; 3]>,
     cuts: Vec<Cut>,
+}
+
+fn mannequin() -> (ornis_gltf::Model, Skeleton) {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
+    let model = ornis_gltf::load_path(&path).expect("load mannequin");
+    assert_eq!(model.primitives.len(), 2);
+    assert_eq!(model.primitives[0].node, model.primitives[1].node);
+    let node = &model.nodes[model.primitives[0].node.index()];
+    let skeleton = skeleton_from_loaded(&model.skins[node.skin.expect("skin")]);
+    (model, skeleton)
+}
+
+fn mannequin_fixtures<'a>(meshes: &[&'a LoadedMesh]) -> (Vec<Fixture<'a>>, f32) {
+    let (center, extent) = view_origin(meshes);
+    let fixtures = meshes
+        .iter()
+        .map(|mesh| fixture(mesh, center, extent))
+        .collect();
+    (fixtures, extent)
 }
 
 fn source_triangles(mesh: &LoadedMesh) -> Vec<[u32; 3]> {
@@ -210,19 +230,9 @@ impl SceneProbe<'_> {
 
 #[test]
 fn sampled_deformation_and_edge_gaps_for_static_dag_cuts() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
-    let model = ornis_gltf::load_path(&path).expect("load mannequin");
-    assert_eq!(model.primitives.len(), 2);
-    assert_eq!(model.primitives[0].node, model.primitives[1].node);
+    let (model, skeleton) = mannequin();
     let meshes: Vec<_> = model.primitives.iter().map(|p| &p.mesh).collect();
-    let node = &model.nodes[model.primitives[0].node.index()];
-    let skeleton = skeleton_from_loaded(&model.skins[node.skin.expect("skin")]);
-    let (center, extent) = view_origin(&meshes);
-    let fixtures: Vec<_> = meshes
-        .iter()
-        .map(|mesh| fixture(mesh, center, extent))
-        .collect();
+    let (fixtures, _extent) = mannequin_fixtures(&meshes);
     assert!(
         fixtures.iter().any(|f| f
             .cuts

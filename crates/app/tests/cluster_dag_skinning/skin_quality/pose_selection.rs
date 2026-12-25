@@ -2,15 +2,13 @@
 //! Not a runtime algorithm or a floating-point-certified bound.
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::PathBuf;
 
 use glam::{Mat4, Vec3};
-use ornis_app::anim_wiring::skeleton_from_loaded;
 use ornis_gltf::LoadedMesh;
 
 use super::super::{positive_influences, sampled_poses, skin};
 use super::surface::{self, Surface, Triangle};
-use super::{fixture, view_origin};
+use super::{mannequin, mannequin_fixtures};
 
 /// A selected cut is an experimental result only; Source means rendering
 /// the original, not a finest DAG cut whose coverage was merely assumed.
@@ -222,19 +220,9 @@ fn selection_changes_with_pose_and_falls_back_on_invalid_inputs() {
 
 #[test]
 fn pose_dependent_cut_witness_probe() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/starter/ual1_standard.glb");
-    let model = ornis_gltf::load_path(&path).expect("load mannequin");
-    assert_eq!(model.primitives.len(), 2);
+    let (model, skeleton) = mannequin();
     let meshes: Vec<_> = model.primitives.iter().map(|p| &p.mesh).collect();
-    let node = &model.nodes[model.primitives[0].node.index()];
-    assert_eq!(model.primitives[0].node, model.primitives[1].node);
-    let skeleton = skeleton_from_loaded(&model.skins[node.skin.expect("skin")]);
-    let (center, extent) = view_origin(&meshes);
-    let fixtures: Vec<_> = meshes
-        .iter()
-        .map(|mesh| fixture(mesh, center, extent))
-        .collect();
+    let (fixtures, extent) = mannequin_fixtures(&meshes);
     for (name, palette) in sampled_poses(&model, &skeleton)
         .into_iter()
         .filter(|(name, _)| name == "rest" || name.ends_with("@0.37"))
