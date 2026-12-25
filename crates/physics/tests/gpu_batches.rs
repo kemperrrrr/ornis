@@ -12,15 +12,14 @@ use ornis_physics::engine::{
 use ornis_physics::gpu::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, DispatchReport,
     GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
-    GPU_BODY_STRIDE, GpuAvbdColorInput, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass,
-    GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneInput, GpuAvbdStub, GpuAvbdSystem,
-    GpuBatch, GpuBodyState, GpuContactPair, GpuContactScene, GpuContactSceneError,
-    GpuDispatchError, GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY, SolveWave,
-    WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
-    avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
-    avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu,
-    avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
-    solve_params_waves,
+    GPU_BODY_STRIDE, GpuAvbdColorInput, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose,
+    GpuAvbdRow, GpuAvbdSceneInput, GpuAvbdSystem, GpuBatch, GpuBodyState, GpuContactPair,
+    GpuContactScene, GpuContactSceneError, GpuDispatchError, GpuSequentialImpulse, LaneInput,
+    SI_CONTACT_ENTRY, SolveWave, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver,
+    avbd_diag_solve_cpu, avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu,
+    avbd_multi_wgsl, avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
+    avbd_stamp_row_cpu, avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches,
+    solve_params_bool, solve_params_waves,
 };
 use std::sync::Arc;
 
@@ -29,6 +28,31 @@ fn poses_from(bodies: &[RigidBody]) -> Vec<GpuAvbdPose> {
     bodies
         .iter()
         .map(|b| GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array()))
+        .collect()
+}
+
+/// Device mass roster for `bodies`: one [`GpuAvbdMass`] per body (dynamics
+/// carry their mass model, everything else zeroes). Entries mirror
+/// [`avbd_inertial_hessian_diag`]'s inputs exactly.
+fn mass_roster(bodies: &[RigidBody]) -> Vec<GpuAvbdMass> {
+    bodies.iter().map(GpuAvbdMass::from_body).collect()
+}
+
+/// CPU reference for the rung-1 diagonal solve: assemble the inertial Hessian
+/// diagonal per body and solve the diagonal LDL system — exactly what
+/// `cs_main` computes per invocation. `None` on a body/rhs length mismatch.
+fn stage_diag_solve(bodies: &[RigidBody], rhs: &[[f32; 6]], dt: f32) -> Option<Vec<[f32; 6]>> {
+    if bodies.len() != rhs.len() {
+        return None;
+    }
+    bodies
+        .iter()
+        .zip(rhs.iter())
+        .map(|(b, r)| {
+            let m = GpuAvbdMass::from_body(b);
+            let h = avbd_inertial_hessian_diag(m.inv_mass, m.inertia, dt);
+            Some(avbd_diag_solve_cpu(h, *r))
+        })
         .collect()
 }
 
@@ -919,15 +943,12 @@ fn avbd_diag_ldl_matches_dense_solve() {
 /// inputs — the exact contract the future device path validates against.
 #[test]
 fn avbd_stage_diag_solve_mirrors_kernel_math() {
-    let stub = GpuAvbdStub::new(8);
     let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
     let static_body = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 0.0);
     let bodies = [dynamic, static_body];
     let rhs = [[1.0; 6], [1.0; 6]];
     let dt = 1.0 / 60.0;
-    let out = stub
-        .stage_diag_solve(&bodies, &rhs, dt)
-        .expect("matching inputs stage");
+    let out = stage_diag_solve(&bodies, &rhs, dt).expect("matching inputs stage");
     assert_eq!(out.len(), 2);
     // Dynamic linear block: rhs / (m/dt²) with m = 2.
     let expect_lin = 1.0 / (2.0 / (dt * dt));
@@ -935,7 +956,7 @@ fn avbd_stage_diag_solve_mirrors_kernel_math() {
         assert!((got - expect_lin).abs() < 1e-9, "axis {i}: {got}");
     }
     assert_eq!(out[1], [0.0; 6], "static body carries no correction");
-    assert!(stub.stage_diag_solve(&bodies, &rhs[..1], dt).is_none());
+    assert!(stage_diag_solve(&bodies, &rhs[..1], dt).is_none());
 }
 
 /// Rung-1 roster (no device): dynamics carry their mass model, statics
@@ -943,11 +964,10 @@ fn avbd_stage_diag_solve_mirrors_kernel_math() {
 #[test]
 fn avbd_mass_roster_mirrors_body_mass_model() {
     use ornis_physics::body::BodyType;
-    let stub = GpuAvbdStub::new(8);
     let mut dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
     dynamic.body_type = BodyType::Dynamic;
     let static_body = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 0.0);
-    let roster = stub.mass_roster(&[dynamic.clone(), static_body]);
+    let roster = mass_roster(&[dynamic.clone(), static_body]);
     assert_eq!(roster.len(), 2);
     assert!((roster[0].inv_mass - dynamic.inv_mass).abs() < 1e-9);
     assert_eq!(roster[0].inertia, dynamic.inertia.to_array());
@@ -984,86 +1004,6 @@ fn avbd_stub_kernel_is_the_translated_artifact() {
     validator
         .validate(&module)
         .unwrap_or_else(|e| panic!("stub WGSL must validate: {e}"));
-}
-
-/// STUB contract: stepping falls back to the CPU AVBD engine (gravity
-/// integrates velocity) and never claims the device.
-#[test]
-fn avbd_stub_cpu_fallback_advances() {
-    use ornis_physics::avbd::AvbdEngine;
-    use ornis_physics::engine::PhysicsEngine;
-
-    fn runs_on_device_via_seam(stub: &GpuAvbdStub) -> bool {
-        ornis_physics::gpu::GpuAvbdDispatch::runs_on_device(stub)
-    }
-
-    let stub = GpuAvbdStub::new(8);
-    assert!(!stub.runs_on_device());
-    assert!(!runs_on_device_via_seam(&stub));
-    let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
-    engine.add_body(RigidBody::new_sphere(Vec3::new(0.0, 5.0, 0.0), 0.5, 1.0));
-    stub.step_avbd(&mut engine, 1.0 / 60.0);
-    let v = engine
-        .get_body(BodyHandle::from_raw(0))
-        .expect("stub scene keeps its body")
-        .velocity;
-    assert!(
-        v.y < 0.005,
-        "CPU fallback must integrate gravity, got {v:?}"
-    );
-}
-
-/// Rung-1 wiring: the GPU flag defaults off, and attaching the stub is inert
-/// — it never dispatches, so it must not count a GPU fallback. The trajectory
-/// stays bit-identical to the unattached engine (same code path, honest
-/// counter), unlike the Jacobi/GS GPU contact hybrid, which only promises
-/// tolerance.
-#[test]
-fn avbd_engine_gpu_stub_attachment_is_inert_and_counts_no_fallback() {
-    use ornis_physics::avbd::AvbdEngine;
-    use ornis_physics::engine::PhysicsEngine;
-
-    fn scene() -> AvbdEngine {
-        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
-        engine.add_body(RigidBody::new_box(
-            Vec3::new(0.0, -0.5, 0.0),
-            Vec3::new(5.0, 0.5, 5.0),
-            0.0,
-        ));
-        engine.add_body(RigidBody::new_box(
-            Vec3::new(0.0, 3.0, 0.0),
-            Vec3::splat(0.4),
-            1.0,
-        ));
-        engine
-    }
-
-    let mut plain = scene();
-    assert!(!plain.gpu_avbd_enabled());
-    assert_eq!(plain.gpu_fallback_steps(), 0);
-    let mut wired = scene();
-    wired.set_gpu_avbd(Some(GpuAvbdStub::new(8)));
-    assert!(wired.gpu_avbd_enabled());
-    for _ in 0..60 {
-        plain.step(1.0 / 60.0);
-        wired.step(1.0 / 60.0);
-    }
-    assert_eq!(
-        wired.gpu_fallback_steps(),
-        0,
-        "the stub never ran on device"
-    );
-    assert_eq!(plain.gpu_fallback_steps(), 0);
-    for h in 0usize..2 {
-        let (bp, bw) = (
-            plain.get_body(h.into()).expect("plain keeps bodies"),
-            wired.get_body(h.into()).expect("wired keeps bodies"),
-        );
-        assert_eq!(bp.position.to_array(), bw.position.to_array());
-        assert_eq!(bp.velocity.to_array(), bw.velocity.to_array());
-    }
-    wired.set_gpu_avbd(None);
-    assert!(!wired.gpu_avbd_enabled());
 }
 
 /// Rung-2 row/system layout (no device): 48-byte rows (`axis` at 0,
@@ -1219,7 +1159,6 @@ fn avbd_ldl_6x6_cpu_matches_dense_and_signals_breakdown() {
 /// path validates against.
 #[test]
 fn avbd_stage_contact_solve_mirrors_kernel_inputs() {
-    let stub = GpuAvbdStub::new(8);
     let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
     let static_body = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 0.0);
     let bodies = [dynamic, static_body];
@@ -1237,7 +1176,7 @@ fn avbd_stage_contact_solve_mirrors_kernel_inputs() {
     // The staged delta is finite and moves along the row, not NaN dust.
     assert!(out[0].0.iter().all(|v| v.is_finite()));
     assert!(out[0].0.iter().any(|v| v.abs() > 1e-9));
-    assert!(stub.mass_roster(&bodies).len() == 2);
+    assert!(mass_roster(&bodies).len() == 2);
     assert!(avbd_stage_contact_solve(&bodies, &rhs[..1], &rows, dt).is_none());
     assert!(avbd_stage_contact_solve(&bodies, &rhs, &rows[..1], dt).is_none());
 }
@@ -1305,8 +1244,7 @@ fn avbd_row_solve_device_round_trip() {
 
     let solver = WgpuAvbdSolver::new(device, queue, 8);
     assert!(solver.runs_on_device());
-    let stub = GpuAvbdStub::new(8);
-    let masses = stub.mass_roster(&bodies);
+    let masses = mass_roster(&bodies);
     let systems: Vec<GpuAvbdSystem> = masses
         .iter()
         .zip(rhs.iter())
@@ -1335,11 +1273,10 @@ fn avbd_row_solve_device_round_trip() {
 
 /// Rung-1 device dispatch: `cs_main` against the CPU reference.
 ///
-/// The stub used to have no device pipeline at all — the artifact existed and
-/// nothing ran it. This dispatches it over a mixed roster (one dynamic body,
-/// one static) and compares the solved deltas per member against
-/// [`GpuAvbdStub::stage_diag_solve`], with the same tolerance rule as the
-/// rung-2 gate: never bit-identical by promise.
+/// This dispatches the artifact over a mixed roster (one dynamic body, one
+/// static) and compares the solved deltas per member against
+/// `stage_diag_solve`, with the same tolerance rule as the rung-2 gate:
+/// never bit-identical by promise.
 #[test]
 fn avbd_diag_solve_device_round_trip() {
     let Some((device, queue)) = create_test_device() else {
@@ -1350,14 +1287,11 @@ fn avbd_diag_solve_device_round_trip() {
     let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
     let static_body = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 0.0);
     let bodies = [dynamic, static_body];
-    let stub = GpuAvbdStub::new(8);
-    let masses = stub.mass_roster(&bodies);
+    let masses = mass_roster(&bodies);
     // O(1e2) residuals against O(1e3) Hessian entries: solved deltas land
     // O(0.01–0.1), above f32 device-vs-CPU contraction noise.
     let rhs: Vec<[f32; 6]> = vec![[360.0, -720.0, 180.0, 90.0, -45.0, 720.0], [0.0; 6]];
-    let expected = stub
-        .stage_diag_solve(&bodies, &rhs, dt)
-        .expect("matching lengths");
+    let expected = stage_diag_solve(&bodies, &rhs, dt).expect("matching lengths");
     assert!(
         expected[0].iter().any(|value| *value != 0.0),
         "the dynamic body must solve on CPU"
@@ -1605,7 +1539,7 @@ fn avbd_multi_solve_device_round_trip() {
     let dt = 1.0 / 60.0;
     let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
     let static_body = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 0.0);
-    let masses = GpuAvbdStub::new(8).mass_roster(&[dynamic, static_body]);
+    let masses = mass_roster(&[dynamic, static_body]);
     let rows = vec![
         GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::new(0.3, 0.0, 0.1), -50.0, 1.0),
         GpuAvbdRow::new(Vec3::X, 500.0, Vec3::ZERO, 10.0, 1.0),
@@ -1728,7 +1662,7 @@ fn avbd_multi_sweep_updates_poses_from_device_deltas() {
         RigidBody::new_box(Vec3::new(0.0, -1.0, 0.0), Vec3::splat(0.5), 0.0),
     ];
     let before = bodies[0].position;
-    let masses = GpuAvbdStub::new(8).mass_roster(&bodies);
+    let masses = mass_roster(&bodies);
     // A downward normal row on the dynamic box: the solve must push it up.
     let rows = vec![GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::ZERO, -50.0, 1.0)];
     // Off-target pose so the rebuilt residual is non-zero.
@@ -1793,7 +1727,7 @@ fn avbd_multi_batched_iterations_dispatch_and_agree() {
     };
     let dt = 1.0 / 60.0;
     let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
-    let masses = GpuAvbdStub::new(8).mass_roster(&[dynamic]);
+    let masses = mass_roster(&[dynamic]);
     let rows = vec![GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::ZERO, -50.0, 1.0)];
     // The kernel rebuilds its residual from the live pose, so a staged system
     // without targets would have `pos - inertial = 0` and every iteration

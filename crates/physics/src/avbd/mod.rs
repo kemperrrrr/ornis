@@ -607,13 +607,6 @@ pub struct AvbdEngine {
     /// hosts alternate sim/skip and hitch frames catch up — wall speed is
     /// exact on average without touching the tuned single-step dynamics.
     time_debt: f32,
-    /// Opt-in legacy GPU AVBD attachment (rung 1, `gpu` feature): set via
-    /// [`AvbdEngine::set_gpu_avbd`], default off. The stub never dispatches
-    /// (`runs_on_device` is `false`), so attaching it changes no trajectory
-    /// and does not count a GPU fallback; device work attaches through
-    /// [`AvbdEngine::set_gpu_multi_solver`] instead.
-    #[cfg(feature = "gpu")]
-    gpu_avbd: Option<crate::gpu::GpuAvbdStub>,
     /// Opt-in rung-3 device solver for the primal sweep
     /// ([`AvbdEngine::set_gpu_multi_solver`]); default off. Shared behind
     /// `Arc` because the engine is `Clone` and a device is one object, not a
@@ -645,7 +638,8 @@ pub struct AvbdEngine {
     gpu_step_fell_back: bool,
     /// Completed steps that fell back to CPU while a device solver was
     /// attached and attempted work (observability for the opt-in flag; never
-    /// a physics input). The inert rung-1 stub never counts here.
+    /// a physics input). Only an attached device solver that was attempted
+    /// counts here.
     #[cfg(feature = "gpu")]
     gpu_fallback_steps: u64,
     /// Optional wall-clock split of the device path, enabled by benchmarks
@@ -978,27 +972,6 @@ impl AvbdEngine {
     /// and the 16.7 ms budget: sleepers skip the sweep and BDF1).
     pub fn sleeping_count(&self) -> usize {
         self.asleep.iter().filter(|&&s| s).count()
-    }
-
-    /// Attach (`Some`) or detach (`None`) the legacy rung-1 GPU AVBD stub
-    /// (`gpu` feature). Default off.
-    ///
-    /// The stub never dispatches: `runs_on_device` is `false` by construction,
-    /// so attaching it changes no trajectory and does **not** move
-    /// [`AvbdEngine::gpu_fallback_steps`] — a fallback is only counted when a
-    /// device solver was actually attempted and the CPU took over. Device
-    /// work attaches through [`AvbdEngine::set_gpu_multi_solver`].
-    // qual:allow(dry, boilerplate) reason: "intentional opt-in setter matching set_gpu_multi_solver; no duplicated solver policy"
-    #[cfg(feature = "gpu")]
-    pub fn set_gpu_avbd(&mut self, stub: Option<crate::gpu::GpuAvbdStub>) {
-        self.gpu_avbd = stub;
-    }
-
-    /// Whether the legacy rung-1 stub is attached (opt-in flag state, not
-    /// device execution — the stub never dispatches).
-    #[cfg(feature = "gpu")]
-    pub fn gpu_avbd_enabled(&self) -> bool {
-        self.gpu_avbd.is_some()
     }
 
     /// Attach (`Some`) or detach (`None`) the opt-in rung-3 device solver.
@@ -1605,8 +1578,8 @@ impl AvbdEngine {
     }
 
     /// Completed steps that fell back to CPU while a device solver was
-    /// attached and attempted work. Zero when detached or when only the inert
-    /// rung-1 stub is attached; observability only, never an input.
+    /// attached and attempted work. Zero when no device solver is attached;
+    /// observability only, never an input.
     // qual:allow(dry, boilerplate) reason: "intentional zero-cost diagnostic getter for the documented fallback counter API"
     #[cfg(feature = "gpu")]
     pub fn gpu_fallback_steps(&self) -> u64 {
@@ -2097,8 +2070,6 @@ impl AvbdEngine {
             prev_pos: Vec::new(),
             prev_rot: Vec::new(),
             time_debt: 0.0,
-            #[cfg(feature = "gpu")]
-            gpu_avbd: None,
             #[cfg(feature = "gpu")]
             gpu_multi_solver: None,
             #[cfg(feature = "gpu")]
@@ -3285,9 +3256,6 @@ const DT_STEP: f32 = 1.0 / 60.0;
 const MAX_SUBSTEPS: usize = 4;
 impl PhysicsEngine for AvbdEngine {
     fn step(&mut self, dt: f32) {
-        if !dt.is_finite() || dt <= 0.0 {
-            return;
-        }
         self.step_cpu(dt);
     }
 
