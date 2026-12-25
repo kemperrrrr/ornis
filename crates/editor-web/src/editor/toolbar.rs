@@ -25,6 +25,7 @@ pub fn TopRow() -> Element {
     let project_name = state.project_name.clone();
     let hide_left = state.hide_left;
     let hide_right = state.hide_right;
+    let bake_busy = state.bake_busy;
     drop(state);
 
     let playing = mode != EditorMode::Edit;
@@ -92,6 +93,14 @@ pub fn TopRow() -> Element {
                 }
                 CommandPalette {}
             }
+            button {
+                class: "bake-button",
+                id: "btn-bake-scene",
+                title: "Bake scene to a standalone .ron (bake_scene)",
+                disabled: bake_busy,
+                onclick: move |_| store.write().open_bake(),
+                "Bake"
+            }
             if hide_right {
                 button {
                     class: "ghost docked",
@@ -112,7 +121,7 @@ fn CommandPalette() -> Element {
     let mut text = use_signal(String::new);
 
     rsx! {
-        label { class: "search palette", title: "Command Palette (Ctrl/⌘+K)",
+        label { class: "search palette", title: "Command Palette (Ctrl/⌘+K) — save, reload, load <path>, bake, add, delete",
             Icon { name: "search" }
             input {
                 id: "command-palette",
@@ -146,6 +155,7 @@ fn CommandPalette() -> Element {
                             send_command(store, EditorCommand::CreateEntity, json!({"name": "Entity"}), true);
                         }
                         "delete" => delete_selected(store),
+                        "bake" | "bake_scene" => store.write().open_bake(),
                         _ => store.write().log(format!("unknown command: {command}"), true),
                     }
                 },

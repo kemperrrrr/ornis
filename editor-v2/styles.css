@@ -137,6 +137,42 @@ button { font: inherit; color: inherit; }
 .search.palette:focus-within { border-color: var(--accent); }
 .search.palette kbd { font-family: inherit; font-size: 11px; line-height: 1; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; flex-shrink: 0; }
 
+/* Bake scene: top-row button and modal form */
+.bake-button {
+  position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
+  padding: 5px 12px; border-radius: 999px; cursor: pointer;
+  background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+}
+.bake-button:hover:not(:disabled) { border-color: var(--accent); }
+.bake-button:disabled { opacity: 0.4; cursor: default; }
+.bake-backdrop { position: fixed; inset: 0; z-index: 30; background: rgba(0, 0, 0, 0.45); }
+.bake-dialog {
+  position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 31;
+  width: min(400px, 90vw); padding: 16px; border-radius: var(--radius);
+  background: var(--panel); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 10px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+.bake-dialog h3 { margin: 0; font-size: 14px; }
+.bake-hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.4; word-break: break-word; }
+.bake-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.bake-field input {
+  background: var(--field); border: 1px solid var(--line); border-radius: 8px;
+  color: var(--text); padding: 6px 8px; font: inherit; outline: none;
+}
+.bake-field input:focus { border-color: var(--accent); }
+.bake-check { display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer; }
+.bake-check input { accent-color: var(--accent); }
+.bake-status { margin: 0; font-size: 12px; padding: 6px 8px; border-radius: 6px; background: var(--panel-2); word-break: break-word; }
+.bake-status.ok { color: var(--good); }
+.bake-status.error { color: #e06c75; }
+.bake-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+.bake-actions button {
+  padding: 6px 14px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--panel-2); cursor: pointer;
+}
+.bake-actions button.primary { background: var(--accent); border-color: var(--accent); color: #1d1d20; font-weight: 600; }
+.bake-actions button:disabled { opacity: 0.5; cursor: default; }
+
 /* Tree */
 .tree { flex: 1; overflow: auto; padding: 4px 6px 10px; outline: none; }
 .tree-row {
