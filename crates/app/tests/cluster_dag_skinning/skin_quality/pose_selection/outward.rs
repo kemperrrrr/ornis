@@ -4,6 +4,8 @@
 //! operations and no reassociation, one successor after each nonnegative
 //! operation bounds its exact result. This bounds distances between the
 //! *already rounded f32 CPU vertices*, not ideal skinning or GPU vertices.
+use std::collections::HashMap;
+
 use super::Triangle;
 use glam::Vec3;
 
@@ -79,17 +81,29 @@ pub(super) fn directed(source: &super::Surface, target: &super::Surface) -> Opti
     Some(result)
 }
 
-/// Avoids all spatial queries, using a deterministic target face per source
-/// face. Any actual triangle is a valid witness; quality can be very poor.
+// Exact face keys ignore vertex order but not position bits. A match returns
+// an actual target face; no geometric equivalence is inferred from proximity.
+fn face_key(face: Triangle) -> [[u32; 3]; 3] {
+    let mut key = face.map(|p| p.to_array().map(f32::to_bits));
+    key.sort_unstable();
+    key
+}
+
+/// Exact-face hash lookup, then a deterministic arbitrary target witness.
+/// No spatial query. A miss remains conservative but can be very loose.
 pub(super) fn cheap(source: &super::Surface, target: &super::Surface) -> Option<f64> {
     let from = source.triangles();
     let to = target.triangles();
     if from.is_empty() || to.is_empty() {
         return None;
     }
+    let lookup: HashMap<_, _> = to.iter().copied().map(|t| (face_key(t), t)).collect();
     let mut result = 0.0_f64;
     for (i, &face) in from.iter().enumerate() {
-        let witness = to[i * to.len() / from.len()];
+        let witness = lookup
+            .get(&face_key(face))
+            .copied()
+            .unwrap_or(to[i * to.len() / from.len()]);
         result = result.max(triangle(face, witness)?);
     }
     Some(result)
@@ -126,4 +140,14 @@ fn full_and_cheap_walk_bound_translated_faces_and_reject_boundary() {
         choose(&[mixed], 1.0, true, Assurance::Experimental),
         Choice::Source
     );
+}
+
+#[test]
+fn cheap_finds_same_faces_even_when_order_changes() {
+    use super::Surface;
+    let points = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+    let a = Surface::new(&[[0, 1, 2], [0, 2, 3]], &points);
+    let b = Surface::new(&[[3, 2, 0], [2, 1, 0]], &points);
+    assert_eq!(cheap(&a, &b), Some(0.0));
+    assert_eq!(cheap(&b, &a), Some(0.0));
 }

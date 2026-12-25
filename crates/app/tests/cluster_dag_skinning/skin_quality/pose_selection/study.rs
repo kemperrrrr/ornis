@@ -201,7 +201,7 @@ fn assess(
             details,
             " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/oracle64:{:.9}/{:.9}/outward:{conservative_a:.9}/{conservative_b:.9}/cheap:{cheap_a:.9}/{cheap_b:.9}/levels:{:?}/sameidx:{}",
             cut.triangles.len(),
-            reference_a.max, reference_b.max, &cut.levels,
+            reference_a.max, reference_b.max, cut.levels,
             same_indexed_triangles(&f.source, &cut.triangles)
         )
         .unwrap();

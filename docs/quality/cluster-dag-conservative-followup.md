@@ -47,8 +47,8 @@ remain in place. Strict selection falls back regardless of the level.
 
 ## Cheaper witness
 
-The proxy uses deterministic source-to-target triangle pairing by ordinal,
-without a BVH query, and the same outward vertex witnesses in both directions.
+The proxy finds bit-identical target triangles by hash and otherwise uses a
+deterministic target triangle by ordinal, without a BVH query, and the same outward vertex witnesses in both directions.
 It is conditionally conservative for the same already-posed surfaces, because
 any actual target triangle is a valid witness; it can be extremely loose and
 reject useful cuts. The study reports both directions, timing, the full

@@ -230,6 +230,10 @@ jobs:
 
       - name: Verify rustqual version (vendored fork)
         run: ./third_party/rustqual/target/release/rustqual --version
+      - name: Temporary quality diagnostics
+        run: |
+          ./third_party/rustqual/target/release/rustqual --format json --no-fail > /tmp/rq.json
+          python3 -c 'import json,gzip,base64; d=json.load(open("/tmp/rq.json")); o={k:[v for v in d.get(k,[]) if "cluster_dag_skinning" in json.dumps(v)] for k in ("fragments","boilerplate")}; s=base64.b64encode(gzip.compress(json.dumps(o).encode())).decode(); [print(f"::notice title=rq-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
 
       # RAT-24: read the owner-approval label live from the PR API instead
       # of the event payload, so labeling needs no workflow trigger (and
