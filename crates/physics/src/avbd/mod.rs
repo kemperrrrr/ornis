@@ -109,8 +109,22 @@
 //!   (zero inverse mass). Contacts (#349) add particle-particle,
 //!   vertex-triangle, edge-edge and particle-rigid AVBD rows with friction,
 //!   warm-started duals and a spatial-hash broadphase; rigid<->particle
-//!   attachment joints are still absent (S4), and the sweep is CPU-only
-//!   (#350).
+//!   attachment joints are still absent (S4). The GPU deformable path
+//!   (#350 M0-M4, PR #537/#547/#560/#574/#590) runs the same roster on the
+//!   device: particles join the unified vertex roster, membrane, bending,
+//!   tet and edge elements are staged since M3, weighted self-collision
+//!   sides and particle-rigid coupling rows since M4; mass-proportional
+//!   damping has no device record yet, so a damped body declines the device
+//!   path. The CPU sweep stays authoritative and is what a declined scene
+//!   falls back to.
+//! - GPU path (`gpu` feature, opt-in and off by default): rung 3
+//!   (`cs_main_multi` + `cs_main_scene_dual` from `ornis-gpu-avbd`) runs the
+//!   whole primal sweep, the contact dual update (isotropic/anisotropic
+//!   friction, rolling/torsion) and every joint kind on the device, with
+//!   device-resident iterations and one pose/dual readback per step. It is
+//!   attached through `AvbdEngine::set_gpu_multi_solver`; an unsupported
+//!   scene or a dispatch failure keeps the CPU sweep and bumps
+//!   `AvbdEngine::gpu_fallback_steps`.
 //! - Orientation integrates with the exact exponential map
 //!   (`exp(v/2)*q`, not chord Euler — the chord loses ~|w·dt|²/2 of angle
 //!   per step, i.e. 0.25%/step spin decay at 10 rad/s) and differentiates
