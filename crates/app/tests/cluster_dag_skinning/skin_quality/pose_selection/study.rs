@@ -128,9 +128,12 @@ fn assess(
         return (Vec::new(), "invalid_source".to_owned());
     };
     let mut candidates = Vec::new();
+    let start = Instant::now();
     let self_sample = surface::measure(&source, &source).max;
+    let (plane_residual, degenerate) = centroid_plane_residual(&f.source, posed);
+    timing.sample += start.elapsed();
     let mut details = format!(
-        " source_tri={} self_sample={self_sample:.6}",
+        " source_tri={} self_sample={self_sample:.6} centroid_plane64={plane_residual:.3e} degenerate={degenerate}",
         f.source.len()
     );
     for (index, cut) in f.cuts.iter().enumerate() {
@@ -339,6 +342,14 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
             &pose,
         );
     }
+}
+
+#[test]
+fn centroid_plane_probe_handles_flat_and_degenerate_faces() {
+    let points = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    let (residual, degenerates) = centroid_plane_residual(&[[0, 1, 2], [0, 0, 0]], &points);
+    assert_eq!(degenerates, 1);
+    assert_eq!(residual, 0.0);
 }
 
 #[test]
