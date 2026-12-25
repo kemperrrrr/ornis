@@ -37,6 +37,8 @@ const TIME_CHARS: usize = 8;
 const MAX_RECENTS: usize = 8;
 /// localStorage key of the recent-projects list, shared with the launcher.
 pub const RECENT_KEY: &str = "ornis.recentProjects";
+/// Wire tag of the backend bake custom command and its error events.
+pub const BAKE_SCENE_COMMAND: &str = "bake_scene";
 
 /// Authoritative play/edit mode (E4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -141,6 +143,15 @@ pub struct EditorState {
     /// document-level shortcut, and the shortcut handler only has the
     /// store.
     pub picker_open: bool,
+    /// Whether the bake-scene dialog is open.
+    pub bake_open: bool,
+    /// Whether a `bake_scene` command was queued and is still awaiting its event.
+    pub bake_busy: bool,
+    /// Normalized `target` of the in-flight bake, used to ignore `scene_baked`
+    /// events for files produced by other clients.
+    pub bake_target: Option<String>,
+    /// Latest bake outcome (`Ok` summary or `Err` reason) for the dialog.
+    pub bake_outcome: Option<Result<String, String>>,
     /// Collapsed hierarchy rows by entity key.
     pub collapsed: Vec<String>,
     /// Hierarchy filter text.
@@ -178,6 +189,10 @@ impl Default for EditorState {
             project_name: "demo".into(),
             scene_path: Some("editor/scene.ron".into()),
             picker_open: false,
+            bake_open: false,
+            bake_busy: false,
+            bake_target: None,
+            bake_outcome: None,
             collapsed: Vec::new(),
             filter: String::new(),
             hide_left: false,
@@ -203,6 +218,25 @@ impl EditorState {
     /// Closes the component picker (Escape, a click outside, a choice).
     pub fn close_picker(&mut self) {
         self.picker_open = false;
+    }
+
+    /// Opens the bake-scene dialog and clears its previous result.
+    pub fn open_bake(&mut self) {
+        self.bake_open = true;
+        self.bake_outcome = None;
+    }
+
+    /// Marks a validated `target` as queued and resets the previous outcome.
+    pub fn begin_bake(&mut self, target: String) {
+        self.bake_busy = true;
+        self.bake_target = Some(target);
+        self.bake_outcome = None;
+    }
+
+    /// Closes the bake-scene dialog. A running bake is not cancelled; its
+    /// completion or error still reaches the console and updates the outcome.
+    pub fn close_bake(&mut self) {
+        self.bake_open = false;
     }
 
     /// Appends a console line, capped at [`CONSOLE_CAP`].
@@ -334,13 +368,7 @@ impl EditorState {
                     success: false,
                     error,
                     ..
-                } => {
-                    self.command_failures += 1;
-                    self.log(
-                        format!("{command}: {}", error.unwrap_or_else(|| "failed".into())),
-                        true,
-                    );
-                }
+                } => self.apply_command_failed(&command, error),
                 WireEvent::CustomEvent {
                     cmd_type,
                     json_data,
@@ -383,14 +411,8 @@ impl EditorState {
                             }
                             refresh = true;
                         }
-                        "error" => self.log(
-                            format!(
-                                "{}: {}",
-                                data["command"].as_str().unwrap_or("command"),
-                                data["message"].as_str().unwrap_or("error")
-                            ),
-                            true,
-                        ),
+                        "scene_baked" => self.apply_scene_baked(data),
+                        "error" => self.apply_command_error(data),
                         "warning" => self.log(
                             format!("warning: {}", data["message"].as_str().unwrap_or("")),
                             false,
@@ -402,6 +424,59 @@ impl EditorState {
             }
         }
         refresh
+    }
+
+    /// Counts and logs a failed `CommandCompleted`. For `bake_scene` it only
+    /// logs when the preceding `error` custom event was not seen, so one
+    /// failed bake never writes the same error line twice.
+    fn apply_command_failed(&mut self, command: &EditorCommand, error: Option<String>) {
+        self.command_failures += 1;
+        if command.as_str() == BAKE_SCENE_COMMAND {
+            if self.bake_busy {
+                let reason = error.unwrap_or_else(|| "failed".into());
+                self.bake_busy = false;
+                self.bake_target = None;
+                self.bake_outcome = Some(Err(reason.clone()));
+                self.log(format!("{command}: {reason}"), true);
+            }
+            return;
+        }
+        self.log(
+            format!("{command}: {}", error.unwrap_or_else(|| "failed".into())),
+            true,
+        );
+    }
+
+    /// Records a `scene_baked` custom event in the console, and in the
+    /// dialog only when this client is waiting for a bake. The live world
+    /// is untouched, so no snapshot refresh is requested.
+    fn apply_scene_baked(&mut self, data: &Value) {
+        let target = data["target"].as_str().unwrap_or("scene");
+        let count = data["entity_count"].as_u64().unwrap_or(0);
+        let message = format!("baked {target} — {count} entities");
+        let matches_pending = self
+            .bake_target
+            .as_deref()
+            .is_none_or(|want| want == target);
+        if self.bake_busy && matches_pending {
+            self.bake_busy = false;
+            self.bake_target = None;
+            self.bake_outcome = Some(Ok(message.clone()));
+        }
+        self.log(message, false);
+    }
+
+    /// Logs an `error` custom event; bake errors also clear the busy state
+    /// and populate the dialog's inline error message.
+    fn apply_command_error(&mut self, data: &Value) {
+        let command = data["command"].as_str().unwrap_or("command");
+        let message = data["message"].as_str().unwrap_or("error");
+        if command == BAKE_SCENE_COMMAND {
+            self.bake_busy = false;
+            self.bake_target = None;
+            self.bake_outcome = Some(Err(message.to_owned()));
+        }
+        self.log(format!("{command}: {message}"), true);
     }
 
     /// Marks the event stream connected/disconnected (console line once).
@@ -789,5 +864,200 @@ mod tests {
         newer.version = 8;
         state.apply_schema(newer);
         assert_eq!(state.schema.as_ref().map(|s| s.version), Some(8));
+    }
+
+    #[test]
+    fn bake_dialog_closes_during_flight_without_cancelling_tracking() {
+        let mut state = EditorState::default();
+        assert!(!state.bake_open);
+        assert!(!state.bake_busy);
+        assert!(state.bake_outcome.is_none());
+
+        state.open_bake();
+        assert!(state.bake_open);
+        state.bake_outcome = Some(Err("old".into()));
+        state.open_bake();
+        assert_eq!(state.bake_outcome, None);
+
+        state.bake_busy = true;
+        state.close_bake();
+        assert!(!state.bake_open, "user can always close the dialog");
+        assert!(
+            state.bake_busy,
+            "closing the dialog does not cancel tracking"
+        );
+
+        // Completion arriving after close finishes the request and is logged.
+        let baked: Vec<EventRecord> = serde_json::from_value(json!([{
+            "sequence": 1,
+            "CustomEvent": {
+                "cmd_type": "scene_baked",
+                "json_data": {"target": "editor/a.baked.ron", "entity_count": 3}
+            }
+        }]))
+        .unwrap();
+        state.apply_events(baked);
+        assert!(!state.bake_busy);
+        assert!(state.bake_outcome.is_some());
+    }
+
+    #[test]
+    fn bake_completion_never_double_logs_and_ignores_unrelated_events() {
+        let mut state = EditorState::default();
+        state.open_bake();
+        state.bake_busy = true;
+
+        // Both events the backend emits for one failed bake: custom `error` first,
+        // then `CommandCompleted { success: false }`.
+        let failed: Vec<EventRecord> = serde_json::from_value(json!([
+            {
+                "sequence": 1,
+                "CustomEvent": {
+                    "cmd_type": "error",
+                    "json_data": {"command": BAKE_SCENE_COMMAND, "message": "target exists"}
+                }
+            },
+            {
+                "sequence": 2,
+                "CommandCompleted": {
+                    "request_id": 7,
+                    "command": BAKE_SCENE_COMMAND,
+                    "success": false,
+                    "error": "target exists"
+                }
+            }
+        ]))
+        .unwrap();
+        state.apply_events(failed);
+        let bake_errors = state
+            .console
+            .iter()
+            .filter(|line| line.error && line.message.contains("target exists"))
+            .count();
+        assert_eq!(
+            bake_errors, 1,
+            "bake failure logged once: {:?}",
+            state.console
+        );
+        assert!(!state.bake_busy);
+
+        // An external bake result from another client does not overwrite outcome.
+        state.begin_bake("editor/mine.baked.ron".into());
+        let before = state.bake_outcome.clone();
+        let external: Vec<EventRecord> = serde_json::from_value(json!([{
+            "sequence": 3,
+            "CustomEvent": {
+                "cmd_type": "scene_baked",
+                "json_data": {"target": "editor/external.baked.ron", "entity_count": 1}
+            }
+        }]))
+        .unwrap();
+        state.apply_events(external);
+        assert!(
+            state.bake_busy,
+            "unrelated scene_baked must not finish an active bake"
+        );
+        assert_eq!(state.bake_outcome, before);
+
+        // Completion for the exact pending target finishes the request.
+        let own: Vec<EventRecord> = serde_json::from_value(json!([{
+            "sequence": 4,
+            "CustomEvent": {
+                "cmd_type": "scene_baked",
+                "json_data": {"target": "editor/mine.baked.ron", "entity_count": 2}
+            }
+        }]))
+        .unwrap();
+        state.apply_events(own);
+        assert!(!state.bake_busy);
+        assert!(state.bake_outcome.as_ref().is_some_and(Result::is_ok));
+    }
+
+    #[test]
+    fn bake_busy_is_released_when_completion_arrives_without_custom_error() {
+        let mut state = EditorState {
+            bake_open: true,
+            ..EditorState::default()
+        };
+        state.begin_bake("editor/mine.baked.ron".into());
+        let completed: Vec<EventRecord> = serde_json::from_value(json!([{
+            "sequence": 10,
+            "CommandCompleted": {
+                "request_id": 8,
+                "command": BAKE_SCENE_COMMAND,
+                "success": false,
+                "error": "validation failed before custom event"
+            }
+        }]))
+        .unwrap();
+        assert!(!state.apply_events(completed));
+        assert!(!state.bake_busy);
+        assert!(state.bake_outcome.as_ref().is_some_and(Result::is_err));
+    }
+
+    #[test]
+    fn bake_events_report_success_and_error_in_console_and_dialog() {
+        let mut state = EditorState::default();
+        state.open_bake();
+        state.bake_busy = true;
+        let baked: Vec<EventRecord> = serde_json::from_value(json!([{
+            "sequence": 1,
+            "CustomEvent": {
+                "cmd_type": "scene_baked",
+                "json_data": {
+                    "path": "editor/scene.ron",
+                    "target": "editor/scene.baked.ron",
+                    "entity_count": 7
+                }
+            }
+        }]))
+        .unwrap();
+        assert!(!state.apply_events(baked));
+        assert!(!state.bake_busy);
+        let ok = state.bake_outcome.clone().expect("success outcome");
+        let ok = ok.expect("bake succeeded");
+        assert!(
+            ok.contains("editor/scene.baked.ron") && ok.contains('7'),
+            "{ok}"
+        );
+        assert_eq!(state.console.last().map(|l| &l.message), Some(&ok));
+        assert!(!state.console.last().unwrap().error);
+
+        state.bake_busy = true;
+        let unrelated: Vec<EventRecord> = serde_json::from_value(json!([{
+            "sequence": 2,
+            "CustomEvent": {
+                "cmd_type": "error",
+                "json_data": {"command": "save_scene", "message": "denied"}
+            }
+        }]))
+        .unwrap();
+        assert!(!state.apply_events(unrelated));
+        assert!(
+            state.bake_busy,
+            "unrelated command errors do not finish a bake"
+        );
+
+        let failed: Vec<EventRecord> = serde_json::from_value(json!([{
+            "sequence": 3,
+            "CustomEvent": {
+                "cmd_type": "error",
+                "json_data": {
+                    "command": BAKE_SCENE_COMMAND,
+                    "message": "bake target editor/scene.baked.ron exists; pass overwrite: true to replace it"
+                }
+            }
+        }]))
+        .unwrap();
+        assert!(!state.apply_events(failed));
+        assert!(!state.bake_busy);
+        let err = state
+            .bake_outcome
+            .clone()
+            .expect("error outcome")
+            .unwrap_err();
+        assert!(err.contains("exists") && err.contains("overwrite"), "{err}");
+        let last = state.console.last().unwrap();
+        assert!(last.error && last.message.contains("bake_scene"));
     }
 }

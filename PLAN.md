@@ -1521,6 +1521,12 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   (C5a/C5b) и attachment-ряды не входят: непроникновение гарантируется
   только для найденных пар и измеряется тестами (fold без пересечений,
   тетр-куб на полу без инверсии), а truncation-гарантия — остаток #350.
+  **2026-12-25 (issue #350, M0–M4):** GPU-перенос деформируемых влит в
+  `master` (PR #537/#547/#560/#574/#590): единый vertex roster, element-
+  регион (membrane/bend/tet/edge), weighted self-collision и particle–rigid
+  coupling на устройстве; демпфирование не перенесено (типизированный
+  отказ → CPU-фолбэк), non-penetration — M5; путь opt-in и default off,
+  подробности — в разделе «Выполнение 2026-09-30» (GPU AVBD rung 3).
   Сущности сейчас нет (поиск `soft|cloth|particle|deform` по крейтам
   пуст; `RigidBody` не подходит — частице не нужны кватернион/инерция).
   Шаги: (1) `SoftBody { particles: Vec<Particle{position, prev_position,
@@ -1765,15 +1771,26 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   settled-путь без регресса, поведение доказано бит-в-бит (временный
   md5-тест flat vs islands, удалён).
 - **GPU AVBD rung 2 ✅ уже был** (`bd3bad1`: `avbd_row_kernel`,
-  плотный 6×6 LDL, round-trip с допуском, opt-in `set_gpu_avbd`);
-  волной закрыт только док-долг («rung 1» → «rung 2» в `avbd/mod.rs`).
-  Rung 3: CSR-свип, residual и интеграция позы на устройстве ✅, contact и
-  Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring/Wheel/Motor joint rows из live poses в упакованной
-  device scene ✅ (лимиты на устройстве), оба dual-update на устройстве ✅,
-  device-resident loop всего `ITERS`-шага ✅
+  плотный 6×6 LDL, round-trip с допуском); волной закрыт только док-долг
+  («rung 1» → «rung 2» в `avbd/mod.rs`).
+  **Rung 3 ✅** (#296, #347): CSR-свип, residual и интеграция позы на
+  устройстве, contact rows из live poses в упакованной device scene —
+  нормаль push-only, анизотропное трение (эллиптический конус на
+  упакованном `t1`-фрейме) и rolling/torsion-пары; все 11 типов суставов
+  (Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring/Wheel/Motor/SixDof/
+  Gear; лимиты и моторы на устройстве, у Gear фаза обновляется на хосте
+  раз за шаг, ряд и dual — на устройстве); `gpu_scene_supported()`
+  принимает любой тип сустава. Оба dual-update на устройстве:
+  `cs_main_scene_dual` — контакты и суставы одним диспатчем над
+  `max(pairs, joints)` полосами. Device-resident loop всего `ITERS`-шага
   (#296): все colours, оба dual'а и все итерации кодируются в одну
   submission, позы и dual state остаются в device-буферах, хост читает их
-  один раз за шаг. PR D #434 дал до этого медиану/разброс (включая время
+  один раз за шаг. Подключение — opt-in `AvbdEngine::set_gpu_multi_solver`
+  (фича `gpu`), **по умолчанию выключено**; неподдерживаемая сцена или
+  сбой диспатча оставляют авторитетный CPU-свип и считаются в
+  `gpu_fallback_steps` (legacy rung-1 заглушка `set_gpu_avbd` никогда не
+  диспатчит; её убирает #630).
+  PR D #434 дал до device-loop'а медиану/разброс (включая время
   создания pipeline и загрузки модуля ядра):
   M1 **21.3–23.1 ms** против CPU **0.42–0.64 ms** (**34–51× slower**), Linux/
   lavapipe **4.475 ms** против **0.958 ms** (**4.67× slower**), fallback
@@ -1782,13 +1799,47 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   ~4× быстрее; parity-дрейф тот же (180 шагов: позиция **0.017566 m**,
   кватернион **0.005578**), fallback **0/605**. CPU в тех же прогонах
   0.65–1.84 ms (нагрузка машины), поэтому отношение шумное; device-шаг всё
-  ещё **~6.5–8.4× slower** CPU, ускорения над CPU нет, default off.
+  ещё **~6.5–8.4× slower** CPU на 33 телах, default off.
   Профиль шага: было **submit+wait ~70%** / staging ~30% / readback ~1%,
   стало **submit+wait ~94%** / staging ~6% / readback ~0%: одно ожидание
   одной submission. Критерий включения GPU по умолчанию: медиана полного
   device-шага стабильно ниже CPU-шага на репрезентативной сцене (не одна
   выгодная раскладка), fallback 0 и parity-гейт зелёный на M1 и Linux/lavapipe;
   до этого путь остаётся opt-in.
+  **Масштабирование (#296, M1/Metal, `gpu_avbd_trajectory`, сетка N×4,
+  медиана 5×120 шагов после settle, 0 fallbacks):** 101 тело — CPU 5.40 /
+  GPU 11.49 мс/шаг (2.13×); 501 — 37.87 / 21.90 (0.58×); 1 001 — 105.74 /
+  69.38 (0.66×); 2 001 — 483.95 / 142.53 (0.29×); 4 001 — 908.00 / 311.00
+  (0.34×); 10 001 (сокращённый прогон 20×3) — 9084.42 / 2593.31 (0.29×).
+  Кроссовер между 100 и 500 телами (~300 интерполяцией), на высоких
+  стопках — ~1k; при n ≥ 1k GPU быстрее во всех измеренных сценах.
+  Причина: CPU `solve_body` перебирает все пары на каждое тело
+  (O(n·pairs)), GPU идёт по CSR-диапазонам (O(n+rows)). Машина общая,
+  абсолюты шумные — надёжнее отношения внутри прогона. На 1k 180-шаговый
+  дрейф 0.206 м при лимите 0.05, но локальная одношаговая ошибка 2.4e-4 м
+  (хаотическое накопление, не расхождение решателя) — отсюда #584.
+  **PR #584 (issue #524):** масштабируемая одношаговая метрика
+  `ParityError` в `avbd/parity.rs` — RMS по ростеру + worst-body max по
+  позиции, геодезическому углу поворота и скоростям; RMS гейтится
+  `ParityLimits::LOCAL_STEP` (позиция 1e-3 м, поворот 1e-3 рад,
+  линейная/угловая скорость 0.1), worst только репортится. На M1: 4×8
+  (33 тела) local pos RMS 2.5e-5, worst/limit 0.025; 250×4 (1 001 тело)
+  local pos RMS 1.47e-4, worst/limit 0.157; lavapipe 4×8 gate 0.111,
+  1k (10 шагов) gate 0.108. Длинный дрейф-гейт малой сцены сохранён.
+  **GPU-деформируемые тела #350 (M0–M4 влиты, PR #537/#547/#560/#574/#590):**
+  M0 (#537) — деформируемые частицы в едином vertex roster, `dof_kind` в
+  system-записи, 3×3-блок и sphere-контакты на `cs_main_multi`, CPU
+  colour-ordered референс; M1 (#547) — element-регион (32-word записи +
+  per-particle CSR), distance/edge-элементы на top-left 3×3, пины и
+  зарезервированные element-дуалы (primal-only: `pen` = stiffness,
+  `lam` = 0), 180-шаговый chain-паритет с 0 fallback'ов; M2 (#560) — StVK
+  мембрана и двугранный изгиб на устройстве (32×32 cloth parity); M3
+  (#574) — Neo-Hookean тетраэдры (tet-cantilever parity, 10k device-шагов
+  без NaN); M4 (#590) — weighted vertex–triangle/edge–edge soft rows,
+  particle–rigid контакты, трение и warm start, per-colour compaction
+  индекс-листа, mixed pole parity gate. Демпфирование на устройство ещё не
+  перенесено (типизированный отказ → CPU-фолбэк); non-penetration — M5;
+  GPU по-прежнему default off.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):
   `pin_body_solver` + coupling-пасс (`couple_cross_joints`: PBD-проекция
   4 релаксации + velocity-импульс, канонический порядок, mass-restore),

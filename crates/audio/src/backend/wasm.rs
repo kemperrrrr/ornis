@@ -14,7 +14,7 @@ use web_sys::{
     PannerNode,
 };
 
-use crate::source::{MixInput, SpatialParams};
+use crate::source::{MixInput, SpatialParams, VoiceId, normalize_pitch};
 
 /// Identifier of a playing source in [`AudioBackend`].
 type SourceId = usize;
@@ -56,25 +56,29 @@ impl AudioBackend {
         })
     }
 
-    /// Start playing `input` through the context.
+    /// Start playing `input` through the context and return its voice handle.
     ///
     /// Silently does nothing when the buffer cannot be decoded or the
-    /// source chain cannot be created; a failed `start()` is logged.
-    pub fn play(&self, input: MixInput) {
-        let Some(audio_buffer) = self.decode_stereo(&input) else {
-            return;
-        };
-        let Some((source, gain, panner)) = self.build_source_chain(&input, &audio_buffer) else {
-            return;
-        };
-        self.connect_chain(&source, &gain, panner.as_ref());
-
+    /// source chain cannot be created; a failed `start()` is logged. The
+    /// returned handle is still safe to pass to [`Self::set_pitch`] in that
+    /// case (no active voice matches it).
+    pub fn play(&self, mut input: MixInput) -> VoiceId {
+        input.pitch = normalize_pitch(input.pitch);
         let id = {
             let mut n = self.next_id.borrow_mut();
             let id = *n;
             *n += 1;
             id
         };
+        let voice = VoiceId::from_raw(id as u64);
+
+        let Some(audio_buffer) = self.decode_buffer(&input) else {
+            return voice;
+        };
+        let Some((source, gain, panner)) = self.build_source_chain(&input, &audio_buffer) else {
+            return voice;
+        };
+        self.connect_chain(&source, &gain, panner.as_ref());
 
         if input.looping {
             source.set_loop(true);
@@ -82,28 +86,40 @@ impl AudioBackend {
 
         if let Err(e) = source.start() {
             web_sys::console::error_1(&JsValue::from_str(&format!("Audio start error: {:?}", e)));
-            return;
+            return voice;
         }
 
         attach_on_ended(&source, &self.active, id);
         self.active.borrow_mut().push((id, source, gain, panner));
+        voice
     }
 
-    /// Interleave-decode the input samples into a stereo `AudioBuffer`.
+    /// Pack the interleaved input samples into a mono or stereo `AudioBuffer`
+    /// matching `input.channels` (Web Audio up-mixes a mono buffer to stereo
+    /// automatically, and `playbackRate` then works per source channel).
     /// Returns `None` when there is no audio or the context rejects the buffer.
-    fn decode_stereo(&self, input: &MixInput) -> Option<AudioBuffer> {
+    fn decode_buffer(&self, input: &MixInput) -> Option<AudioBuffer> {
         let sample_rate = self.context.sample_rate();
-        let channels = 2u32;
-        let frame_count = input.samples.len() as u32 / channels;
+        let channels = input.channels.max(1);
+        let frame_count = input.samples.len() as u32 / u32::from(channels);
         if frame_count == 0 {
             return None;
         }
 
+        if channels == 1 {
+            let audio_buffer = self
+                .context
+                .create_buffer(1, frame_count, sample_rate)
+                .ok()?;
+            let mono: Vec<f32> = input.samples.iter().map(|s| s * input.volume).collect();
+            audio_buffer.copy_to_channel(&mono, 0).ok()?;
+            return Some(audio_buffer);
+        }
+
         let audio_buffer = self
             .context
-            .create_buffer(channels, frame_count, sample_rate)
+            .create_buffer(2, frame_count, sample_rate)
             .ok()?;
-
         let mut left_channel: Vec<f32> = Vec::with_capacity(frame_count as usize);
         let mut right_channel: Vec<f32> = Vec::with_capacity(frame_count as usize);
 
@@ -128,6 +144,7 @@ impl AudioBackend {
     ) -> Option<(AudioBufferSourceNode, GainNode, Option<PannerNode>)> {
         let source = self.context.create_buffer_source().ok()?;
         source.set_buffer(Some(audio_buffer));
+        source.playback_rate().set_value(input.pitch);
 
         let gain = self.context.create_gain().ok()?;
         gain.gain().set_value(1.0);
@@ -179,6 +196,20 @@ impl AudioBackend {
         if let Some((_, _, gain, _)) = active.get(index) {
             gain.gain().set_value(volume.clamp(0.0, 1.0));
         }
+    }
+
+    /// Change pitch/playback rate of the live voice `voice` via its
+    /// `playbackRate` parameter. Uses the same [`normalize_pitch`] rules as
+    /// the native backend; finished or unknown voices are ignored.
+    pub fn set_pitch(&self, voice: VoiceId, pitch: f32) {
+        let pitch = normalize_pitch(pitch);
+        let active = self.active.borrow();
+        active
+            .iter()
+            .filter(|(sid, _, _, _)| *sid as u64 == voice.as_u64())
+            .for_each(|(_, source, _, _)| {
+                source.playback_rate().set_value(pitch);
+            });
     }
 
     /// Stop every active source and empty the active list.

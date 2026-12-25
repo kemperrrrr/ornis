@@ -18,10 +18,11 @@
 //! kernels read and what the host stages: [`GpuAvbdMass`] and the CPU
 //! references ([`avbd_inertial_hessian_diag`], [`avbd_diag_solve_cpu`],
 //! [`avbd_stamp_row_cpu`], [`avbd_stamp_angular_row_cpu`],
-//! [`avbd_ldl_6x6_cpu`], [`avbd_stage_multi_solve`]), the
-//! [`GpuAvbdStub`]/[`GpuAvbdDispatch`] seam, the rung-2 [`WgpuAvbdSolver`],
-//! and the rung-3 [`WgpuAvbdMultiSolver`]. Host-side rung-3 staging lives on
-//! `AvbdEngine` (`gpu_avbd_multi_systems`, `gpu_avbd_coloring`, …). Rung 3 is
+//! [`avbd_ldl_6x6_cpu`], [`avbd_stage_multi_solve`]), the rung-1
+//! [`AVBD_STUB_ENTRY`]/[`avbd_stub_wgsl`] kernel artifact, the rung-2
+//! [`WgpuAvbdSolver`], and the rung-3 [`WgpuAvbdMultiSolver`]. Host-side
+//! rung-3 staging lives on `AvbdEngine` (`gpu_avbd_multi_systems`,
+//! `gpu_avbd_coloring`, …). Rung 3 is
 //! the full opt-in GPU `AvbdEngine::step`: the device-resident iteration loop
 //! runs every `ITERS` iteration of all colours plus both dual domains in one
 //! submission, keeping poses and dual state in device buffers, and reads poses
@@ -38,7 +39,7 @@ mod multi_dual;
 pub use multi_dual::{AVBD_SCENE_DUAL_ENTRY, avbd_scene_dual_wgsl};
 
 use super::{GpuBodyState, GpuDispatchError};
-use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, SPATIAL_DOF, solve_6x6, world_inertia};
+use crate::avbd::{ANGULAR_OFFSET, SPATIAL_DOF, solve_6x6, world_inertia};
 use crate::body::{BodyType, RigidBody};
 // `AvbdEngine::step_cpu` is inherent; no `PhysicsEngine` trait import needed.
 use bytemuck::Zeroable as _;
@@ -159,116 +160,14 @@ pub fn avbd_diag_solve_cpu(
     out
 }
 // ---------------------------------------------------------------------------
-// STUB spike-interface: rung-1 GPU AVBD kernel
+// Rung-1 GPU AVBD kernel: inertial diagonal solve (`cs_main`)
 // ---------------------------------------------------------------------------
-
-/// STUB dispatch seam for the rung-1 GPU AVBD kernel.
-///
-/// Rung 1 pins the per-body inertial contract in the shader: the kernel
-/// below assembles the lumped Hessian diagonal from the mass roster and
-/// solves the diagonal LDL system (helpers stitched via `helpers(...)`).
-/// Contact rows, the dense 6x6 LDL and device execution are not part of
-/// this seam: they live in the rung-2 [`WgpuAvbdSolver`] and rung-3
-/// [`WgpuAvbdMultiSolver`] below. Stepping through the stub always falls
-/// back to the CPU [`AvbdEngine`]; the kernel moves no engine state yet.
-/// Honest by construction: `runs_on_device` returns `false` until a real
-/// dispatch lands here.
-///
-/// Unwired spike surface (no engine holds one yet), hence `allow(dead_code)`.
-#[allow(dead_code)]
-pub trait GpuAvbdDispatch {
-    /// Advance `engine` by `dt`. CPU fallback until the device path lands.
-    fn step_avbd(&self, engine: &mut AvbdEngine, dt: f32);
-    /// Whether stepping touches the device. `false` while the stub falls back.
-    fn runs_on_device(&self) -> bool;
-}
-
-/// STUB GPU AVBD solver: config + CPU reference, no device path.
-///
-/// Holds only the buffer-size bound a future dispatch will need. Pair with
-/// [`avbd_stub_wgsl`] for the rung-1 kernel source (inertial Hessian
-/// diagonal + diagonal LDL, no contacts yet).
-///
-/// [`AvbdEngine::set_gpu_avbd`] can attach one, but it never dispatches:
-/// `runs_on_device` is always `false`, so attaching is inert and does not
-/// count a GPU fallback. Kept for the dispatch-seam tests; rung-3 device
-/// work uses [`WgpuAvbdMultiSolver`].
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug)]
-pub struct GpuAvbdStub {
-    /// Maximum bodies one future dispatch covers (buffer-size bound only,
-    /// not a physics bound — mirrors the `GpuSequentialImpulse` caps).
-    pub max_bodies: usize,
-}
-
-impl GpuAvbdStub {
-    /// Describe a stub dispatch for up to `max_bodies` bodies.
-    #[allow(dead_code)]
-    pub fn new(max_bodies: usize) -> Self {
-        Self { max_bodies }
-    }
-
-    /// Whether stepping touches the device. Always `false` on the stub.
-    pub fn runs_on_device(&self) -> bool {
-        false
-    }
-
-    /// Honest CPU reference: steps the CPU AVBD engine in place
-    /// (non-recursive; does not consult any attached GPU dispatch).
-    pub fn step_cpu(&self, engine: &mut AvbdEngine, dt: f32) {
-        engine.step_cpu(dt);
-    }
-
-    /// Build the device mass roster for `bodies`: one [`GpuAvbdMass`] per
-    /// body (dynamics carry their mass model, everything else zeroes).
-    /// Pure (no device); the future dispatch will upload this verbatim.
-    /// Entries mirror [`avbd_inertial_hessian_diag`]'s inputs exactly.
-    #[allow(dead_code)]
-    pub fn mass_roster(&self, bodies: &[RigidBody]) -> Vec<GpuAvbdMass> {
-        bodies.iter().map(GpuAvbdMass::from_body).collect()
-    }
-
-    /// CPU reference for the rung-1 device dispatch: assemble the inertial
-    /// Hessian diagonal per body and solve the diagonal LDL system —
-    /// exactly what `cs_main` computes per invocation. The future
-    /// device path validates against this (tolerance, never bit-identical).
-    /// Returns `None` only on a body/rhs length mismatch.
-    #[allow(dead_code)]
-    pub fn stage_diag_solve(
-        &self,
-        bodies: &[RigidBody],
-        rhs: &[[f32; SPATIAL_DOF]],
-        dt: f32,
-    ) -> Option<Vec<[f32; SPATIAL_DOF]>> {
-        if bodies.len() != rhs.len() {
-            return None;
-        }
-        bodies
-            .iter()
-            .zip(rhs.iter())
-            .map(|(b, r)| {
-                let m = GpuAvbdMass::from_body(b);
-                let h = avbd_inertial_hessian_diag(m.inv_mass, m.inertia, dt);
-                Some(avbd_diag_solve_cpu(h, *r))
-            })
-            .collect()
-    }
-}
-
-impl GpuAvbdDispatch for GpuAvbdStub {
-    fn step_avbd(&self, engine: &mut AvbdEngine, dt: f32) {
-        self.step_cpu(engine, dt);
-    }
-
-    fn runs_on_device(&self) -> bool {
-        self.runs_on_device()
-    }
-}
 
 /// Rung-1 entry point of the translated module.
 ///
-/// The stub has no pipeline yet (spike surface, like [`avbd_stub_wgsl`]), so the
-/// name is dead until one exists — the artifact is what pins it.
+/// The rung-1 kernel is a reference artifact dispatched by the device
+/// round-trip test in `gpu_batches.rs`; engine stepping attaches
+/// [`WgpuAvbdMultiSolver`] instead.
 #[allow(dead_code)]
 pub const AVBD_STUB_ENTRY: &str = "cs_main";
 
@@ -276,8 +175,6 @@ pub const AVBD_STUB_ENTRY: &str = "cs_main";
 /// translated from Rust through LLVM IR (`crates/gpu-avbd`, artifact
 /// `avbd_stub_generated.wgsl`). Pure (no device) so tests pin it without an
 /// adapter.
-///
-/// Unwired spike surface (no engine holds one yet), hence `allow(dead_code)`.
 #[allow(dead_code)]
 pub fn avbd_stub_wgsl() -> String {
     include_str!("avbd_stub_generated.wgsl").to_owned()
@@ -1086,8 +983,7 @@ pub const GPU_AVBD_SYSTEM_STRIDE: u64 = std::mem::size_of::<GpuAvbdSystem>() as 
 /// This is a linear-system device path, not an engine step: discovery,
 /// multi-row manifolds and iteration stay host-side (rung 3), so no
 /// [`AvbdEngine`] holds one. It is a **test-only reference kernel**:
-/// engine stepping attaches [`WgpuAvbdMultiSolver`] instead, and
-/// [`GpuAvbdDispatch::step_avbd`] is not implemented here. This solver's
+/// engine stepping attaches [`WgpuAvbdMultiSolver`] instead. This solver's
 /// own [`WgpuAvbdSolver::runs_on_device`] returns `true`: it really
 /// dispatches, proven by the device round-trip test against
 /// [`avbd_stage_contact_solve`] in tolerance per member plus the flag.
@@ -1104,7 +1000,7 @@ pub struct WgpuAvbdSolver {
     readback_delta: wgpu::Buffer,
     readback_ok: wgpu::Buffer,
     /// Buffer-size bound for one dispatch (not a physics bound — mirrors
-    /// the [`GpuAvbdStub`] / `GpuSequentialImpulse` caps).
+    /// the `GpuSequentialImpulse` caps).
     pub max_bodies: usize,
 }
 
@@ -1940,6 +1836,91 @@ fn slot_bytes(
     }
 }
 
+/// Typed capacity error for a byte-sized buffer measurement.
+fn capacity_bytes(resource: &'static str, needed: u64, capacity: u64) -> GpuDispatchError {
+    GpuDispatchError::CapacityExceeded {
+        resource,
+        needed,
+        capacity,
+    }
+}
+
+/// Per-slot bytes of a `count`-element slot buffer, checked against the
+/// storage-buffer binding limit.
+fn checked_slot_stride(
+    count: usize,
+    stride: u64,
+    binding_limit: u64,
+    resource: &'static str,
+) -> Result<u64, GpuDispatchError> {
+    match (count as u64).checked_mul(stride) {
+        Some(bytes) if bytes <= binding_limit => Ok(bytes),
+        overflow => Err(capacity_bytes(
+            resource,
+            overflow.unwrap_or(u64::MAX),
+            binding_limit,
+        )),
+    }
+}
+
+/// Per-slot colour buffer sizes for the given caps, validated against the
+/// storage-buffer binding limit and the slot-offset alignment.
+///
+/// Every per-slot stride is also used as a binding-offset multiplier
+/// (`slot * stride`), so `systems` and `rows` must be multiples of
+/// `alignment` (the device's `min_storage_buffer_offset_alignment`); a
+/// non-multiple is [`GpuDispatchError::SlotAlignment`] rather than an invalid
+/// bind group for slot >= 1. The index list is padded to the alignment by
+/// [`index_slot_stride`]. Pure so tests can exercise alignments the local
+/// adapter does not report.
+fn color_slot_sizes(
+    max_bodies: usize,
+    max_rows: usize,
+    binding_limit: u64,
+    alignment: u64,
+) -> Result<SlotSizes, GpuDispatchError> {
+    let systems = checked_slot_stride(
+        max_bodies,
+        GPU_AVBD_MULTI_SYSTEM_STRIDE,
+        binding_limit,
+        "systems binding size",
+    )?;
+    let rows = checked_slot_stride(
+        max_rows,
+        GPU_AVBD_ROW_STRIDE,
+        binding_limit,
+        "rows binding size",
+    )?;
+    let oks = (max_bodies as u64)
+        .checked_mul(F32_BYTES)
+        .ok_or_else(|| capacity_bytes("colour ok flags", u64::MAX, binding_limit))?;
+    // Index list: a length header plus one word per roster slot, padded so
+    // the next slot's binding offset stays aligned.
+    let indices = index_slot_stride(max_bodies, alignment);
+    if indices > binding_limit {
+        return Err(capacity_bytes(
+            "indices binding size",
+            indices,
+            binding_limit,
+        ));
+    }
+    for (slot, stride) in [("systems", systems), ("rows", rows)] {
+        if !stride.is_multiple_of(alignment) {
+            return Err(GpuDispatchError::SlotAlignment {
+                slot,
+                stride,
+                alignment,
+            });
+        }
+    }
+    Ok(SlotSizes {
+        systems,
+        rows,
+        indices,
+        oks,
+    })
+}
+
 /// Bytes per colour slot of the four per-slot buffers.
 #[derive(Clone, Copy)]
 struct SlotSizes {
@@ -1982,52 +1963,13 @@ impl ColorSlots {
         max_rows: usize,
     ) -> Result<(SlotSizes, u64), GpuDispatchError> {
         let limits = device.limits();
-        let buffer_limit = limits.max_buffer_size;
-        let binding_limit = limits.max_storage_buffer_binding_size;
-        let systems = max_bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE;
-        let rows = max_rows as u64 * GPU_AVBD_ROW_STRIDE;
-        let oks = max_bodies as u64 * F32_BYTES;
-        // Index list: a length header plus one word per roster slot, padded so
-        // the next slot's binding offset stays aligned.
-        let alignment = limits.min_storage_buffer_offset_alignment as u64;
-        let indices = index_slot_stride(max_bodies, alignment);
-        // Each slot is bound as its own buffer range, so the per-slot size is
-        // what `max_storage_buffer_binding_size` limits.
-        for (resource, per_slot) in [
-            ("systems binding size", systems),
-            ("rows binding size", rows),
-            ("indices binding size", indices),
-        ] {
-            if per_slot > binding_limit {
-                return Err(GpuDispatchError::CapacityExceeded {
-                    resource,
-                    needed: per_slot,
-                    capacity: binding_limit,
-                });
-            }
-        }
-        // Slot offsets are `slot * per_slot`; every per-slot stride must be a
-        // multiple of the device's storage-buffer offset alignment or the
-        // second slot's binding is invalid.
-        debug_assert_eq!(
-            systems % alignment,
-            0,
-            "systems slot stride {systems} is not a multiple of {alignment}"
-        );
-        debug_assert_eq!(
-            rows % alignment,
-            0,
-            "rows slot stride {rows} is not a multiple of {alignment}"
-        );
-        Ok((
-            SlotSizes {
-                systems,
-                rows,
-                indices,
-                oks,
-            },
-            buffer_limit,
-        ))
+        let sizes = color_slot_sizes(
+            max_bodies,
+            max_rows,
+            limits.max_storage_buffer_binding_size,
+            limits.min_storage_buffer_offset_alignment as u64,
+        )?;
+        Ok((sizes, limits.max_buffer_size))
     }
 
     /// Allocate one slot generation's systems, rows, index-list and
@@ -2588,7 +2530,9 @@ impl WgpuAvbdMultiSolver {
     ///
     /// # Errors
     /// Returns [`GpuDispatchError::StorageBufferLimit`] when the device cannot
-    /// bind all seven storage buffers used by the multi-row kernel.
+    /// bind all seven storage buffers used by the multi-row kernel, and
+    /// [`GpuDispatchError::SlotAlignment`] when a colour-slot stride is not a
+    /// multiple of the device's storage-buffer offset alignment.
     // qual:allow(iosp) reason: "device-scene constructor: limit check, shader/layout setup and buffer allocation are the stages of one setup"
     pub fn new_with_scene_capacity(
         device: std::sync::Arc<wgpu::Device>,
@@ -3839,12 +3783,80 @@ mod scene_capacity_tests {
             })
         ));
     }
+
+    #[test]
+    fn colour_slot_plan_rejects_unaligned_systems_stride() {
+        let bodies = MIN_BUFFER_CAP;
+        let systems = bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE;
+        // An alignment that does not divide the systems stride trips the
+        // systems check in both debug and release builds.
+        let alignment = systems + 1;
+        assert!(matches!(
+            color_slot_sizes(bodies, MIN_BUFFER_CAP, u64::MAX, alignment),
+            Err(GpuDispatchError::SlotAlignment {
+                slot: "systems",
+                stride,
+                alignment: reported,
+            }) if stride == systems && reported == alignment
+        ));
+    }
+
+    #[test]
+    fn colour_slot_plan_rejects_unaligned_rows_stride() {
+        let bodies = MIN_BUFFER_CAP;
+        let systems = bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE;
+        let rows = bodies as u64 * GPU_AVBD_ROW_STRIDE;
+        // The systems stride is an exact multiple while rows is not.
+        let alignment = systems;
+        assert!(!rows.is_multiple_of(alignment));
+        assert!(matches!(
+            color_slot_sizes(bodies, bodies, u64::MAX, alignment),
+            Err(GpuDispatchError::SlotAlignment {
+                slot: "rows",
+                stride,
+                alignment: reported,
+            }) if stride == rows && reported == alignment
+        ));
+    }
+
+    #[test]
+    fn colour_slot_plan_accepts_aligned_and_zero_caps() {
+        let sizes = color_slot_sizes(MIN_BUFFER_CAP, MIN_BUFFER_CAP, u64::MAX, 256)
+            .expect("minimum capacity is 256-byte aligned");
+        assert!(sizes.systems.is_multiple_of(256));
+        assert!(sizes.rows.is_multiple_of(256));
+        assert!(sizes.indices.is_multiple_of(256));
+        let empty = color_slot_sizes(0, 0, 1024, 256).expect("zero caps are valid");
+        assert_eq!(empty.systems, 0);
+        assert_eq!(empty.rows, 0);
+        assert_eq!(empty.oks, 0);
+    }
+
+    #[test]
+    fn colour_slot_plan_reports_overflow_as_capacity_errors() {
+        assert!(matches!(
+            color_slot_sizes(usize::MAX, 0, u64::MAX, 256),
+            Err(GpuDispatchError::CapacityExceeded {
+                resource: "systems binding size",
+                needed: u64::MAX,
+                ..
+            })
+        ));
+        assert!(matches!(
+            color_slot_sizes(0, usize::MAX, u64::MAX, 256),
+            Err(GpuDispatchError::CapacityExceeded {
+                resource: "rows binding size",
+                needed: u64::MAX,
+                ..
+            })
+        ));
+    }
 }
 
 #[cfg(test)]
 mod inertia_parity_tests {
     use super::*;
-    use crate::avbd::{quat_integrate, world_inertia};
+    use crate::avbd::{AvbdEngine, quat_integrate, world_inertia};
     use crate::body::RigidBody;
     use crate::engine::PhysicsEngine;
     use glam::{Quat, Vec3};

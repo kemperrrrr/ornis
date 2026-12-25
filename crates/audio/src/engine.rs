@@ -4,7 +4,8 @@
 //! [`step`](AudioEngine::step) scans entities carrying an [`AudioSource`],
 //! submits a mix input once for every source newly entering
 //! [`AudioState::Playing`] (spatial parameters derived relative to the
-//! listener) and untracks paused, stopped or despawned entities. Clip
+//! listener), forwards live [`AudioSource::pitch`] changes to the active
+//! voice and untracks paused, stopped or despawned entities. Clip
 //! registration ids are never reused.
 
 use std::collections::HashMap;
@@ -14,23 +15,32 @@ use ornis_core::{Entity, SmartStore};
 use ornis_gameplay::Position;
 
 use crate::backend::{AudioBackend, AudioBackendTrait};
-use crate::source::{AudioClip, AudioSource, AudioState, ClipId, MixInput, SpatialParams};
+use crate::source::{
+    AudioClip, AudioSource, AudioState, ClipId, MixInput, SpatialParams, VoiceId, normalize_pitch,
+};
 
 /// Listener distance below which azimuth is treated as undefined (m).
 const SPATIAL_NEAR_EPS: f32 = 0.001;
+
+/// Live voice state tracked per playing entity for change detection.
+struct ActivePlayback {
+    voice: VoiceId,
+    pitch: f32,
+}
 
 /// Bridges the ECS world and the audio backend.
 ///
 /// Each [`step`](AudioEngine::step) scans every entity carrying an
 /// [`AudioSource`]: entities newly marked [`AudioState::Playing`] get their
 /// mix input (with spatial parameters derived relative to the listener)
-/// submitted to the backend once, then tracked as active; paused/stopped or
-/// despawned entities are untracked. Clip storage is owned here and
-/// referenced by registration index.
+/// submitted to the backend once, then tracked as active; active sources
+/// whose pitch changed receive a `set_pitch` update without restarting the
+/// clip; paused/stopped or despawned entities are untracked. Clip storage
+/// is owned here and referenced by registration index.
 pub struct AudioEngine {
     backend: Box<dyn AudioBackendTrait>,
     clips: Vec<AudioClip>,
-    active: HashMap<Entity, ClipId>,
+    active: HashMap<Entity, ActivePlayback>,
     _listener_pos: Vec3,
     _listener_gain: f32,
 }
@@ -91,11 +101,25 @@ impl AudioEngine {
         &*self.backend
     }
 
-    /// One frame of orchestration: submit newly-playing sources, drop
-    /// stopped/paused/despawned ones. Cheap no-op when no [`AudioSource`]
-    /// lane exists in `store`.
+    /// One frame of orchestration: submit newly-playing sources, push live
+    /// pitch changes to already-playing voices, drop stopped/paused/despawned
+    /// ones. Cheap no-op when no [`AudioSource`] lane exists in `store`.
     pub fn step(&mut self, store: &SmartStore) {
         self.update_sources(store);
+    }
+
+    /// Forward a changed (already normalized) pitch to an already-active
+    /// voice without replaying the clip. Returns `true` when `entity` is
+    /// already tracked as playing.
+    fn sync_live_pitch(&mut self, entity: Entity, pitch: f32) -> bool {
+        let Some(active) = self.active.get_mut(&entity) else {
+            return false;
+        };
+        if active.pitch != pitch {
+            self.backend.set_pitch(active.voice, pitch);
+            active.pitch = pitch;
+        }
+        true
     }
 
     fn update_sources(&mut self, store: &SmartStore) {
@@ -129,7 +153,7 @@ impl AudioEngine {
                         _ => continue,
                     };
 
-                    if self.active.contains_key(&entity) {
+                    if self.sync_live_pitch(entity, normalize_pitch(source.pitch)) {
                         continue;
                     }
 
@@ -157,8 +181,9 @@ impl AudioEngine {
                     let mut input = MixInput::new(&self.clips[clip_id.index()], source, spatial);
                     // Master listener gain ducks every source equally.
                     input.volume *= self._listener_gain;
-                    self.backend.play(input);
-                    self.active.insert(entity, clip_id);
+                    let pitch = input.pitch;
+                    let voice = self.backend.play(input);
+                    self.active.insert(entity, ActivePlayback { voice, pitch });
                 }
                 AudioState::Stopped | AudioState::Paused => {
                     self.active.remove(&entity);
@@ -174,21 +199,30 @@ impl AudioEngine {
 mod tests {
     use super::*;
 
-    /// Records every `play` call so the engine's orchestration can be
-    /// asserted without a real audio device.
+    /// Records every `play` call and live pitch update so the engine's
+    /// orchestration can be asserted without a real audio device.
     struct MockBackend {
         plays: Vec<MixInput>,
+        pitch_updates: Vec<(VoiceId, f32)>,
     }
 
     impl MockBackend {
         fn new() -> Self {
-            Self { plays: Vec::new() }
+            Self {
+                plays: Vec::new(),
+                pitch_updates: Vec::new(),
+            }
         }
     }
 
     impl AudioBackendTrait for MockBackend {
-        fn play(&mut self, input: MixInput) {
+        fn play(&mut self, input: MixInput) -> VoiceId {
+            let voice = VoiceId::from_raw(self.plays.len() as u64);
             self.plays.push(input);
+            voice
+        }
+        fn set_pitch(&mut self, voice: VoiceId, pitch: f32) {
+            self.pitch_updates.push((voice, pitch));
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self
@@ -337,5 +371,97 @@ mod tests {
         let mock = engine.backend().as_any();
         let mock = mock.downcast_ref::<MockBackend>().expect("backend is mock");
         assert_eq!(mock.plays.len(), 1);
+    }
+
+    fn set_pitch_in_store(store: &SmartStore, entity: Entity, pitch: f32) {
+        let mut lane = store
+            .write_lane::<AudioSource>()
+            .expect("AudioSource lane registered");
+        lane.get_mut(entity).expect("source entity present").pitch = pitch;
+    }
+
+    #[test]
+    fn step_passes_initial_pitch_and_updates_live_voice() {
+        let mut engine = AudioEngine::with_backend(Box::new(MockBackend::new()));
+        let clip_id = engine.register_clip(sample_clip());
+
+        let mut store = SmartStore::new();
+        store.register::<AudioSource>();
+        let a = store.create_entity();
+        let mut sa = playing_source(clip_id, false);
+        sa.pitch = 1.5;
+        store.insert(a, sa);
+        let b = store.create_entity();
+        store.insert(b, playing_source(clip_id, false));
+
+        engine.step(&store);
+        {
+            let mock = engine
+                .backend()
+                .as_any()
+                .downcast_ref::<MockBackend>()
+                .expect("backend is mock");
+            assert_eq!(mock.plays.len(), 2);
+            assert_eq!(mock.plays[0].pitch, 1.5);
+            assert_eq!(mock.plays[1].pitch, 1.0);
+            assert!(mock.pitch_updates.is_empty());
+        }
+
+        // Live change on b only; a unchanged. Second identical step is a no-op.
+        set_pitch_in_store(&store, b, 2.0);
+        engine.step(&store);
+        engine.step(&store);
+        {
+            let mock = engine
+                .backend()
+                .as_any()
+                .downcast_ref::<MockBackend>()
+                .expect("backend is mock");
+            assert_eq!(mock.plays.len(), 2, "pitch change must not restart clip");
+            assert_eq!(mock.pitch_updates, vec![(VoiceId::from_raw(1), 2.0)]);
+        }
+
+        // Invalid pitch normalizes to 1.0 on both engine and backend.
+        set_pitch_in_store(&store, b, f32::NAN);
+        engine.step(&store);
+        set_pitch_in_store(&store, b, -3.0); // normalizes to same 1.0 -> deduped
+        engine.step(&store);
+        let mock = engine
+            .backend()
+            .as_any()
+            .downcast_ref::<MockBackend>()
+            .expect("backend is mock");
+        assert_eq!(
+            mock.pitch_updates,
+            vec![(VoiceId::from_raw(1), 2.0), (VoiceId::from_raw(1), 1.0)]
+        );
+    }
+
+    #[test]
+    fn stopped_source_receives_no_further_pitch_updates() {
+        let mut engine = AudioEngine::with_backend(Box::new(MockBackend::new()));
+        let clip_id = engine.register_clip(sample_clip());
+
+        let mut store = SmartStore::new();
+        store.register::<AudioSource>();
+        let e = store.create_entity();
+        store.insert(e, playing_source(clip_id, false));
+
+        engine.step(&store);
+        {
+            let mut lane = store.write_lane::<AudioSource>().expect("lane");
+            lane.get_mut(e).expect("entity").state = AudioState::Stopped;
+        }
+        engine.step(&store);
+        set_pitch_in_store(&store, e, 2.5);
+        engine.step(&store);
+
+        let mock = engine
+            .backend()
+            .as_any()
+            .downcast_ref::<MockBackend>()
+            .expect("backend is mock");
+        assert_eq!(mock.plays.len(), 1);
+        assert!(mock.pitch_updates.is_empty());
     }
 }

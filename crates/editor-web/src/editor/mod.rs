@@ -17,6 +17,7 @@ use web_sys::{KeyboardEvent, MessageEvent, WebSocket};
 use crate::editor::actions::{
     new_empty_project, open_scene, prompt_open_scene, save_scene_spawn, toggle_pause, toggle_play,
 };
+use crate::editor::bake::BakeDialog;
 use crate::editor::browser::BrowserPanel;
 use crate::editor::hierarchy::Hierarchy;
 use crate::editor::inspector::Inspector;
@@ -29,6 +30,7 @@ use crate::state::{
 use crate::{transport, viewport};
 
 mod actions;
+mod bake;
 mod browser;
 pub(crate) mod game;
 mod hierarchy;
@@ -72,6 +74,7 @@ pub fn Editor() -> Element {
     let state = store.read();
     let hide_left = state.hide_left;
     let hide_right = state.hide_right;
+    let bake_open = state.bake_open;
     drop(state);
 
     let mut layout_class = String::from("layout");
@@ -96,6 +99,9 @@ pub fn Editor() -> Element {
             ViewportChrome {}
             BrowserPanel {}
             Inspector {}
+            if bake_open {
+                BakeDialog {}
+            }
         }
     }
 }
@@ -236,8 +242,9 @@ fn install_shortcuts(mut store: Store) {
             return;
         }
         if key == "Escape" {
-            // Escape closes the component picker (the only open overlay).
+            // Escape closes open overlays (component picker, bake dialog).
             store.write().close_picker();
+            store.write().close_bake();
             return;
         }
         if !(event.meta_key() || event.ctrl_key()) {

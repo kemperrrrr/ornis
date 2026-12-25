@@ -92,13 +92,22 @@ pub fn TopRow() -> Element {
                 }
                 CommandPalette {}
             }
-            if hide_right {
+            div { class: "top-right-actions",
                 button {
-                    class: "ghost docked",
-                    id: "toggle-right",
-                    title: "Expand panel",
-                    onclick: move |_| store.write().hide_right = false,
-                    Icon { name: "dock-right" }
+                    class: "bake-button",
+                    id: "btn-bake-scene",
+                    title: "Bake scene to a standalone .ron (bake_scene)",
+                    onclick: move |_| store.write().open_bake(),
+                    "Bake"
+                }
+                if hide_right {
+                    button {
+                        class: "ghost docked",
+                        id: "toggle-right",
+                        title: "Expand panel",
+                        onclick: move |_| store.write().hide_right = false,
+                        Icon { name: "dock-right" }
+                    }
                 }
             }
         }
@@ -112,7 +121,7 @@ fn CommandPalette() -> Element {
     let mut text = use_signal(String::new);
 
     rsx! {
-        label { class: "search palette", title: "Command Palette (Ctrl/⌘+K)",
+        label { class: "search palette", title: "Command Palette (Ctrl/⌘+K) — save, reload, load <path>, bake, add, delete",
             Icon { name: "search" }
             input {
                 id: "command-palette",
@@ -146,6 +155,7 @@ fn CommandPalette() -> Element {
                             send_command(store, EditorCommand::CreateEntity, json!({"name": "Entity"}), true);
                         }
                         "delete" => delete_selected(store),
+                        "bake" | "bake_scene" => store.write().open_bake(),
                         _ => store.write().log(format!("unknown command: {command}"), true),
                     }
                 },

@@ -84,11 +84,11 @@ pub(crate) use avbd::GPU_BOOL_THRESHOLD;
 pub use avbd::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_SCENE_DUAL_ENTRY, AVBD_STUB_ENTRY,
     GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GpuAvbdColorInput,
-    GpuAvbdDispatch, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneId,
-    GpuAvbdSceneInput, GpuAvbdStagedInput, GpuAvbdStub, GpuAvbdSystem, GpuStepProfile,
-    GpuSweepProfile, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver, WgpuAvbdSolver,
-    avbd_diag_solve_cpu, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
-    avbd_row_wgsl, avbd_scene_dual_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
+    GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneId, GpuAvbdSceneInput,
+    GpuAvbdStagedInput, GpuAvbdSystem, GpuStepProfile, GpuSweepProfile,
+    MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
+    avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl,
+    avbd_scene_dual_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
     avbd_stamp_angular_row_cpu, avbd_stamp_row_cpu, avbd_stub_wgsl,
 };
 pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
@@ -297,6 +297,20 @@ pub enum GpuDispatchError {
         needed: u64,
         /// Available size.
         capacity: u64,
+    },
+    /// A per-slot stride is not a multiple of the device's storage-buffer
+    /// offset alignment, so binding the slot at `slot * stride` would be
+    /// invalid.
+    #[error(
+        "{slot} slot stride {stride} is not a multiple of the storage-buffer offset alignment {alignment}"
+    )]
+    SlotAlignment {
+        /// Slot buffer being bound (`systems` or `rows`).
+        slot: &'static str,
+        /// Per-slot stride in bytes.
+        stride: u64,
+        /// Device `min_storage_buffer_offset_alignment` in bytes.
+        alignment: u64,
     },
     /// A scene-enabled system carries residual data instead of body velocities.
     #[error("scene-enabled systems require body-state velocities in the state slot")]
