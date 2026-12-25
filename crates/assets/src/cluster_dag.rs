@@ -96,6 +96,7 @@ mod bvh;
 mod gpu;
 mod group;
 mod input;
+mod provenance;
 mod reduce;
 mod select;
 
@@ -107,6 +108,7 @@ pub use gpu::{
 pub use input::DagAttributes;
 pub(crate) use input::DagOptions;
 use input::{ATTRIBUTES, Corner};
+pub use provenance::{DagProvenance, DagReduction};
 pub use select::DagView;
 
 /// A point or offset in object space.
@@ -227,6 +229,36 @@ impl ClusterDag {
         attributes: &DagAttributes<'_>,
         options: &DagOptions,
     ) -> Self {
+        Self::build_internal(positions, indices, attributes, options, None)
+    }
+
+    /// Build an identical DAG while collecting a research-only reduction trace.
+    /// The trace checks a combinatorial frontier, not geometric coverage or
+    /// seam safety. Normal builds do not allocate this trace.
+    #[must_use]
+    pub fn build_with_provenance(
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        attributes: &DagAttributes<'_>,
+    ) -> (Self, DagProvenance) {
+        let mut trace = DagProvenance::default();
+        let dag = Self::build_internal(
+            positions,
+            indices,
+            attributes,
+            &DagOptions::DEFAULT,
+            Some(&mut trace),
+        );
+        (dag, trace)
+    }
+
+    fn build_internal(
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        attributes: &DagAttributes<'_>,
+        options: &DagOptions,
+        mut trace: Option<&mut DagProvenance>,
+    ) -> Self {
         let mut dag = Self::default();
         // Bad attributes leave no vertex, so no cluster.
         let corners = attributes.corners(positions).unwrap_or_default();
@@ -237,6 +269,9 @@ impl ClusterDag {
         };
         dag.clusters.levels.push(leaves.clone());
         dag.lods = dag.clusters.meshlets.iter().map(ClusterLod::leaf).collect();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.leaves = leaves.clone();
+        }
         if leaves.is_empty() {
             return dag;
         }
@@ -256,12 +291,16 @@ impl ClusterDag {
             if pending.len() <= 1 {
                 break;
             }
-            let Some(next) = dag.round(&source, &pending, &mut simplified) else {
+            let Some(next) = dag.round(&source, &pending, &mut simplified, trace.as_deref_mut())
+            else {
                 break;
             };
             pending = next;
         }
         dag.bvh = DagBvh::build(&dag, simplified);
+        if let Some(trace) = trace {
+            trace.count = dag.clusters.meshlets.len();
+        }
         dag
     }
 
@@ -296,6 +335,7 @@ impl ClusterDag {
         source: &Source<'_>,
         pending: &[u32],
         simplified: &mut Vec<SimplifiedGroup>,
+        mut trace: Option<&mut DagProvenance>,
     ) -> Option<Vec<u32>> {
         let size = source.options.group_size;
         let groups = group::partition(&self.clusters, source.weld, pending, size);
@@ -304,7 +344,14 @@ impl ClusterDag {
         let level = self.clusters.levels.len();
         let mut stuck = Vec::new();
         for members in groups {
+            let first_output = self.clusters.meshlets.len() as u32;
             if self.reduce(source, &locked, &members) {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.reductions.push(DagReduction {
+                        inputs: members.clone(),
+                        outputs: first_output..self.clusters.meshlets.len() as u32,
+                    });
+                }
                 simplified.push(SimplifiedGroup { level, members });
             } else {
                 stuck.extend(members);

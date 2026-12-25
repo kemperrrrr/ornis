@@ -1,6 +1,7 @@
 //! CPU research: sampled surface distances and posed edge gaps on static cuts.
 mod junctions;
 mod pose_selection;
+mod replacement_audit;
 mod seams;
 mod surface;
 
@@ -22,12 +23,17 @@ struct Cut {
     triangles: Vec<[u32; 3]>,
     levels: BTreeSet<usize>,
     owners: Vec<usize>,
+    clusters: Vec<u32>,
+    frontier: bool,
+    replacements_ok: bool,
+    reductions_used: usize,
 }
 
 struct Fixture<'a> {
     mesh: &'a LoadedMesh,
     source: Vec<[u32; 3]>,
     cuts: Vec<Cut>,
+    reduction_audit: replacement_audit::Audit,
 }
 
 fn mannequin() -> (ornis_gltf::Model, Skeleton) {
@@ -90,7 +96,7 @@ fn build_cut_for_view(dag: &ClusterDag, view: &DagView) -> Cut {
     let mut levels = BTreeSet::new();
     let mut triangles = Vec::new();
     let mut owners = Vec::new();
-    for index in selected {
+    for &index in &selected {
         let level = clusters
             .levels
             .iter()
@@ -108,12 +114,16 @@ fn build_cut_for_view(dag: &ClusterDag, view: &DagView) -> Cut {
         triangles,
         levels,
         owners,
+        clusters: selected,
+        frontier: false,
+        replacements_ok: false,
+        reductions_used: 0,
     }
 }
 
 fn fixture<'a>(mesh: &'a LoadedMesh, center: Vec3, extent: f32) -> Fixture<'a> {
     assert!(mesh.morph_targets.is_empty());
-    let dag = ClusterDag::build_with_attributes(
+    let (dag, history) = ClusterDag::build_with_provenance(
         &mesh.positions,
         &mesh.indices,
         &DagAttributes {
@@ -121,13 +131,23 @@ fn fixture<'a>(mesh: &'a LoadedMesh, center: Vec3, extent: f32) -> Fixture<'a> {
             uvs: mesh.uvs.as_deref(),
         },
     );
+    let reduction_audit = replacement_audit::measure(&dag, &history);
     let cuts = [1.5_f32, 8.0, 100.0]
-        .map(|distance| build_cut(&dag, center + Vec3::Z * (extent * distance)))
+        .map(|distance| {
+            let mut cut = build_cut(&dag, center + Vec3::Z * (extent * distance));
+            if let Some(groups) = history.frontier_reductions(&cut.clusters) {
+                cut.frontier = true;
+                cut.reductions_used = groups.len();
+                cut.replacements_ok = reduction_audit.all_used_pass(&groups);
+            }
+            cut
+        })
         .into();
     Fixture {
         mesh,
         source: source_triangles(mesh),
         cuts,
+        reduction_audit,
     }
 }
 

@@ -129,15 +129,21 @@ fn assess(
     posed: &[Vec3],
     extent: f32,
     timing: &mut Timings,
-) -> (Vec<Candidate>, Vec<Candidate>, String) {
+) -> (Vec<Candidate>, Vec<Candidate>, Vec<Candidate>, String) {
     let start = Instant::now();
     let source = Surface::try_new(&f.source, posed);
     timing.build += start.elapsed();
     let Some(source) = source else {
-        return (Vec::new(), Vec::new(), "invalid_source".to_owned());
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            "invalid_source".to_owned(),
+        );
     };
     let mut candidates = Vec::new();
     let mut edge_only = Vec::new();
+    let mut lineage_only = Vec::new();
     let source_view = seams::MeshView {
         raw: &f.mesh.positions,
         posed,
@@ -171,6 +177,7 @@ fn assess(
         let Some(target) = target else {
             candidates.push(candidate);
             edge_only.push(candidate);
+            lineage_only.push(candidate);
             write!(details, " cut{index}=invalid").unwrap();
             continue;
         };
@@ -221,16 +228,21 @@ fn assess(
             uniform_level: edge_result.is_ok(),
             ..candidate
         });
+        lineage_only.push(Candidate {
+            bound: conservative_a.max(conservative_b),
+            uniform_level: cut.frontier && cut.replacements_ok && edge_result.is_ok(),
+            ..candidate
+        });
         write!(
             details,
-            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/oracle64:{:.9}/{:.9}/outward:{conservative_a:.9}/{conservative_b:.9}/cheap:{cheap_a:.9}/{cheap_b:.9}/levels:{:?}/edge:{edge_result:?}/sameidx:{}",
+            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/oracle64:{:.9}/{:.9}/outward:{conservative_a:.9}/{conservative_b:.9}/cheap:{cheap_a:.9}/{cheap_b:.9}/levels:{:?}/edge:{edge_result:?}/frontier:{}/groups:{}/used:{}/sameidx:{}",
             cut.triangles.len(),
-            reference_a.max, reference_b.max, cut.levels,
+            reference_a.max, reference_b.max, cut.levels, cut.frontier, cut.replacements_ok, cut.reductions_used,
             same_indexed_triangles(&f.source, &cut.triangles)
         )
         .unwrap();
     }
-    (candidates, edge_only, details)
+    (candidates, edge_only, lineage_only, details)
 }
 
 // Compares the f32 CPU result with an f64 evaluation using the same rounded
@@ -282,7 +294,7 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
         .map(|(f, p)| assess(f, p, extent, &mut timing))
         .collect();
     let mut choices = Vec::new();
-    for (index, (candidates, hypothetical, detail)) in results.iter().enumerate() {
+    for (index, (candidates, hypothetical, lineage, detail)) in results.iter().enumerate() {
         let mut budgets = String::new();
         for fraction in BUDGETS {
             let choice = choose(
@@ -306,9 +318,15 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
                 true,
                 Assurance::Experimental,
             );
+            let traced = choose(
+                lineage,
+                f64::from(extent) * fraction,
+                true,
+                Assurance::Experimental,
+            );
             write!(
                 budgets,
-                " {fraction:.3}={choice:?}/edge_only:{provisional:?}"
+                " {fraction:.3}={choice:?}/edge_only:{provisional:?}/trace_only:{traced:?}"
             )
             .unwrap();
             if fraction == 0.01 {
@@ -388,6 +406,16 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
     let (center, extent) = view_origin(&meshes);
     let build = Instant::now();
     let fixtures: Vec<_> = meshes.iter().map(|m| fixture(m, center, extent)).collect();
+    for (primitive, fixture) in fixtures.iter().enumerate() {
+        let report = &fixture.reduction_audit;
+        note(
+            "Provenance fixture",
+            &format!(
+                "model={label} p{primitive} groups={} exact_boundaries={} first_failure={:?}",
+                report.groups, report.passed, report.first_failure
+            ),
+        );
+    }
     note(
         "Expanded pose fixture",
         &format!(

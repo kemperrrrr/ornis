@@ -1,6 +1,6 @@
 //! Actual DAG-selected mixed cut on a single synthetic sphere primitive.
 use super::super::{
-    build_cut_for_view, junctions,
+    build_cut_for_view, junctions, replacement_audit,
     seams::{self, MeshView},
 };
 use super::{Assurance, Candidate, Choice, choose, edge_audit};
@@ -44,7 +44,7 @@ fn sphere() -> (Vec<[f32; 3]>, Vec<u32>) {
 #[test]
 fn real_dag_mixed_cut_is_inspected_and_rejected() {
     let (raw, indices) = sphere();
-    let dag = ClusterDag::build_with_attributes(
+    let (dag, history) = ClusterDag::build_with_provenance(
         &raw,
         &indices,
         &DagAttributes {
@@ -52,6 +52,7 @@ fn real_dag_mixed_cut_is_inspected_and_rejected() {
             uvs: None,
         },
     );
+    let reduction_audit = replacement_audit::measure(&dag, &history);
     let source: Vec<_> = indices
         .chunks_exact(3)
         .map(|t| [t[0], t[1], t[2]])
@@ -89,7 +90,11 @@ fn real_dag_mixed_cut_is_inspected_and_rejected() {
         let seam = seams::measure(&[candidate], &[reference]);
         let junction = junctions::measure(&[candidate]);
         let edge = edge_audit::check(&reference, &candidate);
-        writeln!(std::io::stderr(), "::notice title=Mixed DAG::distance={distance} levels={:?} tris={} source={} unmatched={} raw_delta={} cluster_gaps={} split_candidates={} split_gaps={} edge={edge:?}", cut.levels, cut.triangles.len(), source.len(), seam.raw_unmatched, seam.raw_boundary_delta, seam.gapped_cluster, junction.cluster_candidates, junction.cluster_gaps).expect("diagnostic");
+        let used = history
+            .frontier_reductions(&cut.clusters)
+            .expect("real DAG cut is a frontier");
+        let groups_ok = reduction_audit.all_used_pass(&used);
+        writeln!(std::io::stderr(), "::notice title=Mixed DAG::distance={distance} levels={:?} tris={} source={} unmatched={} raw_delta={} cluster_gaps={} split_candidates={} split_gaps={} edge={edge:?} frontier=true groups_ok={groups_ok} used={} total_groups={} passed_groups={}", cut.levels, cut.triangles.len(), source.len(), seam.raw_unmatched, seam.raw_boundary_delta, seam.gapped_cluster, junction.cluster_candidates, junction.cluster_gaps, used.len(), reduction_audit.groups, reduction_audit.passed).expect("diagnostic");
         let unconfirmed = Candidate {
             triangles: cut.triangles.len(),
             bound: 0.0,
