@@ -1,4 +1,7 @@
 //! Slow, explicitly invoked multi-model research probe; not a runtime path.
+mod animation;
+
+use animation::blended_palette;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -6,12 +9,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
-use ornis_animation::{JointTrs, SkelClip};
 use ornis_app::anim_wiring::{skel_clip_from_loaded, skeleton_from_loaded};
 
-use super::super::super::{
-    Skeleton, canonical_staged_weights, palette, palette_from_locals, sample_locals, skin,
-};
+use super::super::super::{Skeleton, canonical_staged_weights, palette, skin};
 use super::super::{Fixture, fixture_with_builder, junctions, seams, surface, view_origin};
 use super::identity::same_indexed_triangles;
 use super::{
@@ -371,26 +371,6 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
             &format!("{label} {}", seam_report(fixtures, &posed, &mixed)),
         );
     }
-}
-
-fn blended_palette(
-    skeleton: &Skeleton,
-    a: &SkelClip,
-    b: &SkelClip,
-    weight: f32,
-) -> Vec<glam::Mat4> {
-    let a = sample_locals(skeleton, Some((a, a.duration * 0.25)));
-    let b = sample_locals(skeleton, Some((b, b.duration * 0.25)));
-    let locals: Vec<_> = a
-        .iter()
-        .zip(&b)
-        .map(|(a, b)| JointTrs {
-            translation: a.translation.lerp(b.translation, weight),
-            rotation: a.rotation.slerp(b.rotation, weight),
-            scale: a.scale.lerp(b.scale, weight),
-        })
-        .collect();
-    palette_from_locals(skeleton, &locals)
 }
 
 fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str], indexed: bool) {

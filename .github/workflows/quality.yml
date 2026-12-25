@@ -42,55 +42,6 @@ permissions:
   contents: read
 
 jobs:
-  pose-research-temporary:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      CARGO_INCREMENTAL: 0
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift
-      - name: Install system dependencies
-        run: .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config mesa-vulkan-drivers mold libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: quality
-      - name: Run expanded CPU study and publish compact report
-        shell: bash
-        run: |
-          mkdir -p target
-          set +e
-          cargo test --locked --release -p ornis-assets indexed_experiment_preserves_each_accepted_group_boundary -- --nocapture > target/pose-study.log 2>&1
-          status=$?
-          if [ "$status" -eq 0 ]; then
-            cargo test --locked --release -p ornis-app --test cluster_dag_skinning real_dag_mixed_cut_is_inspected_and_rejected -- --nocapture >> target/pose-study.log 2>&1
-            status=$?
-          fi
-          if [ "$status" -eq 0 ]; then
-            cargo test --locked --release -p ornis-app --test cluster_dag_skinning expanded_pose_study -- --ignored --nocapture >> target/pose-study.log 2>&1
-            status=$?
-          fi
-          if [ "$status" -eq 0 ]; then
-            echo "=== INDEXED EXPERIMENT ===" >> target/pose-study.log
-            ORNIS_INDEXED_EXPERIMENT=1 cargo test --locked --release -p ornis-app --test cluster_dag_skinning expanded_pose_study -- --ignored --nocapture >> target/pose-study.log 2>&1
-            status=$?
-          fi
-          python3 -c 'import base64,gzip,pathlib; b,sep,e=pathlib.Path("target/pose-study.log").read_bytes().partition(b"=== INDEXED EXPERIMENT ==="); keep=lambda raw,terms: b"\n".join(l for l in raw.splitlines() if any(t in l for t in terms)); a=(b"Provenance fixture",b"test result"); o=keep(b,a)+b"\n"+sep+b"\n"+keep(e,a+(b"Expanded pose selection",b"Expanded pose seams and timing",b"Expanded pose trace-only seams")); s=base64.b64encode(gzip.compress(o,9)).decode(); [print(f"::notice title=pose-study-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]' || exit $?
-          exit "$status"
-      - name: Upload study output
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: expanded-pose-study
-          path: target/pose-study.log
-          if-no-files-found: warn
-
   # Approval is per-head: the owner's `baseline-bump-approved` label must
   # not carry over to a later push (or a reopen after pushes to a closed
   # PR, which fire no `synchronize`) that grows the baseline further.
@@ -239,10 +190,6 @@ jobs:
 
       - name: Verify rustqual version (vendored fork)
         run: ./third_party/rustqual/target/release/rustqual --version
-      - name: Temporary quality diagnostics
-        run: |
-          ./third_party/rustqual/target/release/rustqual --format json --no-fail > /tmp/rq.json
-          python3 -c 'import json,gzip,base64; d=json.load(open("/tmp/rq.json")); match=lambda v: "cluster_dag" in json.dumps(v) or "skin_quality" in json.dumps(v); o={k:[v for v in d.get(k,[]) if match(v)] for k in ("fragments","boilerplate","dead_code")}; o["srp"]=[v for v in (d.get("srp") or {}).get("module_warnings",[]) if match(v)]; o["magic"]=[v for v in d.get("functions",[]) if match(v) and (v.get("complexity") or {}).get("magic_numbers")]; s=base64.b64encode(gzip.compress(json.dumps(o).encode())).decode(); [print(f"::notice title=rq-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
 
       # RAT-24: read the owner-approval label live from the PR API instead
       # of the event payload, so labeling needs no workflow trigger (and
