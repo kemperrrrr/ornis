@@ -556,9 +556,9 @@ fn gpu_dispatch_fallback_reason(error: &crate::gpu::GpuDispatchError) -> GpuFall
         | Error::SceneStatePoisoned
         | Error::UnknownDofKind { .. }
         | Error::UnsupportedParticleRow { .. } => GpuFallbackReason::Invariant,
-        Error::StorageBufferLimit { .. } | Error::WorkgroupLimit { .. } => {
-            GpuFallbackReason::DeviceLimit
-        }
+        Error::StorageBufferLimit { .. }
+        | Error::WorkgroupLimit { .. }
+        | Error::SlotAlignment { .. } => GpuFallbackReason::DeviceLimit,
         Error::MapFailed(_)
         | Error::RangeUnavailable(_)
         | Error::CallbackLost
@@ -4458,6 +4458,14 @@ mod contact_scene_tests {
                     actual: crate::gpu::MULTI_REQUIRED_STORAGE_BUFFERS - 1,
                 }
             ),
+            super::GpuFallbackReason::DeviceLimit
+        );
+        assert_eq!(
+            super::gpu_dispatch_fallback_reason(&crate::gpu::GpuDispatchError::SlotAlignment {
+                slot: "systems",
+                stride: 10240,
+                alignment: 4096,
+            }),
             super::GpuFallbackReason::DeviceLimit
         );
         assert_eq!(
