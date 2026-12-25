@@ -1,6 +1,8 @@
 //! Research-only pose-dependent selection from complete precomputed cuts.
 //! Not a runtime algorithm or a floating-point-certified bound.
 
+mod oracle64;
+mod outward;
 mod study;
 use std::fmt::Write as _;
 use std::io::Write as _;

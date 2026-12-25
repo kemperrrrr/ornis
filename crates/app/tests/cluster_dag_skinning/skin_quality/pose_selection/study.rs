@@ -11,7 +11,7 @@ use ornis_app::anim_wiring::{skel_clip_from_loaded, skeleton_from_loaded};
 
 use super::super::super::{Skeleton, palette, palette_from_locals, sample_locals, skin};
 use super::super::{Fixture, fixture, junctions, seams, surface, view_origin};
-use super::{Assurance, Candidate, Choice, Surface, choose, supported, symmetric_bound};
+use super::{Assurance, Candidate, Choice, Surface, choose, oracle64, supported, symmetric_bound};
 
 const BUDGETS: [f64; 4] = [0.005, 0.01, 0.02, 0.05];
 const FRACTIONS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
@@ -113,6 +113,7 @@ struct Timings {
     build: Duration,
     witness: Duration,
     sample: Duration,
+    oracle: Duration,
 }
 
 fn assess(
@@ -132,9 +133,15 @@ fn assess(
     let self_sample = surface::measure(&source, &source).max;
     let (plane_residual, degenerate) = centroid_plane_residual(&f.source, posed);
     timing.sample += start.elapsed();
+    let start = Instant::now();
+    let self_oracle =
+        oracle64::measure(source.triangles(), source.triangles()).expect("finite self oracle");
+    timing.oracle += start.elapsed();
     let mut details = format!(
-        " source_tri={} self_sample={self_sample:.6} centroid_plane64={plane_residual:.3e} degenerate={degenerate}",
-        f.source.len()
+        " source_tri={} self_sample={self_sample:.6} self_oracle64={:.9} oracle_samples={} centroid_plane64={plane_residual:.3e} degenerate={degenerate}",
+        f.source.len(),
+        self_oracle.max,
+        self_oracle.count
     );
     for (index, cut) in f.cuts.iter().enumerate() {
         let start = Instant::now();
@@ -155,6 +162,12 @@ fn assess(
         let sampled_a = surface::measure(&source, &target).max;
         let sampled_b = surface::measure(&target, &source).max;
         timing.sample += start.elapsed();
+        let start = Instant::now();
+        let reference_a =
+            oracle64::measure(source.triangles(), target.triangles()).expect("finite oracle");
+        let reference_b =
+            oracle64::measure(target.triangles(), source.triangles()).expect("finite oracle");
+        timing.oracle += start.elapsed();
         // This is an empirical check, not a floating-point certificate.
         let tolerance = f64::from(extent.max(1.0)) * 1e-4;
         assert!(f64::from(sampled_a) <= a + tolerance);
@@ -165,8 +178,9 @@ fn assess(
         });
         write!(
             details,
-            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/sameidx:{}",
+            " c{index}={}/{a:.6}/{b:.6}/{sampled_a:.6}/{sampled_b:.6}/oracle64:{:.9}/{:.9}/sameidx:{}",
             cut.triangles.len(),
+            reference_a.max, reference_b.max,
             same_indexed_triangles(&f.source, &cut.triangles)
         )
         .unwrap();
@@ -226,11 +240,12 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
     note(
         "Expanded pose seams and timing",
         &format!(
-            "{label} selected={choices:?} skin_ms={:.3} bvh_ms={:.3} witness_ms={:.3} sample_ms={:.3} seam_ms={:.3} {seams}",
+            "{label} selected={choices:?} skin_ms={:.3} bvh_ms={:.3} witness_ms={:.3} sample_ms={:.3} oracle_ms={:.3} seam_ms={:.3} {seams}",
             skin_time.as_secs_f64() * 1000.0,
             timing.build.as_secs_f64() * 1000.0,
             timing.witness.as_secs_f64() * 1000.0,
             timing.sample.as_secs_f64() * 1000.0,
+            timing.oracle.as_secs_f64() * 1000.0,
             seam_time.as_secs_f64() * 1000.0
         ),
     );
