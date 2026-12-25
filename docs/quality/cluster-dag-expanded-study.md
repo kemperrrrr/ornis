@@ -11,7 +11,8 @@ cargo test --release -p ornis-app --test cluster_dag_skinning \
 
 The fixture set contains the existing Quaternius UAL-1 mannequin (two
 primitives; Idle, Dance, Sprint) and Khronos Fox (one primitive; Survey, Walk,
-Run). For each, it tests rest and four fractions of each chosen clip. It uses
+Run). For each, it tests rest, four fractions of each chosen clip, and three channel-wise blends
+between the first two clips sampled at 25% of their durations. It uses
 identity-root CPU palettes and three statically selected complete cuts, and
 reports both directional witness estimates and independently sampled surface
 maxima for each, plus choices at 0.5%, 1%, 2%, and 5% of bind-space extent.
@@ -34,8 +35,9 @@ are reported separately; these are diagnostic counts, not proof of cracks or
 watertightness. In particular the raw edge and junction matching assumptions,
 fixed object-unit tolerances, material boundaries, nonmanifold edges and
 T-junction limitations in `cluster-dag-animated-quality.md` remain in force.
-No transition between clips, mixed per-cluster runtime choice, morph, IK, or
-between-sample pose is covered.
+These three blends are not an exhaustive transition test; mixed per-cluster
+runtime choice, morph, IK, and the continuous space between sampled poses are
+not covered.
 
 Timings separately report skinning, surface/BVH construction, symmetric
 witness computation, sampled validation, and seam diagnostics, in elapsed CPU

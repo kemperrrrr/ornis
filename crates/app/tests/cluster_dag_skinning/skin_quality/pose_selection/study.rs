@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
+use ornis_animation::{JointTrs, SkelClip};
 use ornis_app::anim_wiring::{skel_clip_from_loaded, skeleton_from_loaded};
 
-use super::super::super::{Skeleton, palette, skin};
+use super::super::super::{Skeleton, palette, palette_from_locals, sample_locals, skin};
 use super::super::{Fixture, fixture, junctions, seams, surface, view_origin};
 use super::{Candidate, Choice, Surface, choose, supported, symmetric_bound};
 
@@ -186,6 +187,26 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
     }
 }
 
+fn blended_palette(
+    skeleton: &Skeleton,
+    a: &SkelClip,
+    b: &SkelClip,
+    weight: f32,
+) -> Vec<glam::Mat4> {
+    let a = sample_locals(skeleton, Some((a, a.duration * 0.25)));
+    let b = sample_locals(skeleton, Some((b, b.duration * 0.25)));
+    let locals: Vec<_> = a
+        .iter()
+        .zip(&b)
+        .map(|(a, b)| JointTrs {
+            translation: a.translation.lerp(b.translation, weight),
+            rotation: a.rotation.slerp(b.rotation, weight),
+            scale: a.scale.lerp(b.scale, weight),
+        })
+        .collect();
+    palette_from_locals(skeleton, &locals)
+}
+
 fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
     assert!(!model.primitives.is_empty());
     let first = &model.primitives[0];
@@ -233,6 +254,29 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
                 &pose,
             );
         }
+    }
+    let clips: Vec<_> = clip_names[..2]
+        .iter()
+        .map(|name| {
+            let source = model
+                .skel_clips
+                .iter()
+                .find(|clip| clip.name == *name)
+                .expect("transition clip");
+            skel_clip_from_loaded(source, &HashMap::new())
+        })
+        .collect();
+    for weight in [0.25, 0.5, 0.75] {
+        let pose = blended_palette(&skeleton, &clips[0], &clips[1], weight);
+        evaluate_pose(
+            &format!(
+                "model={label} transition={}->{}@{weight:.2}",
+                clip_names[0], clip_names[1]
+            ),
+            &fixtures,
+            extent,
+            &pose,
+        );
     }
 }
 
