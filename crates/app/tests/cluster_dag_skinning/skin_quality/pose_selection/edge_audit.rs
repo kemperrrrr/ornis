@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_closed_component_is_rejected() {
+    fn component_check_rejects_disconnected_but_misses_touching_shell() {
         let raw = [
             [0., 0., 0.],
             [1., 0., 0.],
@@ -223,50 +223,33 @@ mod tests {
             [3., 0., 1.],
         ];
         let posed: Vec<_> = raw.iter().copied().map(Vec3::from_array).collect();
-        let one = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
-        let mut both = one.to_vec();
-        both.extend(one.iter().map(|t| t.map(|v| v + 4)));
+        let first = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        let mut disconnected = first.to_vec();
+        disconnected.extend(first.iter().map(|t| t.map(|v| v + 4)));
         let source = MeshView {
             raw: &raw,
             posed: &posed,
-            triangles: &both,
+            triangles: &disconnected,
             owners: None,
         };
         assert_eq!(
             check(
                 &source,
                 &MeshView {
-                    triangles: &one,
+                    triangles: &first,
                     ..source
                 }
             ),
             Err(Failure::ComponentsChanged)
         );
-    }
-
-    #[test]
-    fn shared_vertex_component_loss_is_still_a_known_false_negative() {
-        let raw = [
-            [0., 0., 0.],
-            [1., 0., 0.],
-            [0., 1., 0.],
-            [0., 0., 1.],
-            [3., 0., 0.],
-            [3., 1., 0.],
-            [3., 0., 1.],
-        ];
-        let posed: Vec<_> = raw.iter().copied().map(Vec3::from_array).collect();
-        let first = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
-        let mut both = first.to_vec();
-        both.extend([[0, 5, 4], [0, 4, 6], [4, 5, 6], [5, 0, 6]]);
+        let mut touching = first.to_vec();
+        touching.extend([[0, 6, 4], [0, 4, 7], [4, 6, 7], [6, 0, 7]]);
         let source = MeshView {
-            raw: &raw,
-            posed: &posed,
-            triangles: &both,
-            owners: None,
+            triangles: &touching,
+            ..source
         };
         // Sharing vertex 0 makes both closed shells one index component;
-        // this necessary check misses the loss of the second shell.
+        // the necessary check still misses loss of the second shell.
         assert_eq!(
             check(
                 &source,
