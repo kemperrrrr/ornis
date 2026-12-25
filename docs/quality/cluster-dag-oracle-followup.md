@@ -20,8 +20,24 @@ reference. `sample_ms` includes self plus both directions for each cut;
 `oracle_ms` covers the same calls, excluding the shared BVH construction.
 Times are aggregate single observations and are not GPU or M1 measurements.
 Differences include arithmetic, search, and separately rounded sample points.
-The extended fixture run has not yet been completed for this revision; no
-accuracy or speed conclusion can yet be drawn.
+Release probe, GitHub Actions shared Linux runner, run 51767436548 (research
+job passed): medians of one timing per pose, milliseconds. Mannequin uses
+two primitives (16 poses); Fox has one (16); Rigged Figure has one (5).
+
+| Model | f32 sample | f64 brute-force | BVH build | max absolute f32–f64 difference |
+|---|---:|---:|---:|---:|
+| Mannequin | 5.008 | 473.685 | 8.808 | 0.000000563 |
+| Fox | 1.781 | 30.462 | 0.515 | 0.001587 |
+| Rigged Figure | 1.387 | 12.355 | 0.155 | 0.000003 |
+
+Differences are from the displayed rounded directional maxima for all cuts
+and poses, in object units, not pointwise errors. The f32 self-distance for
+Fox reached 0.001587; the f64 self results all printed as 0.000000000
+(less than half the last printed unit), not necessarily mathematically zero.
+Fox cuts are index-identical, so these values do not demonstrate simplification
+quality. The proxy is materially cheaper on these fixtures but its errors,
+sampling gaps and rounding make it unsuitable as a conservative bound. This
+run is not a repeated benchmark or evidence about GPU/M1 performance.
 
 ## Outward witness arithmetic
 

@@ -42,42 +42,6 @@ permissions:
   contents: read
 
 jobs:
-  pose-research-temporary:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      CARGO_INCREMENTAL: 0
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift
-      - name: Install system dependencies
-        run: .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config mesa-vulkan-drivers mold libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          shared-key: quality
-      - name: Run expanded CPU study and publish compact report
-        shell: bash
-        run: |
-          mkdir -p target
-          set +e
-          cargo test --locked --release -p ornis-app --test cluster_dag_skinning expanded_pose_study -- --ignored --nocapture > target/pose-study.log 2>&1
-          status=$?
-          python3 -c 'import base64,gzip,pathlib; s=base64.b64encode(gzip.compress(pathlib.Path("target/pose-study.log").read_bytes())).decode(); [print(f"::notice title=pose-study-{i//2500}::{s[i:i+2500]}") for i in range(0,len(s),2500)]'
-          exit "$status"
-      - name: Upload study output
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: expanded-pose-study
-          path: target/pose-study.log
-          if-no-files-found: warn
-
   # Approval is per-head: the owner's `baseline-bump-approved` label must
   # not carry over to a later push (or a reopen after pushes to a closed
   # PR, which fire no `synchronize`) that grows the baseline further.

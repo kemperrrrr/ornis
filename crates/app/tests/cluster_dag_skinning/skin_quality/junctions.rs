@@ -127,6 +127,21 @@ pub(super) fn measure(meshes: &[MeshView<'_>]) -> JunctionMetrics {
     metrics
 }
 
+// A research-only level guard. A uniform result is not a seam certificate.
+#[derive(Debug, PartialEq, Eq)]
+enum MixedDecision {
+    Source,
+    Uniform,
+}
+
+fn mixed_decision(levels: &[usize]) -> MixedDecision {
+    if !levels.is_empty() && levels.iter().all(|&level| level == levels[0]) {
+        MixedDecision::Uniform
+    } else {
+        MixedDecision::Source
+    }
+}
+
 #[test]
 fn split_cluster_edge_reports_open_and_closed_pose() {
     let raw = [
@@ -152,6 +167,10 @@ fn split_cluster_edge_reports_open_and_closed_pose() {
     let closed = measure(&[view]);
     assert_eq!(closed.cluster_candidates, 2);
     assert_eq!(closed.cluster_gaps, 0);
+    // The long edge is coarse; both opposite edges are fine.
+    assert_eq!(mixed_decision(&[2, 0, 0]), MixedDecision::Source);
+    assert_eq!(mixed_decision(&[0, 0]), MixedDecision::Uniform);
+    assert_eq!(mixed_decision(&[]), MixedDecision::Source);
     let mut opened = posed.clone();
     opened[4].z = 0.25;
     opened[6].z = 0.25;
@@ -161,6 +180,7 @@ fn split_cluster_edge_reports_open_and_closed_pose() {
     }]);
     assert_eq!(result.cluster_candidates, 2);
     assert_eq!(result.cluster_gaps, 2);
+    assert_eq!(mixed_decision(&[2, 0, 0]), MixedDecision::Source);
     assert!((result.max_cluster - 0.25).abs() < 1e-6);
     assert_eq!(result.material_candidates, 0);
 }

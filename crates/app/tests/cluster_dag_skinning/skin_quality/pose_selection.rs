@@ -3,7 +3,6 @@
 
 mod oracle64;
 mod outward;
-mod seam_policy;
 mod study;
 use std::fmt::Write as _;
 use std::io::Write as _;
