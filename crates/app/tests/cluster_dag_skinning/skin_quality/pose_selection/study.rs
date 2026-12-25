@@ -152,8 +152,9 @@ fn assess(
     let self_oracle =
         oracle64::measure(source.triangles(), source.triangles()).expect("finite self oracle");
     timing.oracle += start.elapsed();
+    let source_audit = edge_audit::check(&source_view, &source_view);
     let mut details = format!(
-        " source_tri={} self_sample={self_sample:.6} self_oracle64={:.9} oracle_samples={} centroid_plane64={plane_residual:.3e} degenerate={degenerate}",
+        " source_tri={} source_audit={source_audit:?} self_sample={self_sample:.6} self_oracle64={:.9} oracle_samples={} centroid_plane64={plane_residual:.3e} degenerate={degenerate}",
         f.source.len(),
         self_oracle.max,
         self_oracle.count

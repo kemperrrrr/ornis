@@ -19,6 +19,7 @@ struct Incident {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
     Invalid,
+    DegenerateRawEdge,
     NonManifold,
     Winding,
     PosedGap,
@@ -47,7 +48,7 @@ fn boundary(view: &MeshView<'_>) -> Result<BTreeMap<EdgeKey, Incident>, Failure>
         }
         for (i, j) in [(0, 1), (1, 2), (2, 0)] {
             if raw[i] == raw[j] {
-                return Err(Failure::Invalid);
+                return Err(Failure::DegenerateRawEdge);
             }
             let forward = raw[i] < raw[j];
             let (a, b) = if forward { (i, j) } else { (j, i) };
