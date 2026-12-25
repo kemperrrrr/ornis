@@ -87,3 +87,34 @@ a further same-commit rerun passed. Its displayed CPU p50s were 7.431 ms
 auto and 7.798 ms linear, compared with 13.172 and 9.464 ms in the failure.
 This establishes that the failure did not reproduce on that repeat, not why
 it happened. The limit was not changed and failure is not dismissed as noise.
+
+## M1 fixture confirmation
+
+The user reported one successful CPU run on a MacBook Air M1, Rust 1.97.1,
+commit `ec5bfd4dd62523bba2bb479ac8000d0472046475` ([PR comment](https://github.com/kemperrrrr/ornis/pull/645#issuecomment-8071702411)).
+The raw log was not independently inspected. The command was the same
+`expanded_pose_study` release probe described in the conservative follow-up.
+All four source-to-leaf comparisons were true; group totals and boundary
+results matched the Linux release study above. All candidate frontiers passed.
+The reported choices and edge/group diagnostics also matched the Linux
+results; reported seam diagnostics were zero. Those observations do not
+upgrade any of the diagnostics to a proof of surface or skinning safety.
+
+The run had a concurrent `cargo xtask pre-push` with compilation and rising
+system load, so its timings are **not clean M1 performance measurements** and
+cannot establish a performance regression or real-time suitability. Reported
+per-pose medians in milliseconds, for traceability only:
+
+| Fixture | BVH | full outward | cheap | sampled f64 | edge | fixture build |
+|---|---:|---:|---:|---:|---:|---:|
+| Mannequin | 28.705 | 238.117 | 53.716 | 1906.080 | 37.951 | 256.880 |
+| Fox | 1.575 | 11.644 | 2.970 | 139.593 | 3.591 | 2.898 |
+| Rigged Figure | 0.385 | 3.684 | 1.251 | 47.521 | 1.090 | 2.402 |
+
+The reported maximum CPU skinning residuals were `2.59e-7`, `1.0361e-5`, and
+`2.24e-7`, respectively; these are observations, not bounds. Fixture build
+now includes the provenance and replacement audits and is not directly
+comparable to the earlier M1 study. The user reported `exit 0`, 1 test passed,
+and test time 55.30 seconds. No clean rerun is needed to establish the observed
+functional agreement, but one would be necessary for new M1 performance
+claims.
