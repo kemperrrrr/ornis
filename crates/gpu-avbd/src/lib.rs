@@ -1,15 +1,43 @@
-//! AVBD inertial solver rung 1: the device-side inertial Hessian diagonal and
-//! its diagonal LDL solve, translated from stable Rust through LLVM IR.
+//! GPU AVBD kernels: the device-side solves of the AVBD solver, translated
+//! from stable Rust through LLVM IR (`ornis-llvm2gpu`) into the checked-in
+//! `*_generated.wgsl` artifacts in `crates/physics/src/gpu/`.
 //!
-//! Rung 1 is the part of the AVBD solver that needs no contacts: one
-//! invocation per body reads its mass roster entry, assembles the 6-entry
-//! lumped Hessian diagonal (`m/dt²` linear, body-frame `I/dt²` angular) and
-//! solves that diagonal system against the rhs entry into the delta buffer.
-//! The CPU references it must agree with live in `ornis-physics`
-//! (`avbd_inertial_hessian_diag`, `avbd_diag_solve_cpu`).
+//! The crate holds the whole ladder of kernels, not just the inertial rung:
 //!
-//! Buffers are word-addressed — [`Storage`] of `f32` — because the host uploads
-//! `#[repr(C)]` records, exactly as the hand written kernel read them:
+//! - [`cs_main`] (rung 1): the inertial Hessian diagonal and its diagonal LDL
+//!   solve, one invocation per body, no contacts. The CPU references it must
+//!   agree with live in `ornis-physics` (`avbd_inertial_hessian_diag`,
+//!   `avbd_diag_solve_cpu`).
+//! - [`cs_main_row`] (rung 2): inertial Hessian, one stamped contact row and
+//!   a dense `6×6` LDL per body, with a breakdown flag.
+//! - [`cs_main_multi`] (rung 3): per-body dense `6×6` LDL (the top-left `3×3`
+//!   for deformable particles, selected by `dof_kind`) over any number of
+//!   rows rebuilt from live poses and the packed device scene: contacts
+//!   (push-only normal, anisotropic friction, rolling/torsion couples,
+//!   weighted particle sides), every AVBD joint kind, and deformable
+//!   elements (membrane, bending, tet, edge). It also integrates poses,
+//!   honours the per-dispatch solve gate and walks the colour index list.
+//! - [`cs_main_scene_dual`] (rung 3): the device dual update for packed
+//!   contact pairs (isotropic or anisotropic friction, rolling/torsion) and
+//!   joint records in one dispatch over `max(pairs, joints)` lanes.
+//! - [`cs_main_dual`] (rung 3): the scalar dual update (`duals`,
+//!   `violations`, `active`).
+//! - [`aba::cs_main_chain`]: one GPU ragdoll chain tick — hinge drives, the
+//!   Featherstone ABA passes and semi-implicit integration, one invocation
+//!   per chain.
+//!
+//! Shared pure helpers keep the CPU sweep and the device kernel on one
+//! implementation: [`membrane_vertex`], [`bend_vertex`], [`tet_vertex`],
+//! [`edge_vertex_terms`] (`element` module, #348/#350) and the dense `3×3`
+//! kernels of the `math` module ([`solve_3x3`], [`psd_project_3`]).
+//!
+//! The engine-side GPU path is opt-in and off by default: it attaches through
+//! `AvbdEngine::set_gpu_multi_solver` behind the `gpu` feature of
+//! `ornis-physics`, and the authoritative CPU sweep stays the fallback.
+//!
+//! Buffers of the AVBD kernels are word-addressed — [`Storage`] of `f32` —
+//! because the host uploads `#[repr(C)]` records, exactly as the hand written
+//! kernels read them. The rung-1 [`cs_main`] bindings are:
 //!
 //! | binding | words | meaning |
 //! |---|---|---|
@@ -19,10 +47,10 @@
 //! | 3 | `count` + pad | bodies to solve |
 //! | 4 | `dt` + pad | timestep |
 //!
-//! Statics (`inv_mass <= 0`) and a degenerate timestep assemble a zero Hessian,
-//! and the diagonal solve zeroes those lanes instead of dividing — the shader
-//! has no `Option`, so "no solution" and "solves to zero" are the same answer on
-//! both sides of the comparison.
+//! In the rung-1 diagonal solve, statics (`inv_mass <= 0`) and a degenerate
+//! timestep assemble a zero Hessian, and the solve zeroes those lanes instead
+//! of dividing — the shader has no `Option`, so "no solution" and "solves to
+//! zero" are the same answer on both sides of the comparison.
 
 #![no_std]
 #![warn(missing_docs)]
