@@ -63,6 +63,45 @@ fn boundary_triangles(triangles: &[[u32; 3]]) -> Result<BTreeMap<(u32, u32), boo
     Ok(border)
 }
 
+// Canonical cyclic rotation preserves orientation and multiplicity.
+fn oriented_face([a, b, c]: [u32; 3]) -> [u32; 3] {
+    [[a, b, c], [b, c, a], [c, a, b]].into_iter().min().unwrap()
+}
+
+fn same_faces(source: &[[u32; 3]], leaves: &[[u32; 3]]) -> bool {
+    let canonical = |faces: &[[u32; 3]]| {
+        let mut faces: Vec<_> = faces.iter().copied().map(oriented_face).collect();
+        faces.sort_unstable();
+        faces
+    };
+    !source.is_empty() && canonical(source) == canonical(leaves)
+}
+
+/// Exact source-to-leaf indexed triangle multiset, including orientation and
+/// duplicate multiplicity; no positional welding or epsilon.
+pub(super) fn source_leaves_match(
+    dag: &ClusterDag,
+    history: &DagProvenance,
+    indices: &[u32],
+) -> bool {
+    if !indices.len().is_multiple_of(3) {
+        return false;
+    }
+    let source: Vec<_> = indices
+        .chunks_exact(3)
+        .map(|t| [t[0], t[1], t[2]])
+        .collect();
+    let set = dag.clusters();
+    let mut leaves = Vec::new();
+    for index in history.leaves() {
+        let Some(meshlet) = set.meshlets.get(index as usize) else {
+            return false;
+        };
+        leaves.extend(set.corners(meshlet));
+    }
+    same_faces(&source, &leaves)
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Audit {
     pub groups: usize,
@@ -116,4 +155,14 @@ fn exact_index_boundary_detects_split_but_not_missing_closed_surface() {
     // cannot prove the replacement's geometric surface was preserved.
     assert_eq!(boundary_triangles(&both), boundary_triangles(&shell));
     assert_eq!(boundary_triangles(&[[0, 1, 1]]), Err(Failure::Invalid));
+}
+
+#[test]
+fn source_leaf_comparison_preserves_winding_and_multiplicity() {
+    let source = [[0, 1, 2], [2, 3, 0]];
+    assert!(same_faces(&source, &[[3, 0, 2], [1, 2, 0]]));
+    assert!(!same_faces(&source, &[[0, 2, 1], [2, 3, 0]]));
+    assert!(!same_faces(&source, &[[0, 1, 2], [0, 1, 2]]));
+    assert!(!same_faces(&source, &[[0, 1, 2]]));
+    assert!(!same_faces(&[], &[]));
 }

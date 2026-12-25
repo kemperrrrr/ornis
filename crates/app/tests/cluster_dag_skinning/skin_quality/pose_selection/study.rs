@@ -230,7 +230,10 @@ fn assess(
         });
         lineage_only.push(Candidate {
             bound: conservative_a.max(conservative_b),
-            uniform_level: cut.frontier && cut.replacements_ok && edge_result.is_ok(),
+            uniform_level: f.leaves_match
+                && cut.frontier
+                && cut.replacements_ok
+                && edge_result.is_ok(),
             ..candidate
         });
         write!(
@@ -411,8 +414,8 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
         note(
             "Provenance fixture",
             &format!(
-                "model={label} p{primitive} groups={} exact_boundaries={} first_failure={:?}",
-                report.groups, report.passed, report.first_failure
+                "model={label} p{primitive} leaves_match={} groups={} exact_boundaries={} first_failure={:?}",
+                fixture.leaves_match, report.groups, report.passed, report.first_failure
             ),
         );
     }

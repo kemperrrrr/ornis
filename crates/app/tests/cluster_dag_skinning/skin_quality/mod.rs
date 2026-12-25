@@ -34,6 +34,7 @@ struct Fixture<'a> {
     source: Vec<[u32; 3]>,
     cuts: Vec<Cut>,
     reduction_audit: replacement_audit::Audit,
+    leaves_match: bool,
 }
 
 fn mannequin() -> (ornis_gltf::Model, Skeleton) {
@@ -132,6 +133,7 @@ fn fixture<'a>(mesh: &'a LoadedMesh, center: Vec3, extent: f32) -> Fixture<'a> {
         },
     );
     let reduction_audit = replacement_audit::measure(&dag, &history);
+    let leaves_match = replacement_audit::source_leaves_match(&dag, &history, &mesh.indices);
     let cuts = [1.5_f32, 8.0, 100.0]
         .map(|distance| {
             let mut cut = build_cut(&dag, center + Vec3::Z * (extent * distance));
@@ -148,6 +150,7 @@ fn fixture<'a>(mesh: &'a LoadedMesh, center: Vec3, extent: f32) -> Fixture<'a> {
         source: source_triangles(mesh),
         cuts,
         reduction_audit,
+        leaves_match,
     }
 }
 

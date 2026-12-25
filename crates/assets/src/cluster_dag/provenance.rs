@@ -42,6 +42,12 @@ impl DagProvenance {
         &self.reductions
     }
 
+    /// Original level-zero meshlet indices for this trace.
+    #[must_use]
+    pub fn leaves(&self) -> Range<u32> {
+        self.leaves.clone()
+    }
+
     /// Number of successful group reductions recorded.
     #[must_use]
     pub fn reduction_count(&self) -> usize {

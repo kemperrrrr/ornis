@@ -18,9 +18,16 @@ indices fail closed. A small overlapping-group example tests every one of
 its 256 possible subsets. Stuck clusters can persist into later groups; the
 algorithm does not infer parentage from matching floating-point spheres.
 
+The fixture now also compares the oriented multiset of indexed triangles in
+the recorded source leaves with the original primitive's index buffer,
+including duplicates and winding (up to cyclic rotation). This check is
+fail-closed on an empty source or invalid index-buffer length. It avoids
+positional welding, but presumes both inputs refer to the same immutable
+primitive and skinning attributes; it is not a geometric or GPU certificate.
+The release results below predate that additional check; a new run is needed.
+
 This verifies **combinatorial provenance of meshlets only**. It assumes the
-trace faithfully describes its companion DAG and does not validate that the
-meshlet builder kept every original source triangle. More importantly, a
+trace faithfully describes its companion DAG. More importantly, a
 simplifier can delete a whole closed surface while leaving a replacement's
 boundary unchanged. The trace does not verify geometry, area, orientation of
 the interior, overlaps or triangle correspondence. It is not a certificate
