@@ -202,6 +202,9 @@ jobs:
       # failed lookup fails this job red via ::error:: — a silent
       # `false` (which would pass the gate as "not approved") must be
       # impossible. Needs `pull-requests: read` (job permissions above).
+      - name: Temporary research diagnostics
+        run: python3 quality_diag.py
+
       - name: Resolve baseline-bump approval label
         shell: bash
         env:
