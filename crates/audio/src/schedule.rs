@@ -190,8 +190,11 @@ mod tests {
     }
 
     impl AudioBackendTrait for MockBackend {
-        fn play(&mut self, input: MixInput) {
-            self.plays.lock().expect("mock lock").push(input);
+        fn play(&mut self, input: MixInput) -> crate::source::VoiceId {
+            let mut plays = self.plays.lock().expect("mock lock");
+            let voice = crate::source::VoiceId::from_raw(plays.len() as u64);
+            plays.push(input);
+            voice
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self
