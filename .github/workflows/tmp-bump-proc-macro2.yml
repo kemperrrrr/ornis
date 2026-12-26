@@ -1,0 +1,34 @@
+name: tmp-bump-proc-macro2
+
+# Temporary: bumps proc-macro2 in Cargo.lock (upstream 1.0.109 drift reddens
+# the outdated gate on master too) and pushes the lock back to this branch.
+# Deleted right after use.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114c860b679163490c93453f4abfbacdd34c8 # v4
+        with:
+          ref: arena/cb087609-ornis
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+      - name: cargo update -p proc-macro2
+        run: cargo update -p proc-macro2
+      - name: push the bumped lock
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock
+          if git diff --cached --quiet; then
+            echo "no lock change"
+            exit 1
+          fi
+          git commit -m "chore(deps): bump proc-macro2 to latest (outdated gate)"
+          git push
+          grep -A1 'name = "proc-macro2"' Cargo.lock
