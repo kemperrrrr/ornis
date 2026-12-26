@@ -267,7 +267,10 @@ fn assert_weights_none(case: &Case, weights: &[[f32; 4]]) {
         joints: &case.joints,
         weights,
     };
-    assert_none(case.dag.posed_spheres(&case.positions, &skin, &case.palette));
+    assert_none(
+        case.dag
+            .posed_spheres(&case.positions, &skin, &case.palette),
+    );
 }
 
 #[test]
@@ -386,7 +389,10 @@ fn invalid_pose_inputs_fail_closed() {
         joints: &case.joints[..truncated.len()],
         weights: &case.weights[..truncated.len()],
     };
-    assert_none(case.dag.posed_spheres(truncated, &short_skin, &case.palette));
+    assert_none(
+        case.dag
+            .posed_spheres(truncated, &short_skin, &case.palette),
+    );
 }
 
 #[test]
