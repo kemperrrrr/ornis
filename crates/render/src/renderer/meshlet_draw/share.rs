@@ -28,7 +28,9 @@ impl Renderer3D {
     /// target: see `meshlet_lod_scale`) does not cull the DAG: such frames
     /// keep the instance draw of the mesh's own LOD levels
     /// ([`MeshletDrawStatus::NoLodScale`](super::MeshletDrawStatus::NoLodScale)).
-    // qual:api — public upload; only the DAG pixel gates (`meshlet_dag_gpu`) call it in-crate.
+    // qual:api — public upload; the production hosts arm it through
+    // `arm_sphere_meshlet_culling` (runner, shell viewport) and the DAG
+    // pixel gates (`meshlet_dag_gpu`) share it directly.
     pub fn set_shared_cluster_dag(
         &self,
         device: &wgpu::Device,

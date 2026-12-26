@@ -1824,6 +1824,31 @@ impl System for RenderPresent {
                     return;
                 }
             } else {
+                // #385: `RenderMesh` may have rebuilt the shared sphere
+                // at new tessellation while the meshlet culling was
+                // armed on the previous mesh — the armed DAG then
+                // belongs to a mesh the batch no longer draws and
+                // every frame falls back to the instance draw
+                // (`MeshletDrawStatus::OtherMesh`). Rebind it under
+                // the live mesh's params before the batch is prepared
+                // (lock order mesh before frame state, as above); a
+                // DAG that still refuses disarms the culling instead
+                // of retrying the rebuild every frame.
+                if fs.renderer.meshlet_culling_enabled()
+                    && !fs.renderer.shared_meshlets_match(&mesh_state.mesh)
+                    && !fs.renderer.arm_sphere_meshlet_culling(
+                        &device.0,
+                        &mesh_state.mesh,
+                        1.0,
+                        mesh_state.params.0,
+                        mesh_state.params.1,
+                    )
+                {
+                    fs.renderer.set_meshlet_culling(false);
+                    eprintln!(
+                        "meshlet culling: the rebuilt sphere's DAG was refused; drawing instances"
+                    );
+                }
                 present_plain_frame(&mut fs, window_data.as_deref(), window_inputs);
             }
         }

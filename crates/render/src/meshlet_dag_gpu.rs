@@ -11,7 +11,11 @@
 //!   records, which draws every DAG level over each other;
 //! * under an orthographic camera there is no LOD scale: the frame keeps
 //!   the instance draw ([`MeshletDrawStatus::NoLodScale`]), pixel for
-//!   pixel, instead of drawing a guessed cut.
+//!   pixel, instead of drawing a guessed cut;
+//! * the production arming ([`Renderer3D::arm_sphere_meshlet_culling`])
+//!   through the public host prepare draws meshlets on a plain sphere,
+//!   and a rebuilt shared sphere rebinds its DAG instead of falling
+//!   back to the instance draw for good.
 
 use glam::{Mat4, Vec3};
 use ornis_assets::cluster_dag::ClusterDag;
@@ -19,11 +23,11 @@ use ornis_assets::meshlets::MeshletSet;
 
 use super::indirect_draw_gpu::offscreen_frame;
 use super::meshlet_draw_gpu::{
-    EYE, FIELD_LOD, TARGET, TESSELLATION, camera_vp, field, renderer, sphere_batch,
+    EYE, FIELD_LOD, TARGET, TESSELLATION, camera_vp, field, lit_renderer, renderer, sphere_batch,
 };
 use super::{InstanceData, MeshletDrawStatus, Renderer3D, test_util};
 use crate::gpu_culling::LevelRanges;
-use crate::mesh::{Mesh, sphere_soup};
+use crate::mesh::{Mesh, create_sphere, create_sphere_lods, sphere_lod_chain, sphere_soup};
 use crate::meshlet_cull::cluster_dag_meshlets;
 
 /// Frames of a run: the third reads the first readback back.
@@ -178,4 +182,126 @@ fn meshlet_draw_keeps_the_instance_draw_of_a_dag_without_lod_scale() {
         assert_eq!(status, MeshletDrawStatus::NoLodScale, "frame {index}");
         assert!(pixels == reference, "frame {index}: the instance draw");
     }
+}
+
+/// One host frame of `instances` over `mesh` through `renderer`: the
+/// records uploaded, the batch staged and prepared through the public
+/// one-shot [`Renderer3D::prepare_indirect_batch_frame`] — the step a
+/// host outside the ECS present systems (the shell viewport) runs per
+/// frame — then the g-buffer recorded.
+fn host_frame(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    renderer: &Renderer3D,
+    (mesh, instances): (&Mesh, &[InstanceData]),
+    view_proj: Mat4,
+) -> Vec<u8> {
+    renderer.upload_instances(device, queue, instances);
+    assert!(
+        renderer.prepare_indirect_batch_frame(device, queue, view_proj, instances.len(), mesh),
+        "the host prepare arms the indirect batch"
+    );
+    let count = instances.len() as u32;
+    offscreen_frame(device, queue, renderer, |encoder, g| {
+        renderer.render_gbuffer_with_custom(device, encoder, g, mesh, count, &[]);
+    })
+}
+
+/// The shell viewport's host path: a plain single-level sphere armed
+/// through [`Renderer3D::arm_sphere_meshlet_culling`] draws its kept
+/// meshlets when each frame is prepared through the public one-shot.
+/// Without that prepare step the armed batch never becomes ready and
+/// the status stays `Off` — the DAG upload alone draws nothing.
+#[test]
+fn armed_sphere_host_path_draws_meshlets() {
+    let name = "armed_sphere_host_path_draws_meshlets";
+    let Some((device, queue)) = test_util::try_device() else {
+        eprintln!("SKIPPED ({name}): no wgpu adapter");
+        return;
+    };
+    let mesh = create_sphere(&device, 1.0, TESSELLATION.0, TESSELLATION.1);
+    let renderer = lit_renderer(&device, &queue);
+    assert!(
+        renderer.arm_sphere_meshlet_culling(
+            &device,
+            &mesh,
+            1.0,
+            TESSELLATION.0,
+            TESSELLATION.1,
+        ),
+        "the sphere DAG takes"
+    );
+    let instances = field();
+    for index in 0..FRAMES {
+        let pixels = host_frame((&device, &queue), &renderer, (&mesh, &instances), camera_vp());
+        assert_eq!(
+            renderer.meshlet_draw_status(),
+            MeshletDrawStatus::Drawn,
+            "frame {index}"
+        );
+        assert!(
+            pixels.iter().any(|&channel| channel > 0),
+            "frame {index} renders"
+        );
+    }
+}
+
+/// A rebuilt shared sphere keeps the meshlet draw: `RenderMesh`
+/// recreates the batch mesh at new tessellation under an armed
+/// culling, and until the DAG is rebound to the live mesh every frame
+/// falls back (`MeshletDrawStatus::OtherMesh`). The present path's
+/// rebind — culling on, the shared meshlets not this mesh's — re-arms
+/// the DAG under the live mesh's params and the meshlets draw again,
+/// also back at the original tessellation's mesh.
+#[test]
+fn armed_sphere_rebinds_after_mesh_rebuild() {
+    let name = "armed_sphere_rebinds_after_mesh_rebuild";
+    let Some((device, queue)) = test_util::try_device() else {
+        eprintln!("SKIPPED ({name}): no wgpu adapter");
+        return;
+    };
+    let gpu = (&device, &queue);
+    let renderer = lit_renderer(&device, &queue);
+    let instances = field();
+    let first = create_sphere_lods(&device, 1.0, &sphere_lod_chain(TESSELLATION));
+    assert!(
+        renderer.arm_sphere_meshlet_culling(
+            &device,
+            &first,
+            1.0,
+            TESSELLATION.0,
+            TESSELLATION.1,
+        ),
+        "the sphere DAG takes"
+    );
+    host_frame(gpu, &renderer, (&first, &instances), camera_vp());
+    assert_eq!(
+        renderer.meshlet_draw_status(),
+        MeshletDrawStatus::Drawn,
+        "the armed mesh draws meshlets"
+    );
+
+    // `RenderPresent`'s rebind condition, before the rebuild: the
+    // shared meshlets are this mesh's, so nothing is re-armed.
+    assert!(renderer.meshlet_culling_enabled());
+    assert!(renderer.shared_meshlets_match(&first));
+
+    // The rebuild at new tessellation, not yet rebound.
+    let rebuilt = create_sphere_lods(&device, 1.0, &sphere_lod_chain((32, 24)));
+    assert!(!renderer.shared_meshlets_match(&rebuilt));
+    host_frame(gpu, &renderer, (&rebuilt, &instances), camera_vp());
+    assert_eq!(
+        renderer.meshlet_draw_status(),
+        MeshletDrawStatus::OtherMesh,
+        "an unrebound rebuild keeps the instance draw"
+    );
+
+    // The rebind RenderPresent now runs before preparing the batch.
+    assert!(renderer.arm_sphere_meshlet_culling(&device, &rebuilt, 1.0, 32, 24));
+    assert!(renderer.shared_meshlets_match(&rebuilt));
+    host_frame(gpu, &renderer, (&rebuilt, &instances), camera_vp());
+    assert_eq!(
+        renderer.meshlet_draw_status(),
+        MeshletDrawStatus::Drawn,
+        "the rebound mesh draws meshlets again"
+    );
 }

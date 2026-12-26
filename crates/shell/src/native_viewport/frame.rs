@@ -238,7 +238,14 @@ impl ViewportFrame {
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
-    /// Publishes the orbit camera for the current drawable size.
+    /// Publishes the orbit camera for the current drawable size and
+    /// prepares this frame's shared batch (#385): outside the ECS
+    /// present systems the host stages and prepares the armed
+    /// indirect batch itself, once the camera is published and the
+    /// frame's records are uploaded — without this step an armed
+    /// meshlet culling would never reach the draw and the DAG upload
+    /// would be wasted work. With the culling off the prepare is the
+    /// direct-batch reset the ECS present path runs every frame.
     fn sync_camera(&mut self) {
         let Some(camera) = read_orbit_camera(self.world.engine()) else {
             return;
@@ -246,6 +253,13 @@ impl ViewportFrame {
         let (view_proj, eye) = camera_view_projection(&camera.view_parameters(), self.size);
         self.renderer
             .set_camera(&self.queue, &view_proj.to_cols_array_2d(), eye.to_array());
+        self.renderer.prepare_indirect_batch_frame(
+            &self.device,
+            &self.queue,
+            view_proj,
+            usize::try_from(self.instance_count).unwrap_or(usize::MAX),
+            &self.mesh,
+        );
     }
 
     /// Applies one forwarded viewport input snapshot (see the crate's
