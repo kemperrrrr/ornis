@@ -8,6 +8,9 @@ use super::*;
 /// Rounding slack of the containment checks.
 const SLACK: f32 = 1.0e-5;
 
+/// A weight sum at or below the runtime's normalization threshold.
+const TINY_SUM: f32 = 1.0e-7;
+
 /// The two-bone pose of `bone_grid`: joint 0 identity, joint 1 a quarter
 /// turn about Z (column-major, translation in the last column).
 fn pose() -> [JointMatrix; 2] {
@@ -20,6 +23,43 @@ fn pose() -> [JointMatrix; 2] {
         identity[3],
     ];
     [identity, turned]
+}
+
+/// Identity.
+const IDENTITY: JointMatrix = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Translated far from the origin.
+const SHIFTED: JointMatrix = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [1000.0, -500.0, 250.0, 1.0],
+];
+
+/// Scaled by two in x (reflected), halved in y and z.
+const MIRRORED: JointMatrix = [
+    [-2.0, 0.0, 0.0, 0.0],
+    [0.0, 0.5, 0.0, 0.0],
+    [0.0, 0.0, 0.5, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Quarter turn about Z, moved aside.
+const TURNED: JointMatrix = [
+    [0.0, 1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [10.0, 20.0, 30.0, 1.0],
+];
+
+/// The four-joint pose: identity, far translation, mirrored scale, turn.
+fn blend_pose() -> Vec<JointMatrix> {
+    vec![IDENTITY, SHIFTED, MIRRORED, TURNED]
 }
 
 /// One vertex posed by normalized blending over `palette`, as a runtime
@@ -71,8 +111,8 @@ struct Case {
     joints: Vec<[u16; 4]>,
     /// Per-vertex skinning weights.
     weights: Vec<[f32; 4]>,
-    /// The pose: two joint matrices.
-    palette: [JointMatrix; 2],
+    /// The pose: one matrix per joint index.
+    palette: Vec<JointMatrix>,
 }
 
 impl Case {
@@ -127,6 +167,22 @@ impl Case {
             self.assert_inside(cluster as u32, sphere);
         }
     }
+
+    /// How many posed vertices fall outside their cluster's bind sphere.
+    fn static_misses(&self) -> usize {
+        let mut misses = 0;
+        for (cluster, lod) in self.dag.lods().iter().enumerate() {
+            let statik = PosedSphere {
+                center: lod.own.center,
+                radius: lod.own.radius,
+            };
+            let meshlet = &self.dag.clusters.meshlets[cluster];
+            for &vertex in self.dag.clusters.meshlet_vertices(meshlet) {
+                misses += usize::from(!holds(&statik, self.posed_point(vertex)));
+            }
+        }
+        misses
+    }
 }
 
 /// The DAG of the flat grid under the two-bone skinning with `weights`.
@@ -151,7 +207,7 @@ fn skinned_case(weights: Vec<[f32; 4]>) -> Case {
         positions,
         joints,
         weights,
-        palette: pose(),
+        palette: pose().to_vec(),
     }
 }
 
@@ -161,9 +217,57 @@ fn skinned_grid() -> Case {
     skinned_case(weights)
 }
 
+/// Blending patterns cycled over the grid's vertices: joints and
+/// weights, varied and partly unnormalized.
+const BLEND_PATTERNS: [([u16; 4], [f32; 4]); 4] = [
+    ([0, 1, 2, 3], [2.0, 1.0, 1.0, 0.0]),
+    ([3, 2, 1, 0], [1.0, 1.0, 1.0, 1.0]),
+    ([1, 1, 2, 3], [1.0, 0.0, 2.0, 1.0]),
+    ([2, 3, 0, 1], [1.0, 2.0, 1.0, 2.0]),
+];
+
+/// The DAG of the flat grid under four-joint blending: every vertex
+/// blends two to four joints.
+fn blend_grid() -> Case {
+    let ((positions, indices), _) = flat_grid(CELLS);
+    let (joints, weights): (Vec<[u16; 4]>, Vec<[f32; 4]>) = (0..positions.len())
+        .map(|vertex| BLEND_PATTERNS[vertex % BLEND_PATTERNS.len()])
+        .unzip();
+    let dag = ClusterDag::build_with_attributes(
+        &positions,
+        &indices,
+        &DagAttributes {
+            normals: None,
+            uvs: None,
+            skin: Some(DagSkin {
+                joints: &joints,
+                weights: &weights,
+            }),
+        },
+    );
+    let palette = blend_pose();
+    assert!(!dag.lods().is_empty(), "the skinning lanes are valid");
+    Case {
+        dag,
+        positions,
+        joints,
+        weights,
+        palette,
+    }
+}
+
 /// Asserts a refit call failed closed.
 fn assert_none(result: Option<Vec<PosedSphere>>) {
     assert_eq!(result, None);
+}
+
+/// Asserts the refit fails closed for skinning `weights` over the case.
+fn assert_weights_none(case: &Case, weights: &[[f32; 4]]) {
+    let skin = DagSkin {
+        joints: &case.joints,
+        weights,
+    };
+    assert_none(case.dag.posed_spheres(&case.positions, &skin, &case.palette));
 }
 
 #[test]
@@ -172,20 +276,19 @@ fn posed_spheres_hold_the_posed_geometry_the_static_spheres_miss() {
     let spheres = case.refit(false);
     assert_eq!(spheres.len(), case.dag.lods().len());
     case.assert_all_inside(&spheres);
-    let mut static_misses = 0;
-    for (cluster, lod) in case.dag.lods().iter().enumerate() {
-        let statik = PosedSphere {
-            center: lod.own.center,
-            radius: lod.own.radius,
-        };
-        let meshlet = &case.dag.clusters.meshlets[cluster];
-        for &vertex in case.dag.clusters.meshlet_vertices(meshlet) {
-            static_misses += usize::from(!holds(&statik, case.posed_point(vertex)));
-        }
-    }
     assert!(
-        static_misses > 0,
+        case.static_misses() > 0,
         "the static spheres miss the posed geometry"
+    );
+}
+
+#[test]
+fn blended_vertices_stay_inside_the_refit() {
+    let case = blend_grid();
+    case.assert_all_inside(&case.refit(false));
+    assert!(
+        case.static_misses() > 0,
+        "the static spheres miss the blended geometry"
     );
 }
 
@@ -241,11 +344,11 @@ fn invalid_pose_inputs_fail_closed() {
             .posed_bvh_spheres(&case.positions, &skin, &case.palette[..1]),
     );
     // A non-finite matrix lane.
-    let mut broken = case.palette;
+    let mut broken = case.palette.clone();
     broken[1][0][0] = f32::NAN;
     assert_none(case.dag.posed_spheres(&case.positions, &skin, &broken));
     // A palette matrix overflowing the bounds to inf.
-    let mut huge = case.palette;
+    let mut huge = case.palette.clone();
     huge[0][0][0] = f32::MAX;
     assert_none(case.dag.posed_spheres(&case.positions, &skin, &huge));
     // Skinning lanes of another count than the positions.
@@ -261,6 +364,29 @@ fn invalid_pose_inputs_fail_closed() {
     let mut holed = case.positions.clone();
     holed[1] = [f32::INFINITY, 0.0, 0.0];
     assert_none(case.dag.posed_spheres(&holed, &skin, &case.palette));
+    // Weight lanes the runtime would not normalize as-is.
+    let mut negative = case.weights.clone();
+    negative[0][0] = -1.0;
+    assert_weights_none(&case, &negative);
+    let mut zeroed = case.weights.clone();
+    zeroed[0] = [0.0, 0.0, 0.0, 0.0];
+    assert_weights_none(&case, &zeroed);
+    let mut nanned = case.weights.clone();
+    nanned[0][1] = f32::NAN;
+    assert_weights_none(&case, &nanned);
+    let mut tiny = case.weights.clone();
+    tiny[0] = [0.0, TINY_SUM, 0.0, 0.0];
+    assert_weights_none(&case, &tiny);
+    let mut overflowing = case.weights.clone();
+    overflowing[0] = [f32::MAX, f32::MAX, 0.0, 0.0];
+    assert_weights_none(&case, &overflowing);
+    // Positions (with their lanes) shorter than the DAG's indices.
+    let truncated = &case.positions[..case.positions.len() - 1];
+    let short_skin = DagSkin {
+        joints: &case.joints[..truncated.len()],
+        weights: &case.weights[..truncated.len()],
+    };
+    assert_none(case.dag.posed_spheres(truncated, &short_skin, &case.palette));
 }
 
 #[test]
