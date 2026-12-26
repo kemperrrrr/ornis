@@ -127,6 +127,14 @@ pub mod shaders;
 /// Phase D GPU skinning: joint-palette layout, skinned vertex stage and
 /// palette upload bytes (CPU-skinned extraction stays the fallback).
 pub mod skinning;
+/// Sky and environment maps: HDRI cubes, procedural sky, colour sampling (#157).
+pub mod sky;
+/// GPU compute bake of the sky cube and split-sum IBL (#157).
+pub mod sky_gpu;
+mod sky_gpu_io;
+mod sky_gpu_read;
+mod sky_gpu_upload;
+mod sky_preetham;
 /// 2D sprite rendering: atlas frames, layer-sorted batching, pixel-art
 /// filtering and alpha/additive blending.
 pub mod sprite2d;
@@ -364,8 +372,8 @@ pub use gpu_culling::{
     reset_indirect_instance_count, sync_bvh_with_instances,
 };
 pub use ibl::{
-    BrdfLut, CubeFace, EnvironmentCube, SplitSum, bake_brdf_lut, convolve_irradiance,
-    convolve_specular, integrate_brdf,
+    BrdfLut, CubeBuildError, CubeFace, EnvironmentCube, SplitSum, bake_brdf_lut,
+    convolve_irradiance, convolve_specular, integrate_brdf,
 };
 pub use large_world::{
     DepthConvention, FarPlane, LargeWorldConfig, WorldOrigin, camera_relative_model,
@@ -406,6 +414,11 @@ pub use renderer::{
     Renderer3D, SINGLE_SAMPLE_COUNT, ShadingDebug, StagedCustomMesh, TaaInputs, TransparencyError,
     TransparencyOptions, TriangleCulling, ViewCullCounts, custom_draw_items, forward_blend_state,
     negotiate_sample_count, normalize_sample_count, sort_by_depth, upload_vertex_rows,
+};
+pub use sky::{
+    DEFAULT_SKY_FACE, IBL_REBAKE_BUDGET_FRAMES, SUN_REBAKE_RADIANS, SkyCache, SkyEnvironment,
+    SkyError, SkySource, cube_from_equirect, cube_from_procedural, procedural_radiance,
+    source_from_desc,
 };
 // The IES profile upload report and atlas capacity (see `set_ies_profiles`).
 pub use renderer::{IesProfileStats, MAX_IES_PROFILES};

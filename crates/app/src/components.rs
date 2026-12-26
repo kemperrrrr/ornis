@@ -14,7 +14,7 @@ use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{
     AmbientDesc, BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, ModelRef,
-    TransformDesc,
+    SkyDesc, TransformDesc,
 };
 use ornis_core::{ComponentRegistry, Entity, GlobalTransform, Name, SmartStore};
 use ornis_editor::GizmoHandle;
@@ -45,6 +45,7 @@ pub(crate) static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register_default_component::<LightDesc>();
     registry.register_default_component::<CameraDesc>();
     registry.register_default_component::<AmbientDesc>();
+    registry.register_default_component::<SkyDesc>();
     // Object layer: decal receiver masks and camera visibility masks.
     registry.register::<ornis_render::extraction::RenderLayer>("RenderLayer");
     registry.register::<ModelRef>(ModelRef::NAME);

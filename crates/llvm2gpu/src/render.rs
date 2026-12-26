@@ -117,6 +117,7 @@ pub(crate) fn ty_tag(ty: Ty) -> &'static str {
         Ty::Float => "f",
         Ty::I32 => "i",
         Ty::I8 => "i8",
+        Ty::I24 => "i24",
         Ty::I1 => "b",
         Ty::FloatPair => "pair",
         Ty::Void => "v",

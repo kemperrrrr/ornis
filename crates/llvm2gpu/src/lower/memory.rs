@@ -40,6 +40,10 @@ pub(crate) const BYTE_BITS: u32 = 8;
 pub(crate) const WORD_BITS: u32 = 32;
 /// Mask of one byte.
 pub(crate) const BYTE_MASK: u32 = 0xFF;
+/// Mask of a 24-bit value carried in one word.
+pub(crate) const I24_MASK: u32 = 0x00FF_FFFF;
+/// Bits LLVM drops when it bit-reverses an `i24` instead of an `i32`.
+pub(crate) const I24_REVERSE_SHIFT: u32 = 8;
 
 /// Whether one SSA name segment is an LLVM counter rather than a field index.
 ///
@@ -83,7 +87,7 @@ pub(crate) fn scalar_of(module: &mut naga::Module, ty: Ty) -> Option<naga::Handl
     match ty {
         Ty::Float => Some(scalar(module, naga::ScalarKind::Float)),
         // `i8` keeps its byte in a zero-extended word.
-        Ty::I32 | Ty::I8 => Some(scalar(module, naga::ScalarKind::Uint)),
+        Ty::I32 | Ty::I8 | Ty::I24 => Some(scalar(module, naga::ScalarKind::Uint)),
         Ty::I1 => Some(scalar(module, naga::ScalarKind::Bool)),
         _ => None,
     }

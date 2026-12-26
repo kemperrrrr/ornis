@@ -22,6 +22,8 @@ pub mod outline_generated;
 pub mod particles_generated;
 pub mod pbr_generated;
 pub mod quad_vertex_generated;
+pub mod sky_bake_generated;
+pub mod sky_generated;
 pub mod texture_3d_generated;
 
 /// Splice a derived [`WgslStruct`](ornis_macros::WgslStruct) declaration into
