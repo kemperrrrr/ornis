@@ -175,10 +175,24 @@ fn tracker_follows_a_shifting_demand() {
     let mut tracker = ResidencyTracker::new(budget);
     let first = tracker.update(&dag, &near);
     assert!(
+        first.unmet.is_empty(),
+        "the near demand fits: {:?}",
+        first.unmet
+    );
     let second = tracker.update(&dag, &far);
-    assert!(second.unmet.is_empty(), "the far demand fits after evictions: {:?}", second.unmet);
-    assert!(far.iter().all(|&c| tracker.is_resident(c)), "the far demand is resident");
-    assert!(tracker.resident_bytes() <= budget, "within budget throughout");
+    assert!(
+        second.unmet.is_empty(),
+        "the far demand fits after evictions: {:?}",
+        second.unmet
+    );
+    assert!(
+        far.iter().all(|&c| tracker.is_resident(c)),
+        "the far demand is resident"
+    );
+    assert!(
+        tracker.resident_bytes() <= budget,
+        "within budget throughout"
+    );
 }
 
 #[test]

@@ -98,8 +98,10 @@ impl MeshletGeometry {
     /// starts empty — a cluster's indices are written into their pool
     /// slot only when loaded (`Renderer3D::load_shared_cluster`), with
     /// the draw template's `first_index` patched to the slot offset.
-    /// [`None`] where [`Self::of_cluster_dag`] gives none, or the
-    /// budget holds not one index word.
+    /// The pool's word count rides along (its capacity, for the
+    /// caller's slot bookkeeping). [`None`] where
+    /// [`Self::of_cluster_dag`] gives none, or the budget holds not
+    /// one index word.
     ///
     /// The geometry must only be culled once every cluster the culling
     /// may keep is resident (the host loads the frame's residency
@@ -112,34 +114,33 @@ impl MeshletGeometry {
         dag: &ClusterDag,
         levels: usize,
         budget_bytes: u64,
-    ) -> Option<(Self, MeshletSet)> {
+    ) -> Option<(Self, MeshletSet, u32)> {
         let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
         meshlet_count(&set)?;
-        let pool_words = u32::try_from(budget_bytes / WORD_BYTES).ok()?;
-        if pool_words == 0 {
-            return None;
-        }
+        let (pool_words, pool_bytes) = paged_pool(budget_bytes)?;
         // The whole upload, with its indices buffer swapped for the
         // empty pool and its draw template zeroed at `first_index`
         // (patched per load; see the doc above).
         let mut geometry = Self::upload(device, &set, &dag.gpu_lods())?;
         geometry.indices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("meshlet indices (paged)"),
-            size: u64::from(pool_words) * WORD_BYTES,
+            size: pool_bytes,
             usage: super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let mut draws = meshlet_draws(&set);
-        for word in draws.iter_mut().skip(2).step_by(MESHLET_DRAW_WORDS) {
-            *word = 0;
-        }
+        draws
+            .iter_mut()
+            .skip(2)
+            .step_by(MESHLET_DRAW_WORDS)
+            .for_each(|word| *word = 0);
         geometry.draws = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("meshlet draws (paged)"),
             contents: bytemuck::cast_slice(&draws),
             usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         });
         geometry.tree = DagTree::upload(device, &dag.gpu_bvh());
-        Some((geometry, set))
+        Some((geometry, set, pool_words))
     }
 
     /// Whether this geometry carries LOD records (a DAG's): its culling
@@ -208,6 +209,13 @@ fn hierarchy_words(bvh: &GpuBvh, seeds: &[u32]) -> Vec<u32> {
 /// `set.triangles`, its `vertex_count` vertices in `set.vertices`, and
 /// every local vertex of its triangles among those.
 #[must_use]
+/// The paged pool's shape under `budget_bytes`: its index words and
+/// their byte size; [`None`] when the budget holds not one word.
+fn paged_pool(budget_bytes: u64) -> Option<(u32, u64)> {
+    let words = u32::try_from(budget_bytes / WORD_BYTES).ok()?;
+    (words > 0).then_some((words, u64::from(words) * WORD_BYTES))
+}
+
 pub(crate) fn meshlets_in_bounds(set: &MeshletSet) -> bool {
     set.meshlets.iter().all(|meshlet| {
         let triangles = set

@@ -50,7 +50,11 @@ impl ViewportFrame {
         let Some(scale) = meshlet_lod_scale(view_proj, self.size.1, CLUSTER_LOD_THRESHOLD) else {
             return;
         };
-        if !self.instances.iter().all(|instance| uniform_scale(instance.model_matrix)) {
+        if !self
+            .instances
+            .iter()
+            .all(|instance| uniform_scale(instance.model_matrix))
+        {
             self.fallback_full_pool("non-uniformly scaled instances");
             return;
         }
@@ -59,7 +63,9 @@ impl ViewportFrame {
             .instances
             .iter()
             .map(|instance| DagView {
-                eye: (instance.model_matrix.inverse() * eye.extend(1.0)).truncate().to_array(),
+                eye: (instance.model_matrix.inverse() * eye.extend(1.0))
+                    .truncate()
+                    .to_array(),
                 pixels_per_unit,
                 threshold: CLUSTER_LOD_THRESHOLD,
             })
@@ -84,7 +90,9 @@ impl ViewportFrame {
                 self.renderer.evict_shared_cluster(cluster);
             }
             for &cluster in &plan.load {
-                if !self.renderer.load_shared_cluster(&self.queue, &pool.flat, cluster)
+                if !self
+                    .renderer
+                    .load_shared_cluster(&self.queue, &pool.flat, cluster)
                     || !self.renderer.shared_cluster_resident(cluster)
                 {
                     loaded = false;
@@ -97,9 +105,16 @@ impl ViewportFrame {
             self.fallback_full_pool("a demanded cluster did not load");
             return;
         }
-        let tracker_bytes = self.pool.as_ref().map_or(0, |pool| pool.tracker.resident_bytes());
-        // 4: bytes per index word, the pool's accounting unit.
-        if u64::from(self.renderer.shared_pool_used_words()) * 4 != tracker_bytes {
+        let tracker_bytes = self
+            .pool
+            .as_ref()
+            .map_or(0, |pool| pool.tracker.resident_bytes());
+        // Index words to bytes: the pool and the tracker account the
+        // same payload in different units.
+        if u64::from(self.renderer.shared_pool_used_words())
+            * (std::mem::size_of::<u32>() as u64)
+            != tracker_bytes
+        {
             self.fallback_full_pool("the pool disagrees with the tracker");
         }
     }
@@ -122,11 +137,14 @@ impl ViewportFrame {
     }
 }
 
+/// Relative tolerance of [`uniform_scale`]'s axis-length comparison.
+const SCALE_TOLERANCE: f32 = 0.01;
+
 /// Whether `model` scales uniformly — the assumption the residency
-/// demand makes (as `DagView` does): its three axes keep one length,
-/// none of them zero.
+/// demand makes (as `DagView` does): its three axes keep one length
+/// (within [`SCALE_TOLERANCE]`), none of them zero.
 fn uniform_scale(model: Mat4) -> bool {
     let (x, y, z) = (model.x_axis.xyz(), model.y_axis.xyz(), model.z_axis.xyz());
     let (lx, ly, lz) = (x.length(), y.length(), z.length());
-    lx > 0.0 && (ly - lx).abs() <= 0.01 * lx && (lz - lx).abs() <= 0.01 * lx
+    lx > 0.0 && (ly - lx).abs() <= SCALE_TOLERANCE * lx && (lz - lx).abs() <= SCALE_TOLERANCE * lx
 }

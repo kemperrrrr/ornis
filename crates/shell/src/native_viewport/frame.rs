@@ -142,7 +142,6 @@ impl ViewportFrame {
             match self.renderer.arm_sphere_paged_meshlet_culling(
                 &self.device,
                 &self.mesh,
-                1.0,
                 self.mesh_params.0,
                 self.mesh_params.1,
                 budget,

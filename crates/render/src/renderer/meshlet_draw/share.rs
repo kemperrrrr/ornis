@@ -72,32 +72,32 @@ impl Renderer3D {
     }
 
     /// Arms the sphere's meshlet culling paged (#385): as
-    /// [`arm_sphere_meshlet_culling`](Self::arm_sphere_meshlet_culling),
-    /// but the DAG's indices stream through a pool of `budget_bytes`
-    /// instead of uploading whole. On success returns the DAG and its
-    /// flat index stream (the [`meshlet_indices`] of its meshlets at
-    /// the mesh's levels) — the host drives the pool from them per
-    /// frame ([`load_shared_cluster`](Self::load_shared_cluster) under
-    /// a `ResidencyTracker`); [`None`] when the DAG was refused (the
-    /// culling stays armed, as for the whole upload).
+    /// [`arm_sphere_meshlet_culling`](Self::arm_sphere_meshlet_culling)
+    /// at radius 1.0 (the placeholder sphere's), but the DAG's indices
+    /// stream through a pool of `budget_bytes` instead of uploading
+    /// whole. On success returns the DAG and its flat index stream
+    /// (the [`meshlet_indices`] of its meshlets at the mesh's levels)
+    /// — the host drives the pool from them per frame
+    /// ([`Self::load_shared_cluster`] under a `ResidencyTracker`);
+    /// [`None`] when the DAG was refused (the culling stays armed, as
+    /// for the whole upload).
     pub fn arm_sphere_paged_meshlet_culling(
         &self,
         device: &wgpu::Device,
         mesh: &Mesh,
-        radius: f32,
         sectors: u32,
         stacks: u32,
         budget_bytes: u64,
     ) -> Option<(ClusterDag, Vec<u32>)> {
         self.set_indirect_draw(true);
         self.set_meshlet_culling(true);
-        let dag = sphere_cluster_dag(radius, sectors, stacks);
-        if !self.set_shared_paged_cluster_dag(device, mesh, &dag, budget_bytes) {
-            return None;
-        }
-        let levels = mesh.lods.len().max(1);
-        let set = cluster_dag_meshlets(&dag, levels)?;
-        Some((dag, meshlet_indices(&set)))
+        let dag = sphere_cluster_dag(1.0, sectors, stacks);
+        self.set_shared_paged_cluster_dag(device, mesh, &dag, budget_bytes)
+            .then(|| {
+                let levels = mesh.lods.len().max(1);
+                let set = cluster_dag_meshlets(&dag, levels)?;
+                Some((dag, meshlet_indices(&set)))
+            })
     }
 
     /// Whether the meshlet culling is on (the armed state, whatever
@@ -192,7 +192,7 @@ impl Renderer3D {
     /// Shares `dag` as the meshlets of `mesh` into a paged index pool
     /// of `budget_bytes` (#385 residency streaming): the bounds and LOD
     /// records upload whole, the indices start unloaded and stream in
-    /// per cluster ([`load_shared_cluster`](Self::load_shared_cluster))
+    /// per cluster ([`Self::load_shared_cluster`])
     /// under the host's residency budget
     /// (`ornis_assets::cluster_dag::ResidencyTracker`). Whether they
     /// took, as for [`set_shared_cluster_dag`](Self::set_shared_cluster_dag);
@@ -208,28 +208,31 @@ impl Renderer3D {
         budget_bytes: u64,
     ) -> bool {
         let levels = mesh.lods.len().max(1);
-        let Some((geometry, set)) =
+        let Some((geometry, set, pool_words)) =
             MeshletGeometry::of_cluster_dag_paged(device, dag, levels, budget_bytes)
         else {
             return false;
         };
-        let capacity_words = u32::try_from(geometry.indices.size() / WORD_BYTES).unwrap_or(0);
         let clusters = set.meshlets.len();
-        if !self.share_meshlets(mesh, Some((geometry, set))) {
-            return false;
-        }
-        if capacity_words > 0 {
-            if let Some(shared) = self.meshlet_state().shared.as_mut() {
-                shared.pool = Some(ClusterPool::new(capacity_words, clusters));
-            }
-        }
-        true
+        self.share_meshlets(mesh, Some((geometry, set)))
+            .then(|| self.install_pool(pool_words, clusters))
+            .is_some()
+    }
+
+    /// Installs the paged pool of `pool_words` for `clusters` clusters
+    /// on the just-shared meshlets: whether a paged geometry is
+    /// shared to install it on.
+    fn install_pool(&self, pool_words: u32, clusters: usize) -> bool {
+        self.meshlet_state().shared.as_mut().is_some_and(|shared| {
+            shared.pool = Some(ClusterPool::new(pool_words, clusters));
+            true
+        })
     }
 
     /// Loads `cluster`'s indices into its pool slot and patches its
     /// draw template's `first_index` to the slot offset (#385):
     /// `flat_indices` is the shared set's index stream
-    /// ([`meshlet_indices`](crate::meshlet_cull::meshlet_indices)).
+    /// ([`crate::meshlet_cull::meshlet_indices`]).
     /// Whether the cluster is resident afterwards (already resident:
     /// a no-op `true`); `false` when nothing paged is shared, the
     /// cluster is outside the set or `flat_indices`, or no pool hole
