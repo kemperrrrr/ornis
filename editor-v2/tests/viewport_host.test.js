@@ -39,7 +39,6 @@ export const set_gizmo_mode = record('set_gizmo_mode');
 export const set_gizmo_space = record('set_gizmo_space');
 export const set_snap = record('set_snap');
 export const set_editor_mode = record('set_editor_mode');
-export const undo_gizmo = record('undo_gizmo');
 export const snap_effective_rotate_deg = () => 15;
 export const viewport_state_json = () =>
   JSON.stringify({ mode: 'perspective3d', dpr: 1, grid: null });
@@ -63,7 +62,6 @@ export const set_gizmo_mode = () => true;
 export const set_gizmo_space = () => true;
 export const set_snap = () => true;
 export const set_editor_mode = () => true;
-export const undo_gizmo = () => true;
 export const snap_effective_rotate_deg = () => 15;
 export const viewport_state_json = () => JSON.stringify({ mode: 'perspective3d', dpr: 1 });
 `;

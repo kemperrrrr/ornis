@@ -1,7 +1,7 @@
 //! Gizmo tool/space bindings for the replica viewport (PLAN §i, E4): the
-//! toolbar queues mode/space/undo requests through `wasm_bindgen` exports
-//! and the frame loop applies them on the single browser thread. Split out
-//! of `viewport` so the mode-switching and grid-overlay wire state stays
+//! toolbar queues mode/space requests through `wasm_bindgen` exports and the
+//! frame loop applies them on the single browser thread. Split out of
+//! `viewport` so the mode-switching and grid-overlay wire state stays
 //! separate from the gizmo toolbar state.
 
 use std::cell::Cell;
@@ -18,8 +18,6 @@ thread_local! {
     /// Pending gizmo mode/space request from the toolbar.
     pub(crate) static PENDING_GIZMO: Cell<Option<(GizmoMode, GizmoSpace)>> =
         const { Cell::new(None) };
-    /// One-step undo request from the toolbar.
-    pub(crate) static PENDING_UNDO: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Active gizmo mode (read by the frame loop's drag/picking step).
@@ -57,11 +55,6 @@ pub(crate) fn apply_pending_gizmo(engine: &mut Engine) -> bool {
         apply_gizmo_visibility(store, visible_gizmo_mode(), space);
     }
     true
-}
-
-/// Takes the pending one-step undo request.
-pub(crate) fn take_pending_undo() -> bool {
-    PENDING_UNDO.with(Cell::take)
 }
 
 /// Selects the gizmo tool: `"move"`, `"rotate"`, `"scale"`, or `"off"`
@@ -104,13 +97,5 @@ pub fn set_gizmo_space(space: &str) -> bool {
         let (mode, _) = cell.get().unwrap_or((gizmo_mode(), gizmo_space()));
         cell.set(Some((mode, parsed)));
     });
-    true
-}
-
-/// Queues one-step undo of the last gizmo drag. The loop sends the stored
-/// pre-drag transform through `set_component`.
-#[wasm_bindgen]
-pub fn undo_gizmo() -> bool {
-    PENDING_UNDO.with(|cell| cell.set(true));
     true
 }

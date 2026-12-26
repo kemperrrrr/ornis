@@ -260,6 +260,21 @@ impl EditorState {
         }
     }
 
+    /// Whether the last accepted scene snapshot reports an undoable step.
+    ///
+    /// Undo is authoring chrome: Play/Paused report `false` regardless of
+    /// the snapshot flags, matching the authoritative session.
+    pub fn can_undo(&self) -> bool {
+        self.mode == EditorMode::Edit && self.scene.as_ref().is_some_and(|scene| scene.can_undo)
+    }
+
+    /// Whether the last accepted scene snapshot reports a redoable step.
+    ///
+    /// Edit-only for the same reason as [`Self::can_undo`].
+    pub fn can_redo(&self) -> bool {
+        self.mode == EditorMode::Edit && self.scene.as_ref().is_some_and(|scene| scene.can_redo)
+    }
+
     /// Allocates the next client request id.
     pub fn next_request_id(&mut self) -> RequestId {
         let id = RequestId::new(self.next_request_id);
@@ -405,6 +420,7 @@ impl EditorState {
                             refresh = true;
                         }
                         "scene" => refresh = true,
+                        "history_applied" => refresh = true,
                         "mode_changed" => {
                             if let Some(mode) = data["mode"].as_str() {
                                 self.set_mode(EditorMode::from_wire(mode));
@@ -743,6 +759,56 @@ mod tests {
             serde_json::from_value(json!({"version": 2, "sequence": 6, "entities": []})).unwrap();
         state.apply_scene(clear);
         assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn scene_snapshot_history_flags_drive_undo_redo_state() {
+        let mut state = EditorState::default();
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+        state.apply_scene(
+            serde_json::from_value(json!({
+                "version": 2, "sequence": 1, "entities": [],
+                "can_undo": true, "can_redo": false
+            }))
+            .unwrap(),
+        );
+        assert!(state.can_undo());
+        assert!(!state.can_redo());
+        // Play/Paused hide history even when the snapshot still carries flags.
+        for mode in [EditorMode::Play, EditorMode::Paused] {
+            state.mode = mode;
+            assert!(!state.can_undo(), "{mode:?}");
+            assert!(!state.can_redo(), "{mode:?}");
+        }
+        state.mode = EditorMode::Edit;
+        assert!(state.can_undo());
+        state.apply_scene(
+            serde_json::from_value(json!({
+                "version": 3, "sequence": 2, "entities": [],
+                "can_undo": false, "can_redo": true
+            }))
+            .unwrap(),
+        );
+        assert!(!state.can_undo());
+        assert!(state.can_redo());
+        state.mode = EditorMode::Play;
+        assert!(!state.can_redo());
+        state.mode = EditorMode::Edit;
+        assert!(state.can_redo());
+    }
+
+    /// `history_applied` from the engine triggers a snapshot refresh so the
+    /// inspector, hierarchy and buttons update without waiting for polling.
+    #[test]
+    fn history_applied_event_requests_refresh() {
+        let mut state = EditorState::default();
+        let events: Vec<EventRecord> = serde_json::from_value(json!([
+            {"sequence": 1, "CustomEvent":
+                {"cmd_type": "history_applied", "json_data": {"action": "undo", "version": 4}}}
+        ]))
+        .unwrap();
+        assert!(state.apply_events(events));
     }
 
     #[test]

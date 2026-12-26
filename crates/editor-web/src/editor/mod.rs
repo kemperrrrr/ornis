@@ -15,7 +15,8 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{KeyboardEvent, MessageEvent, WebSocket};
 
 use crate::editor::actions::{
-    new_empty_project, open_scene, prompt_open_scene, save_scene_spawn, toggle_pause, toggle_play,
+    new_empty_project, open_scene, prompt_open_scene, redo, save_scene_spawn, toggle_pause,
+    toggle_play, undo,
 };
 use crate::editor::bake::BakeDialog;
 use crate::editor::browser::BrowserPanel;
@@ -27,7 +28,11 @@ use crate::state::{
     EditorState, POLL_MS, RECONNECT_MS, Store, refresh_all, refresh_scene, refresh_schema,
     refresh_status,
 };
-use crate::{transport, viewport};
+use crate::transport;
+
+use self::shortcuts::{
+    HistoryShortcut, ShortcutContext, history_shortcut, is_editing_target, is_mac_platform,
+};
 
 mod actions;
 mod bake;
@@ -37,6 +42,7 @@ mod hierarchy;
 mod hierarchy_tree;
 mod icon;
 mod inspector;
+mod shortcuts;
 mod tabs;
 mod toolbar;
 
@@ -250,6 +256,27 @@ fn install_shortcuts(mut store: Store) {
         if !(event.meta_key() || event.ctrl_key()) {
             return;
         }
+        if let Some(action) = history_shortcut(
+            &event.code(),
+            ShortcutContext {
+                shift: event.shift_key(),
+                alt: event.alt_key(),
+                editing: is_editing_target(&event),
+                mac: is_mac_platform(),
+                meta: event.meta_key(),
+            },
+        ) {
+            event.prevent_default();
+            match action {
+                HistoryShortcut::Undo => undo(store),
+                HistoryShortcut::Redo => redo(store),
+            }
+            return;
+        }
+        // Alt combinations belong to the browser (or to nothing here).
+        if event.alt_key() {
+            return;
+        }
         match key.to_lowercase().as_str() {
             "k" => {
                 event.prevent_default();
@@ -258,14 +285,6 @@ fn install_shortcuts(mut store: Store) {
             "s" => {
                 event.prevent_default();
                 save_scene_spawn(store);
-            }
-            "z" if !event.shift_key() => {
-                // Gizmo undo must not hijack text-field undo (Shift+Z redo).
-                if is_editing_target(&event) {
-                    return;
-                }
-                event.prevent_default();
-                viewport::undo_gizmo();
             }
             "o" => {
                 event.prevent_default();
@@ -290,18 +309,6 @@ fn focus_palette() {
     };
     let _ = input.focus();
     input.select();
-}
-
-/// Whether the shortcut target is a text-editing control.
-fn is_editing_target(event: &KeyboardEvent) -> bool {
-    let Some(target) = event.target() else {
-        return false;
-    };
-    let Ok(element) = target.dyn_into::<web_sys::HtmlElement>() else {
-        return false;
-    };
-    let tag = element.tag_name();
-    tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT" || element.is_content_editable()
 }
 
 /// The launcher hands the project over through the URL: `?new=empty`,

@@ -22,10 +22,8 @@ use wasm_bindgen::prelude::*;
 mod gizmo;
 #[cfg(test)]
 use gizmo::{GIZMO_MODE, GIZMO_SPACE, PENDING_GIZMO};
-pub(crate) use gizmo::{
-    apply_pending_gizmo, gizmo_mode, gizmo_space, take_pending_undo, visible_gizmo_mode,
-};
-pub use gizmo::{set_gizmo_mode, set_gizmo_space, undo_gizmo};
+pub(crate) use gizmo::{apply_pending_gizmo, gizmo_mode, gizmo_space, visible_gizmo_mode};
+pub use gizmo::{set_gizmo_mode, set_gizmo_space};
 #[cfg(test)]
 use ornis_editor::{GizmoMode, GizmoSpace};
 
@@ -443,7 +441,7 @@ mod tests {
     /// Toolbar exports parse only known tool/space names and queue the
     /// request for the next frame (host-safe: no engine access here).
     #[test]
-    fn gizmo_exports_accept_known_tools_spaces_and_undo() {
+    fn gizmo_exports_accept_known_tools_and_spaces() {
         assert!(set_gizmo_mode("move"));
         assert!(set_gizmo_mode("rotate"));
         assert!(set_gizmo_mode("scale"));
@@ -455,11 +453,6 @@ mod tests {
         assert!(set_gizmo_space("local"));
         assert!(!set_gizmo_space("screen"));
         PENDING_GIZMO.with(|cell| cell.set(None));
-
-        assert!(!take_pending_undo());
-        assert!(undo_gizmo());
-        assert!(take_pending_undo());
-        assert!(!take_pending_undo());
     }
 
     /// Two queued requests in one frame compose: a space change followed by

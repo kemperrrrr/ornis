@@ -565,10 +565,6 @@ function applySnap(next) {
     return booted && wasm ? wasm.set_snap(snap.enabled, snap.translate, snap.rotateDeg, snap.scale) : false;
 }
 
-function undoGizmoDrag() {
-    return booted && wasm ? wasm.undo_gizmo() : false;
-}
-
 // Overlay: pointer-events:none div over the canvas, driven by
 // `viewport_state_json()`. Minor/major grid lines via layered gradients.
 const paintOverlay = () => {
@@ -746,8 +742,5 @@ window.OrnisViewport = {
     // control used before the wasm module was ready.
     onReady(callback) {
         onViewportReady(callback);
-    },
-    undoGizmo() {
-        return undoGizmoDrag();
     },
 };
