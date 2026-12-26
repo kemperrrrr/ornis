@@ -125,6 +125,8 @@ impl AvbdEngine {
             self.generate_edge_edges(&flat, &adjacent, max_radius, &mut fresh);
             self.generate_particle_rigid(&flat, &grid, max_radius, &mut fresh);
         }
+        #[cfg(test)]
+        fresh.extend(self.extra_soft_contacts.iter().cloned());
         // Step-start residual, impact/rest classification and the initial
         // stiffness of every fresh row.
         for c in &mut fresh {
@@ -141,6 +143,35 @@ impl AvbdEngine {
         fresh.sort_by(|a, b| a.key.cmp(&b.key).then(a.gap.total_cmp(&b.gap)));
         fresh.dedup_by_key(|c| c.key);
         self.merge_soft_contacts(fresh);
+    }
+
+    /// Append a test-only weighted contact against a rigid endpoint, kept
+    /// across steps through `generate_soft_contacts` and warm-started by its
+    /// key (#629). `a` holds `(deformable_body, particle, weight)` triples.
+    #[cfg(test)]
+    pub(crate) fn add_weighted_rigid_test_contact(
+        &mut self,
+        key_id: u32,
+        a: &[(u32, u32, f32)],
+        rigid_body: u32,
+        anchor: Vec3,
+        n: Vec3,
+        target: f32,
+        mu: [f32; 2],
+    ) {
+        self.extra_soft_contacts
+            .push(SoftContact::weighted_rigid_test(
+                key_id, a, rigid_body, anchor, n, target, mu,
+            ));
+    }
+
+    /// Material anchor of the first soft contact (test inspection, #629).
+    #[cfg(test)]
+    pub(crate) fn soft_contacts_anchor_for_test(&self) -> glam::Vec3 {
+        self.soft_contacts[0]
+            .rigid
+            .map(|r| r.anchor)
+            .unwrap_or(glam::Vec3::ZERO)
     }
 
     /// Warm-start `fresh` from the previous step's contacts by key, wake

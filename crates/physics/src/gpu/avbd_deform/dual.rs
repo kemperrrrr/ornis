@@ -24,26 +24,27 @@ impl Sweep<'_> {
         let a_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize] as u32;
         let b_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
         let weighted = a_count + b_count > 0;
-        let delta = if weighted {
-            let a_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A as usize] as u32;
-            let b_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B as usize] as u32;
-            let axis = |u: [f32; LINEAR]| {
-                self.axis_delta(words, poses, a_start, a_count, u)
-                    - self.axis_delta(words, poses, b_start, b_count, u)
-            };
-            [axis(frame.n), axis(frame.t1), axis(frame.t2)]
-        } else {
-            [
-                (poses[a].position[0] - self.systems[a].pos0[0])
-                    - (poses[b].position[0] - self.systems[b].pos0[0]),
-                (poses[a].position[1] - self.systems[a].pos0[1])
-                    - (poses[b].position[1] - self.systems[b].pos0[1]),
-                (poses[a].position[2] - self.systems[a].pos0[2])
-                    - (poses[b].position[2] - self.systems[b].pos0[2]),
-            ]
-        };
         for point in 0..point_count {
             let point_base = self.points_off + (point_start + point) * SCENE_POINT_WORDS as usize;
+            let delta = if weighted {
+                let a_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A as usize] as u32;
+                let b_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B as usize] as u32;
+                let rb_local = self.point_rb_local(words, point_start + point);
+                let axis = |u: [f32; LINEAR]| {
+                    self.axis_delta(words, poses, a_start, a_count, u)
+                        - self.side_b_axis_delta(words, poses, b_start, b_count, b, rb_local, u)
+                };
+                [axis(frame.n), axis(frame.t1), axis(frame.t2)]
+            } else {
+                [
+                    (poses[a].position[0] - self.systems[a].pos0[0])
+                        - (poses[b].position[0] - self.systems[b].pos0[0]),
+                    (poses[a].position[1] - self.systems[a].pos0[1])
+                        - (poses[b].position[1] - self.systems[b].pos0[1]),
+                    (poses[a].position[2] - self.systems[a].pos0[2])
+                        - (poses[b].position[2] - self.systems[b].pos0[2]),
+                ]
+            };
             dual_point(words, point_base, frame, delta, weighted);
         }
     }
