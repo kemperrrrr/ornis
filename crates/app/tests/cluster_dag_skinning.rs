@@ -313,6 +313,7 @@ fn check_primitive(
         &DagAttributes {
             normals: mesh.normals.as_deref(),
             uvs: mesh.uvs.as_deref(),
+            skin: None,
         },
     );
     let boxes = build_boxes(mesh, &dag, skeleton.parents.len());

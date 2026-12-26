@@ -2,7 +2,9 @@
 //!
 //! The starter mannequin is skinned. This test deliberately uses its raw
 //! glTF vertex positions as static geometry; it does not apply the rest
-//! pose, animate the skeleton, or claim that a skinned DAG is supported.
+//! pose or animate the skeleton. The skinning lanes join the build (the
+//! dominant-joint boundary locks of `DagSkin`), but selection stays
+//! bind-pose: no posed bound is claimed.
 //! Each material primitive gets its own DAG, as in the current API.
 //!
 //! Run with `cargo test --release -p ornis-assets --test mannequin_cluster_dag -- --nocapture`.
@@ -13,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ornis_assets::cluster_dag::{ClusterDag, DagAttributes, DagView};
+use ornis_assets::cluster_dag::{ClusterDag, DagAttributes, DagSkin, DagView};
 use ornis_assets::mesh_lod::generate_lod_chain;
 use ornis_gltf::LoadedMesh;
 
@@ -145,6 +147,10 @@ fn check_primitive(mesh: &LoadedMesh, primitive: usize) -> Boundary {
     let attributes = DagAttributes {
         normals: mesh.normals.as_deref(),
         uvs: mesh.uvs.as_deref(),
+        skin: Some(DagSkin {
+            joints: mesh.joints.as_deref().expect("checked above"),
+            weights: mesh.weights.as_deref().expect("checked above"),
+        }),
     };
     let start = Instant::now();
     let dag = ClusterDag::build_with_attributes(&mesh.positions, &mesh.indices, &attributes);

@@ -50,6 +50,7 @@ fn real_dag_mixed_cut_is_inspected_and_rejected() {
         &DagAttributes {
             normals: None,
             uvs: None,
+            skin: None,
         },
     );
     let reduction_audit = replacement_audit::measure(&dag, &history, None);

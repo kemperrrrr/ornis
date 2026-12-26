@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 
+use super::{DagSkin, input::SKIN_LANES};
 use crate::meshlets::MeshletSet;
 
 /// Group of a cluster no group holds yet.
@@ -183,6 +184,44 @@ pub(super) fn open_boundary(indices: &[u32], weld: &[u32], lock: bool) -> Vec<bo
         rim[b as usize] = true;
     }
     rim
+}
+
+/// Per welded vertex whether the skinning of `skin` locks it on every
+/// level: welded vertices joined by an edge whose ends carry different
+/// dominant joints, and welded vertices whose split copies carry
+/// different skinning lanes. A locked vertex cannot be collapsed away,
+/// so no collapse crosses a dominant-joint boundary, and split copies
+/// that a pose would separate are never moved together along their seam.
+/// `skin` must hold one entry per position `weld` was taken from.
+pub(super) fn skin_locks(indices: &[u32], weld: &[u32], skin: &DagSkin<'_>) -> Vec<bool> {
+    debug_assert_eq!(skin.joints.len(), weld.len());
+    let mut locks = vec![false; weld.len()];
+    let dominant: Vec<u16> = (0..skin.joints.len())
+        .map(|vertex| skin.dominant(vertex))
+        .collect();
+    for corners in indices.chunks_exact(TRIANGLE_CORNERS) {
+        for &(a, b) in &[
+            (corners[0], corners[1]),
+            (corners[1], corners[2]),
+            (corners[2], corners[0]),
+        ] {
+            if dominant[a as usize] != dominant[b as usize] {
+                locks[weld[a as usize] as usize] = true;
+                locks[weld[b as usize] as usize] = true;
+            }
+        }
+    }
+    let mut seen: Vec<Option<([u16; SKIN_LANES], [f32; SKIN_LANES])>> = vec![None; weld.len()];
+    for (vertex, &welded) in weld.iter().enumerate() {
+        let lanes = (skin.joints[vertex], skin.weights[vertex]);
+        let at = &mut seen[welded as usize];
+        match at {
+            None => *at = Some(lanes),
+            Some(first) if *first != lanes => locks[welded as usize] = true,
+            Some(_) => {}
+        }
+    }
+    locks
 }
 
 /// Counts the three edges of the welded triangle `welded` into `uses`.

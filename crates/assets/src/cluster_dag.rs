@@ -43,10 +43,16 @@
 //! [`ClusterDag::build`](crate::cluster_dag::ClusterDag::build) otherwise
 //! simplifies on positions alone; with
 //! [`ClusterDag::build_with_attributes`](crate::cluster_dag::ClusterDag::build_with_attributes)
-//! normals and texture coordinates also weigh into which collapses go and
-//! into the error, so shading and texture mapping inside a smooth region
-//! stay close to the source too. Skinning weights are not taken: skinned
-//! meshes keep the plain meshlet path for now.
+//! normals, texture coordinates and skinning weights also weigh into
+//! which collapses go and into the error, so shading, texture mapping
+//! and bend blending inside a smooth region stay close to the source
+//! too. Skinning also locks what a pose could tear (see `DagSkin`): the
+//! ends of every edge whose dominant joints differ, and split copies at
+//! one position whose lanes differ, so no collapse crosses a
+//! dominant-joint boundary and no seam twin pair with different lanes
+//! merges. That is bind-pose conservatism, not a pose certificate:
+//! errors and bounds are still measured on the source positions, and
+//! morph targets are not taken.
 //!
 //! # Errors and the cut
 //!
@@ -105,7 +111,7 @@ pub use bvh::{BVH_WIDTH, BvhChildren, BvhNode, DagBvh, DagWalk};
 pub use gpu::{
     GPU_LEAF_BIT, GPU_LINK_WORDS, GPU_LOD_WORDS, GPU_NODE_WORDS, GPU_ROOT_ERROR, GpuBvh,
 };
-pub use input::DagAttributes;
+pub use input::{DagAttributes, DagSkin};
 pub(crate) use input::DagOptions;
 use input::{ATTRIBUTES, Corner};
 pub use provenance::{DagProvenance, DagReduction};
@@ -122,8 +128,9 @@ struct Source<'a> {
     corners: &'a [Corner],
     /// The weld of the source positions (see `crate::meshlets`).
     weld: &'a [u32],
-    /// Per welded vertex whether it is locked on every level (the open
-    /// boundary, when locked).
+    /// Per welded vertex whether it is locked on every level: the open
+    /// boundary (when locked), and the skinning locks of
+    /// `group::skin_locks`.
     rim: &'a [bool],
     /// Attribute weights of the simplification; [`None`] for a build on
     /// positions alone.
@@ -208,11 +215,13 @@ impl ClusterDag {
     }
 
     /// [`Self::build`] that also keeps the `attributes` close to the
-    /// source: normals and texture coordinates enter the simplification
-    /// with their weights, and so does their deviation into the errors
-    /// (scaled by each group's extent, meshoptimizer's convention). Bad
-    /// attributes (another count than `positions`, values that are not
-    /// finite) give an empty DAG.
+    /// source: normals, texture coordinates and skinning weights enter
+    /// the simplification with their weights, and so does their deviation
+    /// into the errors (scaled by each group's extent, meshoptimizer's
+    /// convention); skinning also locks its dominant-joint boundaries
+    /// (see the module docs). Bad attributes (another count than
+    /// `positions`, values that are not finite or, for skinning, negative
+    /// or summing to nothing) give an empty DAG.
     // qual:api — public builder; the renderer's upload of #385 consumes it in a later step.
     #[must_use]
     pub fn build_with_attributes(
@@ -304,7 +313,13 @@ impl ClusterDag {
         }
         // Only valid input gets here: `push_meshlets` checked it.
         let weld = weld(positions);
-        let rim = group::open_boundary(indices, &weld, options.lock_open_boundary);
+        let mut rim = group::open_boundary(indices, &weld, options.lock_open_boundary);
+        if let Some(skin) = attributes.skin {
+            let locks = group::skin_locks(indices, &weld, &skin);
+            for (locked, skin_locked) in rim.iter_mut().zip(&locks) {
+                *locked |= *skin_locked;
+            }
+        }
         let source = Source {
             corners: &corners,
             weld: &weld,
