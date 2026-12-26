@@ -814,7 +814,7 @@ fn quat_mul(
 
 /// Rotate `v` by unit quaternion `q`.
 #[inline(always)]
-fn quat_apply(q: [f32; ROT_LANES as usize], v: [f32; 3]) -> [f32; 3] {
+pub fn quat_apply(q: [f32; ROT_LANES as usize], v: [f32; 3]) -> [f32; 3] {
     // `v' = v + 2*q.xyz × (q.xyz × v + q.w*v)`
     let qv = [q[0], q[1], q[2]];
     let t = [
@@ -1666,12 +1666,12 @@ fn separated_damper(contact: SeparatedContact, cn: f32) -> (bool, f32, f32) {
     (true, pen, force)
 }
 
-/// Axis displacement of one weighted contact side: `Σ w · u·(pos - pos0)` over
-/// its participant vertices (#350 M4).
+/// Axis displacement of one particle side of a weighted contact:
+/// `Σ w · u·(pos - pos0)` over its participant vertices (#350 M4).
 ///
-/// Mirrors the CPU `SoftContact::residuals` side sum for particles (zero
-/// lever, zero spin). Weighted contacts are particle-only, so no rigid lever
-/// term enters here; the staging refuses a rigid endpoint on a weighted pair.
+/// Mirrors the CPU `SoftContact::residuals` particle side sum (zero lever,
+/// zero spin). A rigid endpoint on side B is not listed in the side array; it
+/// has `b_count == 0` and enters through `weighted_side_b_delta` (#629).
 #[inline(always)]
 // qual:allow(srp, max_parameters=7) reason: "three shader resources plus the side range and axis"
 // qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
@@ -1801,13 +1801,16 @@ fn stamp_weighted_row(
 }
 
 /// One weighted contact pair as the kernel reads it: participant ranges, the
-/// single point it owns and the frozen normal frame (#350 M4).
+/// single point it owns and the frozen normal frame (#350 M4, #629).
 #[derive(Clone, Copy)]
 struct WeightedPair {
     a_start: u32,
     a_count: u32,
     b_start: u32,
     b_count: u32,
+    /// Vertex index of rigid body B when side B is a rigid endpoint
+    /// (`b_count == 0` on a weighted pair, #629).
+    b_body: u32,
     point_start: u32,
     point_count: u32,
     n: [f32; LINEAR],
@@ -1817,18 +1820,200 @@ struct WeightedPair {
     gap: f32,
 }
 
-/// Stamp the weighted contact rows of one participant (#350 M4).
+/// Axis displacement of a rigid body's material anchor along `u`:
+/// `u · ((pos + q·anchor) − (pos0 + q0·anchor))` (#629).
 ///
-/// The residual is the weighted side sum exactly like the CPU
-/// `SoftContact::residuals`; the participant's block gets
-/// `pen·(w·sign)² u uᵀ` and `f·w·sign·u` per live axis. Weighted contacts are
-/// particle-only (the host refuses a rigid endpoint), so the angular block is
-/// never touched.
+/// Same exact-anchor displacement as the CPU `SoftContact::residuals` rigid
+/// branch (`db = now − start`), not the rigid pair's first-order spin Taylor.
 #[inline(always)]
-// qual:allow(complexity, max_function_lines=113) reason: "one weighted contact stamp: weight lookup, residual, damper and three cone rows; splitting would duplicate the shared side sums"
+fn rigid_anchor_axis_delta<A: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    body: u32,
+    rb_local: [f32; 3],
+    u: [f32; 3],
+) -> f32 {
+    let system = body * MULTI_SYSTEM_WORDS;
+    let pose = body * POSE_STRIDE;
+    let pos = load_vec3(poses, pose);
+    let q = load_quat(poses, pose + POSE_ROT_OFFSET);
+    let pos0 = load_vec3(systems, system + SYS_POS0_WORD);
+    let q0 = load_quat(systems, system + SYS_ROT0_WORD);
+    let ra_now = quat_apply(q, rb_local);
+    let ra0 = quat_apply(q0, rb_local);
+    let now = [pos[0] + ra_now[0], pos[1] + ra_now[1], pos[2] + ra_now[2]];
+    let start = [pos0[0] + ra0[0], pos0[1] + ra0[1], pos0[2] + ra0[2]];
+    dot3(
+        u[0],
+        u[1],
+        u[2],
+        now[0] - start[0],
+        now[1] - start[1],
+        now[2] - start[2],
+    )
+}
+
+/// Axis displacement of side B of a weighted pair: the particle side sum or,
+/// when `b_count == 0`, the rigid endpoint's material-anchor delta (#629).
+#[inline(always)]
+fn weighted_side_b_delta<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    sides_off: u32,
+    pair: WeightedPair,
+    rb_local: [f32; 3],
+    u: [f32; 3],
+) -> f32 {
+    if pair.b_count == 0 {
+        rigid_anchor_axis_delta(systems, poses, pair.b_body, rb_local, u)
+    } else {
+        side_axis_delta(
+            systems,
+            poses,
+            scene,
+            sides_off,
+            pair.b_start,
+            pair.b_count,
+            u,
+        )
+    }
+}
+
+/// Axis residual `(A − B)` along `u` of a weighted pair (#629).
+#[inline(always)]
+fn weighted_axis_sum<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    sides_off: u32,
+    pair: WeightedPair,
+    rb_local: [f32; 3],
+    u: [f32; 3],
+) -> f32 {
+    side_axis_delta(
+        systems,
+        poses,
+        scene,
+        sides_off,
+        pair.a_start,
+        pair.a_count,
+        u,
+    ) - weighted_side_b_delta(systems, poses, scene, sides_off, pair, rb_local, u)
+}
+
+/// Velocity of a rigid material anchor point `v + ω × r` (#629).
+#[inline(always)]
+fn rigid_point_velocity<A: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    body: u32,
+    rb_local: [f32; 3],
+) -> [f32; 3] {
+    let system = body * MULTI_SYSTEM_WORDS;
+    let q = load_quat(poses, body * POSE_STRIDE + POSE_ROT_OFFSET);
+    let lever = quat_apply(q, rb_local);
+    let velocity = load_vec3(systems, system + STATE_WORD);
+    let omega = load_vec3(systems, system + STATE_WORD + ANGULAR_WORD);
+    let spin = cross3(omega, lever);
+    [
+        velocity[0] + spin[0],
+        velocity[1] + spin[1],
+        velocity[2] + spin[2],
+    ]
+}
+
+/// Stamp one row of a weighted pair into the sweeping vertex: a 3×3 block for
+/// a particle participant (`w·sign`) or the 6×6 lever row for rigid side B (#629).
+#[inline(always)]
+// qual:allow(srp, max_parameters=9) reason: "row axis, force/penalty, participant weight/sign and the rigid lever triple"
+#[allow(clippy::too_many_arguments)]
+fn stamp_weighted_axis(
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    axis: [f32; 3],
+    pen: f32,
+    force: f32,
+    weight: f32,
+    sign: f32,
+    is_rigid: bool,
+    lever: [f32; 3],
+) {
+    if is_rigid {
+        stamp_contact_row(h, b, axis, lever, sign, pen, force);
+    } else {
+        stamp_weighted_row(h, b, axis, pen, force, weight, sign);
+    }
+}
+
+/// Separated-contact damper of a weighted pair (#350 M4, rigid side B in #629).
+#[inline(always)]
+// qual:allow(srp, max_parameters=15) reason: "three shader resources, block/residual, pair/side context, normal residual, participant form and timestep"
+#[allow(clippy::too_many_arguments)]
+fn stamp_weighted_separated<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    pair: WeightedPair,
+    sides_off: u32,
+    rb_local: [f32; 3],
+    cn: f32,
+    weight: f32,
+    sign: f32,
+    is_rigid: bool,
+    lever: [f32; 3],
+    dt: f32,
+) {
+    let mut inv_mass_sum = side_inv_mass(systems, scene, sides_off, pair.a_start, pair.a_count)
+        + side_inv_mass(systems, scene, sides_off, pair.b_start, pair.b_count);
+    if pair.b_count == 0 {
+        inv_mass_sum += systems.load(pair.b_body * MULTI_SYSTEM_WORDS + INV_MASS_WORD);
+    }
+    let va = side_velocity(systems, scene, sides_off, pair.a_start, pair.a_count);
+    let vb = if pair.b_count == 0 {
+        rigid_point_velocity(systems, poses, pair.b_body, rb_local)
+    } else {
+        side_velocity(systems, scene, sides_off, pair.b_start, pair.b_count)
+    };
+    let approach = dot3(
+        vb[0] - va[0],
+        vb[1] - va[1],
+        vb[2] - va[2],
+        pair.n[0],
+        pair.n[1],
+        pair.n[2],
+    )
+    .max(0.0);
+    if pair.gap - approach * dt <= 0.0 && abs(cn) >= C_EPS && inv_mass_sum > VEC_EPS {
+        let mut npts = pair.point_count as f32;
+        if npts < 1.0 {
+            npts = 1.0;
+        }
+        let mut pen_d = 2.0 * (1.0 / inv_mass_sum) / (dt * dt) / npts;
+        if pen_d > PENALTY_MAX {
+            pen_d = PENALTY_MAX;
+        }
+        let f_d = (pen_d * cn).min(0.0);
+        stamp_weighted_axis(h, b, pair.n, pen_d, f_d, weight, sign, is_rigid, lever);
+    }
+}
+
+/// Stamp the weighted contact rows of one participant (#350 M4, #629).
+///
+/// The residual is the weighted side sum minus side B (particle sum or rigid
+/// material-anchor delta), exactly like the CPU `SoftContact::residuals`. A
+/// particle participant gets `pen·(w·sign)² u uᵀ` and `f·w·sign·u` in its 3×3
+/// block; a rigid endpoint participant (`b_count == 0`, `index == b_body`) gets
+/// the 6×6 lever row with world lever `q·anchor` and sign `-1`, matching the CPU
+/// `stamp_soft_contact_rows`. In a weighted pair `b_count == 0` always means a
+/// rigid side B: the host projection refuses an empty particle side otherwise.
+#[inline(always)]
+// qual:allow(complexity, max_cyclomatic=12) reason: "participant lookup, separated/touching branch and three live-row gates"
 // qual:allow(srp, max_parameters=10) reason: "three shader resources, the assembled block/residual, the pair context and the timestep"
 #[allow(clippy::too_many_arguments)]
-// qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
+// qual:allow(test_quality, untested) reason: "shader helper; the weighted rigid contact parity tests run it through cs_main_multi"
 fn stamp_weighted_contact<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, 6, ReadWrite>,
@@ -1841,9 +2026,20 @@ fn stamp_weighted_contact<A: StorageAccess, S: StorageAccess>(
     dt: f32,
     points_off: u32,
 ) {
-    let mut weight = side_weight(scene, sides_off, pair.a_start, pair.a_count, index);
+    let is_rigid = pair.b_count == 0 && index == pair.b_body;
+    let mut weight = if is_rigid {
+        1.0
+    } else {
+        side_weight(scene, sides_off, pair.a_start, pair.a_count, index)
+    };
+    // Side B moves along `-n` (normal points from B toward A), #629. Written as
+    // statement `if` rather than an `if`-expression: statement form keeps LLVM
+    // `select` lowering off a path that inverted the force sign here.
     let mut sign = 1.0;
-    if weight == 0.0 {
+    if is_rigid {
+        sign = -1.0;
+    }
+    if !is_rigid && weight == 0.0 {
         weight = side_weight(scene, sides_off, pair.b_start, pair.b_count, index);
         sign = -1.0;
     }
@@ -1851,106 +2047,42 @@ fn stamp_weighted_contact<A: StorageAccess, S: StorageAccess>(
         return;
     }
     let point_base = points_off + pair.point_start * SCENE_POINT_WORDS;
+    let rb_local = load_vec3(scene, point_base + SCENE_POINT_RB);
+    let lever = quat_apply(
+        load_quat(poses, index * POSE_STRIDE + POSE_ROT_OFFSET),
+        rb_local,
+    );
     let lam = load_vec3(scene, point_base + SCENE_POINT_LAM);
     let pen = load_vec3(scene, point_base + SCENE_POINT_PEN);
     let n = pair.n;
-    let delta_n = side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.a_start,
-        pair.a_count,
-        n,
-    ) - side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.b_start,
-        pair.b_count,
-        n,
-    );
     let touching = pair.gap <= 0.0;
+    let delta_n = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, n);
     let cn = if touching {
         pair.gap * (1.0 - ALPHA) + delta_n
     } else {
         delta_n
     };
     if !touching {
-        let inv_mass_sum = side_inv_mass(systems, scene, sides_off, pair.a_start, pair.a_count)
-            + side_inv_mass(systems, scene, sides_off, pair.b_start, pair.b_count);
-        let va = side_velocity(systems, scene, sides_off, pair.a_start, pair.a_count);
-        let vb = side_velocity(systems, scene, sides_off, pair.b_start, pair.b_count);
-        let approach = dot3(
-            vb[0] - va[0],
-            vb[1] - va[1],
-            vb[2] - va[2],
-            n[0],
-            n[1],
-            n[2],
-        )
-        .max(0.0);
-        if pair.gap - approach * dt <= 0.0 && abs(cn) >= C_EPS && inv_mass_sum > VEC_EPS {
-            let mut npts = pair.point_count as f32;
-            if npts < 1.0 {
-                npts = 1.0;
-            }
-            let mut pen_d = 2.0 * (1.0 / inv_mass_sum) / (dt * dt) / npts;
-            if pen_d > PENALTY_MAX {
-                pen_d = PENALTY_MAX;
-            }
-            let f_d = (pen_d * cn).min(0.0);
-            stamp_weighted_row(h, b, n, pen_d, f_d, weight, sign);
-        }
+        stamp_weighted_separated(
+            systems, poses, scene, h, b, pair, sides_off, rb_local, cn, weight, sign, is_rigid,
+            lever, dt,
+        );
         return;
     }
     let basis = friction_basis(n, pair.t1);
     let t1 = basis[0];
     let t2 = basis[1];
-    let ct1 = side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.a_start,
-        pair.a_count,
-        t1,
-    ) - side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.b_start,
-        pair.b_count,
-        t1,
-    );
-    let ct2 = side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.a_start,
-        pair.a_count,
-        t2,
-    ) - side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.b_start,
-        pair.b_count,
-        t2,
-    );
+    let ct1 = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, t1);
+    let ct2 = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, t2);
     let f = contact_force(cn, pen, lam, [ct1, ct2], pair.mu);
     if row_live(cn, f[0]) {
-        stamp_weighted_row(h, b, n, pen[0], f[0], weight, sign);
+        stamp_weighted_axis(h, b, n, pen[0], f[0], weight, sign, is_rigid, lever);
     }
     if row_live(ct1, f[1]) {
-        stamp_weighted_row(h, b, t1, pen[1], f[1], weight, sign);
+        stamp_weighted_axis(h, b, t1, pen[1], f[1], weight, sign, is_rigid, lever);
     }
     if row_live(ct2, f[2]) {
-        stamp_weighted_row(h, b, t2, pen[2], f[2], weight, sign);
+        stamp_weighted_axis(h, b, t2, pen[2], f[2], weight, sign, is_rigid, lever);
     }
 }
 
@@ -2189,12 +2321,13 @@ impl ContactDual {
         }
     }
 
-    /// Dual update of one weighted contact point (#350 M4): the same force
-    /// projection and cone commit, with the weighted side sums as its
-    /// residual. Weighted contacts carry no rolling/torsion rows.
+    /// Dual update of one weighted contact point (#350 M4, #629): the same
+    /// force projection and cone commit, with the weighted side sums (and the
+    /// rigid anchor delta when `b_count == 0`) as its residual. Weighted
+    /// contacts carry no rolling/torsion rows.
     #[inline(always)]
     // qual:allow(srp, max_parameters=6) reason: "the scene, systems, poses, side offset, pair context and point"
-    // qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole dual parity tests run it through cs_main_scene_dual"
+    // qual:allow(test_quality, untested) reason: "shader helper; the weighted rigid contact dual tests run it through cs_main_scene_dual"
     #[allow(clippy::too_many_arguments)]
     fn update_weighted_point<A: StorageAccess>(
         &self,
@@ -2207,24 +2340,8 @@ impl ContactDual {
     ) {
         let mut lam = load_vec3(scene, point_base + SCENE_POINT_LAM);
         let mut pen = load_vec3(scene, point_base + SCENE_POINT_PEN);
-        let n = pair.n;
-        let delta_n = side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.a_start,
-            pair.a_count,
-            n,
-        ) - side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.b_start,
-            pair.b_count,
-            n,
-        );
+        let rb_local = load_vec3(scene, point_base + SCENE_POINT_RB);
+        let delta_n = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, pair.n);
         let cn = if pair.gap <= 0.0 {
             pair.gap * (1.0 - ALPHA) + delta_n
         } else {
@@ -2232,40 +2349,8 @@ impl ContactDual {
         };
         let t1 = self.basis[0];
         let t2 = self.basis[1];
-        let ct1 = side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.a_start,
-            pair.a_count,
-            t1,
-        ) - side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.b_start,
-            pair.b_count,
-            t1,
-        );
-        let ct2 = side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.a_start,
-            pair.a_count,
-            t2,
-        ) - side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.b_start,
-            pair.b_count,
-            t2,
-        );
+        let ct1 = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, t1);
+        let ct2 = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, t2);
         commit_linear_point(
             scene,
             point_base,
@@ -2391,6 +2476,7 @@ fn contact_dual_lane<A: StorageAccess>(
         a_count: side_a_count,
         b_start: side_b_start,
         b_count: side_b_count,
+        b_body: b_body,
         point_start,
         point_count,
         n,
@@ -2478,6 +2564,7 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
                     a_count: side_a_count,
                     b_start: side_b_start,
                     b_count: side_b_count,
+                    b_body: scene.load(pair_base + SCENE_PAIR_B) as u32,
                     point_start: scene.load(pair_base + SCENE_PAIR_POINT_START) as u32,
                     point_count: scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32,
                     n: load_vec3(scene, pair_base + SCENE_PAIR_N),

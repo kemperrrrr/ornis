@@ -317,6 +317,13 @@ fn derived_pair_ranges(
                 owners.push(vertex);
             }
         }
+        let a_count = exact(ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize)?;
+        let b_count = exact(ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize)?;
+        if a_count + b_count > 0 && b_count == 0 {
+            // Weighted pair with a rigid side B: the rigid body (`b`) is not in
+            // the particle side list but owns its own pair record copy (#629).
+            owners.push(b as u32);
+        }
         if !owners.is_empty() {
             owners.sort_unstable();
             owners.dedup();
@@ -1412,5 +1419,223 @@ mod tests {
             "compacted dispatch changed poses at {:?}",
             &differing[..differing.len().min(8)]
         );
+    }
+
+    /// Freeze rigid solve gates in a fixture so the particle reference (which
+    /// treats rigid bodies as read-only neighbours) can run against it. Rigid
+    /// poses stay fixed on both sides; their live positions and orientations
+    /// still differ from `pos0`/`rot0` after CPU steps, so the rigid material
+    /// anchor delta is non-trivial.
+    fn freeze_rigid_solve(fixture: &mut Fixture) {
+        for system in &mut fixture.systems {
+            if !system.is_particle() {
+                system.disable_solve();
+            }
+        }
+    }
+
+    /// Weighted contacts with a rigid endpoint (#629): dual parity with
+    /// friction, warm start and non-zero rigid anchor displacement for both a
+    /// dynamic (rotated, moving) and a static rigid body.
+    #[test]
+    fn weighted_rigid_dual_matches_the_colour_ordered_reference() {
+        let Some((device, queue)) = device() else {
+            eprintln!("weighted_rigid_dual: no wgpu adapter — skipped");
+            return;
+        };
+        let dt = 1.0 / 60.0;
+        for (dynamic_rigid, mu) in [(true, [0.5, 0.5]), (true, [0.0, 0.0]), (false, [0.4, 0.4])] {
+            let mut engine = AvbdEngine::weighted_rigid_test_engine(dynamic_rigid, mu);
+            for _ in 0..2 {
+                engine.step_cpu(dt);
+            }
+            let mut fixture = stage_engine_fixture(&engine, dt);
+            assert_eq!(
+                fixture.scene.sides, 6,
+                "two 3-vertex weighted sides, zero particle side-B entries"
+            );
+            let n_rigid = engine.body_count();
+            assert!(fixture.systems[n_rigid].is_particle());
+            assert!(!fixture.systems[0].is_particle());
+            // Non-zero rigid material-anchor motion at step start (#629).
+            let anchor = engine.soft_contacts_anchor_for_test();
+            let r0 = (glam::Quat::from_array(fixture.poses[0].orientation) * anchor).to_array();
+            let r00 = (glam::Quat::from_array(fixture.systems[0].rot0) * anchor).to_array();
+            eprintln!(
+                "weighted rigid dual (dynamic={dynamic_rigid}, mu={mu:?}): rigid0 pos delta {:?}, lever {:?}",
+                [
+                    fixture.poses[0].position[0] - fixture.systems[0].pos0[0],
+                    fixture.poses[0].position[1] - fixture.systems[0].pos0[1],
+                    fixture.poses[0].position[2] - fixture.systems[0].pos0[2],
+                ],
+                [r0[0] - r00[0], r0[1] - r00[1], r0[2] - r00[2]]
+            );
+
+            freeze_rigid_solve(&mut fixture);
+            let reference = avbd_deform_reference_dual(AvbdDeformScene {
+                systems: &fixture.systems,
+                poses: &fixture.poses,
+                scene: &fixture.scene,
+                pair_ranges: fixture.pair_ranges.as_deref(),
+            })
+            .expect("weighted rigid dual reference");
+            let (solver, _staged) = solver_and_colors(device.clone(), queue.clone(), &fixture);
+            solver
+                .upload(&fixture.systems, &[])
+                .expect("systems upload");
+            solver.upload_poses(&fixture.poses);
+            let scene_id = solver.upload_scene(&fixture.scene).expect("scene upload");
+            solver.dual_update_scene(scene_id).expect("device dual");
+            let readback = solver.download_scene(scene_id).expect("dual readback");
+            let point_words = SCENE_POINT_WORDS as usize;
+            let mut max = 0.0f32;
+            let mut peak_lam = 0.0f32;
+            for point in 0..fixture.scene.points {
+                let base = fixture.scene.points_off + point * point_words;
+                peak_lam = peak_lam.max(readback.words[base + SCENE_POINT_LAM as usize].abs());
+                for offset in [SCENE_POINT_PEN as usize] {
+                    for lane in 0..3 {
+                        let d = readback.words[base + offset + lane];
+                        let r = reference[base + offset + lane];
+                        let diff = (d - r).abs() / r.abs().max(1.0);
+                        assert!(
+                            diff <= 1e-4,
+                            "penalty dynamic={dynamic_rigid} mu={mu:?} point {point} word {offset}+{lane}: device {d} vs reference {r}"
+                        );
+                    }
+                }
+                for lane in 0..3 {
+                    let offset = SCENE_POINT_LAM as usize;
+                    let d = readback.words[base + offset + lane];
+                    let r = reference[base + offset + lane];
+                    // Normal force is `pen·cn + λ` with `pen` of order 8e3:
+                    // a 1-ULP f32 association difference between host and
+                    // shader `quat_apply` scales by `pen` to ~`1e-3` absolute
+                    // on `λ`. Band is `2e-3` relative with a `2e-3` floor.
+                    let diff = (d - r).abs() / r.abs().max(1.0);
+                    max = max.max(diff);
+                    assert!(
+                        diff <= 2e-3,
+                        "lambda dynamic={dynamic_rigid} mu={mu:?} point {point} lane {lane}: device {d} vs reference {r}"
+                    );
+                }
+            }
+            if dynamic_rigid {
+                assert!(
+                    peak_lam > 0.1,
+                    "dynamic contacts must carry non-trivial normal multipliers, got {peak_lam}"
+                );
+            }
+        }
+    }
+
+    /// Weighted contacts with a rigid endpoint (#629): particle primal sweep
+    /// parity with the CPU colour-ordered reference (rigid poses held fixed on
+    /// both sides, rigid material-anchor delta non-zero in residuals), plus a
+    /// free 6-DOF device sweep sanity check with rigid solve enabled.
+    #[test]
+    fn weighted_rigid_sweep_matches_the_colour_ordered_reference() {
+        let Some((device, queue)) = device() else {
+            eprintln!("weighted_rigid_sweep: no wgpu adapter — skipped");
+            return;
+        };
+        let dt = 1.0 / 60.0;
+        let mut engine = AvbdEngine::weighted_rigid_test_engine(true, [0.6, 0.6]);
+        engine.step_cpu(dt);
+        engine.step_cpu(dt);
+        let fixture = stage_engine_fixture(&engine, dt);
+        assert_eq!(fixture.scene.sides, 6);
+        let colour_count = fixture.colors.iter().max().copied().unwrap_or(0) + 1;
+        eprintln!(
+            "weighted rigid sweep: {} vertices, {} pairs, {colour_count} colours",
+            fixture.systems.len(),
+            fixture.scene.pairs
+        );
+
+        // Free device run with dynamic rigid bodies solving their own 6×6 rows.
+        let (free_solver, free_staged) = solver_and_colors(device.clone(), queue.clone(), &fixture);
+        let free_inputs = color_inputs(&free_staged);
+        let free_poses = device_sweep(&free_solver, &free_inputs, &fixture, dt, 3);
+        let mut rotated = false;
+        for rigid in 0..engine.body_count() {
+            assert!(free_poses[rigid].position.iter().all(|v| v.is_finite()));
+            if free_poses[rigid].orientation != fixture.poses[rigid].orientation {
+                rotated = true;
+            }
+        }
+        assert!(
+            rotated,
+            "rigid endpoints must rotate under weighted contact torque on device"
+        );
+
+        // Particle primal parity with rigid poses held fixed on both sides.
+        let mut fixed = fixture;
+        freeze_rigid_solve(&mut fixed);
+        let (solver, staged) = solver_and_colors(device, queue, &fixed);
+        let inputs = color_inputs(&staged);
+        assert_matches_reference(&solver, &inputs, &fixed, dt, &[1u32, 3]);
+    }
+
+    /// Weighted contacts with rigid endpoints through the real engine GPU step
+    /// (#629): no projection refusal (`WeightedRigid` used to decline this
+    /// scene every step), 120 device steps with `gpu_fallback_steps == 0`,
+    /// bounded penetration and rigid-body motion driven by off-centre levers.
+    #[test]
+    fn weighted_rigid_device_step_has_no_fallback() {
+        let Some((device, queue)) = device() else {
+            eprintln!("weighted_rigid_device_step_has_no_fallback: no wgpu adapter — skipped");
+            return;
+        };
+        let solver = std::sync::Arc::new(
+            WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 256, 4096, 1 << 20)
+                .expect("multi solver"),
+        );
+        let dt = 1.0 / 60.0;
+        for (dynamic_rigid, mu) in [(true, [0.5, 0.5]), (false, [0.5, 0.5])] {
+            let mut cpu = AvbdEngine::weighted_rigid_test_engine(dynamic_rigid, mu);
+            let mut gpu = AvbdEngine::weighted_rigid_test_engine(dynamic_rigid, mu);
+            let initial_pose0 = cpu.gpu_vertex_poses()[0];
+            gpu.set_gpu_multi_solver(Some(solver.clone()));
+            for step in 0..120 {
+                cpu.step(dt);
+                gpu.step(dt);
+                assert_eq!(
+                    gpu.gpu_fallback_steps(),
+                    0,
+                    "fallback at step {step} (dynamic={dynamic_rigid}): {:?}",
+                    gpu.gpu_last_fallback_reason()
+                );
+            }
+            let cpu_poses = cpu.gpu_vertex_poses();
+            let gpu_poses = gpu.gpu_vertex_poses();
+            for pose in &gpu_poses {
+                assert!(pose.position.iter().all(|v| v.is_finite()));
+                assert!(pose.orientation.iter().all(|v| v.is_finite()));
+            }
+            let (_, gpu_deepest) = gpu.soft_penetration_stats();
+            let (_, cpu_deepest) = cpu.soft_penetration_stats();
+            eprintln!(
+                "weighted rigid step (dynamic={dynamic_rigid}): cpu deepest {cpu_deepest:.5}, gpu deepest {gpu_deepest:.5}, rigid0 cpu {:?} gpu {:?}",
+                cpu_poses[0].position, gpu_poses[0].position,
+            );
+            assert!(
+                gpu_deepest <= cpu_deepest + 0.02 && gpu_deepest <= 0.05,
+                "device penetration {gpu_deepest} vs cpu {cpu_deepest} (dynamic={dynamic_rigid})"
+            );
+            let spin = (0..3)
+                .map(|k| (gpu_poses[0].orientation[k] - initial_pose0.orientation[k]).abs())
+                .fold(0.0f32, f32::max);
+            if dynamic_rigid {
+                assert!(
+                    spin > 1e-4,
+                    "dynamic rigid body 0 must rotate under off-centre lever impulse, spin diff {spin}"
+                );
+            } else {
+                assert_eq!(
+                    gpu_poses[0].position, initial_pose0.position,
+                    "static rigid body 0 position must stay fixed"
+                );
+            }
+        }
     }
 }

@@ -313,3 +313,99 @@ impl DeformableBody {
         self.topology_dirty = false;
     }
 }
+
+/// Shared test fixture for #629: two weighted triangles (`na = 3`, weights
+/// summing to 1) in sustained touching contact with rigid bodies (index 0
+/// sphere on a two-edge-pinned horizontal membrane, index 1 box against a tet
+/// face) through off-centre material anchors. Gravity holds both contacts in
+/// compression so normal multipliers and off-centre rigid torque stay non-zero.
+/// Narrowphase contact radii are zeroed so only these two soft contacts run.
+#[cfg(test)]
+impl super::AvbdEngine {
+    /// Build the weighted rigid-endpoint scene; `mu` sets contact friction.
+    #[doc(hidden)]
+    pub fn weighted_rigid_test_engine(dynamic_rigid: bool, mu: [f32; 2]) -> Self {
+        let mut engine = super::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        let mut cloth_desc = ClothDesc::new(Vec3::new(0.0, 1.4, 0.0), 5, 5);
+        cloth_desc.spacing = 0.12;
+        cloth_desc.bending = 0.02;
+        cloth_desc.pin = crate::soft::ClothPin::None;
+        let mut cloth = DeformableBody::cloth_grid(cloth_desc);
+        for r in 0..5 {
+            for c in 0..5 {
+                let index = r * 5 + c;
+                cloth.set_position(index, Vec3::new(c as f32 * 0.12, 1.4, r as f32 * 0.12));
+                if r == 0 || r == 4 {
+                    cloth.pin(index);
+                }
+            }
+        }
+        cloth.contact_radius = 0.0;
+        cloth.friction = 0.6;
+        engine.add_deformable(cloth);
+
+        let mut tet = DeformableBody::tet_cube(TetDesc::new(Vec3::new(1.7, 1.1, -0.15), 0.2, 1));
+        tet.contact_radius = 0.0;
+        tet.friction = 0.6;
+        engine.add_deformable(tet);
+
+        // Interior membrane triangle (indices 11, 12, 16) under the sphere.
+        let pa1 = {
+            let pos = |i: usize| engine.deformables[0].positions[i];
+            pos(11) * 0.4 + pos(12) * 0.4 + pos(16) * 0.2
+        };
+        let n1 = Vec3::new(0.15, -0.98, 0.1).normalize();
+        let pb1 = pa1 + n1 * 0.004;
+        let center0 = pb1 - n1 * 0.09;
+        let mut b0 = crate::body::RigidBody::new_sphere(center0, 0.09, 1.5);
+        b0.orientation = glam::Quat::from_rotation_z(0.3) * glam::Quat::from_rotation_x(-0.2);
+        b0.friction = 0.6;
+        if dynamic_rigid {
+            b0.angular_velocity = Vec3::new(0.2, 0.0, -0.1);
+        } else {
+            b0.body_type = crate::body::BodyType::Static;
+            b0.inv_mass = 0.0;
+        }
+        let anchor1 = b0.orientation.inverse() * (pb1 - center0);
+        crate::engine::PhysicsEngine::add_body(&mut engine, b0);
+
+        let pa2 = {
+            let pos = |i: usize| engine.deformables[1].positions[i];
+            pos(0) * 0.3 + pos(1) * 0.4 + pos(2) * 0.3
+        };
+        let n2 = Vec3::new(0.2, -0.96, 0.15).normalize();
+        let pb2 = pa2 + n2 * 0.004;
+        let center1 = pb2 - n2 * 0.08;
+        let mut b1 = crate::body::RigidBody::new_box(center1, Vec3::splat(0.09), 1.2);
+        b1.orientation = glam::Quat::from_rotation_y(0.4) * glam::Quat::from_rotation_z(-0.15);
+        b1.friction = 0.6;
+        if dynamic_rigid {
+            b1.angular_velocity = Vec3::new(0.0, 0.25, 0.1);
+        } else {
+            b1.body_type = crate::body::BodyType::Static;
+            b1.inv_mass = 0.0;
+        }
+        let anchor2 = b1.orientation.inverse() * (pb2 - center1);
+        crate::engine::PhysicsEngine::add_body(&mut engine, b1);
+
+        engine.add_weighted_rigid_test_contact(
+            1,
+            &[(0, 11, 0.4), (0, 12, 0.4), (0, 16, 0.2)],
+            0,
+            anchor1,
+            n1,
+            0.0,
+            mu,
+        );
+        engine.add_weighted_rigid_test_contact(
+            2,
+            &[(1, 0, 0.3), (1, 1, 0.4), (1, 2, 0.3)],
+            1,
+            anchor2,
+            n2,
+            0.0,
+            mu,
+        );
+        engine
+    }
+}

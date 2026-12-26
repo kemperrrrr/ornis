@@ -581,6 +581,11 @@ pub struct AvbdEngine {
     /// Contacts between deformable particles and against rigid bodies (#349),
     /// regenerated each step with warm-started AVBD duals.
     soft_contacts: Vec<SoftContact>,
+    /// Test-only soft contacts appended after narrowphase every step (#629):
+    /// exercises custom contact forms (weighted side + rigid endpoint) through
+    /// the full step with real warm start, without changing narrowphase.
+    #[cfg(test)]
+    extra_soft_contacts: Vec<SoftContact>,
     /// Particle -> contact CSR over the flat deformable roster.
     soft_particle_csr: ContactCsr,
     /// Rigid body -> contact CSR.
@@ -2062,6 +2067,8 @@ impl AvbdEngine {
             bodies: Vec::new(),
             deformables: Vec::new(),
             soft_contacts: Vec::new(),
+            #[cfg(test)]
+            extra_soft_contacts: Vec::new(),
             soft_particle_csr: ContactCsr::default(),
             soft_rigid_csr: ContactCsr::default(),
             deform_positions: Vec::new(),
@@ -2711,6 +2718,12 @@ impl AvbdEngine {
                     for entry in 0..count {
                         participants.push(soft_sides[(start + entry) as usize].vertex);
                     }
+                }
+                // Weighted pair with a rigid side B: the rigid body is not in
+                // the particle side list (`b_count == 0`), so its incidence
+                // record names `record.b` explicitly (#629).
+                if range.b_count == 0 {
+                    participants.push(record.b);
                 }
                 participants.sort_unstable();
                 participants.dedup();

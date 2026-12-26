@@ -44,7 +44,10 @@ impl AvbdEngine {
     /// keeps the legacy two-endpoint form (material anchors in the point
     /// record, `gap` encoding the CPU Taylor point exactly as M0). A weighted
     /// side stages its `[vertex, weight]` entries and stores the exact `c0` in
-    /// `gap`; the kernel then rebuilds the weighted residual.
+    /// `gap`; the kernel then rebuilds the weighted residual. When side B of a
+    /// weighted contact is a rigid endpoint (#629), side B's range has
+    /// `b_count == 0`, the pair's `b` names the rigid body vertex and the point
+    /// record carries `rb = rigid.anchor` for the lever and residual.
     #[cfg(feature = "gpu")]
     // qual:allow(complexity, max_function_lines=88) reason: "one packing pass: legacy and weighted pair forms, side list and point anchors; the branches are the two staged forms"
     pub(crate) fn gpu_soft_scene_records(
@@ -75,10 +78,6 @@ impl AvbdEngine {
                 .collect();
             let weighted = contact_is_weighted(c);
             let (a_vertex, b_vertex, rb) = if weighted {
-                debug_assert!(
-                    c.rigid.is_none(),
-                    "the projection refuses weighted contacts with a rigid endpoint"
-                );
                 let a_start = sides.len() as u32;
                 sides.extend(a.iter().map(|&(vertex, weight)| GpuContactSide {
                     vertex: vertex as u32,
@@ -95,7 +94,10 @@ impl AvbdEngine {
                     b_start,
                     b_count: b.len() as u32,
                 });
-                (a[0].0, b[0].0, [0.0; ANGULAR_OFFSET])
+                match c.rigid {
+                    Some(rigid) => (a[0].0, rigid.body as usize, rigid.anchor.to_array()),
+                    None => (a[0].0, b[0].0, [0.0; ANGULAR_OFFSET]),
+                }
             } else {
                 pair_sides.push(GpuPairSides::default());
                 match c.rigid {
@@ -140,14 +142,15 @@ impl AvbdEngine {
 
     /// Pair record copies the soft contacts occupy in the scene: one per
     /// participant for a weighted contact (the dual owner updates the shared
-    /// point once), two endpoint incidences for the legacy form.
+    /// point once), counting the rigid endpoint when present (#629), and two
+    /// endpoint incidences for the legacy form.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_soft_pair_records(&self) -> usize {
         self.soft_contacts
             .iter()
             .map(|c| {
                 if contact_is_weighted(c) {
-                    c.na as usize + c.nb as usize
+                    c.na as usize + c.nb as usize + usize::from(c.rigid.is_some())
                 } else {
                     2
                 }
