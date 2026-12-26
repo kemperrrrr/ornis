@@ -6,7 +6,7 @@ use super::*;
 
 /// Rigid two-bone skinning of the flat grid: joint 0 at and left of the
 /// middle column, joint 1 right of it.
-fn bone_grid(cells: u32) -> (Vec<[u16; 4]>, Vec<[f32; 4]>) {
+pub(super) fn bone_grid(cells: u32) -> (Vec<[u16; 4]>, Vec<[f32; 4]>) {
     let row = cells + 1;
     let lanes = |vertex: u32| {
         let weights = if vertex % row > cells / 2 {

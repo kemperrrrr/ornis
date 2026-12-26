@@ -592,4 +592,6 @@ mod bvh;
 
 mod provenance;
 
+mod refit;
+
 mod skin;
