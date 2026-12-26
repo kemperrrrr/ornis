@@ -104,7 +104,7 @@ pub type BuildWorld = Box<dyn FnOnce() -> (GameWorld, u32)>;
 
 /// Native run options: window title plus the CLI conventions
 /// (`--remote-editor`, `--frames N`, `--aa MODE`, `--frame-culling MODE`,
-/// `--detail-culling SPEC`, `--lod SPEC`, `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`,
+/// `--detail-culling SPEC`, `--lod SPEC`, `--meshlet-culling`, `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`,
 /// `--record PATH`, `--record-fps N`, `--record-size WxH`); see
 /// [`NativeOptions::from_env`].
 pub struct NativeOptions {
@@ -139,6 +139,10 @@ pub struct NativeOptions {
     /// Mesh LOD selection of the camera view (#126): `--lod off|A,B,C`,
     /// else [`ornis_render::LOD_ENV`], else off.
     pub lod: LodSelection,
+    /// Meshlet culling of the shared batch (#385): `--meshlet-culling`,
+    /// else [`ornis_render::MESHLET_CULLING_ENV`]
+    /// ([`ornis_render::meshlet_culling_from_env`]), else off.
+    pub meshlet_culling: bool,
     /// Video recording (#493): output path from `--record PATH` (started at
     /// launch), rate from `--record-fps N`, resolution from
     /// `--record-size WxH`. `F9` starts and stops a recording at runtime.
@@ -184,6 +188,7 @@ impl NativeOptions {
         let mut frame_culling = None;
         let mut detail_culling = None;
         let mut lod = None;
+        let mut meshlet_culling = false;
         let mut textured_materials = false;
         let mut textured_forward = false;
         let mut ambient_occlusion = Ok(None);
@@ -220,6 +225,7 @@ impl NativeOptions {
                     detail_culling = next_option_value(&mut args).map(known_detail_culling);
                 }
                 "--lod" => lod = next_option_value(&mut args).map(known_lod),
+                "--meshlet-culling" => meshlet_culling = true,
                 "--frame-culling" => assign_frame_culling(
                     &mut frame_culling,
                     &mut argument_error,
@@ -275,6 +281,7 @@ impl NativeOptions {
             lod: lod
                 .flatten()
                 .unwrap_or_else(ornis_render::lod_selection_from_env),
+            meshlet_culling: meshlet_culling || ornis_render::meshlet_culling_from_env(),
             record,
         }
     }
@@ -509,6 +516,8 @@ struct RenderOptions {
     detail_culling: DetailCulling,
     /// Mesh LOD selection of the camera view.
     lod: LodSelection,
+    /// Meshlet culling of the shared batch is armed (#385).
+    meshlet_culling: bool,
     /// Textured deferred materials are active.
     textured_materials: bool,
     /// Textured forward replaces textured deferred.
@@ -852,6 +861,7 @@ impl GameApp {
             frame_culling,
             detail_culling,
             lod,
+            meshlet_culling,
             textured_materials,
             textured_forward,
             ambient_occlusion,
@@ -1017,6 +1027,17 @@ impl GameApp {
             1.0,
             &ornis_render::sphere_lod_chain((DEFAULT_SPHERE_SEGMENTS, DEFAULT_SPHERE_RINGS)),
         );
+        if meshlet_culling
+            && !renderer3d.arm_sphere_meshlet_culling(
+                &device,
+                &sphere_mesh,
+                1.0,
+                DEFAULT_SPHERE_SEGMENTS,
+                DEFAULT_SPHERE_RINGS,
+            )
+        {
+            eprintln!("meshlet culling: the sphere DAG was refused; drawing instances");
+        }
 
         let (mut runtime, entity_count) = build();
         // Native pointer deltas are physical pixels: publish the window scale
@@ -1272,6 +1293,7 @@ impl ApplicationHandler for GameApp {
                 frame_culling: self.options.frame_culling,
                 detail_culling: self.options.detail_culling,
                 lod: self.options.lod,
+                meshlet_culling: self.options.meshlet_culling,
                 textured_materials: self.options.textured_materials,
                 textured_forward: self.options.textured_forward,
                 ambient_occlusion: self.ambient_occlusion,
@@ -1525,6 +1547,11 @@ mod tests {
     fn options(args: &[&str]) -> NativeOptions {
         let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
         NativeOptions::from_args("test", &args, None)
+    }
+
+    #[test]
+    fn meshlet_culling_flag_opts_in() {
+        assert!(options(&["--meshlet-culling"]).meshlet_culling);
     }
 
     #[test]

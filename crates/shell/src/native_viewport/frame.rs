@@ -99,7 +99,7 @@ impl ViewportFrame {
             Bloom::Off,
             AaWiring::new(AntiAliasMode::Fxaa),
         );
-        Self {
+        let frame = Self {
             mesh: ornis_render::create_sphere(&device, 1.0, PLACEHOLDER_MESH.0, PLACEHOLDER_MESH.1),
             device,
             queue,
@@ -110,6 +110,25 @@ impl ViewportFrame {
             instance_count: 0,
             version: 0,
             size: (config.width, config.height),
+        };
+        frame.arm_meshlet_culling();
+        frame
+    }
+
+    /// Arms the meshlet culling of the placeholder sphere when
+    /// `ORNIS_MESHLET_CULLING` asks for it (#385), as the native runner
+    /// arms it; a refused DAG logs and the instances draw as before.
+    fn arm_meshlet_culling(&self) {
+        if ornis_render::meshlet_culling_from_env()
+            && !self.renderer.arm_sphere_meshlet_culling(
+                &self.device,
+                &self.mesh,
+                1.0,
+                self.mesh_params.0,
+                self.mesh_params.1,
+            )
+        {
+            eprintln!("shell viewport: the sphere DAG was refused; drawing instances");
         }
     }
 
@@ -173,6 +192,7 @@ impl ViewportFrame {
                 upload.mesh_params.1,
             );
             self.mesh_params = upload.mesh_params;
+            self.arm_meshlet_culling();
         }
         self.renderer
             .upload_materials(&self.device, &self.queue, &upload.materials);

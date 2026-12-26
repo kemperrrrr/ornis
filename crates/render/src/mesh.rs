@@ -1,5 +1,6 @@
 //! GPU mesh representation and procedural primitive generation.
 
+use ornis_assets::cluster_dag::ClusterDag;
 use ornis_assets::meshlets::MeshletSet;
 use wgpu::util::DeviceExt;
 
@@ -366,6 +367,19 @@ pub fn sphere_lod_meshlets(radius: f32, chain: &[(u32, u32)]) -> MeshletSet {
         .collect();
     let bases = soup_bases(&soups);
     meshlet_levels(&soups, &bases)
+}
+
+/// The cluster DAG of a sphere of `radius` at `(sectors, stacks)`
+/// (#385): [`ClusterDag::build`] of [`sphere_soup`]'s positions and
+/// indices — the finest level's geometry, held from vertex `0`, as
+/// [`create_sphere_lods`] holds it when this tessellation heads its
+/// chain (and as [`create_sphere`] holds it alone). What
+/// [`Renderer3D::arm_sphere_meshlet_culling`](crate::Renderer3D::arm_sphere_meshlet_culling)
+/// shares for such a sphere.
+#[must_use]
+pub fn sphere_cluster_dag(radius: f32, sectors: u32, stacks: u32) -> ClusterDag {
+    let (positions, indices) = sphere_soup(radius, sectors, stacks);
+    ClusterDag::build(&positions, &indices)
 }
 
 /// The base vertex of each of `soups` when their vertices follow each
@@ -861,6 +875,14 @@ mod tests {
         let (vertices, _) = box_data([2.0, 2.0, 2.0]);
         assert!((vertex_radius(&vertices) - 3.0_f32.sqrt()).abs() < 1e-5);
         assert_eq!(vertex_radius(&[]), 0.0);
+    }
+
+    #[test]
+    fn sphere_cluster_dag_covers_the_sphere() {
+        const TESSELLATION: (u32, u32) = (32, 24);
+        let dag = sphere_cluster_dag(1.0, TESSELLATION.0, TESSELLATION.1);
+        assert!(!dag.lods().is_empty());
+        assert!(dag.clusters().meshlets.len() > 1);
     }
 
     #[test]

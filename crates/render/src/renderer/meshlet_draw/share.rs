@@ -5,7 +5,7 @@ use ornis_assets::cluster_dag::ClusterDag;
 use ornis_assets::meshlets::MeshletSet;
 
 use super::{SharedMeshlets, fits_mesh};
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, sphere_cluster_dag};
 use crate::meshlet_cull::{DagWalkMode, MeshletGeometry};
 use crate::renderer::Renderer3D;
 
@@ -38,6 +38,28 @@ impl Renderer3D {
         let levels = mesh.lods.len().max(1);
         let uploaded = MeshletGeometry::of_cluster_dag(device, dag, levels);
         self.share_meshlets(mesh, uploaded)
+    }
+
+    /// Arms the meshlet culling over the shared batch's sphere `mesh`
+    /// (#385): the indirect batch, the culling itself, and the sphere's
+    /// cluster DAG at `(sectors, stacks)` ([`sphere_cluster_dag`])
+    /// shared for `mesh` — [`create_sphere_lods`](crate::create_sphere_lods)
+    /// with this tessellation heading its chain, or
+    /// [`create_sphere`](crate::create_sphere) alone. Whether the DAG
+    /// took; the culling stays armed either way and falls back to the
+    /// instance draw until a mesh it fits is shared.
+    pub fn arm_sphere_meshlet_culling(
+        &self,
+        device: &wgpu::Device,
+        mesh: &Mesh,
+        radius: f32,
+        sectors: u32,
+        stacks: u32,
+    ) -> bool {
+        self.set_indirect_draw(true);
+        self.set_meshlet_culling(true);
+        let dag = sphere_cluster_dag(radius, sectors, stacks);
+        self.set_shared_cluster_dag(device, mesh, &dag)
     }
 
     /// Whether the meshlet culling of a cluster DAG shared with
