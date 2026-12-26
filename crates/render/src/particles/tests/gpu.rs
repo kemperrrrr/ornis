@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=3500) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate, curves, trail coverage/history, depth windows, sub-emitter events and analytic physics colliders)"
+// qual:allow(srp, file_length=3738) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, real atlas packing, mesh style and its style gate, curves, trail coverage/history, depth windows, sub-emitter events and analytic physics colliders)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -233,16 +233,26 @@ const ATLAS_SIZE: u32 = ATLAS_GRID * ATLAS_CELL;
 /// Target pixel probed by the flipbook test: inside cell 0 and the radial disc.
 const ATLAS_PROBE: usize = 12;
 
-/// A 2×2 flipbook atlas of 2×2-texel cells, row-major: cell 0 transparent,
-/// cell 1 white, cell 2 red, cell 3 green.
-fn flipbook_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
-    let extent = wgpu::Extent3d {
-        width: ATLAS_SIZE,
-        height: ATLAS_SIZE,
+/// Square 2D texture extent shared by the sprite and atlas test helpers.
+fn square_extent(side: u32) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: side,
+        height: side,
         depth_or_array_layers: 1,
-    };
+    }
+}
+
+/// Allocates and uploads a square RGBA8 test texture.
+fn upload_square_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &'static str,
+    side: u32,
+    texels: &[u8],
+) -> wgpu::Texture {
+    let extent = square_extent(side);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("particle flipbook atlas"),
+        label: Some(label),
         size: extent,
         mip_level_count: 1,
         sample_count: 1,
@@ -252,6 +262,22 @@ fn flipbook_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVi
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
+    queue.write_texture(
+        texture.as_image_copy(),
+        texels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(side * TEXEL_BYTES),
+            rows_per_image: Some(side),
+        },
+        extent,
+    );
+    texture
+}
+
+/// A 2×2 flipbook atlas of 2×2-texel cells, row-major: cell 0 transparent,
+/// cell 1 white, cell 2 red, cell 3 green.
+fn flipbook_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
     let mut texels = vec![0u8; (ATLAS_SIZE * ATLAS_SIZE * TEXEL_BYTES) as usize];
     for y in 0..ATLAS_SIZE {
         for x in 0..ATLAS_SIZE {
@@ -266,50 +292,22 @@ fn flipbook_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVi
             texels[base..base + TEXEL_BYTES as usize].copy_from_slice(&color);
         }
     }
-    queue.write_texture(
-        texture.as_image_copy(),
+    upload_square_texture(
+        device,
+        queue,
+        "particle flipbook atlas",
+        ATLAS_SIZE,
         &texels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(ATLAS_SIZE * TEXEL_BYTES),
-            rows_per_image: Some(ATLAS_SIZE),
-        },
-        extent,
-    );
-    texture.create_view(&wgpu::TextureViewDescriptor::default())
+    )
+    .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// A 2×2 RGBA8 sprite: the left texels are transparent black, the right ones
 /// opaque white.
 fn sprite_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
-    let extent = wgpu::Extent3d {
-        width: SPRITE_SIZE,
-        height: SPRITE_SIZE,
-        depth_or_array_layers: 1,
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("particle sprite"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
     let texels = [SPRITE_CLEAR, SPRITE_WHITE, SPRITE_CLEAR, SPRITE_WHITE].concat();
-    queue.write_texture(
-        texture.as_image_copy(),
-        &texels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(SPRITE_SIZE * TEXEL_BYTES),
-            rows_per_image: Some(SPRITE_SIZE),
-        },
-        extent,
-    );
-    texture.create_view(&wgpu::TextureViewDescriptor::default())
+    upload_square_texture(device, queue, "particle sprite", SPRITE_SIZE, &texels)
+        .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// Side of the read target in texels (see [`read_target`]).
@@ -372,6 +370,112 @@ fn draw_covering_frame(
         &target_view,
     );
     read_target(device, queue, &target)
+}
+
+/// One frame of a covering billboard emitter with `texture` and a packed
+/// sprite atlas bound; returns the target readback.
+fn draw_atlas_frame(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    atlas: crate::particles::ParticleSpriteAtlas,
+    texture: Option<crate::renderer::MaterialIdx>,
+) -> Vec<u16> {
+    let (target, target_view) = target_texture(device);
+    let (_depth, depth_view) = depth_texture(device);
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    clear_target(device, queue, &target_view);
+    clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
+    let emitter = ParticleEmitter {
+        spawn_rate: 1000.0,
+        lifetime: [10.0, 10.0],
+        speed: [0.0, 0.0],
+        size: [screen_cover(), screen_cover()],
+        color_start: Vec4::ONE,
+        color_end: Vec4::ONE,
+        blend: super::ParticleBlend::Alpha,
+        style: ParticleStyle::Billboard,
+        texture,
+        max_particles: 16,
+        seed: 5,
+        ..Default::default()
+    };
+    let placed = instance(emitter);
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    state.atlas = Some(atlas);
+    state.update(std::slice::from_ref(&placed), settings);
+    submit_frame(
+        device,
+        queue,
+        &mut state,
+        &camera,
+        &depth_view,
+        &target_view,
+    );
+    read_target(device, queue, &target)
+}
+
+/// A 4-tile-wide atlas whose tile 0 is transparent-left/white-right and tile 1
+/// is white-left/transparent-right, with the rest white.
+fn two_sprite_atlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> crate::particles::ParticleSpriteAtlas {
+    use crate::particles::sprite_tile;
+    use crate::renderer::MaterialIdx;
+    use std::collections::HashMap;
+
+    const TILE: u32 = 4;
+    let grid = super::SPRITE_ATLAS_GRID;
+    let side = TILE * grid;
+    let mut texels = vec![u8::MAX; (side * side * TEXEL_BYTES) as usize];
+    // Tile 0 is the fallback/frame texture; tile 1 is its mirror; tile 2
+    // repeats tile 0. Each tile has two clean columns per half so the linear
+    // sampler never sees a boundary near the readback probe points.
+    let halves = [
+        (SPRITE_CLEAR, SPRITE_WHITE),
+        (SPRITE_WHITE, SPRITE_CLEAR),
+        (SPRITE_CLEAR, SPRITE_WHITE),
+    ];
+    for (column, (left, right)) in halves.into_iter().enumerate() {
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let color = if x < TILE / 2 { left } else { right };
+                let px = column as u32 * TILE + x;
+                let base = ((y * side + px) * TEXEL_BYTES) as usize;
+                texels[base..base + TEXEL_BYTES as usize].copy_from_slice(&color);
+            }
+        }
+    }
+    let texture = upload_square_texture(device, queue, "two particle sprites", side, &texels);
+    const LOD_MAX_CLAMP: f32 = 32.0;
+    crate::particles::ParticleSpriteAtlas {
+        view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+            label: None,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: LOD_MAX_CLAMP,
+            compare: None,
+            anisotropy_clamp: 1,
+            border_color: None,
+        }),
+        slots: vec![
+            sprite_tile(0, 0, TILE, TILE, TILE),
+            sprite_tile(1, 0, TILE, TILE, TILE),
+            sprite_tile(2, 0, TILE, TILE, TILE),
+        ],
+        slot_map: HashMap::from([(MaterialIdx::from_raw(1), 1), (MaterialIdx::from_raw(2), 2)]),
+    }
 }
 
 /// Two frames of `emitter` at `dt`: the first spawns one particle, the second
@@ -1669,6 +1773,307 @@ fn gpu_parity_particle_texture_modulates_the_sprite() {
     let right = target_alpha(&words, 56, 32);
     assert_eq!(left, 0.0, "the transparent texel zeroes the sprite: {left}");
     assert!(right > 0.1, "the white texel keeps the sprite: {right}");
+}
+
+#[test]
+fn gpu_parity_distinct_emitter_textures_sample_their_own_tiles() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    use crate::renderer::MaterialIdx;
+
+    let first = draw_atlas_frame(
+        &device,
+        &queue,
+        two_sprite_atlas(&device, &queue),
+        Some(MaterialIdx::from_raw(1)),
+    );
+    assert!(
+        target_alpha(&first, 8, 32) > 0.1,
+        "tile 1 left is white: the emitter samples its own texture"
+    );
+    assert_eq!(target_alpha(&first, 56, 32), 0.0, "tile 1 right is clear");
+
+    let second = draw_atlas_frame(
+        &device,
+        &queue,
+        two_sprite_atlas(&device, &queue),
+        Some(MaterialIdx::from_raw(2)),
+    );
+    assert_eq!(target_alpha(&second, 8, 32), 0.0, "tile 2 left is clear");
+    assert!(target_alpha(&second, 56, 32) > 0.1, "tile 2 right is white");
+
+    let fallback = draw_atlas_frame(&device, &queue, two_sprite_atlas(&device, &queue), None);
+    assert_eq!(
+        target_alpha(&fallback, 8, 32),
+        0.0,
+        "an emitter without a texture uses the frame-level tile 0 (clear left)"
+    );
+    assert!(
+        target_alpha(&fallback, 56, 32) > 0.1,
+        "the frame-level tile 0 is white right"
+    );
+}
+
+/// 4×4 base-colour image with two clean columns per half, so the linear
+/// sampler never blends across the middle at the readback probe points.
+fn half_sprite_image(
+    left: [u8; 4],
+    right: [u8; 4],
+) -> ornis_assets::material_images::MaterialImages {
+    use ornis_texture::{CpuImage, TextureImage};
+    let mut pixels = Vec::new();
+    for _ in 0..4 {
+        pixels.extend_from_slice(&left);
+        pixels.extend_from_slice(&left);
+        pixels.extend_from_slice(&right);
+        pixels.extend_from_slice(&right);
+    }
+    ornis_assets::material_images::MaterialImages {
+        base_color: Some(TextureImage::Rgba8(
+            CpuImage::from_rgba8(4, 4, pixels).expect("4x4 image"),
+        )),
+        ..Default::default()
+    }
+}
+
+/// One static particle from a covering billboard placed at `origin`.
+fn sprite_emitter(
+    entity: u32,
+    texture: Option<crate::renderer::MaterialIdx>,
+    sub_emitter: Option<SubEmitter>,
+    origin: Vec3,
+    extent: f32,
+) -> EmitterInstance {
+    EmitterInstance::placed(
+        Entity::new(entity),
+        ParticleEmitter {
+            spawn_rate: 0.0,
+            burst: 1,
+            lifetime: [10.0, 10.0],
+            speed: [0.0, 0.0],
+            size: [extent, extent],
+            color_start: Vec4::ONE,
+            color_end: Vec4::ONE,
+            blend: super::ParticleBlend::Alpha,
+            style: ParticleStyle::Billboard,
+            texture,
+            sub_emitter,
+            max_particles: 16,
+            seed: 5,
+            ..Default::default()
+        },
+        origin,
+        Quat::IDENTITY,
+    )
+}
+
+/// Target, depth and camera shared by the real-atlas frame sequence.
+struct AtlasFrameHarness {
+    target: wgpu::Texture,
+    target_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    camera: ParticleCamera,
+    settings: ParticleSettings,
+}
+
+impl AtlasFrameHarness {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let (target, target_view) = target_texture(device);
+        let (_depth, depth_view) = depth_texture(device);
+        clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
+        Self {
+            target,
+            target_view,
+            depth_view,
+            camera: ParticleCamera::from_uniform(&camera_uniform()),
+            settings: ParticleSettings {
+                dt: 1.0 / 60.0,
+                gravity: Vec3::ZERO,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Clears the target, steps `state` and draws `emitters`, then reads back.
+    fn draw(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        state: &mut ParticleState,
+        emitters: &[EmitterInstance],
+    ) -> Vec<u16> {
+        clear_target(device, queue, &self.target_view);
+        state.update(emitters, self.settings);
+        submit_frame(
+            device,
+            queue,
+            state,
+            &self.camera,
+            &self.depth_view,
+            &self.target_view,
+        );
+        read_target(device, queue, &self.target)
+    }
+}
+
+/// Frame texture (clear/white), two mirrored sprites, a sub-emitter sprite
+/// and a later newcomer sprite.
+fn real_atlas_images() -> [ornis_assets::material_images::MaterialImages; 5] {
+    [
+        half_sprite_image(SPRITE_CLEAR, SPRITE_WHITE),
+        half_sprite_image(SPRITE_WHITE, SPRITE_CLEAR),
+        half_sprite_image(SPRITE_WHITE, SPRITE_CLEAR),
+        half_sprite_image(SPRITE_CLEAR, SPRITE_WHITE),
+        half_sprite_image(SPRITE_CLEAR, SPRITE_WHITE),
+    ]
+}
+
+/// Left and right half-screen emitters with their own sprites; the right one
+/// also carries a sub-emitter texture.
+fn real_atlas_emitter_pair() -> (EmitterInstance, EmitterInstance) {
+    use crate::renderer::MaterialIdx;
+    let half = screen_cover() * 0.5;
+    let left = sprite_emitter(
+        1,
+        Some(MaterialIdx::from_raw(1)),
+        None,
+        Vec3::new(-half, 0.0, 0.0),
+        half,
+    );
+    let sub = SubEmitter {
+        on: SubEmitterEvent::Death,
+        count: 1,
+        emitter: Box::new(ParticleEmitter {
+            spawn_rate: 0.0,
+            lifetime: [10.0, 10.0],
+            speed: [0.0, 0.0],
+            size: [half, half],
+            texture: Some(MaterialIdx::from_raw(3)),
+            seed: 9,
+            ..Default::default()
+        }),
+    };
+    let mut right = sprite_emitter(
+        2,
+        Some(MaterialIdx::from_raw(2)),
+        Some(sub),
+        Vec3::new(half, 0.0, 0.0),
+        half,
+    );
+    // The parent dies on the first simulation step so its child actually
+    // spawns on the `Death` event and renders with the sub-emitter's tile.
+    right.emitter.lifetime = [0.02, 0.02];
+    (left, right)
+}
+
+#[test]
+fn gpu_parity_real_atlas_two_emitters_and_emitter_set_change() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    use crate::particles::sprite_atlas::ParticleSpriteBindings;
+    use crate::renderer::MaterialIdx;
+
+    let images = real_atlas_images();
+    let (left, right) = real_atlas_emitter_pair();
+    let frame_one = [left, right.clone()];
+    let mut first_bindings = ParticleSpriteBindings::default();
+    let first = crate::particles::sprite_atlas::build_particle_sprite_atlas_from_images(
+        &device,
+        &queue,
+        &images,
+        &frame_one,
+        Some(MaterialIdx::from_raw(0)),
+        &mut first_bindings,
+    )
+    .expect("real packing of two emitters and a sub-emitter");
+    let slot_left = first.slot_map[&MaterialIdx::from_raw(1)];
+    let slot_right = first.slot_map[&MaterialIdx::from_raw(2)];
+    let slot_sub = first.slot_map[&MaterialIdx::from_raw(3)];
+    assert_ne!(slot_left, slot_right);
+    assert_ne!(slot_right, slot_sub);
+    let right_tile = first.slots[slot_right as usize];
+
+    let harness = AtlasFrameHarness::new(&device, &queue);
+    let mut state = ParticleState::default();
+    state.atlas = Some(first);
+    let words = harness.draw(&device, &queue, &mut state, &frame_one);
+    assert!(
+        target_alpha(&words, 8, 32) > 0.1,
+        "left emitter samples its own white-left packed tile"
+    );
+    assert_eq!(
+        target_alpha(&words, 24, 32),
+        0.0,
+        "left tile is clear right"
+    );
+    assert!(
+        target_alpha(&words, 40, 32) > 0.1,
+        "right emitter samples its own white-left packed tile in the same frame"
+    );
+    assert_eq!(
+        target_alpha(&words, 56, 32),
+        0.0,
+        "right tile is clear right"
+    );
+    // Step one more frame so the short-lived parent dies and its child draws
+    // with the sub-emitter's own mirrored sprite (clear left, white right).
+    // Step one more frame so the short-lived parent dies and its child draws
+    // with the sub-emitter's own packed tile.
+    let words = harness.draw(&device, &queue, &mut state, &frame_one);
+    assert!(
+        target_alpha(&words, 40, 32) > 0.1 || target_alpha(&words, 56, 32) > 0.1,
+        "the sub-emitter child actually spawned and rendered"
+    );
+
+    // Frame two: the left emitter disappears and a newcomer with the opposite
+    // sprite takes its place. The live right-emitter particles must keep
+    // sampling their pinned tile instead of the newcomer's or frame tile 0.
+    let mut newcomer = sprite_emitter(
+        3,
+        Some(MaterialIdx::from_raw(4)),
+        None,
+        Vec3::new(-screen_cover() * 0.5, 0.0, 0.0),
+        screen_cover() * 0.5,
+    );
+    // Only its atlas slot matters: no new particle is spawned so the left half
+    // keeps showing the previous emitter's still-live particle.
+    newcomer.emitter.burst = 0;
+    let frame_two = [newcomer, right];
+    let second = crate::particles::sprite_atlas::build_particle_sprite_atlas_from_images(
+        &device,
+        &queue,
+        &images,
+        &frame_two,
+        Some(MaterialIdx::from_raw(0)),
+        &mut first_bindings,
+    )
+    .expect("packs pinned slots plus the newcomer");
+    assert_eq!(second.slot_map[&MaterialIdx::from_raw(2)], slot_right);
+    assert_eq!(second.slot_map[&MaterialIdx::from_raw(3)], slot_sub);
+    assert_eq!(second.slots[slot_right as usize], right_tile);
+    assert_eq!(
+        second.slot_map[&MaterialIdx::from_raw(4)],
+        4,
+        "the newcomer gets a fresh slot instead of reusing a pinned one"
+    );
+    state.atlas = Some(second);
+    let words = harness.draw(&device, &queue, &mut state, &frame_two);
+    assert!(
+        target_alpha(&words, 8, 32) > 0.1,
+        "the removed emitter's live particle still samples its pinned tile"
+    );
+    assert_eq!(
+        target_alpha(&words, 24, 32),
+        0.0,
+        "pinned left tile is clear right"
+    );
+    assert_eq!(
+        target_alpha(&words, 24, 32),
+        0.0,
+        "pinned left tile is clear right"
+    );
 }
 
 #[test]
@@ -3497,4 +3902,182 @@ fn gpu_parity_collider_queries_stay_in_the_budget() {
     assert_eq!(stats.dropped, 0);
     assert_eq!(stats.upload_bytes, 2 * u64::from(abi::COLLIDER_WORDS) * 4);
     assert_eq!(stats.query_budget, colliders.query_budget(capacity));
+}
+
+/// Two emitters with distinct real formats in one frame: a BC1-compressed
+/// sprite and a plain RGBA8 sprite, with an `Rgba16Float` frame texture in
+/// slot 0. Exercises the blit path desktop hosts need when base colours are
+/// compressed.
+#[test]
+fn gpu_parity_real_atlas_compressed_and_float_textures() {
+    let Ok((device, queue)) =
+        crate::gpu_test::device(wgpu::Features::TEXTURE_COMPRESSION_BC, false)
+    else {
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu device"
+        );
+        eprintln!("SKIPPED (gpu_parity_real_atlas_compressed_and_float_textures)");
+        return;
+    };
+    use crate::gpu_resources::GpuTexturedMaterials;
+    use crate::gpu_resources::textured_tests::{insert_raw_material, upload_sprite_materials};
+    use crate::particles::sprite_atlas::{ParticleSpriteBindings, build_particle_sprite_atlas};
+    use crate::renderer::MaterialIdx;
+
+    let textured = GpuTexturedMaterials::default();
+    upload_sprite_materials(
+        &device,
+        &queue,
+        &textured,
+        &[[255, 255, 255, 255], [0, 255, 0, 255]],
+    );
+    // f16 white render target for slot 0.
+    insert_raw_material(
+        &device,
+        &queue,
+        &textured,
+        0,
+        0xBC00_0001,
+        wgpu::TextureFormat::Rgba16Float,
+        (1, 1),
+        &[0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C],
+    );
+    // BC1 solid-red 4x4 block for the left emitter.
+    insert_raw_material(
+        &device,
+        &queue,
+        &textured,
+        2,
+        0xBC00_0002,
+        wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        (4, 4),
+        &[0x00, 0xF8, 0x00, 0xF8, 0x00, 0x00, 0x00, 0x00],
+    );
+    let half = screen_cover() * 0.5;
+    let emitters = [
+        sprite_emitter(
+            1,
+            Some(MaterialIdx::from_raw(2)),
+            None,
+            Vec3::new(-half, 0.0, 0.0),
+            half,
+        ),
+        sprite_emitter(
+            2,
+            Some(MaterialIdx::from_raw(1)),
+            None,
+            Vec3::new(half, 0.0, 0.0),
+            half,
+        ),
+    ];
+    let mut bindings = ParticleSpriteBindings::default();
+    let atlas = build_particle_sprite_atlas(
+        &device,
+        &queue,
+        &emitters,
+        Some(MaterialIdx::from_raw(0)),
+        Some(&textured),
+        &mut bindings,
+        None,
+    )
+    .expect("blits the compressed and RGBA8 emitters");
+    assert_eq!(bindings.slots().len(), 2);
+    assert_eq!(bindings.slots().get(&MaterialIdx::from_raw(2)), Some(&1));
+
+    let harness = AtlasFrameHarness::new(&device, &queue);
+    let mut state = ParticleState::default();
+    state.atlas = Some(atlas);
+    let words = harness.draw(&device, &queue, &mut state, &emitters);
+    assert!(target_alpha(&words, 8, 32) > 0.1, "left half is drawn");
+    assert!(
+        target_lane(&words, 8, 32, 0) > 0.5 && target_lane(&words, 8, 32, 1) < 0.1,
+        "left emitter samples its BC1-compressed red sprite"
+    );
+    assert!(target_alpha(&words, 40, 32) > 0.1, "right half is drawn");
+    assert!(
+        target_lane(&words, 40, 32, 1) > 0.5 && target_lane(&words, 40, 32, 0) < 0.1,
+        "right emitter samples its RGBA8 green sprite: red={} green={} blue={} alpha={}",
+        target_lane(&words, 40, 32, 0),
+        target_lane(&words, 40, 32, 1),
+        target_lane(&words, 40, 32, 2),
+        target_alpha(&words, 40, 32),
+    );
+}
+
+/// A sub-emitter's own texture is packed and actually painted by its child
+/// particles, distinct from both the parent's tile and slot 0 (the frame
+/// texture). Uses a dying parent so the `Death` event fires during the frames.
+#[test]
+fn gpu_parity_sub_emitter_renders_its_own_atlas_tile() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    use crate::gpu_resources::GpuTexturedMaterials;
+    use crate::gpu_resources::textured_tests::upload_sprite_materials;
+    use crate::particles::sprite_atlas::{ParticleSpriteBindings, build_particle_sprite_atlas};
+    use crate::renderer::MaterialIdx;
+
+    // Slot 0 is fully clear, material 1 is white (parent) and material 2 is
+    // red (sub-emitter child), so each tile is distinguishable in readback.
+    let textured = GpuTexturedMaterials::default();
+    upload_sprite_materials(
+        &device,
+        &queue,
+        &textured,
+        &[[0, 0, 0, 0], [255, 255, 255, 255], [255, 0, 0, 255]],
+    );
+    let cover = screen_cover();
+    let sub = SubEmitter {
+        on: SubEmitterEvent::Death,
+        count: 1,
+        emitter: Box::new(ParticleEmitter {
+            spawn_rate: 0.0,
+            lifetime: [10.0, 10.0],
+            speed: [0.0, 0.0],
+            size: [cover, cover],
+            color_start: Vec4::ONE,
+            color_end: Vec4::ONE,
+            texture: Some(MaterialIdx::from_raw(2)),
+            seed: 9,
+            ..Default::default()
+        }),
+    };
+    let mut parent = sprite_emitter(
+        1,
+        Some(MaterialIdx::from_raw(1)),
+        Some(sub),
+        Vec3::ZERO,
+        cover,
+    );
+    parent.emitter.lifetime = [0.02, 0.02];
+    let emitters = [parent];
+    let mut bindings = ParticleSpriteBindings::default();
+    let atlas = build_particle_sprite_atlas(
+        &device,
+        &queue,
+        &emitters,
+        Some(MaterialIdx::from_raw(0)),
+        Some(&textured),
+        &mut bindings,
+        None,
+    )
+    .expect("packs parent and sub-emitter tiles");
+    assert_eq!(bindings.slots().len(), 2);
+    assert_eq!(bindings.slots().get(&MaterialIdx::from_raw(1)), Some(&1));
+    let harness = AtlasFrameHarness::new(&device, &queue);
+    let mut state = ParticleState::default();
+    state.atlas = Some(atlas);
+    // Frame 1 spawns the short-lived parent; frame 2 kills it and spawns the
+    // child; frame 3 draws only the child with its own colour and tile.
+    for _ in 0..3 {
+        let _ = harness.draw(&device, &queue, &mut state, &emitters);
+    }
+    let words = harness.draw(&device, &queue, &mut state, &emitters);
+    assert!(
+        target_lane(&words, 32, 32, 0) > 0.5
+            && target_lane(&words, 32, 32, 1) < 0.1
+            && target_lane(&words, 32, 32, 2) < 0.1,
+        "the sub-emitter child paints its own red atlas tile, not the parent's white or slot 0"
+    );
 }

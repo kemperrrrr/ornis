@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=973) reason: "the native textured submit cases share one engine setup and one readback"
+// qual:allow(srp, file_length=1340) reason: "the native textured submit cases share one engine setup and one readback, with the particle sprite atlas packing, format gate and slot pinning cases"
 //! Native submit and textured draw integration tests.
 
 use super::*;
@@ -985,4 +985,420 @@ fn native_textured_submit_uses_split_view_and_falls_back_when_stale() {
         .expect("source mesh stays in the frame");
     assert_eq!(entry.vertices.len(), 4);
     assert_eq!(stats.textured_fallbacks, 1);
+}
+
+#[test]
+fn particle_sprite_atlas_packs_distinct_emitter_materials() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    use crate::renderer::MaterialIdx;
+
+    let textured = GpuTexturedMaterials::default();
+    {
+        let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
+        let images = vec![Some(image([255, 0, 0, 255])), Some(image([0, 0, 255, 255]))];
+        state.table = state
+            .cache
+            .upload_table(&device, &queue, &images, &CameraTextureBindings::default())
+            .expect("uploads material images");
+    }
+    let emitter = |texture| sprite_emitter(1, texture, None, true);
+    use crate::particles::sprite_atlas::ParticleSpriteBindings;
+    let mut bindings = ParticleSpriteBindings::default();
+    let plain = [emitter(None)];
+    assert!(
+        build_particle_sprite_atlas(
+            &device,
+            &queue,
+            &plain,
+            None,
+            Some(&textured),
+            &mut bindings,
+            None,
+        )
+        .is_none(),
+        "without custom emitter textures the single-texture path stays in force"
+    );
+    let custom = [
+        emitter(Some(MaterialIdx::from_raw(0))),
+        emitter(Some(MaterialIdx::from_raw(1))),
+    ];
+    let atlas = build_particle_sprite_atlas(
+        &device,
+        &queue,
+        &custom,
+        None,
+        Some(&textured),
+        &mut bindings,
+        None,
+    )
+    .expect("packs the distinct emitter textures");
+    let first = atlas.slots[atlas.slot_map[&MaterialIdx::from_raw(0)] as usize];
+    let second = atlas.slots[atlas.slot_map[&MaterialIdx::from_raw(1)] as usize];
+    assert_ne!(first, second, "each material gets its own tile");
+    assert_eq!(first, crate::particles::sprite_tile(1, 0, 1, 1, 1));
+    assert_eq!(second, crate::particles::sprite_tile(2, 0, 1, 1, 1));
+    assert_eq!(
+        atlas.slots[0],
+        crate::particles::sprite_tile(0, 0, 1, 1, 1),
+        "slot 0 is the frame-level texture or white fallback"
+    );
+}
+
+/// Injects a raw base-colour texture (float render target or compressed
+/// block data) into `textured` for the blit-packing tests.
+// qual:allow(srp, max_parameters=8) reason: "the device, queue, material table, slot, cache key, format, dimensions and block bytes of one injected texture"
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_raw_material(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    textured: &GpuTexturedMaterials,
+    index: usize,
+    key: u64,
+    format: wgpu::TextureFormat,
+    (width, height): (u32, u32),
+    data: &[u8],
+) {
+    let extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("particle raw base colour"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let mut padded = data.to_vec();
+    padded.resize(data.len().max(1).next_multiple_of(256), 0);
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &padded,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(256),
+            rows_per_image: None,
+        },
+        extent,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let sampler = device.create_sampler(&crate::textures::sampler_descriptor_for_role(
+        crate::textures::TextureRole::BaseColor,
+        crate::flags::AnisotropyLevel::DEFAULT,
+    ));
+    let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
+    let handle = state.cache.textures_mut().insert_keyed(
+        key,
+        crate::textures::GpuTexture {
+            texture,
+            view,
+            sampler,
+            role: crate::textures::TextureRole::BaseColor,
+            render_target: true,
+            width,
+            height,
+            payload_bytes: data.len() as u64,
+        },
+    );
+    if state.table.len() <= index {
+        state.table.resize(index + 1, None);
+    }
+    let mut set = crate::textures::MaterialTextureSet::default();
+    set.set(crate::textures::TextureRole::BaseColor, handle);
+    state.table[index] = Some(set);
+}
+
+/// Uploads `colors` as one RGBA8 material image per entry.
+pub(crate) fn upload_sprite_materials(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    textured: &GpuTexturedMaterials,
+    colors: &[[u8; 4]],
+) {
+    let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
+    let images = colors
+        .iter()
+        .map(|pixel| Some(image(*pixel)))
+        .collect::<Vec<_>>();
+    state.table = state
+        .cache
+        .upload_table(device, queue, &images, &CameraTextureBindings::default())
+        .expect("uploads material images");
+}
+
+/// Places one emitter with a sprite material and optional sub-emitter.
+fn sprite_emitter(
+    entity: u32,
+    texture: Option<crate::renderer::MaterialIdx>,
+    sub: Option<crate::particles::SubEmitter>,
+    enabled: bool,
+) -> crate::particles::EmitterInstance {
+    crate::particles::EmitterInstance::placed(
+        ornis_core::Entity::new(entity),
+        crate::particles::ParticleEmitter {
+            texture,
+            sub_emitter: sub,
+            enabled,
+            ..Default::default()
+        },
+        Vec3::ZERO,
+        glam::Quat::IDENTITY,
+    )
+}
+
+/// No wgpu validation error was raised while building `result`.
+fn assert_no_validation(device: &wgpu::Device, scope: wgpu::ErrorScopeGuard, context: &str) {
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "{context}: {error:?}");
+}
+
+/// Inputs of one atlas packing step under a validation error scope.
+struct AtlasPackInput<'a> {
+    emitters: &'a [crate::particles::EmitterInstance],
+    frame_texture: Option<crate::renderer::MaterialIdx>,
+    bindings: &'a mut crate::particles::sprite_atlas::ParticleSpriteBindings,
+}
+
+/// Default atlas packing input: no frame texture and the given bindings.
+fn atlas_pack_input<'a>(
+    emitters: &'a [crate::particles::EmitterInstance],
+    bindings: &'a mut crate::particles::sprite_atlas::ParticleSpriteBindings,
+) -> AtlasPackInput<'a> {
+    AtlasPackInput {
+        emitters,
+        frame_texture: None,
+        bindings,
+    }
+}
+
+/// Packs an atlas and asserts that no wgpu validation error was raised.
+fn pack_checked_atlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    textured: &GpuTexturedMaterials,
+    input: AtlasPackInput<'_>,
+) -> Option<crate::particles::ParticleSpriteAtlas> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let atlas = build_particle_sprite_atlas(
+        device,
+        queue,
+        input.emitters,
+        input.frame_texture,
+        Some(textured),
+        input.bindings,
+        None,
+    );
+    assert_no_validation(device, scope, "sprite atlas packing");
+    atlas
+}
+
+/// Blits float render-target and real BC1-compressed base colours into the
+/// sprite atlas without wgpu validation errors and without falling back to
+/// slot 0 (desktop hosts load base colours in compressed formats).
+#[test]
+fn particle_sprite_atlas_blits_compressed_and_float_formats() {
+    let Ok((device, queue)) =
+        crate::gpu_test::device(wgpu::Features::TEXTURE_COMPRESSION_BC, false)
+    else {
+        assert!(
+            !crate::gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu device"
+        );
+        eprintln!("SKIPPED (particle_sprite_atlas_blits_compressed_and_float_formats)");
+        return;
+    };
+    use crate::particles::sprite_atlas::ParticleSpriteBindings;
+    use crate::renderer::MaterialIdx;
+
+    let textured = GpuTexturedMaterials::default();
+    upload_sprite_materials(
+        &device,
+        &queue,
+        &textured,
+        &[[255, 0, 0, 255], [0, 255, 0, 255]],
+    );
+    // f16 white (0x3C00) for the float camera render target.
+    let float_white = [0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C];
+    insert_raw_material(
+        &device,
+        &queue,
+        &textured,
+        2,
+        0xF0A7_0001,
+        wgpu::TextureFormat::Rgba16Float,
+        (1, 1),
+        &float_white,
+    );
+    // BC1 solid-red 4x4 block: two RGB565 endpoints 0xF800 and zero indices.
+    let bc1_red = [0x00, 0xF8, 0x00, 0xF8, 0x00, 0x00, 0x00, 0x00];
+    insert_raw_material(
+        &device,
+        &queue,
+        &textured,
+        3,
+        0xF0A7_0002,
+        wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        (4, 4),
+        &bc1_red,
+    );
+    let custom = (0..4_u32)
+        .map(|index| sprite_emitter(index + 1, Some(MaterialIdx::from_raw(index)), None, true))
+        .collect::<Vec<_>>();
+    let mut bindings = ParticleSpriteBindings::default();
+    let atlas = pack_checked_atlas(
+        &device,
+        &queue,
+        &textured,
+        atlas_pack_input(&custom, &mut bindings),
+    )
+    .expect("blits RGBA8, Rgba16Float and BC7/BC1 emitters into one atlas");
+    for index in 0..4 {
+        assert!(
+            atlas.slot_map.contains_key(&MaterialIdx::from_raw(index)),
+            "material {index} has a packed slot"
+        );
+    }
+    assert_eq!(
+        (0..4)
+            .map(|index| atlas.slot_map[&MaterialIdx::from_raw(index)])
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4],
+        "compressed and float materials get their own slots"
+    );
+
+    let mut frame_bindings = ParticleSpriteBindings::default();
+    let frame_atlas = pack_checked_atlas(
+        &device,
+        &queue,
+        &textured,
+        AtlasPackInput {
+            frame_texture: Some(MaterialIdx::from_raw(3)),
+            ..atlas_pack_input(&custom, &mut frame_bindings)
+        },
+    );
+    assert!(
+        frame_atlas.is_some(),
+        "a compressed frame texture still blits into slot 0 alongside custom emitters"
+    );
+}
+
+#[test]
+fn particle_sprite_atlas_packs_sub_emitters_and_pins_slots_across_frames() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    use crate::particles::sprite_atlas::ParticleSpriteBindings;
+    use crate::particles::{ParticleEmitter, SubEmitter, SubEmitterEvent};
+    use crate::renderer::MaterialIdx;
+
+    let textured = GpuTexturedMaterials::default();
+    upload_sprite_materials(
+        &device,
+        &queue,
+        &textured,
+        &[
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+        ],
+    );
+    let sub = |texture| SubEmitter {
+        on: SubEmitterEvent::Death,
+        count: 1,
+        emitter: Box::new(ParticleEmitter {
+            texture,
+            ..Default::default()
+        }),
+    };
+    let mat = |index| MaterialIdx::from_raw(index);
+
+    // Two emitters plus a sub-emitter texture in one frame: all three are
+    // packed into distinct tiles by the real packing path.
+    let frame_one = [
+        sprite_emitter(1, Some(mat(0)), None, true),
+        sprite_emitter(2, Some(mat(1)), Some(sub(Some(mat(2)))), true),
+    ];
+    let mut bindings = ParticleSpriteBindings::default();
+    let first = pack_checked_atlas(
+        &device,
+        &queue,
+        &textured,
+        atlas_pack_input(&frame_one, &mut bindings),
+    )
+    .expect("packs the distinct materials");
+    let slots = [mat(0), mat(1), mat(2)].map(|index| first.slot_map[&index]);
+    assert_eq!((slots[0], slots[1], slots[2]), (1, 2, 3));
+    assert_ne!(
+        first.slots[slots[0] as usize],
+        first.slots[slots[1] as usize]
+    );
+    assert_ne!(
+        first.slots[slots[1] as usize],
+        first.slots[slots[2] as usize]
+    );
+    assert_eq!(first.slots[0], crate::particles::sprite_tile(0, 0, 1, 1, 1));
+
+    // Frame two: the first emitter disappears, the second is paused (its
+    // children may still be alive), and a fourth material appears. All
+    // previous bindings stay pinned and packed; the newcomer gets a free slot.
+    let frame_two = [
+        sprite_emitter(2, Some(mat(1)), Some(sub(Some(mat(2)))), false),
+        sprite_emitter(3, Some(mat(3)), None, true),
+    ];
+    let second = pack_checked_atlas(
+        &device,
+        &queue,
+        &textured,
+        atlas_pack_input(&frame_two, &mut bindings),
+    )
+    .expect("packs the pinned and newly added materials");
+    for index in [mat(0), mat(1), mat(2)] {
+        assert_eq!(
+            second.slot_map[&index], first.slot_map[&index],
+            "pinned material keeps its slot across the emitter-set change"
+        );
+        assert_eq!(
+            second.slots[first.slot_map[&index] as usize],
+            first.slots[first.slot_map[&index] as usize],
+            "the pinned tile rectangle stays stable so live particles keep their texture"
+        );
+    }
+    assert_eq!(
+        second.slot_map[&mat(3)],
+        4,
+        "the new material takes the next free slot instead of reusing a pinned one"
+    );
+
+    // A frame with no textured resources at all must not drop the session's
+    // bindings: a later frame restores the same slots.
+    bindings.begin_frame(1.0 / 60.0, 4.0);
+    let blank = [sprite_emitter(4, None, None, true)];
+    let _ = build_particle_sprite_atlas(&device, &queue, &blank, None, None, &mut bindings, None);
+    assert_eq!(
+        bindings.slots().len(),
+        4,
+        "bindings survive an atlas-free frame"
+    );
+    let third = pack_checked_atlas(
+        &device,
+        &queue,
+        &textured,
+        atlas_pack_input(&frame_two, &mut bindings),
+    )
+    .expect("repacks the pinned slots");
+    assert_eq!(third.slot_map, second.slot_map);
 }

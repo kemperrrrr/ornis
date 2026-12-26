@@ -39,6 +39,7 @@ use ornis_gpu_abi::particles::RECORD_WORDS;
 use ornis_gpu_abi::particles::SIZE_END;
 use ornis_gpu_abi::particles::SIZE_START;
 use ornis_gpu_abi::particles::STYLE;
+use ornis_gpu_abi::particles::TILE_SLOT;
 use ornis_gpu_abi::particles::TRAIL_BASE;
 use ornis_gpu_abi::particles::TRAIL_COUNT;
 use ornis_gpu_abi::particles::TRAIL_HEAD;
@@ -115,6 +116,7 @@ pub fn load_src(list: SrcList, base: u32) -> Particle {
             mode: list.load(base + FLIPBOOK_MODE),
             columns: list.load(base + ATLAS_COLUMNS),
             rows: list.load(base + ATLAS_ROWS),
+            tile_slot: list.load(base + TILE_SLOT) as u32,
         },
         owner: list.load(base + OWNER) as u32,
         curve: load_curve_src(list, base),
@@ -187,6 +189,7 @@ pub fn store_dst(list: DstList, base: u32, particle: Particle) {
     list.store(base + FLIPBOOK_MODE, particle.flipbook.mode);
     list.store(base + ATLAS_COLUMNS, particle.flipbook.columns);
     list.store(base + ATLAS_ROWS, particle.flipbook.rows);
+    list.store(base + TILE_SLOT, particle.flipbook.tile_slot as f32);
     // Owner ids are small: a numeric conversion avoids the denormal bit
     // patterns of the low ids (a bitcast `1` is a subnormal a GPU may flush).
     list.store(base + OWNER, particle.owner as f32);
@@ -268,6 +271,7 @@ pub fn load_draw(list: DrawList, base: u32) -> Particle {
             mode: list.load(base + FLIPBOOK_MODE),
             columns: list.load(base + ATLAS_COLUMNS),
             rows: list.load(base + ATLAS_ROWS),
+            tile_slot: list.load(base + TILE_SLOT) as u32,
         },
         owner: list.load(base + OWNER) as u32,
         curve: load_curve_draw(list, base),

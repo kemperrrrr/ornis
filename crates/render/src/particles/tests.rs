@@ -13,6 +13,10 @@ mod gpu;
 #[test]
 fn params_are_one_vec4_per_abi_column() {
     let columns = ornis_gpu_abi::particles::PARAM_COLUMNS;
+    assert_eq!(
+        columns,
+        ornis_gpu_abi::particles::COL_TILE_TABLE + ornis_gpu_abi::particles::MAX_SPRITE_TILES
+    );
     assert_eq!(std::mem::size_of::<ParticleParams>(), columns * 16);
     assert_eq!(ParticleParams::BYTE_SIZE, columns * 16);
     let params = ParticleParams::new();
@@ -28,8 +32,8 @@ fn record_layout_is_one_power_of_two_record() {
         AGE, ANGLE, BIRTH, BLEND, COLOR_END, COLOR_START, KEY, LIFETIME, OWNER, POSITION,
         RECORD_WORDS, SIZE_END, SIZE_START, STYLE, VELOCITY,
     };
-    assert_eq!(OWNER, 30);
-    assert_eq!(RECORD_WORDS, 91);
+    assert_eq!(OWNER, 31);
+    assert_eq!(RECORD_WORDS, 92);
     assert_eq!(POSITION, 0);
     assert_eq!(VELOCITY, 3);
     assert_eq!(AGE, 6);
@@ -51,8 +55,8 @@ fn rotation_flipbook_and_trail_words_close_the_record() {
     use ornis_gpu_abi::particles::{
         ANGLE, ANGULAR_SPEED, ATLAS_COLUMNS, ATLAS_ROWS, CURVE_COUNT, CURVE_KEY_WORDS, CURVE_KEYS,
         FLIPBOOK_COUNT, FLIPBOOK_FRAME, FLIPBOOK_MODE, FLIPBOOK_RATE, MAX_CURVE_KEYS,
-        MAX_TRAIL_POINTS, OWNER, RECORD_WORDS, TRAIL_BASE, TRAIL_COUNT, TRAIL_HEAD, TRAIL_LENGTH,
-        TRAIL_WORDS, TRAIL_WORDS_PER_POINT,
+        MAX_TRAIL_POINTS, OWNER, RECORD_WORDS, TILE_SLOT, TRAIL_BASE, TRAIL_COUNT, TRAIL_HEAD,
+        TRAIL_LENGTH, TRAIL_WORDS, TRAIL_WORDS_PER_POINT,
     };
     assert_eq!(ANGLE, 22);
     assert_eq!(ANGULAR_SPEED, ANGLE + 1);
@@ -62,7 +66,8 @@ fn rotation_flipbook_and_trail_words_close_the_record() {
     assert_eq!(FLIPBOOK_MODE, FLIPBOOK_COUNT + 1);
     assert_eq!(ATLAS_COLUMNS, FLIPBOOK_MODE + 1);
     assert_eq!(ATLAS_ROWS, ATLAS_COLUMNS + 1);
-    assert_eq!(OWNER, ATLAS_ROWS + 1);
+    assert_eq!(TILE_SLOT, ATLAS_ROWS + 1);
+    assert_eq!(OWNER, TILE_SLOT + 1);
     assert_eq!(CURVE_COUNT, OWNER + 1);
     assert_eq!(CURVE_KEYS, CURVE_COUNT + 1);
     assert_eq!(TRAIL_LENGTH, CURVE_KEYS + MAX_CURVE_KEYS * CURVE_KEY_WORDS);
@@ -1780,6 +1785,7 @@ fn particle_effect_round_trips_through_ron() {
                         size: 0.1,
                         color: Vec4::new(1.0, 0.5, 0.0, 1.0),
                     }],
+                    texture: Some(crate::renderer::MaterialIdx::from_raw(3)),
                     seed: 7,
                     sub_emitter: Some(SubEmitter {
                         on: SubEmitterEvent::Death,
@@ -1823,6 +1829,71 @@ fn particle_effect_round_trips_through_ron() {
     let text = effect.to_ron().expect("serializes");
     let back = ParticleEffect::from_ron(&text).expect("parses");
     assert_eq!(back, effect.sanitized());
+    assert_eq!(
+        back.emitters[0].emitter.texture,
+        Some(crate::renderer::MaterialIdx::from_raw(3))
+    );
+}
+
+#[test]
+fn emitter_texture_defaults_to_none_when_missing_from_ron() {
+    // Strip the new field from a serialized emitter/effect: old scene and
+    // effect assets must still parse with `texture: None`.
+    let strip = |text: String| -> String {
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with("texture:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let emitter_text = strip(
+        ron::ser::to_string_pretty(
+            &ParticleEmitter::default(),
+            ron::ser::PrettyConfig::default(),
+        )
+        .expect("serializes"),
+    );
+    let emitter: ParticleEmitter = ron::from_str(&emitter_text).expect("parses legacy RON");
+    assert_eq!(emitter.texture, None);
+    let effect = ParticleEffect {
+        emitters: vec![ParticleEffectEmitter::default()],
+        ..Default::default()
+    };
+    let effect_text = strip(effect.to_ron().expect("serializes"));
+    let effect: ParticleEffect = ron::from_str(&effect_text).expect("parses legacy RON");
+    assert_eq!(effect.emitters[0].emitter.texture, None);
+}
+
+#[test]
+fn sprite_tile_maps_a_source_into_its_atlas_cell() {
+    let grid = SPRITE_ATLAS_GRID as f32;
+    // Atlas side is `tile_size · grid`; the window is inset to texel centres.
+    assert_eq!(
+        sprite_tile(0, 0, 2, 2, 2),
+        [
+            0.5 / (2.0 * grid),
+            0.5 / (2.0 * grid),
+            1.0 / (2.0 * grid),
+            1.0 / (2.0 * grid)
+        ]
+    );
+    assert_eq!(
+        sprite_tile(1, 0, 2, 1, 4),
+        [
+            4.5 / (4.0 * grid),
+            0.5 / (4.0 * grid),
+            1.0 / (4.0 * grid),
+            0.0
+        ]
+    );
+    assert_eq!(
+        sprite_tile(2, 3, 8, 4, 4),
+        [
+            8.5 / (4.0 * grid),
+            12.5 / (4.0 * grid),
+            3.0 / (4.0 * grid),
+            3.0 / (4.0 * grid)
+        ]
+    );
 }
 
 #[test]
