@@ -144,6 +144,7 @@ fn fixture_with_builder<'a>(
         &DagAttributes {
             normals: mesh.normals.as_deref(),
             uvs: mesh.uvs.as_deref(),
+            skin: None,
         },
     );
     let reduction_audit = replacement_audit::measure(&dag, &history, Some(mesh));

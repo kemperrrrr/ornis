@@ -69,6 +69,7 @@ pub(super) fn primitive_gpu(
     let attributes = DagAttributes {
         normals: Some(normals),
         uvs: Some(uvs),
+        skin: None,
     };
     let dag = ClusterDag::build_with_attributes(&positions, &source.indices, &attributes);
     (mesh, dag)

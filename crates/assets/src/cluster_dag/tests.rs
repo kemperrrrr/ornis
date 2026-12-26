@@ -504,6 +504,7 @@ fn attributes_weigh_into_the_simplification_and_its_errors() {
     let attributes = DagAttributes {
         normals: Some(&normals),
         uvs: Some(&uvs),
+        skin: None,
     };
     let textured = ClusterDag::build_with_attributes(&positions, &indices, &attributes);
     assert!(textured.clusters().levels.len() > 2);
@@ -531,6 +532,7 @@ fn non_finite_or_mismatched_input_gives_an_empty_dag() {
         let attributes = DagAttributes {
             normals: None,
             uvs: Some(uvs),
+            skin: None,
         };
         let dag = ClusterDag::build_with_attributes(&positions, &indices, &attributes);
         assert_eq!(dag, empty);
@@ -589,3 +591,5 @@ fn the_gpu_records_carry_the_bounds_in_cluster_order() {
 mod bvh;
 
 mod provenance;
+
+mod skin;
