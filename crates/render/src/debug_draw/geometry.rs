@@ -45,21 +45,58 @@ pub fn aabb_edges(min: Vec3, max: Vec3) -> [[Vec3; 2]; AABB_EDGES] {
     box_edges(&corners)
 }
 
+/// Draw distance used for the far face of an infinite-far frustum, metres.
+const INFINITE_FAR_DRAW: f32 = 1.0e4;
+/// NDC depth of a finite sample on the same corner ray as the near corner.
+/// Reverse-Z near is `1` and infinite far is `0`, so `0.5` is strictly deeper.
+const INFINITE_FAR_SAMPLE_NDC: f32 = 0.5;
+/// `|w|` at or below which an unprojected corner is treated as infinite.
+const INFINITE_W: f32 = 1.0e-6;
+
 /// The eight world-space corners of the frustum of `view_proj` (NDC `x`,
 /// `y` in `[-1, 1]`, depth in `[0, 1]`); `None` for a singular or
 /// non-finite matrix.
 pub fn frustum_corners(view_proj: &Mat4) -> Option<[Vec3; BOX_CORNERS]> {
+    frustum_corners_ex(view_proj, false, false)
+}
+
+/// [`frustum_corners`] for reverse-Z and infinite-far projections.
+///
+/// Reverse-Z swaps the near and far NDC depths (`1` near, `0` far). An
+/// infinite reverse-Z far plane unprojects `ndc.z = 0` with `w = 0`; those
+/// corners are placed 10_000 metres along the same corner ray, sampled
+/// from a deeper finite NDC depth, instead of producing `inf`/`NaN`.
+pub fn frustum_corners_ex(
+    view_proj: &Mat4,
+    reverse_z: bool,
+    infinite_far: bool,
+) -> Option<[Vec3; BOX_CORNERS]> {
     let inverse = view_proj.inverse();
-    let corner_at = |index: usize| {
-        let x = if index & X_BIT == 0 { -1.0 } else { 1.0 };
-        let y = if index & Y_BIT == 0 { -1.0 } else { 1.0 };
-        let z = if index & Z_BIT == 0 { 0.0 } else { 1.0 };
+    if !inverse.is_finite() {
+        return None;
+    }
+    let near_z = if reverse_z { 1.0 } else { 0.0 };
+    let far_z = if reverse_z { 0.0 } else { 1.0 };
+    let unproject = |x: f32, y: f32, z: f32| -> Option<Vec3> {
         let world = inverse * Vec4::new(x, y, z, 1.0);
-        world.truncate() / world.w
+        (world.is_finite() && world.w.abs() > INFINITE_W).then_some(world.truncate() / world.w)
     };
     let mut corners = [Vec3::ZERO; BOX_CORNERS];
     for (index, corner) in corners.iter_mut().enumerate() {
-        *corner = corner_at(index);
+        let x = if index & X_BIT == 0 { -1.0 } else { 1.0 };
+        let y = if index & Y_BIT == 0 { -1.0 } else { 1.0 };
+        let far = index & Z_BIT != 0;
+        let z = if far { far_z } else { near_z };
+        *corner = match unproject(x, y, z) {
+            Some(point) => point,
+            None if far && infinite_far => {
+                let near = unproject(x, y, near_z)?;
+                let deeper = unproject(x, y, INFINITE_FAR_SAMPLE_NDC)?;
+                let dir = (deeper - near).normalize_or(Vec3::NEG_Z);
+                near + dir * INFINITE_FAR_DRAW
+            }
+            None => return None,
+        };
     }
     corners
         .iter()
@@ -123,4 +160,54 @@ fn box_edges(corners: &[Vec3; BOX_CORNERS]) -> [[Vec3; 2]; AABB_EDGES] {
     }
     debug_assert_eq!(next, AABB_EDGES);
     edges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Camera `5` m back on `+Z`, looking at the origin.
+    const EYE_Z: f32 = 5.0;
+    /// Near plane used by the infinite reverse-Z fixture, metres.
+    const NEAR: f32 = 0.1;
+    /// Vertical field of view of the fixture, radians (`90°`).
+    const FOV_Y: f32 = std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn infinite_reverse_z_far_corners_follow_the_view_rays() {
+        let eye = Vec3::new(0.0, 0.0, EYE_Z);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = crate::large_world::perspective_infinite_reverse_z(FOV_Y, 1.0, NEAR);
+        let corners = frustum_corners_ex(&(proj * view), true, true).expect("finite corners");
+        let view_dir = (Vec3::ZERO - eye).normalize();
+        let near_center = {
+            let mut sum = Vec3::ZERO;
+            for (index, corner) in corners.iter().enumerate() {
+                if index & Z_BIT == 0 {
+                    sum += *corner;
+                }
+            }
+            sum / 4.0
+        };
+        for index in 0..BOX_CORNERS {
+            if index & Z_BIT == 0 {
+                continue;
+            }
+            let near = corners[index & !Z_BIT];
+            let far = corners[index];
+            assert!(far.is_finite(), "far corner {index} is finite");
+            let ahead = (far - near).dot(view_dir);
+            assert!(
+                ahead > 0.0,
+                "far corner {index} must lie ahead of the near plane: near={near:?} far={far:?}"
+            );
+            let near_offset = near - near_center;
+            let far_offset = far - near_center;
+            assert!(
+                far_offset.x.abs() > near_offset.x.abs()
+                    && far_offset.y.abs() > near_offset.y.abs(),
+                "far corner {index} must diverge outward, not slide in the near plane: near={near:?} far={far:?}"
+            );
+        }
+    }
 }

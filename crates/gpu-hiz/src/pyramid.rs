@@ -9,7 +9,7 @@ use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::global_invocation_lane;
 use ornis_gpu_shader::gpu_entry;
 
-use crate::farther;
+use crate::occluder;
 
 /// Field index of the source level's first word in [`PyramidParams`].
 pub const SRC_OFFSET_FIELD: usize = 0;
@@ -26,6 +26,8 @@ pub const DST_HEIGHT_FIELD: usize = 5;
 /// Field index of the source switch: non-zero reads the depth texture
 /// (level 0), zero reads the source level of the pyramid buffer.
 pub const FROM_DEPTH_FIELD: usize = 6;
+/// Field index of the reverse-Z switch: non-zero reduces with `min`.
+pub const REVERSE_Z_FIELD: usize = 7;
 
 /// `u32` fields of [`PyramidParams`]: seven values and a pad word.
 pub const PYRAMID_FIELDS: usize = 8;
@@ -47,8 +49,10 @@ fn clamped_next(last: u32, size: u32) -> u32 {
     if last + 1 < size { last + 1 } else { last }
 }
 
-/// Reduce one pyramid texel: the farthest depth of the 2×2 source texels
+/// Reduce one pyramid texel: the occluding depth of the 2×2 source texels
 /// below it (the depth texture for level 0, the previous level otherwise).
+/// Standard-Z keeps the farthest (largest) depth; reverse-Z keeps the
+/// nearest (smallest) depth when `PyramidParams.pad` is non-zero.
 ///
 /// Bindings: `0` [`PyramidParams`] uniform, `1` the g-buffer depth texture,
 /// `2` the read-write pyramid buffer. One invocation per written texel.
@@ -74,17 +78,28 @@ pub fn cs_main_pyramid(
     let top = y * 2;
     let right = clamped_next(left, src_width);
     let bottom = clamped_next(top, params.field_u32::<SRC_HEIGHT_FIELD>());
+    let reverse = params.field_u32::<REVERSE_Z_FIELD>() != 0;
     let far = if params.field_u32::<FROM_DEPTH_FIELD>() == 0 {
         let upper = params.field_u32::<SRC_OFFSET_FIELD>() + top * src_width;
         let lower = params.field_u32::<SRC_OFFSET_FIELD>() + bottom * src_width;
-        farther(
-            farther(pyramid.load(upper + left), pyramid.load(upper + right)),
-            farther(pyramid.load(lower + left), pyramid.load(lower + right)),
+        occluder(
+            occluder(
+                pyramid.load(upper + left),
+                pyramid.load(upper + right),
+                reverse,
+            ),
+            occluder(
+                pyramid.load(lower + left),
+                pyramid.load(lower + right),
+                reverse,
+            ),
+            reverse,
         )
     } else {
-        farther(
-            farther(depth.load(left, top), depth.load(right, top)),
-            farther(depth.load(left, bottom), depth.load(right, bottom)),
+        occluder(
+            occluder(depth.load(left, top), depth.load(right, top), reverse),
+            occluder(depth.load(left, bottom), depth.load(right, bottom), reverse),
+            reverse,
         )
     };
     pyramid.store(

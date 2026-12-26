@@ -43,8 +43,9 @@ use ornis_gpu_abi::particles::COL_LIST;
 use ornis_gpu_abi::particles::COL_RIGHT;
 use ornis_gpu_abi::particles::COL_SPAWN;
 use ornis_gpu_abi::particles::COL_VIEW;
+use ornis_gpu_abi::particles::COL_VIEW_ORIGIN;
 use ornis_gpu_abi::particles::COL_VIEW_PROJ;
-use ornis_gpu_abi::particles::DEPTH_CLEAR;
+use ornis_gpu_abi::particles::COL_WIND;
 use ornis_gpu_abi::particles::DRAW_WINDOWS;
 use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
 use ornis_gpu_abi::particles::RECORD_WORDS;
@@ -236,12 +237,20 @@ pub fn cs_main_args(
     }
 }
 
-/// Lane `ROW` of `view_proj · (x, y, z, w)`.
+/// World position shifted into the uploaded camera frame.
+#[inline(always)]
+fn view_position(params: Params, position: Vec3) -> Vec3 {
+    let (ox, oy, oz, _) = column::<{ COL_VIEW_ORIGIN }>(params);
+    Vec3::new(position.x - ox, position.y - oy, position.z - oz)
+}
+
+/// Lane `ROW` of `view_proj · (x, y, z, w)` after the camera-relative shift.
 #[inline(always)]
 fn clip_lane<const ROW: usize>(params: Params, x: f32, y: f32, z: f32, w: f32) -> f32 {
-    params.vec4_lane::<{ COL_VIEW_PROJ }, ROW>() * x
-        + params.vec4_lane::<{ COL_VIEW_PROJ + 1 }, ROW>() * y
-        + params.vec4_lane::<{ COL_VIEW_PROJ + 2 }, ROW>() * z
+    let viewed = view_position(params, Vec3::new(x, y, z));
+    params.vec4_lane::<{ COL_VIEW_PROJ }, ROW>() * viewed.x
+        + params.vec4_lane::<{ COL_VIEW_PROJ + 1 }, ROW>() * viewed.y
+        + params.vec4_lane::<{ COL_VIEW_PROJ + 2 }, ROW>() * viewed.z
         + params.vec4_lane::<{ COL_VIEW_PROJ + W_COLUMN }, ROW>() * w
 }
 
@@ -528,7 +537,8 @@ pub fn vs_main_trail(
     vertex_store_2::<{ UV_LOCATION }>(u, v);
     vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
     let (cx, cy, cz, _) = column::<{ COL_CAMERA }>(params);
-    let depth = -view_key(point, Vec3::new(cx, cy, cz), forward);
+    let viewed = view_position(params, point);
+    let depth = -view_key(viewed, Vec3::new(cx, cy, cz), forward);
     vertex_store_4::<{ DEPTH_LOCATION }>(depth, particle.blend, sign * gate, 0.0);
 }
 
@@ -573,7 +583,13 @@ fn soft_fade(
     particle_depth: f32,
 ) -> f32 {
     let (_, _, _, soft) = column::<{ COL_GRAVITY }>(params);
-    if raw >= DEPTH_CLEAR {
+    let (_, _, _, clear) = column::<{ COL_WIND }>(params);
+    let background = if clear < UV_HALF {
+        raw <= 0.0
+    } else {
+        raw >= clear
+    };
+    if background {
         1.0
     } else {
         let surface = scene_depth(params, x, y, raw, width, height);

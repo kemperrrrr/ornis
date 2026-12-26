@@ -7,13 +7,15 @@
 
 use glam::Vec3;
 
+use crate::large_world::DepthConvention;
 use crate::renderer::MSAA_SAMPLE_COUNT;
-use crate::shaders::helpers::{CLEAR_DEPTH, DEPTH_EDGE, NORMAL_AGREE};
+use crate::shaders::helpers::{DEPTH_EDGE, NORMAL_AGREE};
 
 /// One g-buffer sample the deferred lighting pass may shade.
 #[derive(Clone, Copy, Debug)]
 pub struct DeferredSample {
-    /// DirectX NDC depth. [`CLEAR_DEPTH`] is background.
+    /// Hardware NDC depth. Standard-Z treats [`crate::shaders::helpers::CLEAR_DEPTH`]
+    /// as background; reverse-Z treats `0` as background.
     pub depth: f32,
     /// Material table index.
     pub material: u32,
@@ -40,6 +42,17 @@ impl SampleCoverage {
 /// every covered sample. Agreement, including a fully cleared pixel, shades
 /// sample 0 only.
 pub fn shade_mask(samples: [DeferredSample; MSAA_SAMPLE_COUNT as usize]) -> SampleCoverage {
+    shade_mask_for(samples, DepthConvention::Standard)
+}
+
+/// [`shade_mask`] under `convention`.
+///
+/// Standard-Z keeps the historical `depth < 1` coverage test. Reverse-Z
+/// treats a sample as covered when `depth > 0`.
+pub fn shade_mask_for(
+    samples: [DeferredSample; MSAA_SAMPLE_COUNT as usize],
+    convention: DepthConvention,
+) -> SampleCoverage {
     let mut covered = [false; MSAA_SAMPLE_COUNT as usize];
     let mut count = 0u32;
     let mut reference = 0usize;
@@ -48,7 +61,7 @@ pub fn shade_mask(samples: [DeferredSample; MSAA_SAMPLE_COUNT as usize]) -> Samp
     let mut index = 0usize;
     while index < MSAA_SAMPLE_COUNT as usize {
         let sample = samples[index];
-        let hit = sample.depth < CLEAR_DEPTH;
+        let hit = !convention.is_background(sample.depth);
         covered[index] = hit;
         if hit {
             count += 1;
@@ -81,6 +94,7 @@ pub fn shade_mask(samples: [DeferredSample; MSAA_SAMPLE_COUNT as usize]) -> Samp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shaders::helpers::CLEAR_DEPTH;
     use crate::shaders::math::octahedral_encode;
     use crate::shaders::octahedral_decode_rust;
 
@@ -123,5 +137,27 @@ mod tests {
         let mask = shade_mask([sample, sample, sample, sample]);
         assert!(mask.shades(0));
         assert!(!mask.shades(1) && !mask.shades(2) && !mask.shades(3));
+    }
+
+    #[test]
+    fn reverse_z_clear_is_dropped_on_an_edge() {
+        let clear_n = octahedral_decode_rust(glam::Vec2::ZERO);
+        let surface = DeferredSample {
+            depth: 0.6,
+            material: 1,
+            normal: Vec3::X,
+        };
+        let clear = DeferredSample {
+            depth: 0.0,
+            material: 0,
+            normal: clear_n,
+        };
+        let mask = shade_mask_for([clear, clear, surface, clear], DepthConvention::ReverseZ);
+        assert!(!mask.shades(0), "reverse-Z clear is background");
+        assert!(
+            mask.shades(2),
+            "the covered reverse-Z sample must be shaded"
+        );
+        assert!(!mask.shades(1) && !mask.shades(3));
     }
 }

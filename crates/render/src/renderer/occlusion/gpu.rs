@@ -18,7 +18,7 @@ use wgpu::util::DeviceExt;
 use super::bind::{buffer, buffer_type, compute_entry, compute_pipeline, reduce_group, storage};
 use super::layout::{
     HIDDEN_COUNT_WORD, KEPT_COUNT_WORD, OcclusionParams, PyramidLevel, pyramid_levels,
-    pyramid_params,
+    pyramid_params_ex,
 };
 use super::lists::{Lists, RegionLayout, phase_args, region_layout};
 use super::pass::{OcclusionPass, PyramidPass};
@@ -45,7 +45,7 @@ struct Pyramid {
 
 impl Pyramid {
     /// A zeroed pyramid over a `size` depth.
-    fn new(device: &wgpu::Device, size: (u32, u32)) -> Self {
+    fn new(device: &wgpu::Device, size: (u32, u32), reverse_z: bool) -> Self {
         let levels = pyramid_levels(size.0, size.1);
         let texels = levels
             .last()
@@ -55,8 +55,10 @@ impl Pyramid {
             .map(|index| {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("occlusion pyramid params"),
-                    contents: bytemuck::bytes_of(&pyramid_params(&levels, index, size)),
-                    usage: wgpu::BufferUsages::UNIFORM,
+                    contents: bytemuck::bytes_of(&pyramid_params_ex(
+                        &levels, index, size, reverse_z,
+                    )),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 })
             })
             .collect();
@@ -82,6 +84,7 @@ pub(crate) struct OcclusionGpu {
     reduce: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     lists: Option<Lists>,
     pyramid: Option<Pyramid>,
+    reverse_z: bool,
 }
 
 impl OcclusionGpu {
@@ -128,6 +131,7 @@ impl OcclusionGpu {
             ),
             lists: None,
             pyramid: None,
+            reverse_z: false,
         }
     }
 
@@ -142,7 +146,23 @@ impl OcclusionGpu {
         (layout, indices): (RegionLayout, &wgpu::BindGroupLayout),
         (view_proj, (levels, ranges)): (&Mat4, (u32, LevelRanges)),
         size: (u32, u32),
+        reverse_z: bool,
     ) {
+        self.reverse_z = reverse_z;
+        if let Some(pyramid) = self.pyramid.as_ref() {
+            for (index, buffer) in pyramid.params.iter().enumerate() {
+                queue.write_buffer(
+                    buffer,
+                    0,
+                    bytemuck::bytes_of(&pyramid_params_ex(
+                        &pyramid.levels,
+                        index,
+                        pyramid.size,
+                        reverse_z,
+                    )),
+                );
+            }
+        }
         if self
             .lists
             .as_ref()
@@ -150,7 +170,7 @@ impl OcclusionGpu {
         {
             self.lists = Some(Lists::new(device, layout, indices));
         }
-        let previous = self.previous_levels(size);
+        let previous = crate::large_world::pack_hiz_levels(self.previous_levels(size), reverse_z);
         let Some(lists) = self.lists.as_ref() else {
             return;
         };
@@ -165,7 +185,10 @@ impl OcclusionGpu {
             count_word,
         };
         let first = params(previous, KEPT_COUNT_WORD);
-        let second = params(current_levels(size), HIDDEN_COUNT_WORD);
+        let second = params(
+            crate::large_world::pack_hiz_levels(current_levels(size), reverse_z),
+            HIDDEN_COUNT_WORD,
+        );
         queue.write_buffer(&lists.first_params, 0, bytemuck::bytes_of(&first));
         queue.write_buffer(&lists.second_params, 0, bytemuck::bytes_of(&second));
     }
@@ -206,7 +229,7 @@ impl OcclusionGpu {
         let size = (depth.texture().width(), depth.texture().height());
         let mut pyramid = match self.pyramid.take() {
             Some(pyramid) if pyramid.size == size => pyramid,
-            _ => Pyramid::new(device, size),
+            _ => Pyramid::new(device, size, self.reverse_z),
         };
         let (reduce, layout) = &self.reduce;
         let groups = match pyramid.groups.take() {

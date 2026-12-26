@@ -241,8 +241,10 @@ impl Renderer3D {
         let kept = &decals[decals.len().saturating_sub(crate::decal::MAX_DECALS)..];
         for decal in kept {
             let base = state.words.len();
-            decal.pack_into(&mut state.words);
-            state.models.push(decal.model);
+            let mut uploaded = *decal;
+            uploaded.model = self.uploaded_model(decal.model, false);
+            uploaded.pack_into(&mut state.words);
+            state.models.push(uploaded.model);
             let material = textures.map(|(table, cache)| {
                 // The material slot's handles are live: the table was rebuilt
                 // after this frame's cache eviction.

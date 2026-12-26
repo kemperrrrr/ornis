@@ -85,7 +85,12 @@ pub(super) struct StreamPipelines {
 impl StreamPipelines {
     /// The pipelines over the g-buffer's group 0 `gbuffer` at
     /// `sample_count`.
-    fn new(device: &wgpu::Device, gbuffer: &wgpu::BindGroupLayout, sample_count: u32) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        gbuffer: &wgpu::BindGroupLayout,
+        sample_count: u32,
+        depth_compare: wgpu::CompareFunction,
+    ) -> Self {
         let entries = GROUP.map(|resource| shaders::bgl_entry(&resource, false));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gbuffer stream layout"),
@@ -104,6 +109,7 @@ impl StreamPipelines {
                 layout: &pipeline_layout,
                 vertex: (shaders::gbuffer_generated::VS_STREAM_ENTRY, &[]),
                 targets: &targets,
+                depth_compare,
             };
             gbuffer_render_pipeline(device, (&module, &module), &desc, sample_count)
         };
@@ -210,14 +216,16 @@ impl MeshletDraw {
         &mut self,
         device: &wgpu::Device,
         (gbuffer, sample_count): (&wgpu::BindGroupLayout, u32),
+        depth_compare: wgpu::CompareFunction,
     ) -> Option<TriangleStreamConfig> {
         let shared = self.shared.as_mut()?;
         let vertices = (shared.vertices.usage(), shared.vertices.size());
         let limit = device.limits().max_storage_buffer_binding_size;
         let config = stream_config(self.stream_room, vertices, limit)?;
         shared.stream_inputs(device)?;
-        self.stream_pipelines
-            .get_or_insert_with(|| StreamPipelines::new(device, gbuffer, sample_count));
+        self.stream_pipelines.get_or_insert_with(|| {
+            StreamPipelines::new(device, gbuffer, sample_count, depth_compare)
+        });
         Some(config)
     }
 

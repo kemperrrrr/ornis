@@ -327,18 +327,59 @@ const CORNER_LANES: usize = 3;
 /// Corners of a frustum slice: the near square and the far square.
 const FRUSTUM_CORNERS: usize = 8;
 
+/// NDC z of a positive view `depth` under the scene camera convention.
+///
+/// Standard DirectX: `far/range - near·far/(range·depth)`. Reverse-Z finite
+/// is `1` minus that. Infinite reverse-Z is `near/depth`.
+pub(super) fn ndc_z_from_view_depth(
+    near: f32,
+    far: f32,
+    depth: f32,
+    reverse_z: bool,
+    infinite_far: bool,
+) -> f32 {
+    if reverse_z && infinite_far {
+        return near / depth;
+    }
+    let range = far - near;
+    let standard = far / range - near * far / range / depth;
+    if reverse_z { 1.0 - standard } else { standard }
+}
+
 /// World-space corners of a camera-frustum slice (CSM, #121).
 ///
 /// Unprojects the NDC square at the view depths `split_near`/`split_far`
 /// through `inv_view_proj` (directx depth convention, like the main
 /// camera). Split bounds clamp into `[near, far]`; degenerate ranges
 /// return `None` so callers fall back to the legacy shadow box.
+#[cfg(test)]
 pub(super) fn frustum_slice_corners(
     inv_view_proj: [[f32; 4]; 4],
     near: f32,
     far: f32,
     split_near: f32,
     split_far: f32,
+) -> Option<[[f32; CORNER_LANES]; FRUSTUM_CORNERS]> {
+    frustum_slice_corners_ex(
+        inv_view_proj,
+        near,
+        far,
+        split_near,
+        split_far,
+        false,
+        false,
+    )
+}
+
+/// [`frustum_slice_corners`] under reverse-Z and optional infinite far.
+pub(super) fn frustum_slice_corners_ex(
+    inv_view_proj: [[f32; 4]; 4],
+    near: f32,
+    far: f32,
+    split_near: f32,
+    split_far: f32,
+    reverse_z: bool,
+    infinite_far: bool,
 ) -> Option<[[f32; CORNER_LANES]; FRUSTUM_CORNERS]> {
     // facade: validate the range, map depths to NDC, unproject the slice.
     if !(near > 0.0 && far > near && near.is_finite() && far.is_finite()) {
@@ -353,12 +394,10 @@ pub(super) fn frustum_slice_corners(
     if lo >= hi {
         return None;
     }
-    // DirectX perspective: NDC z = A + B / view_depth.
-    let range = far - near;
     let mut corners = [[0.0; CORNER_LANES]; FRUSTUM_CORNERS];
     let mut idx = 0;
     for depth in [lo, hi] {
-        let z = far / range - near * far / range / depth;
+        let z = ndc_z_from_view_depth(near, far, depth, reverse_z, infinite_far);
         for xy in [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]] {
             corners[idx] = unproject_ndc(inv, [xy[0], xy[1], z])?;
             idx += 1;
@@ -2494,6 +2533,50 @@ mod tests {
         assert!(frustum_slice_corners(inv, 0.1, 100.0, 50.0, 50.0).is_none());
         assert!(frustum_slice_corners(inv, 100.0, 0.1, 0.1, 100.0).is_none());
         assert!(frustum_slice_corners(inv, -1.0, 100.0, 0.1, 50.0).is_none());
+    }
+
+    #[test]
+    fn reverse_z_slice_corners_match_standard_world_points() {
+        let eye = glam::Vec3::new(0.0, 0.0, 5.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, glam::Vec3::ZERO, glam::Vec3::Y);
+        let standard =
+            glam::camera::rh::proj::directx::perspective(55.0f32.to_radians(), 1.0, 0.1, 100.0);
+        let reverse = crate::large_world::reverse_z_projection(standard);
+        let std_corners = frustum_slice_corners(
+            (standard * view).inverse().to_cols_array_2d(),
+            0.1,
+            100.0,
+            0.1,
+            100.0,
+        )
+        .expect("standard slice");
+        let rev_corners = frustum_slice_corners_ex(
+            (reverse * view).inverse().to_cols_array_2d(),
+            0.1,
+            100.0,
+            0.1,
+            100.0,
+            true,
+            false,
+        )
+        .expect("reverse-Z slice");
+        for (a, b) in std_corners.iter().zip(rev_corners.iter()) {
+            let delta = (glam::Vec3::from_array(*a) - glam::Vec3::from_array(*b)).length();
+            assert!(delta < 0.02, "{a:?} vs {b:?} delta {delta}");
+        }
+        let infinite =
+            crate::large_world::perspective_infinite_reverse_z(55.0f32.to_radians(), 1.0, 0.1);
+        let inf_corners = frustum_slice_corners_ex(
+            (infinite * view).inverse().to_cols_array_2d(),
+            0.1,
+            100.0,
+            10.0,
+            20.0,
+            true,
+            true,
+        )
+        .expect("infinite reverse-Z slice");
+        assert!(inf_corners.iter().all(|c| c.iter().all(|v| v.is_finite())));
     }
 
     #[test]

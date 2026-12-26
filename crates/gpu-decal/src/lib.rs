@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=338) reason: "one kernel: the shared ABI, the camera reconstruction, the depth-normal helpers and the fragment"
+// qual:allow(srp, file_length=360) reason: "one kernel: the shared ABI, the camera reconstruction, the depth-normal helpers and the fragment"
 //! Deferred decal kernel for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One instanced fullscreen quad per decal: the fragment reconstructs the
@@ -96,6 +96,8 @@ const COLUMN_BIT: u32 = 1;
 const ROW_BIT: u32 = 2;
 /// Depth of the cleared buffer: no surface to project onto.
 const CLEAR_DEPTH: f32 = 1.0;
+/// `camera_pos.w` below this marks reverse-Z (`0` reverse, `1` standard).
+const REVERSE_Z_W: f32 = 0.5;
 /// Guard against a zero homogeneous divisor on background pixels.
 const EPS: f32 = 1.0e-6;
 /// Smallest squared length the surface-normal cross product normalizes.
@@ -105,6 +107,8 @@ const EPS: f32 = 1.0e-6;
 const MIN_NORMAL_LEN2: f32 = 1.0e-30;
 /// First `vec4` column of `inv_view_proj` in the camera uniform.
 const INV_VIEW_PROJ: usize = 4;
+/// `CameraUniform` field of the transposed eye position.
+const CAMERA_POS: usize = 8;
 /// Lane of the homogeneous divisor in a `vec4`.
 const W_LANE: usize = 3;
 /// Words per matrix row (`vec4`).
@@ -146,6 +150,22 @@ fn world_from_depth(camera: CameraUniform, u: f32, v: f32, depth: f32) -> Vec3 {
 #[inline(always)]
 fn nearer(first: f32, second: f32, depth: f32) -> bool {
     f32::abs(first - depth) < f32::abs(second - depth)
+}
+
+/// Whether `depth` is the cleared far plane under the uploaded convention.
+#[inline(always)]
+fn is_background(camera: CameraUniform, depth: f32) -> bool {
+    if camera.vec4_lane::<CAMERA_POS, W_LANE>() < REVERSE_Z_W {
+        depth <= 0.0
+    } else {
+        depth >= CLEAR_DEPTH
+    }
+}
+
+/// Whether `depth` belongs to a surface under the uploaded convention.
+#[inline(always)]
+fn is_surface(camera: CameraUniform, depth: f32) -> bool {
+    !is_background(camera, depth)
 }
 
 /// Cross product of two world-space vectors.
@@ -239,7 +259,7 @@ pub fn fs_main(
     let xi = f32::min(u * width as f32, width as f32 - 1.0) as u32;
     let yi = f32::min(v * height as f32, height as f32 - 1.0) as u32;
     let depth = depth_tex.load_at_sample(xi, yi, sample);
-    let on_surface = if depth < CLEAR_DEPTH { 1.0 } else { 0.0 };
+    let on_surface = if is_surface(camera, depth) { 1.0 } else { 0.0 };
     // Pixel-centre UV for every reconstructed point: the neighbour taps below
     // are pixel centres too, so the tangents do not mix a sample position with
     // centre positions (a per-sample invocation may shade a sample off the
@@ -298,8 +318,8 @@ pub fn fs_main(
     let right_x = f32::min(xi as f32 + 1.0, width as f32 - 1.0) as u32;
     let depth_left = depth_tex.load_at_sample(left_x, yi, sample);
     let depth_right = depth_tex.load_at_sample(right_x, yi, sample);
-    let left_surface = depth_left < CLEAR_DEPTH;
-    let right_surface = depth_right < CLEAR_DEPTH;
+    let left_surface = is_surface(camera, depth_left);
+    let right_surface = is_surface(camera, depth_right);
     let prefer_left = nearer(depth_left, depth_right, depth);
     // A real surface beats the clear plane; between two surfaces take the
     // smaller depth jump.
@@ -310,7 +330,7 @@ pub fn fs_main(
     };
     let neighbour_x = if use_left { left_x } else { right_x };
     let neighbour_depth_x = if use_left { depth_left } else { depth_right };
-    let keep_x = if neighbour_depth_x < CLEAR_DEPTH {
+    let keep_x = if is_surface(camera, neighbour_depth_x) {
         1.0
     } else {
         0.0
@@ -319,8 +339,8 @@ pub fn fs_main(
     let down_y = f32::min(yi as f32 + 1.0, height as f32 - 1.0) as u32;
     let depth_up = depth_tex.load_at_sample(xi, up_y, sample);
     let depth_down = depth_tex.load_at_sample(xi, down_y, sample);
-    let up_surface = depth_up < CLEAR_DEPTH;
-    let down_surface = depth_down < CLEAR_DEPTH;
+    let up_surface = is_surface(camera, depth_up);
+    let down_surface = is_surface(camera, depth_down);
     let prefer_up = nearer(depth_up, depth_down, depth);
     let use_up = if up_surface {
         if down_surface { prefer_up } else { true }
@@ -329,7 +349,7 @@ pub fn fs_main(
     };
     let neighbour_y = if use_up { up_y } else { down_y };
     let neighbour_depth_y = if use_up { depth_up } else { depth_down };
-    let keep_y = if neighbour_depth_y < CLEAR_DEPTH {
+    let keep_y = if is_surface(camera, neighbour_depth_y) {
         1.0
     } else {
         0.0

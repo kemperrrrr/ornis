@@ -507,7 +507,10 @@ pub mod shader_ab;
 pub(crate) use culler::region_binding;
 pub use culler::{Culler, CullerError};
 pub use lod::{LEVEL_ARGS_BYTES, LevelRanges};
-pub use params::{CULL_PARAMS_BYTE_SIZE, CullParams, cull_params, cull_params_with_detail};
+pub use params::{
+    CULL_PARAMS_BYTE_SIZE, CullParams, cull_params, cull_params_with_detail,
+    cull_params_with_detail_ex,
+};
 
 #[cfg(test)]
 mod tests {

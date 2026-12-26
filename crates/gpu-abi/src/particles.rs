@@ -159,7 +159,7 @@ pub const STYLE_ALL: f32 = -1.0;
 /// the shader unpacks with `vec4_lane`, so the WGSL uniform layout (16-byte
 /// aligned vectors) and the plain `[[f32; 4]; N]` host struct agree by
 /// construction.
-pub const PARAM_COLUMNS: usize = COL_COLLIDERS + 1;
+pub const PARAM_COLUMNS: usize = COL_VIEW_ORIGIN + 1;
 /// `(dt, spawn_count, first_birth, seed)`.
 pub const COL_FRAME: usize = 0;
 /// `(capacity, counter_write, sort_k_shift, sort_j_shift)`.
@@ -342,6 +342,13 @@ pub const EVENT_DROPS: u32 = 3;
 /// by [`MAX_COLLIDERS`], so a corrupt uniform can never walk past the
 /// uploaded storage. Lanes 2 and 3 are reserved and zero.
 pub const COL_COLLIDERS: usize = COL_EVENT_CHILD + 1;
+/// `(origin.x, origin.y, origin.z, reserved)` subtracted from world-space
+/// particle positions before they meet the camera matrices.
+///
+/// Compatibility uploads zeros. Camera-relative rendering uploads the
+/// world-space eye so particles stay in world space on the CPU while the
+/// GPU view is translation-free.
+pub const COL_VIEW_ORIGIN: usize = COL_COLLIDERS + 1;
 
 /// Field kind that adds no acceleration.
 pub const FIELD_NONE: u32 = 0;

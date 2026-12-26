@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub use geometry::{
     AABB_EDGES, BOX_CORNERS, FRUSTUM_EDGES, SPHERE_CIRCLES, SPHERE_SEGMENTS, aabb_edges,
-    frustum_corners, frustum_edges, sphere_edges,
+    frustum_corners, frustum_corners_ex, frustum_edges, sphere_edges,
 };
 
 /// Depth behavior of one debug primitive.
@@ -402,6 +402,16 @@ mod tests {
             assert_eq!(differing, 1, "one axis per edge: {from:?}..{to:?}");
         }
         assert!(frustum_corners(&Mat4::ZERO).is_none(), "singular");
+    }
+
+    #[test]
+    fn an_infinite_reverse_z_frustum_stays_finite() {
+        let view =
+            glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+        let proj = crate::large_world::perspective_infinite_reverse_z(1.0, 1.0, 0.1);
+        let corners = frustum_corners_ex(&(proj * view), true, true).expect("finite corners");
+        assert!(corners.iter().all(|corner| corner.is_finite()));
+        assert!(frustum_corners(&(proj * view)).is_none());
     }
 
     #[test]

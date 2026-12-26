@@ -81,6 +81,7 @@ mod tests {
             backface: false,
             screen: None,
             lod_scale: None,
+            reverse_z: false,
         };
         let frame = MeshletFrame {
             group_limit: 9,
@@ -114,6 +115,7 @@ mod tests {
                 size: (640, 480),
             }),
             lod_scale: None,
+            reverse_z: false,
         };
         let frame = MeshletFrame::new(&view, 100, 50);
         let records = level_records(&frame, &[0..5, 5..7, 7..9], 3, 2);

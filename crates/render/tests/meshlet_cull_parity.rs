@@ -161,6 +161,7 @@ fn view(offset: Vec3, backface: bool) -> MeshletView {
         backface,
         screen: None,
         lod_scale: None,
+        reverse_z: false,
     }
 }
 

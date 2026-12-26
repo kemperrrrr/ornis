@@ -112,7 +112,10 @@ pub fn fs_main_lighting(
     let w = fragment_input_lane::<UV_LOC, 2, 1>();
     let width = depth_tex.width();
     let height = depth_tex.height();
-    let depth = depth_tex.load((u * width as f32) as u32, (w * height as f32) as u32);
+    let depth = layout::scene_depth(
+        &camera,
+        depth_tex.load((u * width as f32) as u32, (w * height as f32) as u32),
+    );
     // Only the alpha lane is read: the resolved albedo colour is not a shading
     // input, the material table carries the base colour.
     let alpha = albedo_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, ALPHA_LANE>(
@@ -224,7 +227,10 @@ pub fn fs_main_lighting_textured(
     // qual:allow(dry, fragment) reason: "the untextured entry loads depth the same way; a shared helper would be a second build of this binding table"
     let width = depth_tex.width();
     let height = depth_tex.height();
-    let depth = depth_tex.load((u * width as f32) as u32, (w * height as f32) as u32);
+    let depth = layout::scene_depth(
+        &camera,
+        depth_tex.load((u * width as f32) as u32, (w * height as f32) as u32),
+    );
     let alpha = albedo_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, ALPHA_LANE>(
         lighting_sampler,
         u,

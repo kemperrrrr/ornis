@@ -8,7 +8,7 @@ use ornis_assets::cluster_dag::ClusterLod;
 use ornis_assets::meshlets::{Meshlet, MeshletSet};
 
 use super::MeshletView;
-use crate::gpu_culling::cull_params;
+use crate::gpu_culling::cull_params_with_detail_ex;
 
 mod lod;
 mod pixel;
@@ -227,7 +227,13 @@ impl<'a> Scene<'a> {
             set,
             models: input.models,
             view,
-            planes: cull_params(&view.view_proj, 0).planes,
+            planes: cull_params_with_detail_ex(
+                &view.view_proj,
+                0,
+                crate::DetailCulling::OFF,
+                view.reverse_z,
+            )
+            .planes,
             lod,
         }
     }

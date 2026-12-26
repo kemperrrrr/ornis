@@ -39,9 +39,14 @@ pub(crate) struct OutlineGpu {
 
 impl OutlineGpu {
     /// Builds the bind-group layout, pipeline and the initial buffers.
-    fn create(device: &wgpu::Device, format: wgpu::TextureFormat, sample_count: u32) -> Self {
+    fn create(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        depth_compare: wgpu::CompareFunction,
+    ) -> Self {
         let layout = Self::layout(device);
-        let pipeline = Self::pipeline(device, &layout, format, sample_count);
+        let pipeline = Self::pipeline(device, &layout, format, sample_count, depth_compare);
         Self {
             pipeline,
             layout,
@@ -118,6 +123,7 @@ impl OutlineGpu {
         bind_group_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
         sample_count: u32,
+        depth_compare: wgpu::CompareFunction,
     ) -> wgpu::RenderPipeline {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("outline pipeline layout"),
@@ -166,7 +172,7 @@ impl OutlineGpu {
                 depth_write_enabled: Some(false),
                 // The hull's back faces lose to the object's own depth and
                 // survive outside the silhouette (against the far clear).
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                depth_compare: Some(depth_compare),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -297,7 +303,12 @@ impl Renderer3D {
             .as_ref()
             .is_none_or(|gpu| !gpu.matches(format, sample_count))
         {
-            *outline = Some(OutlineGpu::create(device, format, sample_count));
+            *outline = Some(OutlineGpu::create(
+                device,
+                format,
+                sample_count,
+                self.large_world.depth.depth_compare_equal(),
+            ));
         }
         let Some(gpu) = outline.as_mut() else {
             return f(None);
@@ -477,6 +488,7 @@ mod tests {
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
+        clear_depth: f32,
     ) {
         let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("outline test clear"),
@@ -494,7 +506,7 @@ mod tests {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: wgpu::LoadOp::Clear(clear_depth),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -553,7 +565,7 @@ mod tests {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("outline test selected"),
         });
-        clear_targets(&mut encoder, &color_view, &depth_view);
+        clear_targets(&mut encoder, &color_view, &depth_view, 1.0);
         renderer.render_outline_for_test(
             &device,
             &queue,
@@ -589,7 +601,7 @@ mod tests {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("outline test zero flags"),
         });
-        clear_targets(&mut encoder, &color_view, &depth_view);
+        clear_targets(&mut encoder, &color_view, &depth_view, 1.0);
         renderer.render_outline_for_test(
             &device,
             &queue,

@@ -17,7 +17,7 @@ use glam::{Mat4, Vec3};
 
 use super::{CompositeInputs, Renderer3D, read_lock};
 use crate::debug_draw::{
-    DebugDepth, DebugDraw, DebugLine, aabb_edges, frustum_corners, frustum_edges,
+    DebugDepth, DebugDraw, DebugLine, aabb_edges, frustum_corners_ex, frustum_edges,
 };
 use gpu::{DebugDrawGpu, LineBatch, debug_vertices};
 
@@ -66,7 +66,12 @@ impl Renderer3D {
             inputs.target.texture().sample_count(),
         );
         if overlay.gpu.as_ref().is_none_or(|gpu| gpu.key != key) {
-            overlay.gpu = Some(DebugDrawGpu::new(device, key, &self.camera_buffer));
+            overlay.gpu = Some(DebugDrawGpu::new(
+                device,
+                key,
+                &self.camera_buffer,
+                self.large_world.depth.depth_compare_equal(),
+            ));
         }
         // The pass target is single-sample, so a depth view of another
         // sample count cannot be attached (the pool has no depth resolve);
@@ -101,9 +106,21 @@ impl Renderer3D {
     /// slots the camera culler kept or dropped.
     fn debug_lines(&self, draw: &DebugDraw) -> Vec<DebugLine> {
         let mut lines = draw.lines();
+        if self.camera_relative() {
+            for line in &mut lines {
+                line.from = self.uploaded_point(line.from);
+                line.to = self.uploaded_point(line.to);
+            }
+        }
         let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
         if draw.shows_camera_frustum() {
-            push_frustum(&mut lines, &view_proj, CAMERA_FRUSTUM);
+            push_frustum(
+                &mut lines,
+                &view_proj,
+                CAMERA_FRUSTUM,
+                self.large_world.depth.is_reverse(),
+                self.camera_has_infinite_far(),
+            );
         }
         let cull = self
             .frame_cull
@@ -111,7 +128,7 @@ impl Renderer3D {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if draw.shows_csm_cascades() {
             for view in cull.shadow_views() {
-                push_frustum(&mut lines, &view, CSM_CASCADE);
+                push_frustum(&mut lines, &view, CSM_CASCADE, false, false);
             }
         }
         if draw.shows_cull_aabbs() {
@@ -135,8 +152,14 @@ impl Renderer3D {
 
 /// Appends the twelve edges of `view_proj`'s frustum in `color`, drawn over
 /// everything; nothing for a singular matrix.
-fn push_frustum(lines: &mut Vec<DebugLine>, view_proj: &Mat4, color: [f32; 4]) {
-    let Some(corners) = frustum_corners(view_proj) else {
+fn push_frustum(
+    lines: &mut Vec<DebugLine>,
+    view_proj: &Mat4,
+    color: [f32; 4],
+    reverse_z: bool,
+    infinite_far: bool,
+) {
+    let Some(corners) = frustum_corners_ex(view_proj, reverse_z, infinite_far) else {
         return;
     };
     for [from, to] in frustum_edges(&corners) {

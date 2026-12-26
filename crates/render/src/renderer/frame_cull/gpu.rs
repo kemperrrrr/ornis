@@ -174,6 +174,7 @@ impl Renderer3D {
         dirty: Option<&[u32]>,
     ) {
         let mut cull = self.frame_cull_state();
+        cull.reverse_z = self.large_world.depth.is_reverse();
         match cull.mode() {
             FrameCulling::Off => {}
             _ => {

@@ -254,6 +254,7 @@ impl Renderer3D {
         height: u32,
         sample_count: u32,
         transparency: TransparencyOptions,
+        depth_compare: wgpu::CompareFunction,
     ) -> ForwardPass {
         // Same layout as the PBR bind group: entries from the shared table.
         let bgl_entries: Vec<wgpu::BindGroupLayoutEntry> = shaders::pbr_generated::PBR_RESOURCES
@@ -339,7 +340,7 @@ impl Renderer3D {
             &[Some(&bind_group_layout)],
             (&vs_module, shaders::gbuffer_generated::VS_ENTRY),
             &fs_module,
-            (sample_count, transparency),
+            (sample_count, transparency, depth_compare),
         );
         let listed_vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("forward listed vertex"),
@@ -353,7 +354,7 @@ impl Renderer3D {
                 shaders::gbuffer_generated::VS_INDIRECT_ENTRY,
             ),
             &fs_module,
-            (sample_count, transparency),
+            (sample_count, transparency, depth_compare),
         );
 
         ForwardPass {
@@ -490,7 +491,7 @@ impl Renderer3D {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                depth_compare: Some(self.large_world.depth.depth_compare()),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -551,7 +552,7 @@ impl Renderer3D {
         self.dispatch_light_clusters(encoder);
         let depth_ops = wgpu::Operations {
             load: if clear_depth {
-                wgpu::LoadOp::Clear(1.0)
+                wgpu::LoadOp::Clear(self.scene_clear_depth())
             } else {
                 wgpu::LoadOp::Load
             },
@@ -692,7 +693,7 @@ impl Renderer3D {
         self.dispatch_light_clusters(encoder);
         let depth_ops = wgpu::Operations {
             load: if clear_depth {
-                wgpu::LoadOp::Clear(1.0)
+                wgpu::LoadOp::Clear(self.scene_clear_depth())
             } else {
                 wgpu::LoadOp::Load
             },
@@ -953,7 +954,7 @@ impl Renderer3D {
 
         let depth_ops = wgpu::Operations {
             load: if clear_depth {
-                wgpu::LoadOp::Clear(1.0)
+                wgpu::LoadOp::Clear(self.scene_clear_depth())
             } else {
                 wgpu::LoadOp::Load
             },
@@ -1009,7 +1010,7 @@ fn forward_pipeline(
     layouts: &[Option<&wgpu::BindGroupLayout>],
     (vs_module, entry): (&wgpu::ShaderModule, &str),
     fs_module: &wgpu::ShaderModule,
-    (sample_count, transparency): (u32, TransparencyOptions),
+    (sample_count, transparency, depth_compare): (u32, TransparencyOptions, wgpu::CompareFunction),
 ) -> wgpu::RenderPipeline {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("forward pipeline layout"),
@@ -1048,7 +1049,7 @@ fn forward_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_compare: Some(depth_compare),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),

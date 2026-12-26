@@ -45,15 +45,11 @@ var tex_0_4_: texture_2d<f32>;
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @builtin(sample_index) sample_index: u32, @location(0) uv: vec2<f32>, @location(1) @interpolate(flat) in1_: u32) -> FragmentOut {
-    var depth_left_u002e_sroa_u002e_0_u002e_0_: f32;
-    var depth_up_u002e_sroa_u002e_0_u002e_0_: f32;
     var fragment_out: FragmentOut;
     var inverse_u002e_sroa_u002e_0_u002e_0_: f32;
     var inverse_u002e_sroa_u002e_0_u002e_0_1: f32;
     var inverse_u002e_sroa_u002e_0_u002e_0_2: f32;
-    var left_x_u002e_sroa_u002e_0_u002e_2_: u32;
     var t_inverse_u002e_sroa_u002e_0_u002e_0_: f32;
-    var up_y_u002e_sroa_u002e_0_u002e_2_: u32;
 
     let _e7 = textureDimensions(tex_0_0_);
     let _e10 = f32(_e7.x);
@@ -63,222 +59,207 @@ fn fs_main(@builtin(position) position: vec4<f32>, @builtin(sample_index) sample
     let _e19 = (_e16 + -1f);
     let _e21 = u32(min((uv.y * _e16), _e19));
     let _e25 = textureLoad(tex_0_0_, vec2<i32>(bitcast<i32>(_e15), bitcast<i32>(_e21)), sample_index);
-    let _e30 = select(0f, 1f, (_e25 < 1f));
-    let _e31 = f32(_e15);
-    let _e35 = f32(_e21);
-    let _e42 = ((((_e31 + 0.5f) / _e10) * 2f) + -1f);
-    let _e46 = (1f - (((_e35 + 0.5f) / _e16) * 2f));
-    let _e50 = uniform_struct_0_1_.f4_.w;
-    let _e55 = uniform_struct_0_1_.f5_.w;
-    let _e61 = uniform_struct_0_1_.f6_.w;
-    let _e67 = uniform_struct_0_1_.f7_.w;
-    let _e70 = max((_e67 + ((_e25 * _e61) + ((_e50 * _e42) + (_e55 * _e46)))), 0.000001f);
-    let _e74 = uniform_struct_0_1_.f4_.x;
-    let _e79 = uniform_struct_0_1_.f5_.x;
-    let _e85 = uniform_struct_0_1_.f6_.x;
-    let _e91 = uniform_struct_0_1_.f7_.x;
-    let _e93 = ((_e91 + ((_e25 * _e85) + ((_e74 * _e42) + (_e79 * _e46)))) / _e70);
-    let _e97 = uniform_struct_0_1_.f4_.y;
-    let _e102 = uniform_struct_0_1_.f5_.y;
-    let _e108 = uniform_struct_0_1_.f6_.y;
-    let _e114 = uniform_struct_0_1_.f7_.y;
-    let _e116 = ((_e114 + (((_e42 * _e97) + (_e46 * _e102)) + (_e25 * _e108))) / _e70);
-    let _e120 = uniform_struct_0_1_.f4_.z;
-    let _e125 = uniform_struct_0_1_.f5_.z;
-    let _e131 = uniform_struct_0_1_.f6_.z;
-    let _e137 = uniform_struct_0_1_.f7_.z;
-    let _e139 = ((_e137 + (((_e42 * _e120) + (_e46 * _e125)) + (_e25 * _e131))) / _e70);
-    let _e141 = (in1_ * 28u);
-    let _e144 = storage_0_2_[_e141];
-    let _e149 = storage_0_2_[(_e141 | 1u)];
-    let _e154 = storage_0_2_[(_e141 | 2u)];
-    let _e159 = storage_0_2_[(_e141 + 4u)];
-    let _e164 = storage_0_2_[(_e141 + 5u)];
-    let _e169 = storage_0_2_[(_e141 + 6u)];
-    let _e174 = storage_0_2_[(_e141 + 8u)];
-    let _e179 = storage_0_2_[(_e141 + 9u)];
-    let _e184 = storage_0_2_[(_e141 + 10u)];
-    let _e189 = storage_0_2_[(_e141 + 12u)];
-    let _e194 = storage_0_2_[(_e141 + 13u)];
-    let _e199 = storage_0_2_[(_e141 + 14u)];
-    let _e205 = ((((_e93 * _e144) + (_e116 * _e159)) + (_e139 * _e174)) + _e189);
-    let _e211 = ((((_e93 * _e149) + (_e116 * _e164)) + (_e139 * _e179)) + _e194);
-    let _e222 = max(max(abs(_e205), abs(_e211)), abs(((((_e93 * _e154) + (_e116 * _e169)) + (_e139 * _e184)) + _e199)));
-    let _e228 = select(1f, 0f, !((_e222 <= 1f)));
-    if ((_e30 * _e228) == 0f) {
+    let _e29 = uniform_struct_0_1_.f8_.w;
+    let _e41 = select(0f, 1f, select(!((_e25 >= 1f)), !((_e25 <= 0f)), (_e29 < 0.5f)));
+    let _e42 = f32(_e15);
+    let _e46 = f32(_e21);
+    let _e53 = ((((_e42 + 0.5f) / _e10) * 2f) + -1f);
+    let _e57 = (1f - (((_e46 + 0.5f) / _e16) * 2f));
+    let _e61 = uniform_struct_0_1_.f4_.w;
+    let _e66 = uniform_struct_0_1_.f5_.w;
+    let _e72 = uniform_struct_0_1_.f6_.w;
+    let _e78 = uniform_struct_0_1_.f7_.w;
+    let _e81 = max((_e78 + ((_e25 * _e72) + ((_e61 * _e53) + (_e66 * _e57)))), 0.000001f);
+    let _e85 = uniform_struct_0_1_.f4_.x;
+    let _e90 = uniform_struct_0_1_.f5_.x;
+    let _e96 = uniform_struct_0_1_.f6_.x;
+    let _e102 = uniform_struct_0_1_.f7_.x;
+    let _e104 = ((_e102 + ((_e25 * _e96) + ((_e85 * _e53) + (_e90 * _e57)))) / _e81);
+    let _e108 = uniform_struct_0_1_.f4_.y;
+    let _e113 = uniform_struct_0_1_.f5_.y;
+    let _e119 = uniform_struct_0_1_.f6_.y;
+    let _e125 = uniform_struct_0_1_.f7_.y;
+    let _e127 = ((_e125 + (((_e53 * _e108) + (_e57 * _e113)) + (_e25 * _e119))) / _e81);
+    let _e131 = uniform_struct_0_1_.f4_.z;
+    let _e136 = uniform_struct_0_1_.f5_.z;
+    let _e142 = uniform_struct_0_1_.f6_.z;
+    let _e148 = uniform_struct_0_1_.f7_.z;
+    let _e150 = ((_e148 + (((_e53 * _e131) + (_e57 * _e136)) + (_e25 * _e142))) / _e81);
+    let _e152 = (in1_ * 28u);
+    let _e155 = storage_0_2_[_e152];
+    let _e160 = storage_0_2_[(_e152 | 1u)];
+    let _e165 = storage_0_2_[(_e152 | 2u)];
+    let _e170 = storage_0_2_[(_e152 + 4u)];
+    let _e175 = storage_0_2_[(_e152 + 5u)];
+    let _e180 = storage_0_2_[(_e152 + 6u)];
+    let _e185 = storage_0_2_[(_e152 + 8u)];
+    let _e190 = storage_0_2_[(_e152 + 9u)];
+    let _e195 = storage_0_2_[(_e152 + 10u)];
+    let _e200 = storage_0_2_[(_e152 + 12u)];
+    let _e205 = storage_0_2_[(_e152 + 13u)];
+    let _e210 = storage_0_2_[(_e152 + 14u)];
+    let _e216 = ((((_e104 * _e155) + (_e127 * _e170)) + (_e150 * _e185)) + _e200);
+    let _e222 = ((((_e104 * _e160) + (_e127 * _e175)) + (_e150 * _e190)) + _e205);
+    let _e233 = max(max(abs(_e216), abs(_e222)), abs(((((_e104 * _e165) + (_e127 * _e180)) + (_e150 * _e195)) + _e210)));
+    let _e239 = select(1f, 0f, !((_e233 <= 1f)));
+    if ((_e41 * _e239) == 0f) {
         discard;
     } else {
-        let _e236 = textureLoad(tex_0_7_, vec2<i32>(bitcast<i32>(_e15), bitcast<i32>(_e21)), sample_index);
-        let _e244 = storage_0_2_[(_e141 + 24u)];
-        if (((1u << ((_e236.x >> 12u) & 31u)) & u32(_e244)) == 0u) {
+        let _e247 = textureLoad(tex_0_7_, vec2<i32>(bitcast<i32>(_e15), bitcast<i32>(_e21)), sample_index);
+        let _e255 = storage_0_2_[(_e152 + 24u)];
+        if (((1u << ((_e247.x >> 12u) & 31u)) & u32(_e255)) == 0u) {
             discard;
         } else {
-            let _e257 = u32(max((_e31 + -1f), 0f));
-            let _e261 = u32(min((_e31 + 1f), _e13));
-            let _e266 = textureLoad(tex_0_0_, vec2<i32>(bitcast<i32>(_e257), bitcast<i32>(_e21)), sample_index);
-            let _e270 = textureLoad(tex_0_0_, vec2<i32>(bitcast<i32>(_e261), bitcast<i32>(_e21)), sample_index);
-            let _e277 = (abs((_e266 - _e25)) < abs((_e270 - _e25)));
-            if (_e266 < 1f) {
-                if (_e270 < 1f) {
-                    depth_left_u002e_sroa_u002e_0_u002e_0_ = select(_e270, _e266, _e277);
-                    left_x_u002e_sroa_u002e_0_u002e_2_ = select(_e261, _e257, _e277);
-                } else {
-                    depth_left_u002e_sroa_u002e_0_u002e_0_ = _e266;
-                    left_x_u002e_sroa_u002e_0_u002e_2_ = _e257;
-                }
-            } else {
-                depth_left_u002e_sroa_u002e_0_u002e_0_ = _e270;
-                left_x_u002e_sroa_u002e_0_u002e_2_ = _e261;
-            }
-            let _e289 = depth_left_u002e_sroa_u002e_0_u002e_0_;
-            let _e291 = left_x_u002e_sroa_u002e_0_u002e_2_;
-            let _e296 = select(0f, 1f, (_e289 < 1f));
-            let _e301 = u32(max((_e35 + -1f), 0f));
-            let _e305 = u32(min((_e35 + 1f), _e19));
-            let _e310 = textureLoad(tex_0_0_, vec2<i32>(bitcast<i32>(_e15), bitcast<i32>(_e301)), sample_index);
-            let _e314 = textureLoad(tex_0_0_, vec2<i32>(bitcast<i32>(_e15), bitcast<i32>(_e305)), sample_index);
-            let _e321 = (abs((_e310 - _e25)) < abs((_e314 - _e25)));
-            if (_e310 < 1f) {
-                if (_e314 < 1f) {
-                    depth_up_u002e_sroa_u002e_0_u002e_0_ = select(_e314, _e310, _e321);
-                    up_y_u002e_sroa_u002e_0_u002e_2_ = select(_e305, _e301, _e321);
-                } else {
-                    depth_up_u002e_sroa_u002e_0_u002e_0_ = _e310;
-                    up_y_u002e_sroa_u002e_0_u002e_2_ = _e301;
-                }
-            } else {
-                depth_up_u002e_sroa_u002e_0_u002e_0_ = _e314;
-                up_y_u002e_sroa_u002e_0_u002e_2_ = _e305;
-            }
-            let _e333 = depth_up_u002e_sroa_u002e_0_u002e_0_;
-            let _e335 = up_y_u002e_sroa_u002e_0_u002e_2_;
-            let _e340 = select(0f, 1f, (_e333 < 1f));
-            let _e348 = ((((f32(_e291) + 0.5f) / _e10) * 2f) + -1f);
-            let _e352 = (1f - (uv.y * 2f));
-            let _e356 = uniform_struct_0_1_.f4_.w;
-            let _e361 = uniform_struct_0_1_.f5_.w;
-            let _e367 = uniform_struct_0_1_.f6_.w;
-            let _e373 = uniform_struct_0_1_.f7_.w;
-            let _e376 = max((_e373 + (((_e348 * _e356) + (_e352 * _e361)) + (_e289 * _e367))), 0.000001f);
-            let _e380 = uniform_struct_0_1_.f4_.x;
-            let _e385 = uniform_struct_0_1_.f5_.x;
-            let _e391 = uniform_struct_0_1_.f6_.x;
-            let _e397 = uniform_struct_0_1_.f7_.x;
-            let _e403 = uniform_struct_0_1_.f4_.y;
-            let _e408 = uniform_struct_0_1_.f5_.y;
-            let _e414 = uniform_struct_0_1_.f6_.y;
-            let _e420 = uniform_struct_0_1_.f7_.y;
-            let _e426 = uniform_struct_0_1_.f4_.z;
-            let _e431 = uniform_struct_0_1_.f5_.z;
-            let _e437 = uniform_struct_0_1_.f6_.z;
-            let _e443 = uniform_struct_0_1_.f7_.z;
-            let _e453 = ((uv.x * 2f) + -1f);
-            let _e457 = (1f - (((f32(_e335) + 0.5f) / _e16) * 2f));
-            let _e461 = uniform_struct_0_1_.f4_.w;
-            let _e466 = uniform_struct_0_1_.f5_.w;
-            let _e472 = uniform_struct_0_1_.f6_.w;
-            let _e478 = uniform_struct_0_1_.f7_.w;
-            let _e481 = max((_e478 + (((_e453 * _e461) + (_e457 * _e466)) + (_e333 * _e472))), 0.000001f);
-            let _e485 = uniform_struct_0_1_.f4_.x;
-            let _e490 = uniform_struct_0_1_.f5_.x;
-            let _e496 = uniform_struct_0_1_.f6_.x;
-            let _e502 = uniform_struct_0_1_.f7_.x;
-            let _e508 = uniform_struct_0_1_.f4_.y;
-            let _e513 = uniform_struct_0_1_.f5_.y;
-            let _e519 = uniform_struct_0_1_.f6_.y;
-            let _e525 = uniform_struct_0_1_.f7_.y;
-            let _e531 = uniform_struct_0_1_.f4_.z;
-            let _e536 = uniform_struct_0_1_.f5_.z;
-            let _e542 = uniform_struct_0_1_.f6_.z;
-            let _e548 = uniform_struct_0_1_.f7_.z;
-            let _e552 = (_e296 * (((_e397 + (((_e348 * _e380) + (_e352 * _e385)) + (_e289 * _e391))) / _e376) - _e93));
-            let _e554 = (_e296 * (((_e420 + (((_e348 * _e403) + (_e352 * _e408)) + (_e289 * _e414))) / _e376) - _e116));
-            let _e556 = (_e296 * (((_e443 + (((_e348 * _e426) + (_e352 * _e431)) + (_e289 * _e437))) / _e376) - _e139));
-            let _e558 = (_e340 * (((_e502 + (((_e453 * _e485) + (_e457 * _e490)) + (_e333 * _e496))) / _e481) - _e93));
-            let _e560 = (_e340 * (((_e525 + (((_e453 * _e508) + (_e457 * _e513)) + (_e333 * _e519))) / _e481) - _e116));
-            let _e562 = (_e340 * (((_e548 + (((_e453 * _e531) + (_e457 * _e536)) + (_e333 * _e542))) / _e481) - _e139));
-            let _e579 = (((cross(vec3<f32>(_e552, _e554, _e556), vec3<f32>(_e558, _e560, _e562)).x * cross(vec3<f32>(_e552, _e554, _e556), vec3<f32>(_e558, _e560, _e562)).x) + (cross(vec3<f32>(_e552, _e554, _e556), vec3<f32>(_e558, _e560, _e562)).y * cross(vec3<f32>(_e552, _e554, _e556), vec3<f32>(_e558, _e560, _e562)).y)) + (cross(vec3<f32>(_e552, _e554, _e556), vec3<f32>(_e558, _e560, _e562)).z * cross(vec3<f32>(_e552, _e554, _e556), vec3<f32>(_e558, _e560, _e562)).z));
-            let _e581 = (_e579 > 0.000000000000000000000000000001f);
-            if _e581 {
-                inverse_u002e_sroa_u002e_0_u002e_0_ = (1f / sqrt(_e579));
+            let _e268 = u32(max((_e42 + -1f), 0f));
+            let _e272 = u32(min((_e42 + 1f), _e13));
+            let _e277 = textureLoad(tex_0_0_, vec2<i32>(bitcast<i32>(_e268), bitcast<i32>(_e21)), sample_index);
+            let _e281 = textureLoad(tex_0_0_, vec2<i32>(bitcast<i32>(_e272), bitcast<i32>(_e21)), sample_index);
+            let _e285 = uniform_struct_0_1_.f8_.w;
+            let _e292 = select((_e277 >= 1f), (_e277 <= 0f), (_e285 < 0.5f));
+            let _e296 = uniform_struct_0_1_.f8_.w;
+            let _e303 = select((_e281 >= 1f), (_e281 <= 0f), (_e296 < 0.5f));
+            let _e308 = (abs((_e277 - _e25)) < abs((_e281 - _e25)));
+            let _e311 = select(select(_e281, _e277, (_e308 | _e303)), _e281, _e292);
+            let _e318 = uniform_struct_0_1_.f8_.w;
+            let _e330 = select(0f, 1f, select(!((_e311 >= 1f)), !((_e311 <= 0f)), (_e318 < 0.5f)));
+            let _e335 = u32(max((_e46 + -1f), 0f));
+            let _e339 = u32(min((_e46 + 1f), _e19));
+            let _e343 = textureLoad(tex_0_0_, vec2<i32>(bitcast<i32>(_e15), bitcast<i32>(_e335)), sample_index);
+            let _e347 = textureLoad(tex_0_0_, vec2<i32>(bitcast<i32>(_e15), bitcast<i32>(_e339)), sample_index);
+            let _e351 = uniform_struct_0_1_.f8_.w;
+            let _e358 = select((_e343 >= 1f), (_e343 <= 0f), (_e351 < 0.5f));
+            let _e362 = uniform_struct_0_1_.f8_.w;
+            let _e369 = select((_e347 >= 1f), (_e347 <= 0f), (_e362 < 0.5f));
+            let _e374 = (abs((_e343 - _e25)) < abs((_e347 - _e25)));
+            let _e377 = select(select(_e347, _e343, (_e374 | _e369)), _e347, _e358);
+            let _e384 = uniform_struct_0_1_.f8_.w;
+            let _e396 = select(0f, 1f, select(!((_e377 >= 1f)), !((_e377 <= 0f)), (_e384 < 0.5f)));
+            let _e404 = ((((f32(select(select(_e272, _e268, (_e308 | _e303)), _e272, _e292)) + 0.5f) / _e10) * 2f) + -1f);
+            let _e408 = (1f - (uv.y * 2f));
+            let _e412 = uniform_struct_0_1_.f4_.w;
+            let _e417 = uniform_struct_0_1_.f5_.w;
+            let _e423 = uniform_struct_0_1_.f6_.w;
+            let _e429 = uniform_struct_0_1_.f7_.w;
+            let _e432 = max((_e429 + ((_e311 * _e423) + ((_e408 * _e417) + (_e412 * _e404)))), 0.000001f);
+            let _e436 = uniform_struct_0_1_.f4_.x;
+            let _e441 = uniform_struct_0_1_.f5_.x;
+            let _e447 = uniform_struct_0_1_.f6_.x;
+            let _e453 = uniform_struct_0_1_.f7_.x;
+            let _e459 = uniform_struct_0_1_.f4_.y;
+            let _e464 = uniform_struct_0_1_.f5_.y;
+            let _e470 = uniform_struct_0_1_.f6_.y;
+            let _e476 = uniform_struct_0_1_.f7_.y;
+            let _e482 = uniform_struct_0_1_.f4_.z;
+            let _e487 = uniform_struct_0_1_.f5_.z;
+            let _e493 = uniform_struct_0_1_.f6_.z;
+            let _e499 = uniform_struct_0_1_.f7_.z;
+            let _e509 = ((uv.x * 2f) + -1f);
+            let _e513 = (1f - (((f32(select(select(_e339, _e335, (_e374 | _e369)), _e339, _e358)) + 0.5f) / _e16) * 2f));
+            let _e517 = uniform_struct_0_1_.f4_.w;
+            let _e522 = uniform_struct_0_1_.f5_.w;
+            let _e528 = uniform_struct_0_1_.f6_.w;
+            let _e534 = uniform_struct_0_1_.f7_.w;
+            let _e537 = max((_e534 + (((_e509 * _e517) + (_e513 * _e522)) + (_e377 * _e528))), 0.000001f);
+            let _e541 = uniform_struct_0_1_.f4_.x;
+            let _e546 = uniform_struct_0_1_.f5_.x;
+            let _e552 = uniform_struct_0_1_.f6_.x;
+            let _e558 = uniform_struct_0_1_.f7_.x;
+            let _e564 = uniform_struct_0_1_.f4_.y;
+            let _e569 = uniform_struct_0_1_.f5_.y;
+            let _e575 = uniform_struct_0_1_.f6_.y;
+            let _e581 = uniform_struct_0_1_.f7_.y;
+            let _e587 = uniform_struct_0_1_.f4_.z;
+            let _e592 = uniform_struct_0_1_.f5_.z;
+            let _e598 = uniform_struct_0_1_.f6_.z;
+            let _e604 = uniform_struct_0_1_.f7_.z;
+            let _e608 = (_e330 * (((_e453 + (((_e404 * _e436) + (_e408 * _e441)) + (_e311 * _e447))) / _e432) - _e104));
+            let _e610 = (_e330 * (((_e476 + (((_e404 * _e459) + (_e408 * _e464)) + (_e311 * _e470))) / _e432) - _e127));
+            let _e612 = (_e330 * (((_e499 + (((_e404 * _e482) + (_e408 * _e487)) + (_e311 * _e493))) / _e432) - _e150));
+            let _e614 = (_e396 * (((_e558 + (((_e509 * _e541) + (_e513 * _e546)) + (_e377 * _e552))) / _e537) - _e104));
+            let _e616 = (_e396 * (((_e581 + (((_e509 * _e564) + (_e513 * _e569)) + (_e377 * _e575))) / _e537) - _e127));
+            let _e618 = (_e396 * (((_e604 + (((_e509 * _e587) + (_e513 * _e592)) + (_e377 * _e598))) / _e537) - _e150));
+            let _e635 = (((cross(vec3<f32>(_e608, _e610, _e612), vec3<f32>(_e614, _e616, _e618)).x * cross(vec3<f32>(_e608, _e610, _e612), vec3<f32>(_e614, _e616, _e618)).x) + (cross(vec3<f32>(_e608, _e610, _e612), vec3<f32>(_e614, _e616, _e618)).y * cross(vec3<f32>(_e608, _e610, _e612), vec3<f32>(_e614, _e616, _e618)).y)) + (cross(vec3<f32>(_e608, _e610, _e612), vec3<f32>(_e614, _e616, _e618)).z * cross(vec3<f32>(_e608, _e610, _e612), vec3<f32>(_e614, _e616, _e618)).z));
+            let _e637 = (_e635 > 0.000000000000000000000000000001f);
+            if _e637 {
+                inverse_u002e_sroa_u002e_0_u002e_0_ = (1f / sqrt(_e635));
             } else {
                 inverse_u002e_sroa_u002e_0_u002e_0_ = 0f;
             }
-            let _e589 = inverse_u002e_sroa_u002e_0_u002e_0_;
-            let _e590 = (cross(vec3<f32>(_e552, _e554, _e556), vec3<f32>(_e558, _e560, _e562)).x * _e589);
-            if _e581 {
-                inverse_u002e_sroa_u002e_0_u002e_0_1 = (1f / sqrt(_e579));
+            let _e645 = inverse_u002e_sroa_u002e_0_u002e_0_;
+            let _e646 = (cross(vec3<f32>(_e608, _e610, _e612), vec3<f32>(_e614, _e616, _e618)).x * _e645);
+            if _e637 {
+                inverse_u002e_sroa_u002e_0_u002e_0_1 = (1f / sqrt(_e635));
             } else {
                 inverse_u002e_sroa_u002e_0_u002e_0_1 = 0f;
             }
-            let _e598 = inverse_u002e_sroa_u002e_0_u002e_0_1;
-            let _e599 = (cross(vec3<f32>(_e552, _e554, _e556), vec3<f32>(_e558, _e560, _e562)).y * _e598);
-            if _e581 {
-                inverse_u002e_sroa_u002e_0_u002e_0_2 = (1f / sqrt(_e579));
+            let _e654 = inverse_u002e_sroa_u002e_0_u002e_0_1;
+            let _e655 = (cross(vec3<f32>(_e608, _e610, _e612), vec3<f32>(_e614, _e616, _e618)).y * _e654);
+            if _e637 {
+                inverse_u002e_sroa_u002e_0_u002e_0_2 = (1f / sqrt(_e635));
             } else {
                 inverse_u002e_sroa_u002e_0_u002e_0_2 = 0f;
             }
-            let _e607 = inverse_u002e_sroa_u002e_0_u002e_0_2;
-            let _e608 = (cross(vec3<f32>(_e552, _e554, _e556), vec3<f32>(_e558, _e560, _e562)).z * _e607);
-            let _e630 = storage_0_2_[(_e141 + 22u)];
-            let _e647 = ((_e205 * 0.5f) + 0.5f);
-            let _e651 = (0.5f - (_e211 * 0.5f));
-            let _e656 = textureSampleLevel(tex_0_3_, sampler_0_6_, vec2<f32>(_e647, _e651), 0f);
-            let _e664 = storage_0_2_[(_e141 + 19u)];
-            let _e669 = (_e30 * ((_e228 * (smoothstep(0f, 0.15f, (1f - _e222)) * (_e656.w * _e664))) * select(1f, 0f, (_e581 & !(((abs((((_e590 * normalize(vec3<f32>(_e154, _e169, _e184)).x) + (_e599 * normalize(vec3<f32>(_e154, _e169, _e184)).y)) + (_e608 * normalize(vec3<f32>(_e154, _e169, _e184)).z))) + 0.0001f) >= _e630))))));
-            let _e673 = select(_e669, 0f, (_e669 < 0f));
-            let _e677 = select(_e673, 1f, (_e673 > 1f));
-            if (_e677 == 0f) {
+            let _e663 = inverse_u002e_sroa_u002e_0_u002e_0_2;
+            let _e664 = (cross(vec3<f32>(_e608, _e610, _e612), vec3<f32>(_e614, _e616, _e618)).z * _e663);
+            let _e686 = storage_0_2_[(_e152 + 22u)];
+            let _e703 = ((_e216 * 0.5f) + 0.5f);
+            let _e707 = (0.5f - (_e222 * 0.5f));
+            let _e712 = textureSampleLevel(tex_0_3_, sampler_0_6_, vec2<f32>(_e703, _e707), 0f);
+            let _e720 = storage_0_2_[(_e152 + 19u)];
+            let _e725 = (_e41 * ((_e239 * (smoothstep(0f, 0.15f, (1f - _e233)) * (_e712.w * _e720))) * select(1f, 0f, (_e637 & !(((abs((((_e646 * normalize(vec3<f32>(_e165, _e180, _e195)).x) + (_e655 * normalize(vec3<f32>(_e165, _e180, _e195)).y)) + (_e664 * normalize(vec3<f32>(_e165, _e180, _e195)).z))) + 0.0001f) >= _e686))))));
+            let _e729 = select(_e725, 0f, (_e725 < 0f));
+            let _e733 = select(_e729, 1f, (_e729 > 1f));
+            if (_e733 == 0f) {
                 discard;
             } else {
-                let _e693 = (((_e590 * normalize(vec3<f32>(_e144, _e159, _e174)).x) + (_e599 * normalize(vec3<f32>(_e144, _e159, _e174)).y)) + (_e608 * normalize(vec3<f32>(_e144, _e159, _e174)).z));
-                let _e695 = (normalize(vec3<f32>(_e144, _e159, _e174)).x - (_e590 * _e693));
-                let _e697 = (normalize(vec3<f32>(_e144, _e159, _e174)).y - (_e599 * _e693));
-                let _e699 = (normalize(vec3<f32>(_e144, _e159, _e174)).z - (_e608 * _e693));
-                let _e704 = ((_e699 * _e699) + ((_e695 * _e695) + (_e697 * _e697)));
-                if (_e704 > 0.000000000000000000000000000001f) {
-                    t_inverse_u002e_sroa_u002e_0_u002e_0_ = (1f / sqrt(_e704));
+                let _e749 = (((_e646 * normalize(vec3<f32>(_e155, _e170, _e185)).x) + (_e655 * normalize(vec3<f32>(_e155, _e170, _e185)).y)) + (_e664 * normalize(vec3<f32>(_e155, _e170, _e185)).z));
+                let _e751 = (normalize(vec3<f32>(_e155, _e170, _e185)).x - (_e646 * _e749));
+                let _e753 = (normalize(vec3<f32>(_e155, _e170, _e185)).y - (_e655 * _e749));
+                let _e755 = (normalize(vec3<f32>(_e155, _e170, _e185)).z - (_e664 * _e749));
+                let _e760 = ((_e755 * _e755) + ((_e751 * _e751) + (_e753 * _e753)));
+                if (_e760 > 0.000000000000000000000000000001f) {
+                    t_inverse_u002e_sroa_u002e_0_u002e_0_ = (1f / sqrt(_e760));
                 } else {
                     t_inverse_u002e_sroa_u002e_0_u002e_0_ = 0f;
                 }
-                let _e714 = t_inverse_u002e_sroa_u002e_0_u002e_0_;
-                let _e715 = (_e695 * _e714);
-                let _e716 = (_e697 * _e714);
-                let _e717 = (_e699 * _e714);
-                let _e730 = vec2<f32>(_e647, _e651);
-                let _e734 = textureSampleLevel(tex_0_5_, sampler_0_6_, _e730, 0f);
-                let _e742 = storage_0_2_[(_e141 + 23u)];
-                let _e747 = (((_e734.x * 2f) + -1f) * _e742);
-                let _e752 = (_e742 * ((_e734.y * 2f) + -1f));
-                let _e760 = sqrt(max(((1f - (_e747 * _e747)) - (_e752 * _e752)), 0f));
-                let _e765 = ((_e590 * _e760) + ((_e715 * _e747) + (cross(vec3<f32>(_e590, _e599, _e608), vec3<f32>(_e715, _e716, _e717)).x * _e752)));
-                let _e770 = ((_e599 * _e760) + ((_e716 * _e747) + (cross(vec3<f32>(_e590, _e599, _e608), vec3<f32>(_e715, _e716, _e717)).y * _e752)));
-                let _e775 = ((_e608 * _e760) + ((_e717 * _e747) + (cross(vec3<f32>(_e590, _e599, _e608), vec3<f32>(_e715, _e716, _e717)).z * _e752)));
-                let _e780 = ((abs(_e765) + abs(_e770)) + abs(_e775));
-                let _e781 = (_e765 / _e780);
-                let _e782 = (_e770 / _e780);
-                let _e792 = (_e775 < 0f);
-                let _e794 = (1f - abs(_e781));
-                let _e798 = (1f - abs(_e782));
-                let _e805 = textureSampleLevel(tex_0_3_, sampler_0_6_, _e730, 0f);
-                let _e813 = textureSampleLevel(tex_0_4_, sampler_0_6_, _e730, 0f);
-                let _e819 = storage_0_2_[(_e141 + 16u)];
-                let _e825 = storage_0_2_[(_e141 + 17u)];
-                let _e831 = storage_0_2_[(_e141 + 18u)];
-                let _e835 = storage_0_2_[(_e141 + 20u)];
-                let _e836 = (_e813.y * _e835);
-                let _e840 = select(_e836, 0f, (_e836 < 0f));
-                let _e849 = storage_0_2_[(_e141 + 21u)];
-                let _e850 = (_e813.z * _e849);
-                let _e854 = select(_e850, 0f, (_e850 < 0f));
-                fragment_out.o0_ = vec4<f32>((_e805.x * _e819), (_e805.y * _e825), (_e805.z * _e831), _e677);
-                fragment_out.o4_ = vec4<f32>(select(_e840, 1f, (_e840 > 1f)), select(_e854, 1f, (_e854 > 1f)), 0f, _e677);
-                fragment_out.o1_ = vec4<f32>(select(_e781, select(_e798, -(_e798), !((_e781 >= 0f))), _e792), select(_e782, select(_e794, -(_e794), !((_e782 >= 0f))), _e792), 0f, select(0f, _e677, (_e742 > 0f)));
+                let _e770 = t_inverse_u002e_sroa_u002e_0_u002e_0_;
+                let _e771 = (_e751 * _e770);
+                let _e772 = (_e753 * _e770);
+                let _e773 = (_e755 * _e770);
+                let _e786 = vec2<f32>(_e703, _e707);
+                let _e790 = textureSampleLevel(tex_0_5_, sampler_0_6_, _e786, 0f);
+                let _e798 = storage_0_2_[(_e152 + 23u)];
+                let _e803 = (((_e790.x * 2f) + -1f) * _e798);
+                let _e808 = (_e798 * ((_e790.y * 2f) + -1f));
+                let _e816 = sqrt(max(((1f - (_e803 * _e803)) - (_e808 * _e808)), 0f));
+                let _e821 = ((_e646 * _e816) + ((_e771 * _e803) + (cross(vec3<f32>(_e646, _e655, _e664), vec3<f32>(_e771, _e772, _e773)).x * _e808)));
+                let _e826 = ((_e655 * _e816) + ((_e772 * _e803) + (cross(vec3<f32>(_e646, _e655, _e664), vec3<f32>(_e771, _e772, _e773)).y * _e808)));
+                let _e831 = ((_e664 * _e816) + ((_e773 * _e803) + (cross(vec3<f32>(_e646, _e655, _e664), vec3<f32>(_e771, _e772, _e773)).z * _e808)));
+                let _e836 = ((abs(_e821) + abs(_e826)) + abs(_e831));
+                let _e837 = (_e821 / _e836);
+                let _e838 = (_e826 / _e836);
+                let _e848 = (_e831 < 0f);
+                let _e850 = (1f - abs(_e837));
+                let _e854 = (1f - abs(_e838));
+                let _e861 = textureSampleLevel(tex_0_3_, sampler_0_6_, _e786, 0f);
+                let _e869 = textureSampleLevel(tex_0_4_, sampler_0_6_, _e786, 0f);
+                let _e875 = storage_0_2_[(_e152 + 16u)];
+                let _e881 = storage_0_2_[(_e152 + 17u)];
+                let _e887 = storage_0_2_[(_e152 + 18u)];
+                let _e891 = storage_0_2_[(_e152 + 20u)];
+                let _e892 = (_e869.y * _e891);
+                let _e896 = select(_e892, 0f, (_e892 < 0f));
+                let _e905 = storage_0_2_[(_e152 + 21u)];
+                let _e906 = (_e869.z * _e905);
+                let _e910 = select(_e906, 0f, (_e906 < 0f));
+                fragment_out.o0_ = vec4<f32>((_e861.x * _e875), (_e861.y * _e881), (_e861.z * _e887), _e733);
+                fragment_out.o4_ = vec4<f32>(select(_e896, 1f, (_e896 > 1f)), select(_e910, 1f, (_e910 > 1f)), 0f, _e733);
+                fragment_out.o1_ = vec4<f32>(select(_e837, select(_e854, -(_e854), !((_e837 >= 0f))), _e848), select(_e838, select(_e850, -(_e850), !((_e838 >= 0f))), _e848), 0f, select(0f, _e733, (_e798 > 0f)));
             }
         }
     }
-    let _e875 = fragment_out;
-    return _e875;
+    let _e931 = fragment_out;
+    return _e931;
 }
 
 @vertex

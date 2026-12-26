@@ -364,6 +364,7 @@ impl Renderer3D {
     /// previous palettes at bindings 3 and 4 (see [`GBUFFER_SKINNED_RESOURCES`]); bind groups
     /// are built per draw (the palette slot differs per entry), so only
     /// the pipeline and layout are retained.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn create_skinned_pipeline(
         device: &wgpu::Device,
         camera_buffer: &wgpu::Buffer,
@@ -372,6 +373,7 @@ impl Renderer3D {
         palette_buffer: &wgpu::Buffer,
         previous_palette_buffer: &wgpu::Buffer,
         sample_count: u32,
+        depth_compare: wgpu::CompareFunction,
     ) -> (
         wgpu::RenderPipeline,
         wgpu::RenderPipeline,
@@ -456,7 +458,7 @@ impl Renderer3D {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    depth_compare: Some(depth_compare),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -1207,7 +1209,7 @@ impl Renderer3D {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: g.depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: wgpu::LoadOp::Clear(self.scene_clear_depth()),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,

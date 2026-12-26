@@ -234,6 +234,9 @@ pub const LOD_FIRST_FIELD: usize = 19;
 /// distance one over the largest error a drawn cluster may show, in pixels
 /// (`ornis_gpu_cluster_lod::LOD_SCALE_FIELD`).
 pub const LOD_SCALE_FIELD: usize = 20;
+/// Field of the reverse-Z switch (`1` reverse, `0` standard). Occupies the
+/// first padding word before the view-projection columns.
+pub const REVERSE_Z_FIELD: usize = 21;
 /// Field of the first of the four columns of the view-projection the
 /// vertex stage draws the meshlets with (jittered when the frame is), which
 /// the pixel test projects the world sphere through.

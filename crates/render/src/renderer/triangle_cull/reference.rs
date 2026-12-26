@@ -60,14 +60,21 @@ fn project(local: Vec3, (model, view_proj): (Mat4, Mat4)) -> Projected {
 }
 
 /// Whether all three vertices lie beyond one plane, each widened by its
-/// vertex's rounding bound.
-fn outside_frustum(vertices: [Projected; TRIANGLE], guard: Vec2) -> bool {
+/// vertex's rounding bound. Reverse-Z near is `w − z`.
+fn outside_frustum(vertices: [Projected; TRIANGLE], guard: Vec2, reverse_z: bool) -> bool {
     let beyond = |plane: Plane| {
         vertices
             .iter()
             .all(|vertex| plane(vertex.clip, guard) + vertex.error < 0.0)
     };
-    PLANES.into_iter().any(beyond)
+    if PLANES[..4].iter().copied().any(beyond) {
+        return true;
+    }
+    vertices.iter().all(|vertex| {
+        let clip = vertex.clip;
+        let near = if reverse_z { clip.w - clip.z } else { clip.z };
+        near + clip.w.abs() * DEPTH_SLACK + vertex.error < 0.0
+    })
 }
 
 /// Whether the triangle faces away by more than the per-axis slack
@@ -87,6 +94,7 @@ fn survives(
     indices: [u32; TRIANGLE],
     vertices: [Projected; TRIANGLE],
     (size, samples): ((u32, u32), u32),
+    reverse_z: bool,
 ) -> bool {
     let [i0, i1, i2] = indices;
     if i0 == i1 || i1 == i2 || i0 == i2 {
@@ -94,7 +102,7 @@ fn survives(
     }
     let size = Vec2::new(size.0 as f32, size.1 as f32);
     let guard = Vec2::ONE + 2.0 * SNAP_SLACK / size;
-    if outside_frustum(vertices, guard) {
+    if outside_frustum(vertices, guard, reverse_z) {
         return false;
     }
     if vertices
@@ -144,7 +152,7 @@ pub fn triangle_cull_reference(
         .chunks_exact(TRIANGLE)
         .map(|triangle| {
             let triangle = [triangle[0], triangle[1], triangle[2]];
-            survives(triangle, triangle.map(vertex), target)
+            survives(triangle, triangle.map(vertex), target, false)
         })
         .collect()
 }

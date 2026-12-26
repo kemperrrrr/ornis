@@ -58,6 +58,8 @@ pub(crate) struct Audit {
     pub(super) lights: AuditLights,
     /// View-projection of the latest camera list.
     pub(super) camera: Option<Mat4>,
+    /// Camera list uses reverse-Z frustum planes.
+    pub(super) camera_reverse_z: bool,
     /// Volumes the current round has yet to compare (popped from the back).
     pending: Vec<VisibilityVolume>,
 }
@@ -107,7 +109,7 @@ impl Audit {
 
     /// First step of a round: snapshots the volumes and checks the mirror.
     fn start_round(&mut self, bvh: &CullBvh, spheres: &[(Vec3, f32)], vps: &ShadowVps) -> Verdict {
-        self.pending = audit_volumes(&self.lights, self.camera, vps);
+        self.pending = audit_volumes(&self.lights, self.camera, self.camera_reverse_z, vps);
         let mirrored = bvh.matches_spheres(spheres);
         self.settle(true, mirrored, 0)
     }
@@ -143,7 +145,7 @@ impl Audit {
         spheres: &[(Vec3, f32)],
         vps: &ShadowVps,
     ) -> bool {
-        let volumes = audit_volumes(&self.lights, self.camera, vps);
+        let volumes = audit_volumes(&self.lights, self.camera, self.camera_reverse_z, vps);
         let mirrored = bvh.matches_spheres(spheres);
         mirrored
             .then(|| queries_match(bvh, spheres, &volumes))
@@ -183,6 +185,7 @@ fn push_light_volumes(views: LightShadowViews, out: &mut Vec<VisibilityVolume>) 
 fn audit_volumes(
     lights: &AuditLights,
     camera: Option<Mat4>,
+    camera_reverse_z: bool,
     vps: &ShadowVps,
 ) -> Vec<VisibilityVolume> {
     let mut volumes = Vec::new();
@@ -190,7 +193,13 @@ fn audit_volumes(
     for light in views.into_iter().flatten() {
         push_light_volumes(light, &mut volumes);
     }
-    volumes.extend(camera.as_ref().map(VisibilityVolume::from_view_proj));
+    volumes.extend(camera.as_ref().map(|view_proj| {
+        if camera_reverse_z {
+            VisibilityVolume::Frustum(crate::camera::Frustum::from_view_proj_reverse_z(view_proj))
+        } else {
+            VisibilityVolume::from_view_proj(view_proj)
+        }
+    }));
     for published in [&vps.layers, &vps.cascades, &vps.cube_faces] {
         volumes.extend(published.iter().map(VisibilityVolume::from_view_proj));
     }
@@ -232,11 +241,26 @@ impl Renderer3D {
         let csm = (*read_lock(&self.csm_camera)).map(|camera| CsmFrame {
             inv_view_proj: read_lock(&self.camera_cpu).inv_view_proj,
             camera,
+            reverse_z: self.large_world.depth.is_reverse(),
+            infinite_far: self.camera_has_infinite_far(),
         });
+        let relative_bounds = |bounds| {
+            if self.camera_relative() {
+                let (min, max) = bounds;
+                (
+                    self.uploaded_point(glam::Vec3::from(min)).into(),
+                    self.uploaded_point(glam::Vec3::from(max)).into(),
+                )
+            } else {
+                bounds
+            }
+        };
         ShadowRig {
-            scene_bounds: (*read_lock(&self.shadow_fit)).map(cube_bounds),
+            scene_bounds: (*read_lock(&self.shadow_fit))
+                .map(cube_bounds)
+                .map(relative_bounds),
             csm,
-            csm_casters: *read_lock(&self.csm_casters),
+            csm_casters: (*read_lock(&self.csm_casters)).map(relative_bounds),
         }
     }
 

@@ -50,6 +50,7 @@ const _: () = {
     assert!(offset_of!(CullParams, height) == kernel::HEIGHT_FIELD * WORD);
     assert!(offset_of!(CullParams, subpixel) == kernel::SUBPIXEL_FIELD * WORD);
     assert!(offset_of!(CullParams, backface) == kernel::BACKFACE_FIELD * WORD);
+    assert!(offset_of!(CullParams, pad) == kernel::REVERSE_Z_FIELD * WORD);
     assert!(kernel::TRIANGLE_INDICES == TRIANGLE_INDICES);
     assert!(INDEX_BYTES as usize == WORD);
 };
@@ -95,6 +96,7 @@ fn the_dispatch_record_matches_the_kernel_layout() {
         (kernel::HEIGHT_FIELD, params.height),
         (kernel::SUBPIXEL_FIELD, params.subpixel),
         (kernel::BACKFACE_FIELD, params.backface),
+        (kernel::REVERSE_Z_FIELD, params.pad[0]),
     ];
     for (field, value) in fields {
         assert_eq!(words[field], value, "field {field}");

@@ -48,6 +48,15 @@ impl GpuStruct for AoParams {
 const EPS: f32 = 1.0e-6;
 /// Offset of each cross tap in texels of the raw AO target.
 const TAP_OFFSET: f32 = 1.5;
+/// `camera_pos.w` below this marks reverse-Z (`0` reverse, `1` standard).
+const REVERSE_Z_W: f32 = 0.5;
+/// `CameraUniform` field of the transposed eye position.
+const CAMERA_POS: usize = 8;
+/// Lane of the homogeneous `w` / reverse-Z flag.
+const W_LANE: usize = 3;
+/// Reverse-Z background is depth `0`; unprojecting it is undefined at an
+/// infinite far plane, so blur reconstructs this tiny positive stand-in.
+const REVERSE_Z_FAR_STANDIN: f32 = 1.0e-4;
 
 type CameraUniform = Uniform<Camera, 0, 4>;
 type Depth = DepthTexture2d<0, 2>;
@@ -72,10 +81,21 @@ fn world_lane<const LANE: usize>(camera: CameraUniform, uvx: f32, uvy: f32, dept
     homogeneous_divide(value, w)
 }
 
+/// Hardware depth used for reconstruction under the uploaded convention.
+#[inline(always)]
+fn sample_depth(camera: CameraUniform, depth: f32) -> f32 {
+    if camera.vec4_lane::<CAMERA_POS, W_LANE>() < REVERSE_Z_W && depth <= 0.0 {
+        REVERSE_Z_FAR_STANDIN
+    } else {
+        depth
+    }
+}
+
 /// Eye distance of the depth sample at `(uvx, uvy)`.
 #[inline(always)]
 // qual:allow(complexity, magic_numbers) reason: "camera_pos is Camera field 8; the indices are the host layout"
 fn eye_distance(camera: CameraUniform, uvx: f32, uvy: f32, depth: f32) -> f32 {
+    let depth = sample_depth(camera, depth);
     let wx = world_lane::<0>(camera, uvx, uvy, depth);
     let wy = world_lane::<1>(camera, uvx, uvy, depth);
     let wz = world_lane::<2>(camera, uvx, uvy, depth);

@@ -49,12 +49,12 @@ use ornis_gpu_abi::particles::COL_SPEED;
 use ornis_gpu_abi::particles::COL_STEP;
 use ornis_gpu_abi::particles::COL_TRAIL;
 use ornis_gpu_abi::particles::COL_VIEW;
+use ornis_gpu_abi::particles::COL_VIEW_ORIGIN;
 use ornis_gpu_abi::particles::COL_VIEW_PROJ;
 use ornis_gpu_abi::particles::COL_WIND;
 use ornis_gpu_abi::particles::COLLISION_KILL;
 use ornis_gpu_abi::particles::COLLISION_NONE;
 use ornis_gpu_abi::particles::CURVE_KEY_COLUMNS;
-use ornis_gpu_abi::particles::DEPTH_CLEAR;
 use ornis_gpu_abi::particles::EVENT_COLLISION;
 use ornis_gpu_abi::particles::EVENT_DEATH;
 use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
@@ -234,6 +234,27 @@ fn camera_axes(params: Params) -> (Vec3, Vec3) {
     (Vec3::new(cx, cy, cz), Vec3::new(fx, fy, fz))
 }
 
+/// World position shifted into the uploaded camera frame.
+#[inline(always)]
+fn view_position(params: Params, position: Vec3) -> Vec3 {
+    let (ox, oy, oz, _) = column::<{ COL_VIEW_ORIGIN }>(params);
+    Vec3::new(position.x - ox, position.y - oy, position.z - oz)
+}
+
+/// Depth the scene pass cleared to, uploaded in `wind.w`.
+#[inline(always)]
+fn depth_clear(params: Params) -> f32 {
+    let (_, _, _, clear) = column::<{ COL_WIND }>(params);
+    clear
+}
+
+/// Whether `raw` belongs to a surface under the uploaded clear value.
+#[inline(always)]
+fn is_surface(params: Params, raw: f32) -> bool {
+    let clear = depth_clear(params);
+    if clear < HALF { raw > 0.0 } else { raw < clear }
+}
+
 /// Lane `ROW` of `view_proj · (x, y, z, w)`.
 #[inline(always)]
 fn clip_lane<const ROW: usize>(params: Params, x: f32, y: f32, z: f32, w: f32) -> f32 {
@@ -306,9 +327,10 @@ fn project_pixel(
     depth: DepthTexture2d<0, 6>,
     position: Vec3,
 ) -> (f32, f32, f32, u32, u32) {
-    let clip_x = clip_lane::<0>(params, position.x, position.y, position.z, 1.0);
-    let clip_y = clip_lane::<1>(params, position.x, position.y, position.z, 1.0);
-    let clip_w = clip_lane::<{ W_LANE }>(params, position.x, position.y, position.z, 1.0);
+    let viewed = view_position(params, position);
+    let clip_x = clip_lane::<0>(params, viewed.x, viewed.y, viewed.z, 1.0);
+    let clip_y = clip_lane::<1>(params, viewed.x, viewed.y, viewed.z, 1.0);
+    let clip_w = clip_lane::<{ W_LANE }>(params, viewed.x, viewed.y, viewed.z, 1.0);
     let inverse = clip_inverse(clip_w);
     let ndc_x = clip_x * inverse;
     let ndc_y = clip_y * inverse;
@@ -361,6 +383,7 @@ fn unit_or(value: Vec3, fallback: Vec3) -> Vec3 {
 #[inline(always)]
 // qual:allow(srp, max_parameters=6) reason: "one argument per tap input: the depth, the two candidate coordinates, the centre depth and the axis"
 fn neighbour(
+    params: Params,
     depth: DepthTexture2d<0, 6>,
     low: u32,
     high: u32,
@@ -379,13 +402,13 @@ fn neighbour(
         depth.load_at_sample(row, high, DEPTH_SAMPLE)
     };
     let prefer_low = abs(low_raw - centre) < abs(high_raw - centre);
-    let low_surface = low_raw < DEPTH_CLEAR;
-    let high_surface = high_raw < DEPTH_CLEAR;
+    let low_surface = is_surface(params, low_raw);
+    let high_surface = is_surface(params, high_raw);
     let low_wins = if low_surface { prefer_low } else { false };
     let use_low = if high_surface { low_wins } else { low_surface };
     let index = if use_low { low } else { high };
     let raw = if use_low { low_raw } else { high_raw };
-    let keep = if raw < DEPTH_CLEAR { 1.0 } else { 0.0 };
+    let keep = if is_surface(params, raw) { 1.0 } else { 0.0 };
     (index, raw, keep)
 }
 
@@ -407,15 +430,15 @@ fn surface_normal(params: Params, depth: DepthTexture2d<0, 6>, position: Vec3) -
     let width = depth.width() as u32;
     let height = depth.height() as u32;
     let centre = depth.load_at_sample(x, y, DEPTH_SAMPLE);
-    if centre >= DEPTH_CLEAR {
+    if !is_surface(params, centre) {
         return forward;
     }
     let left_x = f32::max(x as f32 - 1.0, 0.0) as u32;
     let right_x = f32::min(x as f32 + 1.0, width as f32 - 1.0) as u32;
     let up_y = f32::max(y as f32 - 1.0, 0.0) as u32;
     let down_y = f32::min(y as f32 + 1.0, height as f32 - 1.0) as u32;
-    let (side_x, side_raw, keep_x) = neighbour(depth, left_x, right_x, y, centre, true);
-    let (side_y, down_raw, keep_y) = neighbour(depth, up_y, down_y, x, centre, false);
+    let (side_x, side_raw, keep_x) = neighbour(params, depth, left_x, right_x, y, centre, true);
+    let (side_y, down_raw, keep_y) = neighbour(params, depth, up_y, down_y, x, centre, false);
     let origin = world_at(params, depth, x, y, centre);
     let side = world_at(params, depth, side_x, y, side_raw);
     let down = world_at(params, depth, x, side_y, down_raw);
@@ -436,7 +459,7 @@ fn surface_under(params: Params, depth: DepthTexture2d<0, 6>, position: Vec3) ->
         return NO_SURFACE;
     }
     let raw = depth.load_at_sample(x, y, DEPTH_SAMPLE);
-    if raw >= DEPTH_CLEAR {
+    if !is_surface(params, raw) {
         return NO_SURFACE;
     }
     let surface_w = inv_lane::<{ W_LANE }>(params, ndc_x, ndc_y, raw);
@@ -470,7 +493,7 @@ fn collision_surface(particle: Particle, params: Params, depth: DepthTexture2d<0
     if surface <= 0.0 {
         return NO_SURFACE;
     }
-    let depth_value = view_depth(params, particle.position);
+    let depth_value = view_depth(params, view_position(params, particle.position));
     if depth_value <= surface {
         return NO_SURFACE;
     }
@@ -511,7 +534,7 @@ fn collide_particle(
         );
     }
     let (camera, forward) = camera_axes(params);
-    let depth_value = view_depth(params, particle.position);
+    let depth_value = view_depth(params, view_position(params, particle.position));
     let recovered = surface_normal(params, depth, particle.position);
     let facing = vec_dot(recovered, forward);
     let normal = if facing > 0.0 {
@@ -543,7 +566,7 @@ fn collide_particle(
         position,
         velocity,
         particle.lifetime,
-        view_key(position, camera, forward),
+        view_key(view_position(params, position), camera, forward),
     )
 }
 
@@ -635,7 +658,9 @@ pub fn cs_main_simulate(
         }
         // The history records the resolved position: a bounced particle's
         // newest entry is where it is drawn, not the pre-collision point.
-        let bounced = crate::push_trail(body.particle);
+        let mut resolved = body.particle;
+        resolved.key = view_key(view_position(params, resolved.position), camera, forward);
+        let bounced = crate::push_trail(resolved);
         let hit = surface > 0.0 || body.hit > 0.0;
         if bounced.age < bounced.lifetime {
             // A bounce that survived is still a collision event.
@@ -810,7 +835,10 @@ pub fn cs_main_spawn(
                 f32::to_bits(seed_lane),
                 owner_lane as u32,
             );
-            store_dst(dst, slot * RECORD_WORDS, spawn_particle(desc, birth));
+            let mut spawned = spawn_particle(desc, birth);
+            let (camera, forward) = camera_axes(params);
+            spawned.key = view_key(view_position(params, spawned.position), camera, forward);
+            store_dst(dst, slot * RECORD_WORDS, spawned);
         }
     }
 }
