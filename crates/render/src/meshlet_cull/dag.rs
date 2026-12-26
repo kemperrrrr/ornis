@@ -19,13 +19,6 @@ use super::{MESHLET_DRAW_WORDS, MeshletGeometry, meshlet_count, meshlet_draws};
 /// Bytes of one index word (a `u32`).
 const WORD_BYTES: u64 = std::mem::size_of::<u32>() as u64;
 
-/// The paged indices buffer's usage: read by the culling's indirect
-/// draw, written by the host per load.
-const INDEX_USAGE_PAGED: wgpu::BufferUsages = super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST;
-/// The paged draws template's usage: copied into the indirect buffer
-/// per frame, patched per load.
-const DRAWS_USAGE_PAGED: wgpu::BufferUsages =
-    wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
 use crate::cluster_lod::lod_scale_of;
 use crate::detail_cull::perspective;
 use seeds::walk_seeds;
@@ -129,11 +122,12 @@ impl MeshletGeometry {
         // The whole upload, with its indices buffer swapped for the
         // empty pool and its draw template zeroed at `first_index`
         // (patched per load; see the doc above).
+        let (index_usage, draws_usage) = paged_usages();
         let mut geometry = Self::upload(device, &set, &dag.gpu_lods())?;
         geometry.indices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("meshlet indices (paged)"),
             size: pool_bytes,
-            usage: INDEX_USAGE_PAGED,
+            usage: index_usage,
             mapped_at_creation: false,
         });
         let mut draws = meshlet_draws(&set);
@@ -145,7 +139,7 @@ impl MeshletGeometry {
         geometry.draws = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("meshlet draws (paged)"),
             contents: bytemuck::cast_slice(&draws),
-            usage: DRAWS_USAGE_PAGED,
+            usage: draws_usage,
         });
         geometry.tree = DagTree::upload(device, &dag.gpu_bvh());
         Some((geometry, set, pool_words))
@@ -219,6 +213,16 @@ fn hierarchy_words(bvh: &GpuBvh, seeds: &[u32]) -> Vec<u32> {
 #[must_use]
 /// The paged pool's shape under `budget_bytes`: its index words and
 /// their byte size; [`None`] when the budget holds not one word.
+/// The paged buffers' usages: the indices are read by the culling's
+/// indirect draw and written by the host per load; the draws template
+/// is copied into the indirect buffer per frame and patched per load.
+fn paged_usages() -> (wgpu::BufferUsages, wgpu::BufferUsages) {
+    (
+        super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST,
+        wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+    )
+}
+
 fn paged_pool(budget_bytes: u64) -> Option<(u32, u64)> {
     let words = u32::try_from(budget_bytes / WORD_BYTES).ok()?;
     (words > 0).then_some((words, u64::from(words) * WORD_BYTES))

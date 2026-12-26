@@ -170,14 +170,14 @@ pub fn meshlet_culling_from_env() -> bool {
 /// Environment variable bounding the paged meshlet pool (#385):
 /// `ORNIS_MESHLET_POOL_BYTES=<bytes>` arms the sphere's DAG
 /// paged (its indices stream through a pool of that many bytes under
-/// the host's residency demand) instead of whole. Unset, unparseable
+/// the host's residency demand) instead of whole. Unset, invalid
 /// or `0` keeps the whole upload; only meaningful together with
 /// [`MESHLET_CULLING_ENV`].
 pub const MESHLET_POOL_ENV: &str = "ORNIS_MESHLET_POOL_BYTES";
 
 /// The paged pool budget for a given [`MESHLET_POOL_ENV`] value: the
 /// parsed byte count when positive, [`None`] otherwise (unset,
-/// unparseable and `0` included).
+/// invalid and `0` included).
 #[must_use]
 pub fn meshlet_pool_for(value: Option<&str>) -> Option<u64> {
     value
