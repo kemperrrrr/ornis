@@ -298,12 +298,8 @@ const FRAME_HEIGHT: u32 = 180;
 /// [`camera_vp`] framing at another eye).
 fn camera_vp_at(eye: Vec3) -> Mat4 {
     let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::from(TARGET), Vec3::Y);
-    let proj = glam::camera::rh::proj::directx::perspective(
-        55.0f32.to_radians(),
-        16.0 / 9.0,
-        0.1,
-        100.0,
-    );
+    let proj =
+        glam::camera::rh::proj::directx::perspective(55.0f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
     proj * view
 }
 
@@ -353,29 +349,30 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
     let instances = field();
     let total = total_payload_bytes(&dag);
 
-    let apply_plan = |renderer: &Renderer3D, vp: Mat4, eye: Vec3, tracker: &mut ResidencyTracker| {
-        let demanded = demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)));
-        let plan = tracker.update(&dag, &demanded);
-        assert!(
-            plan.unmet.is_empty(),
-            "demand unmet {:?} (budget {}B of {total}B)",
-            plan.unmet,
-            tracker.budget_bytes()
-        );
-        for &cluster in &plan.evict {
-            renderer.evict_shared_cluster(cluster);
-        }
-        for &cluster in &plan.load {
+    let apply_plan =
+        |renderer: &Renderer3D, vp: Mat4, eye: Vec3, tracker: &mut ResidencyTracker| {
+            let demanded = demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)));
+            let plan = tracker.update(&dag, &demanded);
             assert!(
-                renderer.load_shared_cluster(&queue, &flat, cluster),
-                "cluster {cluster} loads"
+                plan.unmet.is_empty(),
+                "demand unmet {:?} (budget {}B of {total}B)",
+                plan.unmet,
+                tracker.budget_bytes()
             );
-            assert!(
-                renderer.shared_cluster_resident(cluster),
-                "cluster {cluster} is resident"
-            );
-        }
-    };
+            for &cluster in &plan.evict {
+                renderer.evict_shared_cluster(cluster);
+            }
+            for &cluster in &plan.load {
+                assert!(
+                    renderer.load_shared_cluster(&queue, &flat, cluster),
+                    "cluster {cluster} loads"
+                );
+                assert!(
+                    renderer.shared_cluster_resident(cluster),
+                    "cluster {cluster} is resident"
+                );
+            }
+        };
 
     let vp1 = camera_vp();
     let demanded1 = demand(
@@ -420,7 +417,10 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
         );
     }
     let pixels_full = frame_under(gpu, &full, (&mesh, &instances), vp1);
-    assert_eq!(pixels_paged, pixels_full, "the streamed subset draws the full frame");
+    assert_eq!(
+        pixels_paged, pixels_full,
+        "the streamed subset draws the full frame"
+    );
 
     // The far eye: demand shifts coarse, the pool follows.
     let eye2 = Vec3::new(0.0, 6.0, 45.0);
@@ -439,5 +439,8 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
         );
     }
     let pixels_full = frame_under(gpu, &full, (&mesh, &instances), vp2);
-    assert_eq!(pixels_paged, pixels_full, "the streamed subset draws the full far frame");
+    assert_eq!(
+        pixels_paged, pixels_full,
+        "the streamed subset draws the full far frame"
+    );
 }

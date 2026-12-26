@@ -6,7 +6,10 @@ use ornis_assets::meshlets::MeshletSet;
 
 use super::{SharedMeshlets, fits_mesh};
 use crate::mesh::{Mesh, sphere_cluster_dag};
-use crate::meshlet_cull::{DagWalkMode, MESHLET_DRAW_WORDS, MeshletGeometry, TRIANGLE_CORNERS};
+use crate::meshlet_cull::{
+    DagWalkMode, MESHLET_DRAW_WORDS, MeshletGeometry, TRIANGLE_CORNERS, cluster_dag_meshlets,
+    meshlet_indices,
+};
 
 /// Bytes of one index word (a `u32`): pool offsets are in words, the
 /// queue writes in bytes.
@@ -66,6 +69,35 @@ impl Renderer3D {
         self.set_meshlet_culling(true);
         let dag = sphere_cluster_dag(radius, sectors, stacks);
         self.set_shared_cluster_dag(device, mesh, &dag)
+    }
+
+    /// Arms the sphere's meshlet culling paged (#385): as
+    /// [`arm_sphere_meshlet_culling`](Self::arm_sphere_meshlet_culling),
+    /// but the DAG's indices stream through a pool of `budget_bytes`
+    /// instead of uploading whole. On success returns the DAG and its
+    /// flat index stream (the [`meshlet_indices`] of its meshlets at
+    /// the mesh's levels) — the host drives the pool from them per
+    /// frame ([`load_shared_cluster`](Self::load_shared_cluster) under
+    /// a `ResidencyTracker`); [`None`] when the DAG was refused (the
+    /// culling stays armed, as for the whole upload).
+    pub fn arm_sphere_paged_meshlet_culling(
+        &self,
+        device: &wgpu::Device,
+        mesh: &Mesh,
+        radius: f32,
+        sectors: u32,
+        stacks: u32,
+        budget_bytes: u64,
+    ) -> Option<(ClusterDag, Vec<u32>)> {
+        self.set_indirect_draw(true);
+        self.set_meshlet_culling(true);
+        let dag = sphere_cluster_dag(radius, sectors, stacks);
+        if !self.set_shared_paged_cluster_dag(device, mesh, &dag, budget_bytes) {
+            return None;
+        }
+        let levels = mesh.lods.len().max(1);
+        let set = cluster_dag_meshlets(&dag, levels)?;
+        Some((dag, meshlet_indices(&set)))
     }
 
     /// Whether the meshlet culling is on (the armed state, whatever
@@ -168,7 +200,7 @@ impl Renderer3D {
     /// No triangle-stream topology is uploaded for a paged geometry;
     /// enabling the stream later uploads it whole (and then draws every
     /// cluster regardless of residency).
-    pub(crate) fn set_shared_paged_cluster_dag(
+    pub fn set_shared_paged_cluster_dag(
         &self,
         device: &wgpu::Device,
         mesh: &Mesh,
@@ -202,7 +234,7 @@ impl Renderer3D {
     /// a no-op `true`); `false` when nothing paged is shared, the
     /// cluster is outside the set or `flat_indices`, or no pool hole
     /// fits it (evict first).
-    pub(crate) fn load_shared_cluster(
+    pub fn load_shared_cluster(
         &self,
         queue: &wgpu::Queue,
         flat_indices: &[u32],
@@ -251,7 +283,7 @@ impl Renderer3D {
     /// cluster loads there — see
     /// [`MeshletGeometry::of_cluster_dag_paged`]). A no-op when nothing
     /// paged is shared or the cluster is not resident.
-    pub(crate) fn evict_shared_cluster(&self, cluster: u32) {
+    pub fn evict_shared_cluster(&self, cluster: u32) {
         let mut state = self.meshlet_state();
         let Some(shared) = state.shared.as_mut() else {
             return;
@@ -262,7 +294,7 @@ impl Renderer3D {
     }
 
     /// Whether `cluster` is loaded in the shared paged pool.
-    pub(crate) fn shared_cluster_resident(&self, cluster: u32) -> bool {
+    pub fn shared_cluster_resident(&self, cluster: u32) -> bool {
         self.meshlet_state()
             .shared
             .as_ref()
@@ -272,7 +304,7 @@ impl Renderer3D {
 
     /// Index words currently handed out of the shared pool (`0` when
     /// nothing paged is shared).
-    pub(crate) fn shared_pool_used_words(&self) -> u32 {
+    pub fn shared_pool_used_words(&self) -> u32 {
         self.meshlet_state()
             .shared
             .as_ref()
@@ -348,10 +380,7 @@ impl ClusterPool {
     /// Returns `cluster`'s range to the free list, merging neighbours
     /// (a release of a non-resident cluster is a no-op).
     fn release(&mut self, cluster: u32) {
-        let Some((offset, len)) =
-            self.slots
-                .get_mut(cluster as usize)
-                .and_then(Option::take)
+        let Some((offset, len)) = self.slots.get_mut(cluster as usize).and_then(Option::take)
         else {
             return;
         };

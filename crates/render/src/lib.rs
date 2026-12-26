@@ -381,6 +381,13 @@ pub use mesh::{
     LodLevel, Mesh, SkinnedVertex, Vertex, create_box, create_plane, create_sphere,
     create_sphere_lods, sphere_cluster_dag, sphere_lod_chain, sphere_lod_meshlets, sphere_soup,
 };
+/// The cluster DAG's residency surface (#385): hosts driving a paged
+/// pool (`Renderer3D::arm_sphere_paged_meshlet_culling`) track the
+/// frame's demand with it.
+pub use ornis_assets::cluster_dag::{ClusterDag, DagView, ResidencyTracker, demand};
+/// The meshlet LOD cut's scale for a view (#385): a host computing a
+/// residency demand ([`DagView`]) derives its `pixels_per_unit` with it.
+pub use meshlet_cull::{CLUSTER_LOD_THRESHOLD, meshlet_lod_scale};
 pub use mesh_upload::{
     ConvertedSoup, SoupCache, SoupHash, UploadCache, UploadError, to_vertices, upload_mesh_data,
 };
@@ -392,11 +399,12 @@ pub use ornis_schedule::OrderError;
 pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use render_backend::{
     CULL_DEBUG_ENV, DEBUG_DRAW_ENV, DETAIL_CULLING_ENV, FRAME_CULLING_ENV, LOD_ENV,
-    MESHLET_CULLING_ENV, NO_VSYNC_ENV, RenderBackend, RenderBackendConfig, RenderContext,
-    create_render_backend, cull_debug_for, cull_debug_from_env, debug_draw_for,
+    MESHLET_CULLING_ENV, MESHLET_POOL_ENV, NO_VSYNC_ENV, RenderBackend, RenderBackendConfig,
+    RenderContext, create_render_backend, cull_debug_for, cull_debug_from_env, debug_draw_for,
     debug_draw_from_env, detail_culling_for, detail_culling_from_env, frame_culling_for,
     frame_culling_from_env, lod_selection_for, lod_selection_from_env, meshlet_culling_for,
-    meshlet_culling_from_env, present_mode_for, surface_present_mode,
+    meshlet_culling_from_env, meshlet_pool_for, meshlet_pool_from_env, present_mode_for,
+    surface_present_mode,
 };
 pub use renderer::{
     AoBlurInputs, AoRawInputs, BlendMode, CameraUniform, CompositeInputs, CompositePass,

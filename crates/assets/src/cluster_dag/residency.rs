@@ -158,7 +158,10 @@ impl ResidencyTracker {
     /// Whether `cluster` is counted resident.
     #[must_use]
     pub fn is_resident(&self, cluster: u32) -> bool {
-        self.resident.get(cluster as usize).copied().unwrap_or(false)
+        self.resident
+            .get(cluster as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Touches `demand`, loads what fits, evicts LRU non-demanded
@@ -195,7 +198,7 @@ impl ResidencyTracker {
         }
         while !queued.is_empty() {
             let Some(victim) = self.lru_victim(&wanted) else {
-                plan.unmet.extend(queued.drain(..));
+                plan.unmet.append(&mut queued);
                 break;
             };
             self.resident[victim as usize] = false;

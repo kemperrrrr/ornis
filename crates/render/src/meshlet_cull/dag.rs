@@ -14,9 +14,7 @@ use ornis_assets::cluster_dag::{ClusterDag, GpuBvh};
 use ornis_assets::meshlets::MeshletSet;
 use wgpu::util::DeviceExt;
 
-use super::{
-    MESHLET_DRAW_WORDS, MeshletGeometry, meshlet_bounds, meshlet_count, meshlet_draws, vertex_span,
-};
+use super::{MESHLET_DRAW_WORDS, MeshletGeometry, meshlet_count, meshlet_draws};
 
 /// Bytes of one index word (a `u32`).
 const WORD_BYTES: u64 = std::mem::size_of::<u32>() as u64;
@@ -121,38 +119,26 @@ impl MeshletGeometry {
         if pool_words == 0 {
             return None;
         }
-        let mut bounds = meshlet_bounds(&set);
-        let records_at = u32::try_from(bounds.len()).ok()?;
-        bounds.extend_from_slice(&dag.gpu_lods());
-        // The kernel indexes every word, the last record's included.
-        u32::try_from(bounds.len()).ok()?;
+        // The whole upload, with its indices buffer swapped for the
+        // empty pool and its draw template zeroed at `first_index`
+        // (patched per load; see the doc above).
+        let mut geometry = Self::upload(device, &set, &dag.gpu_lods())?;
+        geometry.indices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("meshlet indices (paged)"),
+            size: u64::from(pool_words) * WORD_BYTES,
+            usage: super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let mut draws = meshlet_draws(&set);
         for word in draws.iter_mut().skip(2).step_by(MESHLET_DRAW_WORDS) {
             *word = 0;
         }
-        let geometry = Self {
-            indices: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("meshlet indices (paged)"),
-                size: u64::from(pool_words) * WORD_BYTES,
-                usage: super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            draws: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("meshlet draws (paged)"),
-                contents: bytemuck::cast_slice(&draws),
-                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            }),
-            bounds: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("meshlet bounds"),
-                contents: bytemuck::cast_slice(&bounds),
-                usage: wgpu::BufferUsages::STORAGE,
-            }),
-            levels: set.levels.clone(),
-            topology: None,
-            vertex_span: vertex_span(&set),
-            lod_first: records_at,
-            tree: DagTree::upload(device, &dag.gpu_bvh()),
-        };
+        geometry.draws = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("meshlet draws (paged)"),
+            contents: bytemuck::cast_slice(&draws),
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        });
+        geometry.tree = DagTree::upload(device, &dag.gpu_bvh());
         Some((geometry, set))
     }
 
