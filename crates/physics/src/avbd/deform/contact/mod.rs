@@ -222,6 +222,8 @@ impl SoftContact {
     /// (#629): `(deformable_body, particle, weight)` triples, a collision-free
     /// sentinel key and production builders for everything else.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    // qual:allow(srp, max_parameters=7) reason: "test contact record mirrors production fields plus the deterministic warm-start key"
     fn weighted_rigid_test(
         key_id: u32,
         a: &[(u32, u32, f32)],

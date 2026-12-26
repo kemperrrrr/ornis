@@ -312,6 +312,7 @@ impl DeformableBody {
 }
 
 #[cfg(test)]
+#[cfg(feature = "gpu")]
 mod weighted_rigid_fixture {
     use super::{ClothDesc, DeformableBody, TetDesc};
 
@@ -398,15 +399,7 @@ mod weighted_rigid_fixture {
                 let anchor = body.orientation.inverse() * (pb - center);
                 let body_index = engine.bodies.len() as u32;
                 crate::engine::PhysicsEngine::add_body(&mut engine, body);
-                engine.add_weighted_rigid_test_contact(
-                    1 + idx as u32,
-                    sides[idx],
-                    body_index,
-                    anchor,
-                    n,
-                    0.0,
-                    mu,
-                );
+                engine.add_weighted_rigid_test_contact(sides[idx], body_index, anchor, n, 0.0, mu);
             }
             engine
         }

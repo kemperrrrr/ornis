@@ -2,8 +2,7 @@ use super::frame::{ContactFrame, dot3, vec3_at};
 use super::{FLAG_BIAS, LINEAR, Sweep};
 use crate::gpu::GpuAvbdPose;
 use ornis_gpu_avbd::{
-    ALPHA, C_EPS, DUAL_BETA, MARGIN, PENALTY_MAX, SCENE_PAIR_A, SCENE_PAIR_B,
-    SCENE_PAIR_DUAL_OWNER, SCENE_PAIR_POINT_COUNT, SCENE_PAIR_POINT_START, SCENE_PAIR_WORDS,
+    ALPHA, C_EPS, DUAL_BETA, MARGIN, PENALTY_MAX, SCENE_PAIR_DUAL_OWNER, SCENE_PAIR_WORDS,
     SCENE_POINT_LAM, SCENE_POINT_PEN, SCENE_POINT_STUCK, SCENE_POINT_WORDS, STICK_THRESH,
     contact_force,
 };
@@ -48,6 +47,7 @@ impl Sweep<'_> {
 
     /// Axis displacement `(A − B)` along `u` of a weighted pair: particle side
     /// sums or the rigid material-anchor delta when `b_count == 0` (#629).
+    // qual:allow(srp, max_parameters=6) reason: "CPU mirror of the shader helper: words, poses, side ranges, rigid body, anchor and axis"
     pub(super) fn weighted_axis_delta(
         &self,
         words: &[f32],
