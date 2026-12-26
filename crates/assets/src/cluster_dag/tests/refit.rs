@@ -216,8 +216,11 @@ fn posed_bvh_spheres_hold_their_clusters() {
     }
 }
 
+/// Weights scaled by two: the runtime blending in `skinned` normalizes,
+/// and the refit reads only which lanes are positive, so the same
+/// spheres bound the same posed geometry.
 #[test]
-fn unnormalized_blends_stay_inside_the_refit() {
+fn scaled_weights_stay_inside_the_refit() {
     let (_, weights) = bone_grid(CELLS);
     let weights: Vec<[f32; 4]> = weights.iter().map(|lane| lane.map(|w| w * 2.0)).collect();
     let case = skinned_case(weights);
@@ -241,6 +244,10 @@ fn invalid_pose_inputs_fail_closed() {
     let mut broken = case.palette;
     broken[1][0][0] = f32::NAN;
     assert_none(case.dag.posed_spheres(&case.positions, &skin, &broken));
+    // A palette matrix overflowing the bounds to inf.
+    let mut huge = case.palette;
+    huge[0][0][0] = f32::MAX;
+    assert_none(case.dag.posed_spheres(&case.positions, &skin, &huge));
     // Skinning lanes of another count than the positions.
     let short = DagSkin {
         joints: &case.joints[1..],
@@ -254,4 +261,35 @@ fn invalid_pose_inputs_fail_closed() {
     let mut holed = case.positions.clone();
     holed[1] = [f32::INFINITY, 0.0, 0.0];
     assert_none(case.dag.posed_spheres(&holed, &skin, &case.palette));
+}
+
+#[test]
+fn zero_weight_lanes_may_reference_missing_joints() {
+    let case = skinned_grid();
+    let mut joints = case.joints.clone();
+    let mut weights = case.weights.clone();
+    for (joint, weight) in joints.iter_mut().zip(&mut weights) {
+        joint[3] = 7;
+        weight[3] = 0.0;
+    }
+    let skin = DagSkin {
+        joints: &joints,
+        weights: &weights,
+    };
+    let spheres = case
+        .dag
+        .posed_spheres(&case.positions, &skin, &case.palette)
+        .expect("zero-weight lanes do not constrain the palette");
+    assert_eq!(spheres, case.refit(false));
+}
+
+#[test]
+fn empty_dag_refits_to_empty() {
+    let dag = ClusterDag::build(&[], &[]);
+    let skin = DagSkin {
+        joints: &[],
+        weights: &[],
+    };
+    assert_eq!(dag.posed_spheres(&[], &skin, &[]), Some(Vec::new()));
+    assert_eq!(dag.posed_bvh_spheres(&[], &skin, &[]), Some(Vec::new()));
 }

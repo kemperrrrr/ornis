@@ -15,6 +15,12 @@
 //! in the spirit of `docs/quality/cluster-dag-skinning.md`, not a
 //! floating-point proof.
 //!
+//! The convex combination is the normalized blending skinning runtimes
+//! apply (weights summing to one, as glTF requires); the lanes carry no
+//! such promise ([`DagSkin::valid`](super::DagSkin) checks only
+//! finiteness, sign and a positive sum), so normalizing is the caller's
+//! side of the contract.
+//!
 //! Only geometry is refit: the clusters' LOD errors and the hierarchy's
 //! walk skipping stay bind-pose quantities, so no posed LOD selection
 //! is claimed here.
@@ -26,7 +32,10 @@ use super::{BvhChildren, ClusterDag, DagSkin, LodSphere};
 
 /// Growth of a posed sphere's radius over its box's circumsphere
 /// (`2^-12`): above the rounding of the corner transforms and the
-/// sphere conversion at the magnitudes of one pose.
+/// sphere conversion at the magnitudes of one pose. The pad is
+/// relative to the cluster's extent; the rounding of the corner
+/// transforms also grows with the distance of the geometry from the
+/// origin, which the relative pad does not cover.
 const PAD: f32 = 1.0 / 4096.0;
 
 /// One joint's pose matrix, column-major like the skinning palette:
@@ -105,6 +114,13 @@ fn finite(matrix: &JointMatrix) -> bool {
     matrix.iter().flatten().copied().all(f32::is_finite)
 }
 
+/// Whether `sphere` can bound: its centre and radius are finite (an
+/// overflowed sphere would contain nothing — the dangerous direction
+/// for a bound).
+fn usable(sphere: &PosedSphere) -> bool {
+    sphere.radius.is_finite() && sphere.center.iter().copied().all(f32::is_finite)
+}
+
 /// The posed sphere of one cluster: the union of its joints' bind boxes
 /// under `palette`, as a sphere (see the module docs); [`None`] when a
 /// referenced joint has no finite matrix in `palette`.
@@ -147,10 +163,11 @@ fn cluster_sphere(
     let bounds = posed?;
     let center = std::array::from_fn(|lane| (bounds.min[lane] + bounds.max[lane]) / 2.0);
     let radius = (half_sq(&bounds, 0) + half_sq(&bounds, 1) + half_sq(&bounds, 2)).sqrt();
-    Some(PosedSphere {
+    let sphere = PosedSphere {
         center,
         radius: radius * (1.0 + PAD) + f32::EPSILON,
-    })
+    };
+    usable(&sphere).then_some(sphere)
 }
 
 /// The sphere enclosing `spheres` (the default for none, which a built
@@ -176,7 +193,8 @@ impl ClusterDag {
     ///
     /// [`None`] when the inputs fail closed: a lane count other than
     /// `positions`' (see [`DagSkin`]), a non-finite position, a
-    /// referenced joint past `palette`, or a non-finite matrix lane.
+    /// referenced joint past `palette` or with a non-finite matrix
+    /// lane, or a sphere overflowing to non-finite bounds.
     #[must_use]
     pub fn posed_spheres(
         &self,
@@ -201,7 +219,8 @@ impl ClusterDag {
     /// refit of the nodes' bounds (centre and radius) from their
     /// clusters' posed spheres, bottom-up. The nodes' LOD
     /// spheres are untouched: walk skipping stays bind-pose (see the
-    /// module docs). [`None`] exactly when [`Self::posed_spheres`] is.
+    /// module docs). [`None`] when [`Self::posed_spheres`] is, or when
+    /// a merged node sphere overflows to non-finite bounds.
     // qual:api — public refit; the animated (posed) culling of #385 consumes it in a later step.
     #[must_use]
     pub fn posed_bvh_spheres(
@@ -215,18 +234,21 @@ impl ClusterDag {
         // reverse pass refits every node after its children.
         let mut spheres = vec![PosedSphere::default(); self.bvh.nodes.len()];
         for (index, node) in self.bvh.nodes.iter().enumerate().rev() {
-            let below: Vec<PosedSphere> = match &node.children {
-                BvhChildren::Clusters(range) => self.bvh.clusters
-                    [range.start as usize..range.end as usize]
-                    .iter()
-                    .map(|&cluster| clusters[cluster as usize])
-                    .collect(),
-                BvhChildren::Nodes(range) => (range.start..range.end)
-                    .map(|child| spheres[child as usize])
-                    .collect(),
+            spheres[index] = match &node.children {
+                BvhChildren::Clusters(range) => enclose(
+                    self.bvh.clusters[range.start as usize..range.end as usize]
+                        .iter()
+                        .map(|&cluster| clusters[cluster as usize]),
+                ),
+                BvhChildren::Nodes(range) => {
+                    enclose((range.start..range.end).map(|child| spheres[child as usize]))
+                }
             };
-            spheres[index] = enclose(below.into_iter());
         }
-        Some(spheres)
+        if spheres.iter().all(usable) {
+            Some(spheres)
+        } else {
+            None
+        }
     }
 }
