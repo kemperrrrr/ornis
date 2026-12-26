@@ -583,7 +583,9 @@ pub struct AvbdEngine {
     soft_contacts: Vec<SoftContact>,
     /// Test-only soft contacts appended after narrowphase every step (#629):
     /// exercises custom contact forms (weighted side + rigid endpoint) through
-    /// the full step with real warm start, without changing narrowphase.
+    /// the full step with real warm start. Production `generate_particle_rigid`
+    /// still emits only unit-weight particle–rigid contacts; weighted-rigid
+    /// generation is a follow-up of #349 / #350.
     #[cfg(test)]
     #[cfg(feature = "gpu")]
     extra_soft_contacts: Vec<SoftContact>,

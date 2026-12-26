@@ -125,6 +125,10 @@ impl AvbdEngine {
             self.generate_edge_edges(&flat, &adjacent, max_radius, &mut fresh);
             self.generate_particle_rigid(&flat, &grid, max_radius, &mut fresh);
         }
+        // Production narrowphase still emits only unit-weight particle–rigid
+        // contacts (`generate_particle_rigid`). Weighted sides against a rigid
+        // endpoint currently enter the solver only through this test hook
+        // (#629); generating them is a follow-up of #349 / #350.
         #[cfg(test)]
         #[cfg(feature = "gpu")]
         fresh.extend(self.extra_soft_contacts.iter().cloned());
@@ -166,6 +170,41 @@ impl AvbdEngine {
             .push(SoftContact::weighted_rigid_test(
                 key_id, a, rigid_body, anchor, n, target, mu,
             ));
+    }
+
+    /// Snapshot rigid step-start poses and generate contacts without solving
+    /// (#629). Used by GPU tests that must stage a still-separated weighted
+    /// rigid damper: `generate_soft_contacts` reads `pos0`/`rot0`, which stay
+    /// empty until the first `step`.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    pub(crate) fn prepare_soft_contacts_for_test(&mut self) {
+        self.ensure_scratch();
+        self.snapshot_rigid_baselines_for_test();
+        self.snapshot_deform_prev_for_test();
+        self.generate_soft_contacts();
+    }
+
+    /// Copy live rigid poses into the step-start baselines used by contact `c0`.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    fn snapshot_rigid_baselines_for_test(&mut self) {
+        for h in 0..self.bodies.len() {
+            self.pos0[h] = self.bodies[h].position;
+            self.rot0[h] = self.bodies[h].orientation;
+        }
+    }
+
+    /// Copy live particle positions into the deformable step-start baselines.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    fn snapshot_deform_prev_for_test(&mut self) {
+        for body in &mut self.deformables {
+            let count = body.positions.len();
+            for i in 0..count {
+                body.prev_positions[i] = body.positions[i];
+            }
+        }
     }
 
     /// Material anchor of the first soft contact (test inspection, #629).

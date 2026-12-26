@@ -41,6 +41,10 @@
 //!   the collision faces (cloth surface, tet boundary faces) with friction.
 //! - Particle-rigid: sphere-vs-shape through `shape_distance` with friction;
 //!   the particle side stamps the 3x3 block, the rigid side the 6x6 row.
+//!   `generate_particle_rigid` emits only a unit-weight single-particle
+//!   contact. Weighted vertex–triangle / edge–edge sides against a rigid
+//!   endpoint are solved when present, but the production narrowphase does
+//!   not generate them yet (follow-up of #349 / #350 after #629).
 //! - Not yet: edge-edge against rigid meshes, attachment joints, CCD, and
 //!   the DAT step-truncation guarantee (C5a/C5b). Contacts are
 //!   penalty/dual rows, so non-penetration is enforced to solver tolerance,

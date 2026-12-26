@@ -365,7 +365,8 @@ mod tests {
         ELEMENT_KIND_MEMBRANE, ELEMENT_KIND_TET, ELEMENT_PAYLOAD_WORDS, MARGIN,
         MAX_ELEMENT_VERTICES, SCENE_ELEMENT_KIND, SCENE_ELEMENT_LAM, SCENE_ELEMENT_PAYLOAD,
         SCENE_ELEMENT_PEN, SCENE_ELEMENT_V0, SCENE_ELEMENT_VERTEX_COUNT, SCENE_ELEMENT_WORDS,
-        SCENE_POINT_LAM, SCENE_POINT_PEN, element_rows, element_vertex,
+        SCENE_PAIR_B, SCENE_PAIR_GAP, SCENE_PAIR_SIDE_B_COUNT, SCENE_PAIR_WORDS, SCENE_POINT_LAM,
+        SCENE_POINT_PEN, element_rows, element_vertex,
     };
 
     use super::frame::dot3;
@@ -1703,5 +1704,207 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Absolute quaternion alignment `|q_a · q_b|`; `1` is the same rotation.
+    fn quat_alignment(a: [f32; 4], b: [f32; 4]) -> f32 {
+        (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]).abs()
+    }
+
+    /// Rigid-body pose parity of two engines: position and orientation of
+    /// every rigid vertex (`0..n_rigid`).
+    fn assert_rigid_poses_match(
+        cpu: &[GpuAvbdPose],
+        gpu: &[GpuAvbdPose],
+        n_rigid: usize,
+        pos_tol: f32,
+        rot_tol: f32,
+        label: &str,
+    ) {
+        for body in 0..n_rigid {
+            for lane in 0..3 {
+                let diff = (cpu[body].position[lane] - gpu[body].position[lane]).abs();
+                assert!(
+                    diff <= pos_tol,
+                    "{label} rigid {body} position lane {lane}: cpu {} vs gpu {} (tol {pos_tol})",
+                    cpu[body].position[lane],
+                    gpu[body].position[lane]
+                );
+            }
+            let align = quat_alignment(cpu[body].orientation, gpu[body].orientation);
+            assert!(
+                align >= 1.0 - rot_tol,
+                "{label} rigid {body} orientation: |q_cpu · q_gpu| = {align} (tol {rot_tol})"
+            );
+        }
+    }
+
+    /// Multi-step GPU↔CPU parity of rigid-body poses under weighted contacts
+    /// (#629): friction and warm start, dynamic 6-DOF solve, position and
+    /// orientation compared after every step so a sign or lever error in the
+    /// rigid row cannot hide behind a frozen reference.
+    #[test]
+    fn weighted_rigid_engine_poses_match_cpu_with_friction_and_warm_start() {
+        let Some((device, queue)) = device() else {
+            eprintln!(
+                "weighted_rigid_engine_poses_match_cpu_with_friction_and_warm_start: no wgpu adapter — skipped"
+            );
+            return;
+        };
+        let solver = device_step_solver(device, queue);
+        let dt = 1.0 / 60.0;
+        let mu = [0.55, 0.55];
+        let mut cpu = AvbdEngine::weighted_rigid_test_engine(true, mu);
+        let mut gpu = AvbdEngine::weighted_rigid_test_engine(true, mu);
+        let initial = cpu.gpu_vertex_poses();
+        gpu.set_gpu_multi_solver(Some(solver));
+        let n_rigid = cpu.body_count();
+        let mut peak_pos = 0.0f32;
+        let mut peak_rot = 0.0f32;
+        for step in 0..60 {
+            cpu.step(dt);
+            gpu.step(dt);
+            assert_eq!(
+                gpu.gpu_fallback_steps(),
+                0,
+                "fallback at step {step}: {:?}",
+                gpu.gpu_last_fallback_reason()
+            );
+            let cpu_poses = cpu.gpu_vertex_poses();
+            let gpu_poses = gpu.gpu_vertex_poses();
+            for body in 0..n_rigid {
+                for lane in 0..3 {
+                    peak_pos = peak_pos.max(
+                        (cpu_poses[body].position[lane] - gpu_poses[body].position[lane]).abs(),
+                    );
+                }
+                peak_rot = peak_rot.max(
+                    1.0 - quat_alignment(cpu_poses[body].orientation, gpu_poses[body].orientation),
+                );
+            }
+            assert_rigid_poses_match(
+                &cpu_poses,
+                &gpu_poses,
+                n_rigid,
+                2e-2,
+                2e-2,
+                &format!("step {step} peak |Δpos| {peak_pos} peak (1-|q·q|) {peak_rot}"),
+            );
+        }
+        let cpu_poses = cpu.gpu_vertex_poses();
+        let moved = (0..n_rigid).any(|body| {
+            (0..3).any(|lane| {
+                (cpu_poses[body].position[lane] - initial[body].position[lane]).abs() > 1e-4
+            }) || quat_alignment(cpu_poses[body].orientation, initial[body].orientation)
+                < 1.0 - 1e-4
+        });
+        assert!(
+            moved,
+            "dynamic rigid bodies must translate or rotate under weighted contact so pose parity is a real 6-DOF check"
+        );
+        eprintln!(
+            "weighted rigid pose parity: peak |Δpos| {peak_pos:.6} m, peak (1-|q·q|) {peak_rot:.6}"
+        );
+    }
+
+    /// Separated weighted-rigid damper (#629): the packed gap stays positive,
+    /// the colour-ordered inverse mass includes the rigid lever inertia, and
+    /// one device sweep / engine step tracks the CPU.
+    #[test]
+    fn weighted_rigid_separated_damper_matches_cpu() {
+        let dt = 1.0 / 60.0;
+        let mut engine = AvbdEngine::weighted_rigid_separated_test_engine();
+        engine.prepare_soft_contacts_for_test();
+        let fixture = stage_engine_fixture(&engine, dt);
+        let pair_words = SCENE_PAIR_WORDS as usize;
+        let mut saw_separated = false;
+        let mut saw_lever = false;
+        for pair in 0..fixture.scene.pairs {
+            let base = pair * pair_words;
+            let b_count = fixture.scene.words[base + SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
+            if b_count != 0 {
+                continue;
+            }
+            let gap = fixture.scene.words[base + SCENE_PAIR_GAP as usize];
+            assert!(
+                gap > 0.0,
+                "packed weighted-rigid gap must stay separated, pair {pair} gap {gap}"
+            );
+            saw_separated = true;
+            let b_body = fixture.scene.words[base + SCENE_PAIR_B as usize] as usize;
+            let system = &fixture.systems[b_body];
+            let point_start = fixture.scene.words
+                [base + ornis_gpu_avbd::SCENE_PAIR_POINT_START as usize]
+                as usize;
+            let rb_local = super::frame::point_rb_local(
+                &fixture.scene.words,
+                fixture.scene.points_off,
+                point_start,
+            );
+            let n = [
+                fixture.scene.words[base + ornis_gpu_avbd::SCENE_PAIR_N as usize],
+                fixture.scene.words[base + ornis_gpu_avbd::SCENE_PAIR_N as usize + 1],
+                fixture.scene.words[base + ornis_gpu_avbd::SCENE_PAIR_N as usize + 2],
+            ];
+            let lever = ornis_gpu_avbd::quat_apply(fixture.poses[b_body].orientation, rb_local);
+            let rxn = [
+                lever[1] * n[2] - lever[2] * n[1],
+                lever[2] * n[0] - lever[0] * n[2],
+                lever[0] * n[1] - lever[1] * n[0],
+            ];
+            let rxn2 = rxn[0] * rxn[0] + rxn[1] * rxn[1] + rxn[2] * rxn[2];
+            assert!(
+                rxn2 > 1e-4,
+                "separated rigid lever must be off-axis so the inertia term is live, |r×n|² {rxn2}"
+            );
+            let rigid_w = ornis_gpu_avbd::rigid_inverse_mass(
+                system.mass.inv_mass,
+                system.mass.inertia,
+                fixture.poses[b_body].orientation,
+                n,
+                lever,
+            );
+            assert!(
+                rigid_w > system.mass.inv_mass + 1e-4,
+                "separated rigid damper inverse mass {rigid_w} must exceed linear inv_mass {} by the lever inertia term",
+                system.mass.inv_mass
+            );
+            saw_lever = true;
+        }
+        assert!(
+            saw_separated && saw_lever,
+            "separated fixture must stage a rigid side B"
+        );
+
+        let Some((device, queue)) = device() else {
+            eprintln!("weighted_rigid_separated_damper_matches_cpu: no wgpu adapter — skipped");
+            return;
+        };
+        let mut fixed = fixture;
+        freeze_rigid_solve(&mut fixed);
+        let (solver, staged) = solver_and_colors(device.clone(), queue.clone(), &fixed);
+        let inputs = color_inputs(&staged);
+        assert_matches_reference(&solver, &inputs, &fixed, dt, &[1u32, 3]);
+
+        let solver = device_step_solver(device, queue);
+        let mut cpu = AvbdEngine::weighted_rigid_separated_test_engine();
+        let mut gpu = AvbdEngine::weighted_rigid_separated_test_engine();
+        gpu.set_gpu_multi_solver(Some(solver));
+        cpu.step(dt);
+        gpu.step(dt);
+        assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "separated damper fallback: {:?}",
+            gpu.gpu_last_fallback_reason()
+        );
+        assert_rigid_poses_match(
+            &cpu.gpu_vertex_poses(),
+            &gpu.gpu_vertex_poses(),
+            cpu.body_count(),
+            2e-2,
+            2e-2,
+            "separated step",
+        );
     }
 }

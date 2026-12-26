@@ -347,61 +347,92 @@ mod weighted_rigid_fixture {
         /// Build the weighted rigid-endpoint scene; `mu` sets contact friction.
         #[doc(hidden)]
         pub(crate) fn weighted_rigid_test_engine(dynamic_rigid: bool, mu: [f32; 2]) -> Self {
-            let mut engine = crate::avbd::AvbdEngine::new(glam::Vec3::new(0.0, -9.81, 0.0));
-            let mut cloth_desc = ClothDesc::new(glam::Vec3::new(0.0, 1.4, 0.0), 5, 5);
-            cloth_desc.spacing = 0.12;
-            cloth_desc.bending = 0.02;
-            cloth_desc.pin = crate::soft::ClothPin::None;
-            let mut cloth = DeformableBody::cloth_grid(cloth_desc);
-            for r in 0..5 {
-                for c in 0..5 {
-                    let index = r * 5 + c;
-                    cloth.set_position(
-                        index,
-                        glam::Vec3::new(c as f32 * 0.12, 1.4, r as f32 * 0.12),
-                    );
-                    if r == 0 || r == 4 {
-                        cloth.pin(index);
-                    }
+            weighted_rigid_scene(dynamic_rigid, mu, 0.004, 0.0, 0.0)
+        }
+
+        /// Same scene as [`Self::weighted_rigid_test_engine`], with a positive
+        /// step-start gap (`c0 > 0`), a closing particle velocity and an
+        /// off-axis material anchor so the separated damper's rigid lever
+        /// inertia is non-zero (#629). The touching fixture places
+        /// `pb = pa + n·0.004`, which makes `c0` negative.
+        #[doc(hidden)]
+        pub(crate) fn weighted_rigid_separated_test_engine() -> Self {
+            weighted_rigid_scene(true, [0.5, 0.5], -0.03, 3.0, 0.04)
+        }
+    }
+
+    /// Shared builder for the touching and separated weighted-rigid fixtures.
+    fn weighted_rigid_scene(
+        dynamic_rigid: bool,
+        mu: [f32; 2],
+        gap: f32,
+        approach_speed: f32,
+        lever_offset: f32,
+    ) -> crate::avbd::AvbdEngine {
+        let mut engine = crate::avbd::AvbdEngine::new(glam::Vec3::new(0.0, -9.81, 0.0));
+        let mut cloth_desc = ClothDesc::new(glam::Vec3::new(0.0, 1.4, 0.0), 5, 5);
+        cloth_desc.spacing = 0.12;
+        cloth_desc.bending = 0.02;
+        cloth_desc.pin = crate::soft::ClothPin::None;
+        let mut cloth = DeformableBody::cloth_grid(cloth_desc);
+        for r in 0..5 {
+            for c in 0..5 {
+                let index = r * 5 + c;
+                cloth.set_position(
+                    index,
+                    glam::Vec3::new(c as f32 * 0.12, 1.4, r as f32 * 0.12),
+                );
+                if r == 0 || r == 4 {
+                    cloth.pin(index);
                 }
             }
-            cloth.contact_radius = 0.0;
-            cloth.friction = 0.6;
-            engine.add_deformable(cloth);
-            let mut tet =
-                DeformableBody::tet_cube(TetDesc::new(glam::Vec3::new(1.7, 1.1, -0.15), 0.2, 1));
-            tet.contact_radius = 0.0;
-            tet.friction = 0.6;
-            engine.add_deformable(tet);
-
-            let pa1 = {
-                let p = |i: usize| engine.deformables[0].positions[i];
-                p(11) * 0.4 + p(12) * 0.4 + p(16) * 0.2
-            };
-            let pa2 = {
-                let p = |i: usize| engine.deformables[1].positions[i];
-                p(0) * 0.3 + p(1) * 0.4 + p(2) * 0.3
-            };
-            let sides = [
-                &[(0, 11, 0.4), (0, 12, 0.4), (0, 16, 0.2)][..],
-                &[(1, 0, 0.3), (1, 1, 0.4), (1, 2, 0.3)][..],
-            ];
-            for (idx, (pa, n)) in [
-                (pa1, glam::Vec3::new(0.15, -0.98, 0.1).normalize()),
-                (pa2, glam::Vec3::new(0.2, -0.96, 0.15).normalize()),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let pb = pa + n * 0.004;
-                let center = pb - n * 0.09;
-                let body = weighted_rigid_test_body(center, idx == 1, dynamic_rigid);
-                let anchor = body.orientation.inverse() * (pb - center);
-                let body_index = engine.bodies.len() as u32;
-                crate::engine::PhysicsEngine::add_body(&mut engine, body);
-                engine.add_weighted_rigid_test_contact(sides[idx], body_index, anchor, n, 0.0, mu);
-            }
-            engine
         }
+        cloth.contact_radius = 0.0;
+        cloth.friction = 0.6;
+        engine.add_deformable(cloth);
+        let mut tet =
+            DeformableBody::tet_cube(TetDesc::new(glam::Vec3::new(1.7, 1.1, -0.15), 0.2, 1));
+        tet.contact_radius = 0.0;
+        tet.friction = 0.6;
+        engine.add_deformable(tet);
+
+        let pa1 = {
+            let p = |i: usize| engine.deformables[0].positions[i];
+            p(11) * 0.4 + p(12) * 0.4 + p(16) * 0.2
+        };
+        let pa2 = {
+            let p = |i: usize| engine.deformables[1].positions[i];
+            p(0) * 0.3 + p(1) * 0.4 + p(2) * 0.3
+        };
+        let sides = [
+            &[(0, 11, 0.4), (0, 12, 0.4), (0, 16, 0.2)][..],
+            &[(1, 0, 0.3), (1, 1, 0.4), (1, 2, 0.3)][..],
+        ];
+        for (idx, (pa, n)) in [
+            (pa1, glam::Vec3::new(0.15, -0.98, 0.1).normalize()),
+            (pa2, glam::Vec3::new(0.2, -0.96, 0.15).normalize()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pb = pa + n * gap;
+            let mut tangent = n.cross(glam::Vec3::Y);
+            if tangent.length_squared() < 1.0e-8 {
+                tangent = n.cross(glam::Vec3::X);
+            }
+            let center = pb - n * 0.09 + tangent.normalize() * lever_offset;
+            let body = weighted_rigid_test_body(center, idx == 1, dynamic_rigid);
+            let anchor = body.orientation.inverse() * (pb - center);
+            let body_index = engine.bodies.len() as u32;
+            crate::engine::PhysicsEngine::add_body(&mut engine, body);
+            engine.add_weighted_rigid_test_contact(sides[idx], body_index, anchor, n, 0.0, mu);
+            if approach_speed > 0.0 {
+                let closing = -n * approach_speed;
+                for &(body, particle, _) in sides[idx] {
+                    engine.deformables[body as usize].set_velocity(particle as usize, closing);
+                }
+            }
+        }
+        engine
     }
 }

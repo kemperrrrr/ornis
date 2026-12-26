@@ -1002,6 +1002,54 @@ fn world_inertia_apply(inertia: [f32; 3], rot: [f32; ROT_LANES as usize], v: [f3
     quat_apply(rot, scaled)
 }
 
+/// Apply `I_world⁻¹` to a world vector: `R·(I⁻¹ ⊙ (Rᵀ·v))`.
+///
+/// A non-positive diagonal entry contributes `0` on that body axis, matching
+/// a static or degenerate inertia lane.
+#[inline(always)]
+fn world_inertia_inverse_apply(
+    inertia: [f32; 3],
+    rot: [f32; ROT_LANES as usize],
+    v: [f32; 3],
+) -> [f32; 3] {
+    let conj = [-rot[0], -rot[1], -rot[2], rot[3]];
+    let local = quat_apply(conj, v);
+    let mut scaled = [0.0f32; LINEAR_DOFS as usize];
+    if inertia[0] > 0.0 {
+        scaled[0] = local[0] / inertia[0];
+    }
+    if inertia[1] > 0.0 {
+        scaled[1] = local[1] / inertia[1];
+    }
+    if inertia[2] > 0.0 {
+        scaled[2] = local[2] / inertia[2];
+    }
+    quat_apply(rot, scaled)
+}
+
+/// Inverse effective mass of a rigid body along `n` at world lever `r`:
+/// `inv_m + n · ((I⁻¹ (r × n)) × r)`.
+///
+/// Shared by the device weighted separated damper and the CPU colour-ordered
+/// reference so both match `SoftContact::damper_penalty`. Static and kinematic
+/// bodies (`inv_mass <= 0`) are infinitely heavy and contribute `0`.
+#[inline(always)]
+pub fn rigid_inverse_mass(
+    inv_mass: f32,
+    inertia: [f32; 3],
+    rot: [f32; ROT_LANES as usize],
+    n: [f32; 3],
+    r: [f32; 3],
+) -> f32 {
+    if inv_mass <= 0.0 {
+        return 0.0;
+    }
+    let torque = cross3(r, n);
+    let angular = world_inertia_inverse_apply(inertia, rot, torque);
+    let spin = cross3(angular, r);
+    inv_mass + dot3(n[0], n[1], n[2], spin[0], spin[1], spin[2])
+}
+
 /// Stamp the angular inertial block `R·diag(I)·Rᵀ/dt²` into `h`.
 ///
 /// The full world tensor, not the body-frame diagonal: a rotated
@@ -2001,6 +2049,10 @@ fn stamp_weighted_axis(
 }
 
 /// Separated-contact damper of a weighted pair (#350 M4, rigid side B in #629).
+///
+/// The reduced inverse mass is `Σ w² inv_mass` of the particle sides plus, when
+/// `b_count == 0`, [`rigid_inverse_mass`] of the rigid endpoint at the live
+/// material anchor. That matches the CPU `SoftContact::damper_penalty`.
 #[inline(always)]
 // qual:allow(srp, max_parameters=15) reason: "three shader resources, block/residual, pair/side context, normal residual, participant form and timestep"
 #[allow(clippy::too_many_arguments)]
@@ -2024,7 +2076,23 @@ fn stamp_weighted_separated<A: StorageAccess, S: StorageAccess>(
     let mut inv_mass_sum = side_inv_mass(systems, scene, sides_off, pair.a_start, pair.a_count)
         + side_inv_mass(systems, scene, sides_off, pair.b_start, pair.b_count);
     if pair.b_count == 0 {
-        inv_mass_sum += systems.load(pair.b_body * MULTI_SYSTEM_WORDS + INV_MASS_WORD);
+        // CPU `damper_penalty` uses `rigid_inverse_mass`: linear `inv_m` plus
+        // the lever inertia `n · ((I⁻¹ (r × n)) × r)`, not `inv_m` alone.
+        let body = pair.b_body;
+        let base = body * MULTI_SYSTEM_WORDS;
+        let q = load_quat(poses, body * POSE_STRIDE + POSE_ROT_OFFSET);
+        let r = quat_apply(q, rb_local);
+        inv_mass_sum += rigid_inverse_mass(
+            systems.load(base + INV_MASS_WORD),
+            [
+                systems.load(base),
+                systems.load(base + 1),
+                systems.load(base + 2),
+            ],
+            q,
+            pair.n,
+            r,
+        );
     }
     let va = side_velocity(systems, scene, sides_off, pair.a_start, pair.a_count);
     let vb = if pair.b_count == 0 {
@@ -5167,6 +5235,47 @@ mod tests {
         contact.inv_mass_sum = 0.0;
         let (live, _, _) = separated_damper(contact, -0.01);
         assert!(!live);
+    }
+
+    #[test]
+    fn rigid_inverse_mass_matches_the_cpu_lever_formula() {
+        let identity = [0.0f32, 0.0, 0.0, 1.0];
+        assert_eq!(
+            rigid_inverse_mass(
+                0.0,
+                [1.0, 1.0, 1.0],
+                identity,
+                [0.0, 1.0, 0.0],
+                [0.1, 0.0, 0.0]
+            ),
+            0.0,
+            "static bodies contribute no inverse mass"
+        );
+        // Sphere: I = diag(0.4 m r²) with m = 1.5, r = 0.09, inv_m = 1/1.5.
+        let mass = 1.5f32;
+        let radius = 0.09f32;
+        let inertia = [0.4 * mass * radius * radius; 3];
+        let inv_mass = 1.0 / mass;
+        let n = [0.0f32, 1.0, 0.0];
+        let r = [0.05f32, 0.0, 0.0];
+        let w = rigid_inverse_mass(inv_mass, inertia, identity, n, r);
+        // n · ((I⁻¹ (r × n)) × r) = |r × n|² / I for isotropic I, r ⟂ n.
+        let lever2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+        let expected = inv_mass + lever2 / inertia[0];
+        assert!(
+            (w - expected).abs() <= 1e-5,
+            "isotropic lever inverse mass {w} vs {expected}"
+        );
+        assert!(
+            w > inv_mass + 1e-4,
+            "the inertia lever term must increase the inverse mass, got {w} vs inv_m {inv_mass}"
+        );
+        // A centred contact has r × n = 0, so only the linear inverse mass remains.
+        let centred = rigid_inverse_mass(inv_mass, inertia, identity, n, [0.0, 0.09, 0.0]);
+        assert!(
+            (centred - inv_mass).abs() <= 1e-6,
+            "centred contact inverse mass {centred} vs {inv_mass}"
+        );
     }
 
     #[test]

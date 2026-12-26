@@ -360,6 +360,12 @@ active-100k) и #112.
   `q·anchor` и знаком `-1`. В `cs_main_scene_dual` взвешенный dual берёт ту
   же разность по нормали и касательным. CPU colour-ordered референс
   (`avbd_deform_reference_*`) дополнен rigid-стороной B.
+  Separated-демпфер rigid-стороны берёт ту же `rigid_inverse_mass`, что CPU
+  (`inv_m + n · ((I⁻¹ (r × n)) × r)`). Штатный narrowphase
+  (`generate_particle_rigid`) по-прежнему создаёт только одночастичный
+  контакт с весом 1; взвешенные rigid-контакты в тестах подставляются через
+  `extra_soft_contacts`. Генерация таких контактов в narrowphase — follow-up
+  #349 / #350 после #629.
 
 ## Актуализация 2026-09-20: SI-переименование, GameWorld, иерархия физики, xtask e2e
 

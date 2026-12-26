@@ -9,7 +9,7 @@ use crate::gpu::GpuAvbdPose;
 use ornis_gpu_avbd::{
     ALPHA, C_EPS, MARGIN, PENALTY_MAX, SCENE_PAIR_B, SCENE_PAIR_POINT_COUNT,
     SCENE_PAIR_POINT_START, SCENE_PAIR_WORDS, SCENE_POINT_LAM, SCENE_POINT_PEN, SCENE_POINT_WORDS,
-    contact_force,
+    contact_force, quat_apply, rigid_inverse_mass,
 };
 
 use super::frame::{
@@ -139,7 +139,15 @@ impl Sweep<'_> {
             inv_mass_sum: self.side_inv_mass(words, a_start, a_count)
                 + self.side_inv_mass(words, b_start, b_count)
                 + if b_count == 0 {
-                    self.systems[b_body].mass.inv_mass
+                    let system = &self.systems[b_body];
+                    let lever = quat_apply(poses[b_body].orientation, rb_local);
+                    rigid_inverse_mass(
+                        system.mass.inv_mass,
+                        system.mass.inertia,
+                        poses[b_body].orientation,
+                        frame.n,
+                        lever,
+                    )
                 } else {
                     0.0
                 },
