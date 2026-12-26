@@ -2475,7 +2475,7 @@ fn contact_dual_lane<A: StorageAccess>(
         a_count: side_a_count,
         b_start: side_b_start,
         b_count: side_b_count,
-        b_body: b_body,
+        b_body,
         point_start,
         point_count,
         n,
