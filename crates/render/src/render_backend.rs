@@ -153,7 +153,9 @@ pub const MESHLET_CULLING_ENV: &str = "ORNIS_MESHLET_CULLING";
 #[must_use]
 pub fn meshlet_culling_for(value: Option<&str>) -> bool {
     matches!(
-        value.map(|spec| spec.trim().to_ascii_lowercase()).as_deref(),
+        value
+            .map(|spec| spec.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("1" | "on" | "true")
     )
 }

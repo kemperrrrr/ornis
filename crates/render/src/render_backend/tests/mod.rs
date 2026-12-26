@@ -472,7 +472,10 @@ fn meshlet_culling_defaults_off_and_env_opts_in() {
         assert!(!meshlet_culling_for(Some(name)), "{name}");
     }
     let env = std::env::var(MESHLET_CULLING_ENV).ok();
-    assert_eq!(meshlet_culling_from_env(), meshlet_culling_for(env.as_deref()));
+    assert_eq!(
+        meshlet_culling_from_env(),
+        meshlet_culling_for(env.as_deref())
+    );
 }
 
 #[test]
