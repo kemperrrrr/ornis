@@ -56,9 +56,7 @@ impl DagBench {
     /// The bench on the test device; [`None`] (gate `name` skipped)
     /// without an adapter.
     fn new(name: &str) -> Option<Self> {
-        let Some((device, queue)) = bench_device(name) else {
-            return None;
-        };
+        let (device, queue) = bench_device(name)?;
         let (mesh, set) = sphere_batch(&device);
         Some(Self {
             device,
