@@ -112,8 +112,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let kind = match ty {
             Ty::Float => naga::ScalarKind::Float,
             Ty::I32 => naga::ScalarKind::Uint,
-            // A byte value is a zero-extended word, so it spills as one.
-            Ty::I8 => naga::ScalarKind::Uint,
+            // A byte or 24-bit value is a zero-extended word, so it spills as one.
+            Ty::I8 | Ty::I24 => naga::ScalarKind::Uint,
             // A pointer phi carries the offset in words; the base is the same
             // for every incoming edge.
             Ty::Ptr => naga::ScalarKind::Uint,

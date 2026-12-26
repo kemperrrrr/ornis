@@ -555,6 +555,7 @@ impl Renderer3D {
         // Depth pre-passes for shadowed lights (no-op when none).
         self.render_shadows(device, encoder, mesh, instance_count);
         self.render_lighting(device, encoder, &g, &self.pbr_texture_view, None);
+        self.render_sky(device, encoder, &self.pbr_texture_view, g.depth);
         self.render_forward(
             encoder,
             &self.gbuffer.depth_view,

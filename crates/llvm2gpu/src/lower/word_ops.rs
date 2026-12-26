@@ -170,6 +170,54 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
+    /// `llvm.bitreverse.i32` / `llvm.bitreverse.i24`.
+    ///
+    /// WGSL `reverseBits` is 32-bit. An `i24` reverse is that result shifted
+    /// down by the eight bits LLVM dropped when it narrowed the value.
+    pub(crate) fn bit_reverse(
+        &mut self,
+        out: &mut naga::Block,
+        callee: &str,
+        args: &[Operand],
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        let Some(first) = args.first() else {
+            return Err(TranslateError::unsupported());
+        };
+        if args.len() != 1 {
+            return Err(TranslateError::unsupported());
+        }
+        let value = self.operand(out, first)?;
+        let name = crate::symbol::imported(callee);
+        // Mask before the reverse: WGSL `reverseBits` is 32-bit, so a dirty
+        // high byte would land in the low bits of an `i24` result.
+        let value = if name.ends_with(".i24") {
+            self.mask_u24(out, value)
+        } else {
+            value
+        };
+        let reversed = self.expr(
+            out,
+            naga::Expression::Math {
+                fun: naga::MathFunction::ReverseBits,
+                arg: value,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            },
+        );
+        if name.ends_with(".i32") {
+            return Ok(reversed);
+        }
+        if name.ends_with(".i24") {
+            let shift = self.u32_literal(out, super::memory::I24_REVERSE_SHIFT);
+            return Ok(self.binary(out, naga::BinaryOperator::ShiftRight, reversed, shift));
+        }
+        Err(TranslateError::UnsupportedType(format!(
+            "{}: `{name}` is outside the subset — bit reverse is carried for `i32` and `i24`",
+            crate::site::describe()
+        )))
+    }
+
     /// `llvm.ctlz`/`cttz`/`ctpop` over the module's 32-bit word.
     ///
     /// The intrinsic may be wider than the shader's word (`i64` in a `f32`

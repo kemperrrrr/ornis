@@ -1315,6 +1315,36 @@ impl AmbientDesc {
 /// Default ambient multiplier of a scene without an `Ambient` component.
 pub const DEFAULT_AMBIENT: [f32; 3] = [0.10, 0.10, 0.15];
 
+/// Authored sky / environment map. Default is off, so a scene without a
+/// `Sky` component keeps the master black-clear path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "Sky")]
+pub struct SkyDesc {
+    /// `off`, `hdri`, or `procedural`.
+    pub mode: String,
+    /// Equirectangular `.hdr` / `.exr` path when [`Self::mode`] is `hdri`.
+    pub hdri: String,
+    /// Preetham turbidity for the procedural sky.
+    pub turbidity: f32,
+    /// Linear radiance scale.
+    pub intensity: f32,
+    /// Cube face edge in texels.
+    pub face_size: u32,
+}
+
+impl Default for SkyDesc {
+    /// Sky off: no cube, no skybox.
+    fn default() -> Self {
+        Self {
+            mode: "off".to_owned(),
+            hdri: String::new(),
+            turbidity: 2.5,
+            intensity: 1.0,
+            face_size: 32,
+        }
+    }
+}
+
 /// Environment of a scene read from its components (ADR 0002).
 ///
 /// This is the single runtime view: the loader materializes legacy root
@@ -1331,6 +1361,8 @@ pub struct EnvironmentDesc {
     /// component. Further active cameras render too (#490), but the
     /// environment carries only the primary one.
     pub camera: Option<CameraDesc>,
+    /// Sky / environment map (`Sky` component, or off).
+    pub sky: SkyDesc,
 }
 
 impl Default for EnvironmentDesc {
@@ -1341,6 +1373,7 @@ impl Default for EnvironmentDesc {
             ambient: AmbientDesc::default(),
             lights: Vec::new(),
             camera: None,
+            sky: SkyDesc::default(),
         }
     }
 }
@@ -2792,6 +2825,7 @@ impl Scene {
                     lights
                 },
                 camera: select_active_camera(&cameras),
+                sky: first_sky(self),
             },
             parts => parts.lenient(self),
         }
@@ -2828,6 +2862,7 @@ impl Scene {
                 lights
             },
             camera: select_active_camera(&cameras),
+            sky: first_sky(self),
         })
     }
 
@@ -3034,8 +3069,18 @@ impl EnvironmentParts {
             ambient,
             lights,
             camera,
+            sky: first_sky(scene),
         }
     }
+}
+
+/// First `Sky` component, or the off default.
+fn first_sky(scene: &Scene) -> SkyDesc {
+    scene
+        .component_values::<SkyDesc>("Sky")
+        .ok()
+        .and_then(|values| values.into_iter().next())
+        .unwrap_or_default()
 }
 
 /// Display label for error messages: the stable id, or the name before ids

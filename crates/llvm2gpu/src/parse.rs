@@ -64,6 +64,12 @@ pub(super) enum Ty {
     /// rejected: only [`Instr::Cast`], `phi`, `select`, calls, returns, and
     /// `switch` carry the type.
     I8,
+    /// `i24`.
+    ///
+    /// LLVM emits this width when it bit-reverses a value whose high bits it
+    /// proved zero (the Van der Corput radical inverse of a small index). The
+    /// 24-bit value is carried as a zero-extended word, like [`Ty::I8`].
+    I24,
     /// `i1`.
     I1,
     /// A literal `{ float, float }` aggregate.
@@ -784,6 +790,7 @@ fn parse_ty(word: &str) -> Result<Ty, TranslateError> {
         "float" => Ok(Ty::Float),
         "i32" => Ok(Ty::I32),
         "i8" => Ok(Ty::I8),
+        "i24" => Ok(Ty::I24),
         "i1" => Ok(Ty::I1),
         "void" => Ok(Ty::Void),
         "ptr" => Ok(Ty::Ptr),
@@ -802,6 +809,7 @@ impl Ty {
             Ty::Float => "float",
             Ty::I32 => "i32",
             Ty::I8 => "i8",
+            Ty::I24 => "i24",
             Ty::I1 => "i1",
             Ty::FloatPair => "{ float, float }",
             Ty::Void => "void",
@@ -942,6 +950,8 @@ fn parse_term(line: &str) -> Result<Option<Terminator>, TranslateError> {
 
 /// Mask that folds an `i8` literal into the byte the translator carries.
 const BYTE_VALUE_MASK: u32 = 0xFF;
+/// Mask of a 24-bit value carried in one word.
+const I24_VALUE_MASK: u32 = 0x00FF_FFFF;
 
 /// `i32 %x, label %default [ i32 0, label %a i32 1, label %b ]`.
 ///
@@ -1790,7 +1800,7 @@ fn is_flag(token: &str) -> bool {
 fn is_type_token(token: &str) -> bool {
     matches!(
         token.trim_end_matches(','),
-        "float" | "i1" | "i8" | "i32" | "void" | "ptr"
+        "float" | "i1" | "i8" | "i24" | "i32" | "void" | "ptr"
     )
 }
 
@@ -1979,6 +1989,7 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
 fn canonical_i8(ty: Ty, operand: Operand) -> Operand {
     match (ty, operand) {
         (Ty::I8, Operand::U32(value)) => Operand::U32(value & BYTE_VALUE_MASK),
+        (Ty::I24, Operand::U32(value)) => Operand::U32(value & I24_VALUE_MASK),
         (_, operand) => operand,
     }
 }
@@ -1996,7 +2007,7 @@ fn parse_typed_operand(word: &str, ty: Ty) -> Result<Operand, TranslateError> {
     Ok(match ty {
         Ty::Float => Operand::F32(0.0),
         Ty::I1 => Operand::Bool(false),
-        Ty::I8 | Ty::I32 | Ty::Ptr => Operand::U32(0),
+        Ty::I8 | Ty::I24 | Ty::I32 | Ty::Ptr => Operand::U32(0),
         Ty::FloatPair => {
             return Err(TranslateError::UnsupportedType(format!(
                 "{}: an aggregate `poison`/`undef` has no scalar zero; insert both \
@@ -2168,12 +2179,15 @@ fn parse_cast(dst: &str, tokens: &[String]) -> Result<Option<Instr>, TranslateEr
 /// The width changes the one-word representation can express.
 fn check_cast(op: CastOp, opcode: &str, from: Ty, to: Ty) -> Result<(), TranslateError> {
     let allowed = match op {
-        CastOp::Zext => matches!((from, to), (Ty::I1, Ty::I8 | Ty::I32) | (Ty::I8, Ty::I32)),
+        CastOp::Zext => matches!(
+            (from, to),
+            (Ty::I1, Ty::I8 | Ty::I32) | (Ty::I8, Ty::I32) | (Ty::I24, Ty::I32)
+        ),
         CastOp::Sext => matches!((from, to), (Ty::I8, Ty::I32)),
         CastOp::Trunc => {
             matches!(
                 (from, to),
-                (Ty::I8 | Ty::I32, Ty::I8) | (Ty::I8 | Ty::I32, Ty::I1)
+                (Ty::I8 | Ty::I32, Ty::I8) | (Ty::I8 | Ty::I32, Ty::I1) | (Ty::I32, Ty::I24)
             )
         }
     };
@@ -2182,7 +2196,7 @@ fn check_cast(op: CastOp, opcode: &str, from: Ty, to: Ty) -> Result<(), Translat
     }
     Err(TranslateError::UnsupportedType(format!(
         "{}: `{opcode} {} to {}` is outside the subset — the translator carries `i1`, \
-         `i8` and `i32` in one 32-bit word, so only those widths can be widened or \
+         `i8`, `i24` and `i32` in one 32-bit word, so only those widths can be widened or \
          truncated",
         crate::site::describe(),
         from.spelling(),

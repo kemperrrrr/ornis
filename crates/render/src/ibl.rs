@@ -8,6 +8,17 @@
 
 use ornis_core::units::{Clamped01, Color, UnitVec3};
 
+/// Why [`EnvironmentCube::from_faces`] rejected the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CubeBuildError {
+    /// Face size 0 has no texels.
+    #[error("environment cube face size must be at least 1")]
+    EmptyFace,
+    /// A face did not contain `face_size²` texels.
+    #[error("environment cube face length mismatch")]
+    FaceLength,
+}
+
 /// Cube faces in wgpu / GL order: +X, −X, +Y, −Y, +Z, −Z.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CubeFace {
@@ -82,6 +93,20 @@ impl EnvironmentCube {
     pub fn with_solid_face(mut self, face: CubeFace, color: Color) -> Self {
         self.faces[face.index() as usize] = solid_face(self.size, color);
         self
+    }
+
+    /// Cube from six faces of `face_size²` linear texels.
+    ///
+    /// # Errors
+    ///
+    /// [`CubeBuildError`] when `face_size` is 0 or a face is the wrong length.
+    pub fn from_faces(face_size: u32, faces: [Vec<Color>; 6]) -> Result<Self, CubeBuildError> {
+        cube_from_faces(face_size, faces)
+    }
+
+    /// Linear texel at `(x, y)` of `face`.
+    pub fn texel(&self, face: CubeFace, x: u32, y: u32) -> Color {
+        self.faces[face.index() as usize][index_of(self.size, x, y)]
     }
 
     /// Texels along one edge.
@@ -248,6 +273,23 @@ pub(crate) const fn lut_staging_bytes() -> u64 {
 /// Byte length of one 1×1 black cube face in the staging buffer.
 pub(crate) const fn black_face_bytes() -> u64 {
     face_row_stride() as u64
+}
+
+fn cube_from_faces(
+    face_size: u32,
+    faces: [Vec<Color>; 6],
+) -> Result<EnvironmentCube, CubeBuildError> {
+    if face_size == 0 {
+        return Err(CubeBuildError::EmptyFace);
+    }
+    let expected = face_len(face_size);
+    if faces.iter().any(|face| face.len() != expected) {
+        return Err(CubeBuildError::FaceLength);
+    }
+    Ok(EnvironmentCube {
+        size: face_size,
+        faces,
+    })
 }
 
 fn filled(size: u32, color: Color) -> EnvironmentCube {
@@ -578,7 +620,7 @@ fn collect_mips(env: &EnvironmentCube) -> Vec<EnvironmentCube> {
     mips
 }
 
-fn mip_count(size: u32) -> u32 {
+pub(crate) fn mip_count(size: u32) -> u32 {
     let mut count = 1u32;
     let mut side = size.max(1);
     while side > 1 {
@@ -597,11 +639,11 @@ fn prefilter_level(env: &EnvironmentCube, index: u32) -> EnvironmentCube {
     )
 }
 
-fn level_size(base: u32, index: u32) -> u32 {
+pub(crate) fn level_size(base: u32, index: u32) -> u32 {
     (base >> index).max(1)
 }
 
-fn level_roughness(index: u32, levels: u32) -> f32 {
+pub(crate) fn level_roughness(index: u32, levels: u32) -> f32 {
     if levels <= 1 {
         0.0
     } else {
@@ -657,7 +699,7 @@ fn filter_texel(
     color_from_vec(filter_direction(env, dir, roughness))
 }
 
-fn texel_direction(face: CubeFace, size: u32, x: u32, y: u32) -> glam::Vec3 {
+pub(crate) fn texel_direction(face: CubeFace, size: u32, x: u32, y: u32) -> glam::Vec3 {
     face_direction(face, axis_coord(x, size), axis_coord(y, size))
 }
 
@@ -1117,6 +1159,42 @@ pub(crate) fn upload_targets(
         None => upload_black(device, queue),
         Some(env) => upload_env(device, queue, env),
     }
+}
+
+/// Upload a pre-baked split-sum pair. The BRDF LUT stays the CPU bake.
+pub(crate) fn upload_baked(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    irradiance: &EnvironmentCube,
+    prefilter: &[EnvironmentCube],
+) -> IblTargets {
+    let mips = prefilter.len().max(1) as u32;
+    let face = prefilter
+        .first()
+        .map(EnvironmentCube::face_size)
+        .unwrap_or(1);
+    let targets = IblTargets {
+        prefilter: create_cube(device, "ibl prefilter", face, mips),
+        prefilter_view: placeholder_view(device),
+        irradiance: create_cube(device, "ibl irradiance", irradiance.face_size(), 1),
+        irradiance_view: placeholder_view(device),
+        lut: create_lut(device),
+        lut_view: placeholder_view(device),
+        sampler: ibl_sampler(device),
+        weight: 1.0,
+        max_mip: max_mip_from_count(mips),
+    }
+    .attach_views();
+    write_chain(queue, &targets.prefilter, prefilter);
+    write_cube_mip(queue, &targets.irradiance, irradiance, 0);
+    let lut = bake_brdf_lut(LUT_SIDE);
+    queue.write_texture(
+        lut_copy(&targets.lut),
+        &lut_bytes(&lut),
+        lut_layout(),
+        lut_extent(),
+    );
+    targets
 }
 
 fn upload_black(device: &wgpu::Device, queue: &wgpu::Queue) -> IblTargets {

@@ -6,7 +6,7 @@
 //! [`Lowerer::emit_cast`] is the backstop for a pair that slips through.
 
 use super::lowerer::Lowerer;
-use super::memory::{BYTE_BITS, BYTE_MASK, WORD_BITS};
+use super::memory::{BYTE_BITS, BYTE_MASK, I24_MASK, WORD_BITS};
 use crate::error::TranslateError;
 use crate::parse::{CastOp, Instr, Operand, Ty};
 
@@ -18,6 +18,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
         let mask = self.u32_literal(out, BYTE_MASK);
+        self.binary(out, naga::BinaryOperator::And, value, mask)
+    }
+
+    /// The low 24 bits of a word, zero-extended: the canonical `i24` value.
+    pub(crate) fn mask_u24(
+        &mut self,
+        out: &mut naga::Block,
+        value: naga::Handle<naga::Expression>,
+    ) -> naga::Handle<naga::Expression> {
+        let mask = self.u32_literal(out, I24_MASK);
         self.binary(out, naga::BinaryOperator::And, value, mask)
     }
 
@@ -183,6 +193,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let value = match (op, from, to) {
             (CastOp::Zext, Ty::I8, Ty::I32) | (CastOp::Trunc, Ty::I32 | Ty::I8, Ty::I8) => {
                 self.mask_u8(out, value)
+            }
+            (CastOp::Zext, Ty::I24, Ty::I32) | (CastOp::Trunc, Ty::I32, Ty::I24) => {
+                self.mask_u24(out, value)
             }
             (CastOp::Sext, Ty::I8, Ty::I32) => self.sign_extend_u8(out, value),
             (CastOp::Trunc, Ty::I32 | Ty::I8, Ty::I1) => self.low_bit(out, value),
