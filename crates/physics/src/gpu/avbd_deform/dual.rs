@@ -16,25 +16,22 @@ impl Sweep<'_> {
         if words[base + SCENE_PAIR_DUAL_OWNER as usize] <= FLAG_BIAS {
             return;
         }
-        let a = words[base + SCENE_PAIR_A as usize] as u32 as usize;
-        let b = words[base + SCENE_PAIR_B as usize] as u32 as usize;
+        let hdr = super::frame::PairHeader::load(words, base);
+        let (a, b) = (hdr.a, hdr.b);
         let frame = ContactFrame::load(words, base);
-        let point_start = words[base + SCENE_PAIR_POINT_START as usize] as u32 as usize;
-        let point_count = words[base + SCENE_PAIR_POINT_COUNT as usize] as u32 as usize;
-        let a_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize] as u32;
-        let b_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
-        let weighted = a_count + b_count > 0;
+        let (point_start, point_count) = (hdr.point_start, hdr.point_count);
+        let ranges = hdr.ranges;
+        let weighted = ranges.a_count + ranges.b_count > 0;
         for point in 0..point_count {
             let point_base = self.points_off + (point_start + point) * SCENE_POINT_WORDS as usize;
             let delta = if weighted {
-                let a_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A as usize] as u32;
-                let b_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B as usize] as u32;
-                let rb_local = self.point_rb_local(words, point_start + point);
-                let axis = |u: [f32; LINEAR]| {
-                    self.axis_delta(words, poses, a_start, a_count, u)
-                        - self.side_b_axis_delta(words, poses, b_start, b_count, b, rb_local, u)
-                };
-                [axis(frame.n), axis(frame.t1), axis(frame.t2)]
+                let rb_local =
+                    super::frame::point_rb_local(words, self.points_off, point_start + point);
+                [
+                    self.weighted_axis_delta(words, poses, ranges, b, rb_local, frame.n),
+                    self.weighted_axis_delta(words, poses, ranges, b, rb_local, frame.t1),
+                    self.weighted_axis_delta(words, poses, ranges, b, rb_local, frame.t2),
+                ]
             } else {
                 [
                     (poses[a].position[0] - self.systems[a].pos0[0])
@@ -47,6 +44,26 @@ impl Sweep<'_> {
             };
             dual_point(words, point_base, frame, delta, weighted);
         }
+    }
+
+    /// Axis displacement `(A − B)` along `u` of a weighted pair: particle side
+    /// sums or the rigid material-anchor delta when `b_count == 0` (#629).
+    pub(super) fn weighted_axis_delta(
+        &self,
+        words: &[f32],
+        poses: &[GpuAvbdPose],
+        ranges: super::frame::SideRanges,
+        b_body: usize,
+        rb_local: [f32; LINEAR],
+        u: [f32; LINEAR],
+    ) -> f32 {
+        let a_delta = self.axis_delta(words, poses, ranges.a_start, ranges.a_count, u);
+        let b_delta = if ranges.b_count == 0 {
+            super::frame::rigid_anchor_delta(&self.systems[b_body], &poses[b_body], rb_local, u)
+        } else {
+            self.axis_delta(words, poses, ranges.b_start, ranges.b_count, u)
+        };
+        a_delta - b_delta
     }
 }
 

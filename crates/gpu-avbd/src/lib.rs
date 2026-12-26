@@ -2010,7 +2010,6 @@ fn stamp_weighted_separated<A: StorageAccess, S: StorageAccess>(
 /// `stamp_soft_contact_rows`. In a weighted pair `b_count == 0` always means a
 /// rigid side B: the host projection refuses an empty particle side otherwise.
 #[inline(always)]
-// qual:allow(complexity, max_cyclomatic=12) reason: "participant lookup, separated/touching branch and three live-row gates"
 // qual:allow(srp, max_parameters=10) reason: "three shader resources, the assembled block/residual, the pair context and the timestep"
 #[allow(clippy::too_many_arguments)]
 // qual:allow(test_quality, untested) reason: "shader helper; the weighted rigid contact parity tests run it through cs_main_multi"
@@ -2508,6 +2507,30 @@ struct PairSweep {
     sides_off: u32,
 }
 
+/// Load a weighted pair context from one packed pair record (#629).
+#[inline(always)]
+fn load_weighted_pair<S: StorageAccess>(
+    scene: &Storage<f32, 0, 7, S>,
+    pair_base: u32,
+) -> WeightedPair {
+    WeightedPair {
+        a_start: scene.load(pair_base + SCENE_PAIR_SIDE_A) as u32,
+        a_count: scene.load(pair_base + SCENE_PAIR_SIDE_A_COUNT) as u32,
+        b_start: scene.load(pair_base + SCENE_PAIR_SIDE_B) as u32,
+        b_count: scene.load(pair_base + SCENE_PAIR_SIDE_B_COUNT) as u32,
+        b_body: scene.load(pair_base + SCENE_PAIR_B) as u32,
+        point_start: scene.load(pair_base + SCENE_PAIR_POINT_START) as u32,
+        point_count: scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32,
+        n: load_vec3(scene, pair_base + SCENE_PAIR_N),
+        t1: load_vec3(scene, pair_base + SCENE_PAIR_T1),
+        mu: [
+            scene.load(pair_base + SCENE_PAIR_MU),
+            scene.load(pair_base + SCENE_PAIR_MU + 1),
+        ],
+        gap: scene.load(pair_base + SCENE_PAIR_GAP),
+    }
+}
+
 /// Stamp all contact rows for one body's CSR pair range from live poses.
 // qual:allow(complexity, max_cyclomatic=28) reason: "measured pair → point → separated/touching → friction/rolling row branching after extraction from cs_main_multi"
 // qual:allow(complexity, max_cognitive=88) reason: "measured pair → point → separated/touching → friction/rolling row branching after extraction from cs_main_multi"
@@ -2544,9 +2567,7 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
     let mut pair_index = 0u32;
     while pair_index < pair_count {
         let pair_base = (pair_start + pair_index) * SCENE_PAIR_WORDS;
-        let side_a_start = scene.load(pair_base + SCENE_PAIR_SIDE_A) as u32;
         let side_a_count = scene.load(pair_base + SCENE_PAIR_SIDE_A_COUNT) as u32;
-        let side_b_start = scene.load(pair_base + SCENE_PAIR_SIDE_B) as u32;
         let side_b_count = scene.load(pair_base + SCENE_PAIR_SIDE_B_COUNT) as u32;
         if side_a_count + side_b_count > 0 {
             // Weighted contact (#350 M4): the CPU soft-contact form with
@@ -2559,22 +2580,7 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
                 scene,
                 h,
                 b,
-                WeightedPair {
-                    a_start: side_a_start,
-                    a_count: side_a_count,
-                    b_start: side_b_start,
-                    b_count: side_b_count,
-                    b_body: scene.load(pair_base + SCENE_PAIR_B) as u32,
-                    point_start: scene.load(pair_base + SCENE_PAIR_POINT_START) as u32,
-                    point_count: scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32,
-                    n: load_vec3(scene, pair_base + SCENE_PAIR_N),
-                    t1: load_vec3(scene, pair_base + SCENE_PAIR_T1),
-                    mu: [
-                        scene.load(pair_base + SCENE_PAIR_MU),
-                        scene.load(pair_base + SCENE_PAIR_MU + 1),
-                    ],
-                    gap: scene.load(pair_base + SCENE_PAIR_GAP),
-                },
+                load_weighted_pair(scene, pair_base),
                 sides_off,
                 index,
                 dt,

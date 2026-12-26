@@ -1301,16 +1301,23 @@ mod tests {
     /// must not exceed the authoritative CPU sweep's. Contact counts differ
     /// across chaotic trajectories, so the depth is the quality claim; both
     /// counts are reported.
+    fn device_step_solver(
+        device: std::sync::Arc<wgpu::Device>,
+        queue: std::sync::Arc<wgpu::Queue>,
+    ) -> std::sync::Arc<WgpuAvbdMultiSolver> {
+        std::sync::Arc::new(
+            WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 256, 4096, 1 << 20)
+                .expect("multi solver"),
+        )
+    }
+
     #[test]
     fn mixed_pole_device_step_has_no_fallback() {
         let Some((device, queue)) = device() else {
             eprintln!("mixed_pole_device_step_has_no_fallback: no wgpu adapter — skipped");
             return;
         };
-        let solver = std::sync::Arc::new(
-            WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 256, 4096, 1 << 20)
-                .expect("multi solver"),
-        );
+        let solver = device_step_solver(device, queue);
         let dt = 1.0 / 60.0;
         let mut cpu = mixed_pole_engine();
         let mut gpu = mixed_pole_engine();
@@ -1434,6 +1441,44 @@ mod tests {
         }
     }
 
+    /// Compare dual `pen`/`λ` words of a device readback against the CPU dual
+    /// reference over `scene`; returns peak `|λ_0|` (#629).
+    fn assert_weighted_dual_words_match(
+        words: &[f32],
+        reference: &[f32],
+        scene: &crate::gpu::GpuContactScene,
+    ) -> f32 {
+        let point_words = SCENE_POINT_WORDS as usize;
+        let mut peak_lam = 0.0f32;
+        for point in 0..scene.points {
+            let base = scene.points_off + point * point_words;
+            peak_lam = peak_lam.max(words[base + SCENE_POINT_LAM as usize].abs());
+            for lane in 0..3 {
+                let p_off = base + SCENE_POINT_PEN as usize + lane;
+                assert!(
+                    (words[p_off] - reference[p_off]).abs() / reference[p_off].abs().max(1.0)
+                        <= 1e-4,
+                    "pen point {point}+{lane}: device {} vs reference {}",
+                    words[p_off],
+                    reference[p_off]
+                );
+                let l_off = base + SCENE_POINT_LAM as usize + lane;
+                // Normal force is `pen·cn + λ` with `pen` of order 8e3: a 1-ULP
+                // f32 association difference between host and shader
+                // `quat_apply` scales by `pen` to ~`1e-3` on `λ`. Band `2e-3`.
+                let diff =
+                    (words[l_off] - reference[l_off]).abs() / reference[l_off].abs().max(1.0);
+                assert!(
+                    diff <= 2e-3,
+                    "lambda point {point}+{lane}: device {} vs reference {}",
+                    words[l_off],
+                    reference[l_off]
+                );
+            }
+        }
+        peak_lam
+    }
+
     /// Weighted contacts with a rigid endpoint (#629): dual parity with
     /// friction, warm start and non-zero rigid anchor displacement for both a
     /// dynamic (rotated, moving) and a static rigid body.
@@ -1487,39 +1532,8 @@ mod tests {
             let scene_id = solver.upload_scene(&fixture.scene).expect("scene upload");
             solver.dual_update_scene(scene_id).expect("device dual");
             let readback = solver.download_scene(scene_id).expect("dual readback");
-            let point_words = SCENE_POINT_WORDS as usize;
-            let mut max = 0.0f32;
-            let mut peak_lam = 0.0f32;
-            for point in 0..fixture.scene.points {
-                let base = fixture.scene.points_off + point * point_words;
-                peak_lam = peak_lam.max(readback.words[base + SCENE_POINT_LAM as usize].abs());
-                for offset in [SCENE_POINT_PEN as usize] {
-                    for lane in 0..3 {
-                        let d = readback.words[base + offset + lane];
-                        let r = reference[base + offset + lane];
-                        let diff = (d - r).abs() / r.abs().max(1.0);
-                        assert!(
-                            diff <= 1e-4,
-                            "penalty dynamic={dynamic_rigid} mu={mu:?} point {point} word {offset}+{lane}: device {d} vs reference {r}"
-                        );
-                    }
-                }
-                for lane in 0..3 {
-                    let offset = SCENE_POINT_LAM as usize;
-                    let d = readback.words[base + offset + lane];
-                    let r = reference[base + offset + lane];
-                    // Normal force is `pen·cn + λ` with `pen` of order 8e3:
-                    // a 1-ULP f32 association difference between host and
-                    // shader `quat_apply` scales by `pen` to ~`1e-3` absolute
-                    // on `λ`. Band is `2e-3` relative with a `2e-3` floor.
-                    let diff = (d - r).abs() / r.abs().max(1.0);
-                    max = max.max(diff);
-                    assert!(
-                        diff <= 2e-3,
-                        "lambda dynamic={dynamic_rigid} mu={mu:?} point {point} lane {lane}: device {d} vs reference {r}"
-                    );
-                }
-            }
+            let peak_lam =
+                assert_weighted_dual_words_match(&readback.words, &reference, &fixture.scene);
             if dynamic_rigid {
                 assert!(
                     peak_lam > 0.1,
@@ -1586,10 +1600,7 @@ mod tests {
             eprintln!("weighted_rigid_device_step_has_no_fallback: no wgpu adapter — skipped");
             return;
         };
-        let solver = std::sync::Arc::new(
-            WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 256, 4096, 1 << 20)
-                .expect("multi solver"),
-        );
+        let solver = device_step_solver(device, queue);
         let dt = 1.0 / 60.0;
         for (dynamic_rigid, mu) in [(true, [0.5, 0.5]), (false, [0.5, 0.5])] {
             let mut cpu = AvbdEngine::weighted_rigid_test_engine(dynamic_rigid, mu);
