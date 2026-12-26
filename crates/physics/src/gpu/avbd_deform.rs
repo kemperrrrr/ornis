@@ -1571,9 +1571,13 @@ mod tests {
         let free_inputs = color_inputs(&free_staged);
         let free_poses = device_sweep(&free_solver, &free_inputs, &fixture, dt, 3);
         let mut rotated = false;
-        for rigid in 0..engine.body_count() {
-            assert!(free_poses[rigid].position.iter().all(|v| v.is_finite()));
-            if free_poses[rigid].orientation != fixture.poses[rigid].orientation {
+        for (free, initial) in free_poses
+            .iter()
+            .zip(&fixture.poses)
+            .take(engine.body_count())
+        {
+            assert!(free.position.iter().all(|v| v.is_finite()));
+            if free.orientation != initial.orientation {
                 rotated = true;
             }
         }

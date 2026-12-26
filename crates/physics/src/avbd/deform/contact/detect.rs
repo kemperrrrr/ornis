@@ -126,6 +126,7 @@ impl AvbdEngine {
             self.generate_particle_rigid(&flat, &grid, max_radius, &mut fresh);
         }
         #[cfg(test)]
+        #[cfg(feature = "gpu")]
         fresh.extend(self.extra_soft_contacts.iter().cloned());
         // Step-start residual, impact/rest classification and the initial
         // stiffness of every fresh row.
@@ -149,9 +150,10 @@ impl AvbdEngine {
     /// across steps through `generate_soft_contacts` and warm-started by its
     /// key (#629). `a` holds `(deformable_body, particle, weight)` triples.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    // qual:allow(srp, max_parameters=6) reason: "test fixture builder passes the weighted side, rigid body, anchor, normal, target and friction verbatim"
     pub(crate) fn add_weighted_rigid_test_contact(
         &mut self,
-        key_id: u32,
         a: &[(u32, u32, f32)],
         rigid_body: u32,
         anchor: Vec3,
@@ -159,6 +161,7 @@ impl AvbdEngine {
         target: f32,
         mu: [f32; 2],
     ) {
+        let key_id = self.extra_soft_contacts.len() as u32 + 1;
         self.extra_soft_contacts
             .push(SoftContact::weighted_rigid_test(
                 key_id, a, rigid_body, anchor, n, target, mu,
@@ -167,6 +170,7 @@ impl AvbdEngine {
 
     /// Material anchor of the first soft contact (test inspection, #629).
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn soft_contacts_anchor_for_test(&self) -> glam::Vec3 {
         self.soft_contacts[0]
             .rigid

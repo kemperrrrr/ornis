@@ -585,6 +585,7 @@ pub struct AvbdEngine {
     /// exercises custom contact forms (weighted side + rigid endpoint) through
     /// the full step with real warm start, without changing narrowphase.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     extra_soft_contacts: Vec<SoftContact>,
     /// Particle -> contact CSR over the flat deformable roster.
     soft_particle_csr: ContactCsr,
@@ -2068,6 +2069,7 @@ impl AvbdEngine {
             deformables: Vec::new(),
             soft_contacts: Vec::new(),
             #[cfg(test)]
+            #[cfg(feature = "gpu")]
             extra_soft_contacts: Vec::new(),
             soft_particle_csr: ContactCsr::default(),
             soft_rigid_csr: ContactCsr::default(),

@@ -1856,6 +1856,7 @@ fn rigid_anchor_axis_delta<A: StorageAccess>(
 /// Axis displacement of side B of a weighted pair: the particle side sum or,
 /// when `b_count == 0`, the rigid endpoint's material-anchor delta (#629).
 #[inline(always)]
+// qual:allow(srp, max_parameters=7) reason: "three shader resources, side range, pair context, rigid anchor and axis"
 fn weighted_side_b_delta<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
@@ -1882,6 +1883,7 @@ fn weighted_side_b_delta<A: StorageAccess, S: StorageAccess>(
 
 /// Axis residual `(A − B)` along `u` of a weighted pair (#629).
 #[inline(always)]
+// qual:allow(srp, max_parameters=7) reason: "three shader resources, side range, pair context, rigid anchor and axis"
 fn weighted_axis_sum<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,

@@ -540,7 +540,7 @@ mod tests {
             .gpu_validate_soft_dual_anchors(&scene, rigid_points)
             .expect("soft anchors and side entries validate");
         for (ci, contact) in engine.soft_contacts.iter().enumerate() {
-            let rigid_vertex = contact.rigid.expect("rigid end").body as u32;
+            let rigid_vertex = contact.rigid.expect("rigid end").body;
             let point_index = rigid_points + ci;
             let point_base = scene.points_off + point_index * point_words;
             let rb = &scene.words[point_base + abi::SCENE_POINT_RB as usize..][..3];
