@@ -3983,11 +3983,7 @@ fn gpu_parity_real_atlas_compressed_and_float_textures() {
     )
     .expect("blits the compressed and RGBA8 emitters");
     assert_eq!(bindings.slots().len(), 2);
-    eprintln!(
-        "SUBTILE SLOTS={:?} TILES={:?}",
-        bindings.slots(),
-        atlas.slots
-    );
+    assert_eq!(bindings.slots().get(&MaterialIdx::from_raw(2)), Some(&1));
 
     let harness = AtlasFrameHarness::new(&device, &queue);
     let mut state = ParticleState::default();
@@ -4068,6 +4064,7 @@ fn gpu_parity_sub_emitter_renders_its_own_atlas_tile() {
     )
     .expect("packs parent and sub-emitter tiles");
     assert_eq!(bindings.slots().len(), 2);
+    assert_eq!(bindings.slots().get(&MaterialIdx::from_raw(1)), Some(&1));
     let harness = AtlasFrameHarness::new(&device, &queue);
     let mut state = ParticleState::default();
     state.atlas = Some(atlas);

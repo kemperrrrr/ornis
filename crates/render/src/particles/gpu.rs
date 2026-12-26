@@ -238,7 +238,8 @@ pub struct ParticleSpriteAtlas {
     /// Current-frame UV rectangle of each atlas slot.
     pub slots: Vec<super::SpriteTile>,
     /// Snapshot of the session-wide material-to-slot bindings used to pack
-    /// this frame; the authoritative map lives in [`ParticleSpriteBindings`](super::sprite_atlas::ParticleSpriteBindings).
+    /// this frame; the authoritative map lives in the native ECS resource
+    /// `ParticleSpriteBindings` (`crate::particles::sprite_atlas`).
     pub slot_map: HashMap<MaterialIdx, u32>,
 }
 

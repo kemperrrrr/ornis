@@ -178,6 +178,7 @@ pub mod reference;
 mod reference_colliders;
 
 mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod sprite_atlas;
 
 #[cfg(test)]
