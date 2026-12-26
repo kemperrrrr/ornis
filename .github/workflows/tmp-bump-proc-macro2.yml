@@ -5,7 +5,10 @@ name: tmp-bump-proc-macro2
 # Deleted right after use.
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [arena/cb087609-ornis]
+    paths:
+      - .github/workflows/tmp-bump-proc-macro2.yml
 
 permissions:
   contents: write
