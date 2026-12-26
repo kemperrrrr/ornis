@@ -1,6 +1,55 @@
 use super::DOF;
 use crate::gpu::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
-use ornis_gpu_avbd::{C_EPS, SCENE_PAIR_GAP, SCENE_PAIR_MU, SCENE_PAIR_N, SCENE_PAIR_T1};
+use ornis_gpu_avbd::{
+    C_EPS, SCENE_PAIR_GAP, SCENE_PAIR_MU, SCENE_PAIR_N, SCENE_PAIR_SIDE_A, SCENE_PAIR_SIDE_A_COUNT,
+    SCENE_PAIR_SIDE_B, SCENE_PAIR_SIDE_B_COUNT, SCENE_PAIR_T1, SCENE_POINT_RB, SCENE_POINT_WORDS,
+    quat_apply,
+};
+
+/// Endpoints and point range of a packed pair record (#350 M4, #629).
+pub(super) struct PairHeader {
+    pub a: usize,
+    pub b: usize,
+    pub point_start: usize,
+    pub point_count: usize,
+    pub ranges: SideRanges,
+}
+
+impl PairHeader {
+    /// Read the pair header at word offset `base`.
+    pub fn load(words: &[f32], base: usize) -> Self {
+        Self {
+            a: words[base + ornis_gpu_avbd::SCENE_PAIR_A as usize] as u32 as usize,
+            b: words[base + ornis_gpu_avbd::SCENE_PAIR_B as usize] as u32 as usize,
+            point_start: words[base + ornis_gpu_avbd::SCENE_PAIR_POINT_START as usize] as u32
+                as usize,
+            point_count: words[base + ornis_gpu_avbd::SCENE_PAIR_POINT_COUNT as usize] as u32
+                as usize,
+            ranges: SideRanges::load(words, base),
+        }
+    }
+}
+
+/// Weighted participant ranges of a packed pair record (#350 M4, #629).
+#[derive(Clone, Copy)]
+pub(super) struct SideRanges {
+    pub a_start: u32,
+    pub a_count: u32,
+    pub b_start: u32,
+    pub b_count: u32,
+}
+
+impl SideRanges {
+    /// Read the four side-range words of the pair at `base`.
+    pub fn load(words: &[f32], base: usize) -> Self {
+        Self {
+            a_start: words[base + SCENE_PAIR_SIDE_A as usize] as u32,
+            a_count: words[base + SCENE_PAIR_SIDE_A_COUNT as usize] as u32,
+            b_start: words[base + SCENE_PAIR_SIDE_B as usize] as u32,
+            b_count: words[base + SCENE_PAIR_SIDE_B_COUNT as usize] as u32,
+        }
+    }
+}
 
 /// Three words of a packed record as a vector.
 pub(super) fn vec3_at(words: &[f32], base: usize) -> [f32; 3] {
@@ -110,4 +159,50 @@ pub struct AvbdDeformScene<'a> {
     /// weighted contacts need the explicit list because one record is shared
     /// by several participants.
     pub pair_ranges: Option<&'a [(u32, u32)]>,
+}
+
+/// Material anchor `rb` of the point at `point_start` (#629).
+pub(super) fn point_rb_local(words: &[f32], points_off: usize, point_start: usize) -> [f32; 3] {
+    vec3_at(
+        words,
+        points_off + point_start * SCENE_POINT_WORDS as usize + SCENE_POINT_RB as usize,
+    )
+}
+
+/// Rigid material-anchor displacement along `u` in the kernel's exact scalar
+/// order (`rigid_anchor_axis_delta`, #629).
+pub(super) fn rigid_anchor_delta(
+    system: &GpuAvbdMultiSystem,
+    pose: &GpuAvbdPose,
+    rb_local: [f32; 3],
+    u: [f32; 3],
+) -> f32 {
+    let pos = pose.position;
+    let pos0 = system.pos0;
+    let ra_now = quat_apply(pose.orientation, rb_local);
+    let ra0 = quat_apply(system.rot0, rb_local);
+    dot3(
+        u,
+        [
+            (pos[0] + ra_now[0]) - (pos0[0] + ra0[0]),
+            (pos[1] + ra_now[1]) - (pos0[1] + ra0[1]),
+            (pos[2] + ra_now[2]) - (pos0[2] + ra0[2]),
+        ],
+    )
+}
+
+/// Velocity of a rigid material anchor point `v + ω × r` (#629).
+pub(super) fn rigid_point_velocity(
+    system: &GpuAvbdMultiSystem,
+    pose: &GpuAvbdPose,
+    rb_local: [f32; 3],
+) -> [f32; 3] {
+    let r = quat_apply(pose.orientation, rb_local);
+    let w = system.state.angular;
+    let v = system.state.velocity;
+    [
+        v[0] + (w[1] * r[2] - w[2] * r[1]),
+        v[1] + (w[2] * r[0] - w[0] * r[2]),
+        v[2] + (w[0] * r[1] - w[1] * r[0]),
+    ]
 }

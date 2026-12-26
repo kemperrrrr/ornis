@@ -7,12 +7,15 @@
 use super::{DOF, LINEAR, SIDE_VERTEX, SIDE_WEIGHT, SIDE_WORDS, Sweep, VEC_EPS};
 use crate::gpu::GpuAvbdPose;
 use ornis_gpu_avbd::{
-    ALPHA, C_EPS, MARGIN, PENALTY_MAX, SCENE_PAIR_A, SCENE_PAIR_B, SCENE_PAIR_POINT_COUNT,
+    ALPHA, C_EPS, MARGIN, PENALTY_MAX, SCENE_PAIR_B, SCENE_PAIR_POINT_COUNT,
     SCENE_PAIR_POINT_START, SCENE_PAIR_WORDS, SCENE_POINT_LAM, SCENE_POINT_PEN, SCENE_POINT_WORDS,
     contact_force,
 };
 
-use super::frame::{ContactFrame, LinearRow, dot3, pos0_of, row_live, stamp, vec3_at};
+use super::frame::{
+    ContactFrame, LinearRow, dot3, point_rb_local, pos0_of, rigid_point_velocity, row_live, stamp,
+    vec3_at,
+};
 
 /// One packed contact side resolved for the sweeping vertex.
 pub(super) struct PairSide {
@@ -39,16 +42,14 @@ impl Sweep<'_> {
         vertex: usize,
     ) -> Option<PairSide> {
         let base = pair * SCENE_PAIR_WORDS as usize;
-        let a = words[base + SCENE_PAIR_A as usize] as u32 as usize;
-        let other = words[base + SCENE_PAIR_B as usize] as u32 as usize;
+        let hdr = super::frame::PairHeader::load(words, base);
+        let (a, other) = (hdr.a, hdr.b);
+        if hdr.ranges.a_count + hdr.ranges.b_count > 0 {
+            return self.weighted_pair_side(words, poses, pair, vertex);
+        }
         let is_a = a == vertex;
         if !is_a && other != vertex {
             return None;
-        }
-        let a_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize] as u32;
-        let b_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
-        if a_count + b_count > 0 {
-            return self.weighted_pair_side(words, poses, pair, vertex);
         }
         let (a_pos, b_pos, a_pos0, b_pos0, a_vel, b_vel) = if is_a {
             (
@@ -97,13 +98,25 @@ impl Sweep<'_> {
         vertex: usize,
     ) -> Option<PairSide> {
         let base = pair * SCENE_PAIR_WORDS as usize;
-        let a_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A as usize] as u32;
-        let a_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize] as u32;
-        let b_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B as usize] as u32;
-        let b_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
-        let mut weight = self.side_weight(words, a_start, a_count, vertex as u32);
-        let mut sign = 1.0;
-        if weight == 0.0 {
+        let ranges = super::frame::SideRanges::load(words, base);
+        let (a_start, a_count, b_start, b_count) = (
+            ranges.a_start,
+            ranges.a_count,
+            ranges.b_start,
+            ranges.b_count,
+        );
+        let b_body = words[base + SCENE_PAIR_B as usize] as u32 as usize;
+        // Rigid side B (`b_count == 0`, #629): the rigid body is `b` and is not
+        // in the particle side list, so it matches by vertex index with unit
+        // weight and side-B sign `-1`, exactly like `stamp_weighted_contact`.
+        let is_rigid = b_count == 0 && b_body == vertex;
+        let mut weight = if is_rigid {
+            1.0
+        } else {
+            self.side_weight(words, a_start, a_count, vertex as u32)
+        };
+        let mut sign = if is_rigid { -1.0 } else { 1.0 };
+        if !is_rigid && weight == 0.0 {
             weight = self.side_weight(words, b_start, b_count, vertex as u32);
             sign = -1.0;
         }
@@ -111,22 +124,31 @@ impl Sweep<'_> {
             return None;
         }
         let frame = ContactFrame::load(words, base);
-        let axis = |u: [f32; LINEAR]| {
-            self.axis_delta(words, poses, a_start, a_count, u)
-                - self.axis_delta(words, poses, b_start, b_count, u)
-        };
+        let point_start = words[base + SCENE_PAIR_POINT_START as usize] as u32 as usize;
+        let rb_local = point_rb_local(words, self.points_off, point_start);
+        let axis =
+            |u: [f32; LINEAR]| self.weighted_axis_delta(words, poses, ranges, b_body, rb_local, u);
         Some(PairSide {
             sign: sign * weight,
             frame,
-            point_start: words[base + SCENE_PAIR_POINT_START as usize] as u32 as usize,
+            point_start,
             point_count: words[base + SCENE_PAIR_POINT_COUNT as usize] as u32 as usize,
             // For a weighted pair the three slots are the axis residuals
             // (normal, t1, t2), not a world-space delta.
             delta: [axis(frame.n), axis(frame.t1), axis(frame.t2)],
             inv_mass_sum: self.side_inv_mass(words, a_start, a_count)
-                + self.side_inv_mass(words, b_start, b_count),
+                + self.side_inv_mass(words, b_start, b_count)
+                + if b_count == 0 {
+                    self.systems[b_body].mass.inv_mass
+                } else {
+                    0.0
+                },
             a_vel: self.side_velocity(words, a_start, a_count),
-            b_vel: self.side_velocity(words, b_start, b_count),
+            b_vel: if b_count == 0 {
+                rigid_point_velocity(&self.systems[b_body], &poses[b_body], rb_local)
+            } else {
+                self.side_velocity(words, b_start, b_count)
+            },
             weighted: true,
         })
     }

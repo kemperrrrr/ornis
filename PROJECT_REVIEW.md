@@ -330,6 +330,21 @@ active-100k) и #112.
   wall-clock неубедителен (два прогона: 128.7/292.6 мс и 195.4/183.2 мс).
   Остаток M4: attachments (в CPU-модели #349 их нет, S4). Self-collision/
   coupling (M4) закрыты; non-penetration (M5) остаётся.
+  **2026-12-26 (issue #629):** rigid-конец стороны B во взвешенном контакте
+  перенесён на устройство, типизированный отказ `GpuDeformUnsupported::
+  WeightedRigid` и CPU-фолбэк убраны. Размер pair- и point-записей не вырос:
+  маркер rigid-стороны — `b_count == 0` на взвешенной паре (проекция уже
+  отклоняет пустую частичную сторону B без rigid-конца), `pair.b` указывает
+  на вершину rigid-тела, `SCENE_POINT_RB` хранит материальный `anchor`.
+  Участник-rigid получает свою копию pair-записи и CSR-incidence наряду с
+  частицами стороны A, плюс вершина rigid входит в colour-клику пары.
+  В ядре `cs_main_multi` residual — разность взвешенной суммы стороны A и
+  точного смещения материального якоря rigid `(pos + q·anchor) −
+  (pos0 + q0·anchor)` (как CPU `SoftContact::residuals`); частицам идёт
+  `pen·(w·sign)² u uᵀ`, rigid-стороне B — 6×6 lever-строка с мировым рычагом
+  `q·anchor` и знаком `-1`. В `cs_main_scene_dual` взвешенный dual берёт ту
+  же разность по нормали и касательным. CPU colour-ordered референс
+  (`avbd_deform_reference_*`) дополнен rigid-стороной B.
 
 ## Актуализация 2026-09-20: SI-переименование, GameWorld, иерархия физики, xtask e2e
 

@@ -7,7 +7,8 @@
 //! `dof_kind = PARTICLE`, identity orientation and zero material anchors.
 //!
 //! Ported rows: sphere contacts (single unit-weight particle per side, one
-//! side a rigid body, or weighted particle sides since M4), membrane, bending,
+//! side a rigid body, or weighted particle sides since M4 — including a
+//! weighted side against a rigid endpoint since #629), membrane, bending,
 //! tet and distance (edge) elements. Damping has no device scene record yet.
 //! Anything outside that subset is a typed [`GpuDeformUnsupported`] and the
 //! step falls back to the authoritative CPU sweep with one counted fallback.
@@ -42,14 +43,6 @@ pub(crate) enum GpuDeformUnsupported {
         body: usize,
         /// Damping rate (1/s).
         damping: f32,
-    },
-    /// A weighted contact (more than one participant or a non-unit weight on a
-    /// side) also names a rigid endpoint. The device weighted row is
-    /// particle-only; a rigid side would need its 6-DOF lever rows staged too.
-    #[error("contact {contact} has weighted particle sides and a rigid endpoint")]
-    WeightedRigid {
-        /// Soft-contact index.
-        contact: usize,
     },
     /// A contact side is empty and the other side is not a rigid endpoint.
     #[error("contact {contact} side {side} has no participants")]
@@ -133,8 +126,8 @@ impl AvbdEngine {
     /// `None` means the projection is supported: every element is a ported
     /// kind (since M3: membrane, bending, tet and distance edges), no
     /// damping, every contact participant in range with finite weights (a
-    /// weighted side is ported since M4; a rigid endpoint on a weighted pair
-    /// is not), every referenced particle in range.
+    /// weighted side is ported since M4 and may face a rigid endpoint since
+    /// #629), every referenced particle in range.
     pub(crate) fn gpu_deform_projection_error(&self) -> Option<GpuDeformUnsupported> {
         for (index, body) in self.deformables.iter().enumerate() {
             if body
@@ -167,10 +160,6 @@ impl AvbdEngine {
         contact: usize,
         c: &SoftContact,
     ) -> Option<GpuDeformUnsupported> {
-        let weighted = scene::contact_is_weighted(c);
-        if weighted && c.rigid.is_some() {
-            return Some(GpuDeformUnsupported::WeightedRigid { contact });
-        }
         for (side, entries, len) in [("a", &c.a, c.na), ("b", &c.b, c.nb)] {
             if len == 0 {
                 // Side B may be a rigid endpoint instead.
@@ -289,7 +278,8 @@ impl AvbdEngine {
     /// vertex clique.
     ///
     /// Device pairs are single-particle endpoints, rigid-body endpoints or
-    /// weighted particle sides; the clique is written for every participant so
+    /// weighted particle sides (with or without a rigid endpoint, #629); the
+    /// clique is written for every participant including the rigid body so
     /// the colouring stays correct for multi-participant rows.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_vertex_edges(&self) -> Vec<GpuAvbdEdge> {
@@ -493,5 +483,86 @@ mod tests {
             covered.iter().all(|&owners| owners == 2),
             "each point is named by its two directed records: {covered:?}"
         );
+    }
+
+    /// Weighted particle side against a rigid endpoint (#629): no projection
+    /// refusal, rigid body in the contact's colour clique, side B range with
+    /// `b_count == 0`, rigid body in `pair.b`, `rb` anchor in the point record
+    /// and one dual-owner record per contact among its participant copies.
+    #[test]
+    fn weighted_rigid_contacts_stage_and_colour_without_refusal() {
+        use ornis_gpu_avbd as abi;
+        let mut engine = AvbdEngine::weighted_rigid_test_engine(true, [0.5, 0.5]);
+        assert_eq!(engine.gpu_deform_projection_error(), None);
+        engine.step_cpu(1.0 / 60.0);
+        assert_eq!(
+            engine.soft_contacts.len(),
+            2,
+            "only the two injected contacts"
+        );
+        assert!(engine.soft_contacts.iter().all(scene::contact_is_weighted));
+        assert_eq!(engine.gpu_soft_pair_records(), 2 * (3 + 1));
+        assert_eq!(engine.gpu_soft_contact_side_entries(), 2 * 3);
+
+        let coloring = crate::gpu::GpuAvbdColoring::color(
+            engine.gpu_vertex_count(),
+            &engine.gpu_vertex_edges(),
+        );
+        let roster = ParticleRoster::new(&engine);
+        for contact in &engine.soft_contacts {
+            let rigid_vertex = contact.rigid.expect("rigid end").body as usize;
+            let colour_of_rigid = coloring.colors()[rigid_vertex];
+            for entry in &contact.a[..contact.na as usize] {
+                let vertex = roster.vertex(entry.p);
+                assert_ne!(
+                    coloring.colors()[vertex],
+                    colour_of_rigid,
+                    "rigid endpoint must never share a colour with a contact participant"
+                );
+            }
+        }
+
+        let (scene, ranges, _) = engine.gpu_contact_scene().expect("scene stages");
+        assert_eq!(
+            scene.pairs, 8,
+            "one pair record copy per participant (3 particles + 1 rigid body) per contact"
+        );
+        assert_eq!(
+            scene.sides, 6,
+            "only particle side entries live in the side list"
+        );
+        assert!(ranges[0].1 >= 1, "rigid 0 must have pair CSR incidence");
+        assert!(ranges[1].1 >= 1, "rigid 1 must have pair CSR incidence");
+        let point_words = abi::SCENE_POINT_WORDS as usize;
+        let pair_words = abi::SCENE_PAIR_WORDS as usize;
+        let rigid_points = scene.points - engine.soft_contacts.len();
+        engine
+            .gpu_validate_soft_dual_anchors(&scene, rigid_points)
+            .expect("soft anchors and side entries validate");
+        for (ci, contact) in engine.soft_contacts.iter().enumerate() {
+            let rigid_vertex = contact.rigid.expect("rigid end").body;
+            let point_index = rigid_points + ci;
+            let point_base = scene.points_off + point_index * point_words;
+            let rb = &scene.words[point_base + abi::SCENE_POINT_RB as usize..][..3];
+            assert_eq!(rb, &contact.rigid.expect("rigid end").anchor.to_array());
+            let mut copies = 0usize;
+            let mut owners = 0usize;
+            for pair in 0..scene.pairs {
+                let base = pair * pair_words;
+                let words = &scene.words[base..base + pair_words];
+                if words[abi::SCENE_PAIR_POINT_START as usize] as usize != point_index {
+                    continue;
+                }
+                copies += 1;
+                if words[abi::SCENE_PAIR_DUAL_OWNER as usize] > 0.5 {
+                    owners += 1;
+                }
+                assert_eq!(words[abi::SCENE_PAIR_B as usize] as u32, rigid_vertex);
+                assert_eq!(words[abi::SCENE_PAIR_SIDE_B_COUNT as usize], 0.0);
+                assert_eq!(words[abi::SCENE_PAIR_SIDE_A_COUNT as usize], 3.0);
+            }
+            assert_eq!(copies, 4, "contact {ci}: 3 particles + 1 rigid body copies");
+            assert_eq!(owners, 1, "contact {ci}: exactly one dual owner");
+        }
     }
 }

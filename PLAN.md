@@ -1524,7 +1524,8 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   **2026-12-25 (issue #350, M0–M4):** GPU-перенос деформируемых влит в
   `master` (PR #537/#547/#560/#574/#590): единый vertex roster, element-
   регион (membrane/bend/tet/edge), weighted self-collision и particle–rigid
-  coupling на устройстве; демпфирование не перенесено (типизированный
+  coupling на устройстве (включая rigid-конец стороны B во взвешенном
+  контакте — #629); демпфирование не перенесено (типизированный
   отказ → CPU-фолбэк), non-penetration — M5; путь opt-in и default off,
   подробности — в разделе «Выполнение 2026-09-30» (GPU AVBD rung 3).
   Сущности сейчас нет (поиск `soft|cloth|particle|deform` по крейтам
@@ -1837,7 +1838,10 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   (#574) — Neo-Hookean тетраэдры (tet-cantilever parity, 10k device-шагов
   без NaN); M4 (#590) — weighted vertex–triangle/edge–edge soft rows,
   particle–rigid контакты, трение и warm start, per-colour compaction
-  индекс-листа, mixed pole parity gate. Демпфирование на устройство ещё не
+  индекс-листа, mixed pole parity gate; #629 добавляет 6-DOF rigid-сторону B
+  во взвешенных контактах (рычаг `rb`, 6×6 lever-строки и anchor residual на
+  устройстве, `b_count == 0` маркирует rigid-сторону без роста pair-записи).
+  Демпфирование на устройство ещё не
   перенесено (типизированный отказ → CPU-фолбэк); non-penetration — M5;
   GPU по-прежнему default off.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):

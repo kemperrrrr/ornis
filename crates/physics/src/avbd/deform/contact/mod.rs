@@ -218,6 +218,41 @@ impl SoftContact {
         self
     }
 
+    /// Test-only weighted particle side A against a rigid endpoint on side B
+    /// (#629): `(deformable_body, particle, weight)` triples, a collision-free
+    /// sentinel key and production builders for everything else.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    // qual:allow(srp, max_parameters=7) reason: "test contact record mirrors production fields plus the deterministic warm-start key"
+    fn weighted_rigid_test(
+        key_id: u32,
+        a: &[(u32, u32, f32)],
+        rigid_body: u32,
+        anchor: Vec3,
+        n: Vec3,
+        target: f32,
+        mu: [f32; 2],
+    ) -> Self {
+        let entries: Vec<(ParticleRef, f32)> = a
+            .iter()
+            .map(|&(body, particle, w)| (ParticleRef { body, particle }, w))
+            .collect();
+        Self::new(
+            ContactKey::ParticleRigid(
+                ParticleRef {
+                    body: u32::MAX,
+                    particle: key_id,
+                },
+                rigid_body,
+            ),
+            n,
+            target,
+            mu,
+        )
+        .with_a(&entries)
+        .with_rigid(rigid_body, anchor)
+    }
+
     /// Record the normal residual measured at creation (dedupe order).
     fn with_gap(mut self, gap: f32) -> Self {
         self.gap = gap;

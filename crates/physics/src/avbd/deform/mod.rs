@@ -313,3 +313,98 @@ impl DeformableBody {
         self.topology_dirty = false;
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "gpu")]
+mod weighted_rigid_fixture {
+    use super::{ClothDesc, DeformableBody, TetDesc};
+
+    /// Shared test fixture for #629: two weighted triangles (`na = 3`, weights
+    /// summing to 1) in sustained touching contact with rigid bodies (index 0
+    /// sphere on a two-edge-pinned horizontal membrane, index 1 box against a tet
+    /// face) through off-centre material anchors. Gravity holds both contacts in
+    /// compression so normal multipliers and off-centre rigid torque stay non-zero.
+    /// Narrowphase contact radii are zeroed so only these two soft contacts run.
+    fn weighted_rigid_test_body(
+        center: glam::Vec3,
+        box_body: bool,
+        dynamic: bool,
+    ) -> crate::body::RigidBody {
+        let mut body = if box_body {
+            crate::body::RigidBody::new_box(center, glam::Vec3::splat(0.09), 1.2)
+        } else {
+            crate::body::RigidBody::new_sphere(center, 0.09, 1.5)
+        };
+        body.orientation = glam::Quat::from_rotation_y(0.4) * glam::Quat::from_rotation_z(0.3);
+        body.friction = 0.6;
+        if dynamic {
+            body.angular_velocity = glam::Vec3::new(0.2, 0.25, -0.1);
+        } else {
+            body.body_type = crate::body::BodyType::Static;
+            body.inv_mass = 0.0;
+        }
+        body
+    }
+
+    impl crate::avbd::AvbdEngine {
+        /// Build the weighted rigid-endpoint scene; `mu` sets contact friction.
+        #[doc(hidden)]
+        pub(crate) fn weighted_rigid_test_engine(dynamic_rigid: bool, mu: [f32; 2]) -> Self {
+            let mut engine = crate::avbd::AvbdEngine::new(glam::Vec3::new(0.0, -9.81, 0.0));
+            let mut cloth_desc = ClothDesc::new(glam::Vec3::new(0.0, 1.4, 0.0), 5, 5);
+            cloth_desc.spacing = 0.12;
+            cloth_desc.bending = 0.02;
+            cloth_desc.pin = crate::soft::ClothPin::None;
+            let mut cloth = DeformableBody::cloth_grid(cloth_desc);
+            for r in 0..5 {
+                for c in 0..5 {
+                    let index = r * 5 + c;
+                    cloth.set_position(
+                        index,
+                        glam::Vec3::new(c as f32 * 0.12, 1.4, r as f32 * 0.12),
+                    );
+                    if r == 0 || r == 4 {
+                        cloth.pin(index);
+                    }
+                }
+            }
+            cloth.contact_radius = 0.0;
+            cloth.friction = 0.6;
+            engine.add_deformable(cloth);
+            let mut tet =
+                DeformableBody::tet_cube(TetDesc::new(glam::Vec3::new(1.7, 1.1, -0.15), 0.2, 1));
+            tet.contact_radius = 0.0;
+            tet.friction = 0.6;
+            engine.add_deformable(tet);
+
+            let pa1 = {
+                let p = |i: usize| engine.deformables[0].positions[i];
+                p(11) * 0.4 + p(12) * 0.4 + p(16) * 0.2
+            };
+            let pa2 = {
+                let p = |i: usize| engine.deformables[1].positions[i];
+                p(0) * 0.3 + p(1) * 0.4 + p(2) * 0.3
+            };
+            let sides = [
+                &[(0, 11, 0.4), (0, 12, 0.4), (0, 16, 0.2)][..],
+                &[(1, 0, 0.3), (1, 1, 0.4), (1, 2, 0.3)][..],
+            ];
+            for (idx, (pa, n)) in [
+                (pa1, glam::Vec3::new(0.15, -0.98, 0.1).normalize()),
+                (pa2, glam::Vec3::new(0.2, -0.96, 0.15).normalize()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let pb = pa + n * 0.004;
+                let center = pb - n * 0.09;
+                let body = weighted_rigid_test_body(center, idx == 1, dynamic_rigid);
+                let anchor = body.orientation.inverse() * (pb - center);
+                let body_index = engine.bodies.len() as u32;
+                crate::engine::PhysicsEngine::add_body(&mut engine, body);
+                engine.add_weighted_rigid_test_contact(sides[idx], body_index, anchor, n, 0.0, mu);
+            }
+            engine
+        }
+    }
+}
