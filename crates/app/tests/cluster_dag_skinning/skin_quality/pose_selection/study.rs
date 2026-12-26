@@ -1,4 +1,7 @@
 //! Slow, explicitly invoked multi-model research probe; not a runtime path.
+mod animation;
+
+use animation::blended_palette;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -6,13 +9,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
-use ornis_animation::{JointTrs, SkelClip};
 use ornis_app::anim_wiring::{skel_clip_from_loaded, skeleton_from_loaded};
 
-use super::super::super::{
-    Skeleton, canonical_staged_weights, palette, palette_from_locals, sample_locals, skin,
-};
-use super::super::{Fixture, fixture, junctions, seams, surface, view_origin};
+use super::super::super::{Skeleton, canonical_staged_weights, palette, skin};
+use super::super::{Fixture, fixture_with_builder, junctions, seams, surface, view_origin};
+use super::identity::same_indexed_triangles;
 use super::{
     Assurance, Candidate, Choice, Surface, choose, edge_audit, oracle64, outward, supported,
     symmetric_bound,
@@ -77,18 +78,6 @@ fn seam_report(fixtures: &[Fixture<'_>], posed: &[Vec<Vec3>], choices: &[Choice]
         junction.max_cluster,
         junction.max_material
     )
-}
-
-fn same_indexed_triangles(a: &[[u32; 3]], b: &[[u32; 3]]) -> bool {
-    let sorted = |triangles: &[[u32; 3]]| {
-        let mut triangles = triangles.to_vec();
-        for triangle in &mut triangles {
-            triangle.sort_unstable();
-        }
-        triangles.sort_unstable();
-        triangles
-    };
-    sorted(a) == sorted(b)
 }
 
 /// Independent f64 plane residual for each sampled triangle centroid.
@@ -297,9 +286,10 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
         .map(|(f, p)| assess(f, p, extent, &mut timing))
         .collect();
     let mut choices = Vec::new();
+    let mut trace_choices = Vec::new();
     for (index, (candidates, hypothetical, lineage, detail)) in results.iter().enumerate() {
         let mut budgets = String::new();
-        for fraction in BUDGETS {
+        for (budget_index, fraction) in BUDGETS.into_iter().enumerate() {
             let choice = choose(
                 candidates,
                 f64::from(extent) * fraction,
@@ -335,6 +325,9 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
             if fraction == 0.01 {
                 choices.push(choice);
             }
+            if budget_index == 2 {
+                trace_choices.push(traced);
+            }
         }
         note(
             "Expanded pose selection",
@@ -359,6 +352,13 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
             seam_time.as_secs_f64() * 1000.0
         ),
     );
+    note(
+        "Expanded pose trace-only seams",
+        &format!(
+            "{label} budget=0.020 selected={trace_choices:?} {}",
+            seam_report(fixtures, &posed, &trace_choices)
+        ),
+    );
     let far = vec![Choice::Cut(2); fixtures.len()];
     note(
         "Expanded pose forced far",
@@ -373,27 +373,7 @@ fn evaluate_pose(label: &str, fixtures: &[Fixture<'_>], extent: f32, palette: &[
     }
 }
 
-fn blended_palette(
-    skeleton: &Skeleton,
-    a: &SkelClip,
-    b: &SkelClip,
-    weight: f32,
-) -> Vec<glam::Mat4> {
-    let a = sample_locals(skeleton, Some((a, a.duration * 0.25)));
-    let b = sample_locals(skeleton, Some((b, b.duration * 0.25)));
-    let locals: Vec<_> = a
-        .iter()
-        .zip(&b)
-        .map(|(a, b)| JointTrs {
-            translation: a.translation.lerp(b.translation, weight),
-            rotation: a.rotation.slerp(b.rotation, weight),
-            scale: a.scale.lerp(b.scale, weight),
-        })
-        .collect();
-    palette_from_locals(skeleton, &locals)
-}
-
-fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
+fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str], indexed: bool) {
     assert!(!model.primitives.is_empty());
     let first = &model.primitives[0];
     let node = &model.nodes[first.node.index()];
@@ -408,14 +388,26 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
     let meshes: Vec<_> = model.primitives.iter().map(|p| &p.mesh).collect();
     let (center, extent) = view_origin(&meshes);
     let build = Instant::now();
-    let fixtures: Vec<_> = meshes.iter().map(|m| fixture(m, center, extent)).collect();
+    let fixtures: Vec<_> = meshes
+        .iter()
+        .map(|m| fixture_with_builder(m, center, extent, indexed))
+        .collect();
     for (primitive, fixture) in fixtures.iter().enumerate() {
         let report = &fixture.reduction_audit;
         note(
             "Provenance fixture",
             &format!(
-                "model={label} p{primitive} leaves_match={} groups={} exact_boundaries={} first_failure={:?}",
-                fixture.leaves_match, report.groups, report.passed, report.first_failure
+                "model={label} p{primitive} indexed={indexed} leaves_match={} groups={} exact_boundaries={} first_failure={:?} before_invalid={} after_invalid={} changed={} changed_same_position={} changed_same_skin={} first_change={:?}",
+                fixture.leaves_match,
+                report.groups,
+                report.passed,
+                report.first_failure,
+                report.before_invalid,
+                report.after_invalid,
+                report.changed,
+                report.changed_same_position,
+                report.changed_same_skin,
+                report.first_change
             ),
         );
     }
@@ -480,14 +472,6 @@ fn run_model(label: &str, model: &ornis_gltf::Model, clip_names: &[&str]) {
 }
 
 #[test]
-fn triangle_identity_check_preserves_multiplicity() {
-    let a = [[0, 1, 2], [2, 3, 0]];
-    assert!(same_indexed_triangles(&a, &[[3, 0, 2], [2, 1, 0]]));
-    assert!(!same_indexed_triangles(&a, &[[0, 1, 2], [0, 1, 2]]));
-    assert!(!same_indexed_triangles(&a, &[[0, 1, 2]]));
-}
-
-#[test]
 fn centroid_plane_probe_handles_flat_and_degenerate_faces() {
     let points = [Vec3::ZERO, Vec3::X, Vec3::Y];
     let (residual, degenerates) = centroid_plane_residual(&[[0, 1, 2], [0, 0, 0]], &points);
@@ -516,8 +500,9 @@ fn expanded_pose_study() {
             &["clip_0"],
         ),
     ];
+    let indexed = std::env::var_os("ORNIS_INDEXED_EXPERIMENT").is_some();
     for (label, path, clips) in fixtures {
         let model = ornis_gltf::load_path(&path).expect("load research fixture");
-        run_model(label, &model, clips);
+        run_model(label, &model, clips, indexed);
     }
 }

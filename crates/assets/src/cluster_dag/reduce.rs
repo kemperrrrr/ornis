@@ -1,5 +1,7 @@
 //! One group's simplification and the bounds of its clusters.
 
+use std::collections::BTreeMap;
+
 use ornis_meshopt::simplify::{SimplificationOptions, simplify_with_attributes};
 use ornis_meshopt::vertex::Vertex;
 
@@ -10,6 +12,44 @@ const TRIANGLE_CORNERS: usize = 3;
 
 /// Triangles the simplification aims to keep per triangle of the group.
 const TARGET_RATIO: usize = 2;
+
+/// Oriented boundary over exact source-local indices. Reject malformed,
+/// non-manifold and inconsistently wound groups instead of guessing.
+type Boundary = BTreeMap<(u32, u32), bool>;
+
+pub(super) fn indexed_boundary(indices: &[u32]) -> Option<Boundary> {
+    if indices.is_empty() || !indices.len().is_multiple_of(TRIANGLE_CORNERS) {
+        return None;
+    }
+    let mut edges = BTreeMap::<(u32, u32), (u32, u32)>::new();
+    for t in indices.chunks_exact(TRIANGLE_CORNERS) {
+        for (from, to) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if from == to {
+                return None;
+            }
+            let entry = edges.entry((from.min(to), from.max(to))).or_default();
+            if from < to {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+    }
+    let mut boundary = Boundary::new();
+    for (edge, counts) in edges {
+        match counts {
+            (1, 1) => {}
+            (1, 0) => {
+                boundary.insert(edge, true);
+            }
+            (0, 1) => {
+                boundary.insert(edge, false);
+            }
+            _ => return None,
+        }
+    }
+    Some(boundary)
+}
 
 /// One group's triangles over its own vertices: what the simplification
 /// and the split of a group run on, so a group costs its size, not the
@@ -53,6 +93,18 @@ impl Local {
             indices: indices.iter().map(local).collect(),
             source,
         }
+    }
+
+    /// Lock both endpoints of every indexed boundary, including split
+    /// vertices. Same index means same source skinning data within a single
+    /// unchanged primitive; it says nothing about a different primitive.
+    pub(super) fn lock_indexed_boundary(&mut self) -> Option<Boundary> {
+        let boundary = indexed_boundary(&self.indices)?;
+        for &(a, b) in boundary.keys() {
+            self.locked[a as usize] = true;
+            self.locked[b as usize] = true;
+        }
+        Some(boundary)
     }
 
     /// The group simplified to about half with the attribute `weights`
@@ -144,7 +196,18 @@ fn merge_pair(a: LodSphere, b: LodSphere) -> LodSphere {
 
 #[cfg(test)]
 mod tests {
-    use super::{LodSphere, merge};
+    use super::{LodSphere, indexed_boundary, merge};
+
+    #[test]
+    fn indexed_boundaries_reject_split_winding_and_nonmanifold() {
+        let patch = [0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
+        let reduced = [0, 1, 2, 0, 2, 3];
+        let split = [0, 5, 2, 5, 1, 2, 0, 2, 3];
+        assert_eq!(indexed_boundary(&patch), indexed_boundary(&reduced));
+        assert_ne!(indexed_boundary(&patch), indexed_boundary(&split));
+        assert!(indexed_boundary(&[0, 1, 2, 0, 1, 3]).is_none());
+        assert!(indexed_boundary(&[0, 1, 1]).is_none());
+    }
 
     /// A sphere's radius.
     const RADIUS: f32 = 0.5;

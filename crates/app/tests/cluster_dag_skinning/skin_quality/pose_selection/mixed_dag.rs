@@ -52,7 +52,7 @@ fn real_dag_mixed_cut_is_inspected_and_rejected() {
             uvs: None,
         },
     );
-    let reduction_audit = replacement_audit::measure(&dag, &history);
+    let reduction_audit = replacement_audit::measure(&dag, &history, None);
     let source: Vec<_> = indices
         .chunks_exact(3)
         .map(|t| [t[0], t[1], t[2]])

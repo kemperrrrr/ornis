@@ -130,6 +130,7 @@ struct Source<'a> {
     weights: Option<[f32; ATTRIBUTES]>,
     /// The build's options.
     options: &'a DagOptions,
+    indexed_boundaries: bool,
 }
 
 /// A sphere in object space and the simplification error (object units)
@@ -229,7 +230,7 @@ impl ClusterDag {
         attributes: &DagAttributes<'_>,
         options: &DagOptions,
     ) -> Self {
-        Self::build_internal(positions, indices, attributes, options, None)
+        Self::build_internal(positions, indices, attributes, options, None, false)
     }
 
     /// Build an identical DAG while collecting a research-only reduction trace.
@@ -249,6 +250,30 @@ impl ClusterDag {
             attributes,
             &DagOptions::DEFAULT,
             Some(&mut trace),
+            false,
+        );
+        (dag, trace)
+    }
+
+    /// Experimental indexed-boundary construction for offline research only.
+    /// This preserves source indices at accepted group boundaries, not surface
+    /// coverage, skinning error, topology, or GPU safety. It does not inspect
+    /// joints or weights. The ordinary builders are unchanged.
+    #[must_use]
+    // qual:api — opt-in cross-crate research builder, not a renderer path.
+    pub fn build_with_indexed_boundaries(
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        attributes: &DagAttributes<'_>,
+    ) -> (Self, DagProvenance) {
+        let mut trace = DagProvenance::default();
+        let dag = Self::build_internal(
+            positions,
+            indices,
+            attributes,
+            &DagOptions::DEFAULT,
+            Some(&mut trace),
+            true,
         );
         (dag, trace)
     }
@@ -259,6 +284,7 @@ impl ClusterDag {
         attributes: &DagAttributes<'_>,
         options: &DagOptions,
         mut trace: Option<&mut DagProvenance>,
+        indexed_boundaries: bool,
     ) -> Self {
         let mut dag = Self::default();
         // Bad attributes leave no vertex, so no cluster.
@@ -285,6 +311,7 @@ impl ClusterDag {
             rim: &rim,
             weights: attributes.any().then(|| options.weights()),
             options,
+            indexed_boundaries,
         };
         let mut pending: Vec<u32> = leaves.collect();
         let mut simplified = Vec::new();
@@ -381,11 +408,22 @@ impl ClusterDag {
             })
             .flatten()
             .collect();
-        let local = reduce::Local::new((source.corners, locked), &indices);
+        let mut local = reduce::Local::new((source.corners, locked), &indices);
+        let boundary = if source.indexed_boundaries {
+            let Some(boundary) = local.lock_indexed_boundary() else {
+                return false;
+            };
+            Some(boundary)
+        } else {
+            None
+        };
         let ratio = source.options.stuck_ratio;
         let Some((simplified, error)) = local.simplify(source.weights.as_ref(), ratio) else {
             return false;
         };
+        if boundary.is_some_and(|before| reduce::indexed_boundary(&simplified) != Some(before)) {
+            return false;
+        }
         let first_vertex = self.clusters.vertices.len();
         let made = self
             .clusters
