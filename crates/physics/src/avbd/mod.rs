@@ -113,9 +113,9 @@
 //!   (#350 M0-M4, PR #537/#547/#560/#574/#590) runs the same roster on the
 //!   device: particles join the unified vertex roster, membrane, bending,
 //!   tet and edge elements are staged since M3, weighted self-collision
-//!   sides and particle-rigid coupling rows since M4; mass-proportional
-//!   damping has no device record yet, so a damped body declines the device
-//!   path. The CPU sweep stays authoritative and is what a declined scene
+//!   sides and particle-rigid coupling rows since M4, and mass-proportional
+//!   damping since #628 (per particle in `pad[1]` of the system record).
+//!   The CPU sweep stays authoritative and is what a declined scene
 //!   falls back to.
 //! - GPU path (`gpu` feature, opt-in and off by default): rung 3
 //!   (`cs_main_multi` + `cs_main_scene_dual` from `ornis-gpu-avbd`) runs the
@@ -4316,36 +4316,40 @@ mod contact_scene_tests {
         }
     }
 
-    /// A deformable body with mass-proportional damping is declined by the
-    /// device path as an unsupported scene (#350 seam): damping has no device
-    /// scene record yet. One counted fallback per step, and the body still
-    /// steps on the CPU. Every element kind is ported since M3.
+    /// A deformable body with mass-proportional damping runs on the device
+    /// path with zero fallbacks (#628): the damping rate rides in `pad[1]` of
+    /// each particle's system record. Every element kind is ported since M3.
     #[test]
-    fn damped_element_scene_declines_device_with_unsupported_reason() {
+    fn damped_element_scene_steps_on_device_without_fallback() {
         let Some((device, queue)) = device() else {
             return;
         };
-        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
-        engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0));
+        let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        cpu.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0));
         let mut solid_body =
             super::DeformableBody::tet_cube(super::TetDesc::new(Vec3::ZERO, 1.0, 1));
         solid_body.damping = 1.0;
-        let solid = engine.add_deformable(solid_body);
+        let solid = cpu.add_deformable(solid_body);
+        let mut gpu = cpu.clone();
         let solver = std::sync::Arc::new(
-            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 4096)
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 64, 8192)
                 .expect("multi solver"),
         );
-        engine.set_gpu_multi_solver(Some(solver));
-        engine.step(super::DT_STEP);
-        assert_eq!(engine.gpu_fallback_steps(), 1);
-        assert_eq!(
-            engine.gpu_last_fallback_reason(),
-            Some(super::GpuFallbackReason::UnsupportedScene)
-        );
-        assert!(
-            engine.deformable(solid).is_some(),
-            "the tet solid still steps on the CPU"
-        );
+        gpu.set_gpu_multi_solver(Some(solver));
+        for _ in 0..5 {
+            cpu.step(super::DT_STEP);
+            gpu.step(super::DT_STEP);
+        }
+        assert_eq!(gpu.gpu_fallback_steps(), 0);
+        let positions = gpu.deformable(solid).expect("gpu tet body").positions();
+        let cpu_positions = cpu.deformable(solid).expect("cpu tet body").positions();
+        for (g, c) in positions.iter().zip(&cpu_positions) {
+            assert!(g.is_finite(), "device tet position is finite");
+            assert!(
+                g.distance(*c) < 0.05,
+                "damped tet tracks CPU: {g:?} vs {c:?}"
+            );
+        }
     }
 
     #[test]

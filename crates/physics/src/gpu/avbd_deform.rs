@@ -121,6 +121,16 @@ impl Sweep<'_> {
             poses: &*poses,
         };
         self.stamp_elements(&mut block, elements, vertex);
+        // Mass-proportional body damping (`pad[1]` of the system record, #628)
+        // stamps after elements, exactly where the kernel and CPU sweep put it.
+        ornis_gpu_avbd::stamp_particle_damping(
+            &mut h,
+            &mut b,
+            system.pad[1],
+            self.dt,
+            pos,
+            [system.pos0[0], system.pos0[1], system.pos0[2]],
+        );
         let mut x = [0.0f32; LINEAR];
         let ok = solve_3x3(&h, &[-b[0], -b[1], -b[2]], &mut x);
         if ok > FLAG_BIAS {
@@ -983,6 +993,47 @@ mod tests {
             "tet_cantilever_matches_the_colour_ordered_reference",
             || tet_cantilever_fixture(2),
             "tet cantilever",
+            5,
+        );
+    }
+
+    /// Apply body mass-proportional damping (#628) to a staged particle fixture
+    /// and displace the live poses off `pos0`/`inertial` so the damping residual
+    /// `c/h·(x − prev_x)` is non-zero from the very first iteration.
+    fn apply_damping(mut fixture: Fixture, damping: f32) -> Fixture {
+        for (vertex, system) in fixture.systems.iter_mut().enumerate() {
+            if system.is_particle() {
+                *system = system.with_particle_damping(damping);
+                let p = fixture.poses[vertex].position;
+                fixture.poses[vertex].position = [p[0] + 0.015, p[1] - 0.01, p[2] + 0.008];
+            }
+        }
+        fixture
+    }
+
+    /// Damped cloth (#628): membrane, bending and the implicit mass damping
+    /// (`c/h` diagonal, `c/h·(x − prev_x)` gradient) match the colour-ordered
+    /// reference after the first and third iterations. Damping adds no graph
+    /// edges, so the colour count stays the cloth's 4.
+    #[test]
+    fn damped_cloth_matches_the_colour_ordered_reference() {
+        assert_fixture_parity(
+            "damped_cloth_matches_the_colour_ordered_reference",
+            || apply_damping(cloth_fixture(8, 8, 0.05), 4.0),
+            "8x8 damped cloth",
+            4,
+        );
+    }
+
+    /// Damped tet cantilever (#628): Neo-Hookean blocks plus implicit body
+    /// damping match the colour-ordered reference after 1 and 3 iterations,
+    /// keeping the 5-colour tet graph unchanged.
+    #[test]
+    fn damped_tet_matches_the_colour_ordered_reference() {
+        assert_fixture_parity(
+            "damped_tet_matches_the_colour_ordered_reference",
+            || apply_damping(tet_cantilever_fixture(2), 6.0),
+            "damped tet cantilever",
             5,
         );
     }
