@@ -146,4 +146,3 @@ fn invalid_skinning_gives_an_empty_dag() {
         assert_eq!(dag, empty);
     }
 }
-
