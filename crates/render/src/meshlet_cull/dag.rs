@@ -14,7 +14,12 @@ use ornis_assets::cluster_dag::{ClusterDag, GpuBvh};
 use ornis_assets::meshlets::MeshletSet;
 use wgpu::util::DeviceExt;
 
-use super::{MeshletGeometry, meshlet_count};
+use super::{
+    MESHLET_DRAW_WORDS, MeshletGeometry, meshlet_bounds, meshlet_count, meshlet_draws, vertex_span,
+};
+
+/// Bytes of one index word (a `u32`).
+const WORD_BYTES: u64 = std::mem::size_of::<u32>() as u64;
 use crate::cluster_lod::lod_scale_of;
 use crate::detail_cull::perspective;
 use seeds::walk_seeds;
@@ -85,6 +90,69 @@ impl MeshletGeometry {
         meshlet_count(&set)?;
         let mut geometry = Self::upload(device, &set, &dag.gpu_lods())?;
         geometry.tree = DagTree::upload(device, &dag.gpu_bvh());
+        Some((geometry, set))
+    }
+
+    /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
+    /// levels)` into a paged index pool of `budget_bytes` (the
+    /// residency streaming of #385): the bounds and LOD records upload
+    /// whole, but the indices buffer is the budget-sized pool and
+    /// starts empty — a cluster's indices are written into their pool
+    /// slot only when loaded (`Renderer3D::load_shared_cluster`), with
+    /// the draw template's `first_index` patched to the slot offset.
+    /// [`None`] where [`Self::of_cluster_dag`] gives none, or the
+    /// budget holds not one index word.
+    ///
+    /// The geometry must only be culled once every cluster the culling
+    /// may keep is resident (the host loads the frame's residency
+    /// demand first; see `ornis_assets::cluster_dag::residency`): a
+    /// non-resident cluster's template still points at its last slot,
+    /// whose contents belong to whatever loaded there since.
+    #[must_use]
+    pub fn of_cluster_dag_paged(
+        device: &wgpu::Device,
+        dag: &ClusterDag,
+        levels: usize,
+        budget_bytes: u64,
+    ) -> Option<(Self, MeshletSet)> {
+        let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
+        meshlet_count(&set)?;
+        let pool_words = u32::try_from(budget_bytes / WORD_BYTES).ok()?;
+        if pool_words == 0 {
+            return None;
+        }
+        let mut bounds = meshlet_bounds(&set);
+        let records_at = u32::try_from(bounds.len()).ok()?;
+        bounds.extend_from_slice(&dag.gpu_lods());
+        // The kernel indexes every word, the last record's included.
+        u32::try_from(bounds.len()).ok()?;
+        let mut draws = meshlet_draws(&set);
+        for word in draws.iter_mut().skip(2).step_by(MESHLET_DRAW_WORDS) {
+            *word = 0;
+        }
+        let geometry = Self {
+            indices: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("meshlet indices (paged)"),
+                size: u64::from(pool_words) * WORD_BYTES,
+                usage: super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            draws: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("meshlet draws (paged)"),
+                contents: bytemuck::cast_slice(&draws),
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            }),
+            bounds: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("meshlet bounds"),
+                contents: bytemuck::cast_slice(&bounds),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            levels: set.levels.clone(),
+            topology: None,
+            vertex_span: vertex_span(&set),
+            lod_first: records_at,
+            tree: DagTree::upload(device, &dag.gpu_bvh()),
+        };
         Some((geometry, set))
     }
 

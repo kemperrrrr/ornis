@@ -6,7 +6,11 @@ use ornis_assets::meshlets::MeshletSet;
 
 use super::{SharedMeshlets, fits_mesh};
 use crate::mesh::{Mesh, sphere_cluster_dag};
-use crate::meshlet_cull::{DagWalkMode, MeshletGeometry};
+use crate::meshlet_cull::{DagWalkMode, MESHLET_DRAW_WORDS, MeshletGeometry, TRIANGLE_CORNERS};
+
+/// Bytes of one index word (a `u32`): pool offsets are in words, the
+/// queue writes in bytes.
+const WORD_BYTES: u64 = std::mem::size_of::<u32>() as u64;
 use crate::renderer::Renderer3D;
 
 impl Renderer3D {
@@ -148,7 +152,219 @@ impl Renderer3D {
             lods: mesh.lods.clone(),
             set,
             stream_uniform: None,
+            pool: None,
         });
         true
+    }
+
+    /// Shares `dag` as the meshlets of `mesh` into a paged index pool
+    /// of `budget_bytes` (#385 residency streaming): the bounds and LOD
+    /// records upload whole, the indices start unloaded and stream in
+    /// per cluster ([`load_shared_cluster`](Self::load_shared_cluster))
+    /// under the host's residency budget
+    /// (`ornis_assets::cluster_dag::ResidencyTracker`). Whether they
+    /// took, as for [`set_shared_cluster_dag`](Self::set_shared_cluster_dag);
+    /// a refused share keeps the previous meshlets (and pool) shared.
+    /// No triangle-stream topology is uploaded for a paged geometry;
+    /// enabling the stream later uploads it whole (and then draws every
+    /// cluster regardless of residency).
+    pub(crate) fn set_shared_paged_cluster_dag(
+        &self,
+        device: &wgpu::Device,
+        mesh: &Mesh,
+        dag: &ClusterDag,
+        budget_bytes: u64,
+    ) -> bool {
+        let levels = mesh.lods.len().max(1);
+        let Some((geometry, set)) =
+            MeshletGeometry::of_cluster_dag_paged(device, dag, levels, budget_bytes)
+        else {
+            return false;
+        };
+        let capacity_words = u32::try_from(geometry.indices.size() / WORD_BYTES).unwrap_or(0);
+        let clusters = set.meshlets.len();
+        if !self.share_meshlets(mesh, Some((geometry, set))) {
+            return false;
+        }
+        if capacity_words > 0 {
+            if let Some(shared) = self.meshlet_state().shared.as_mut() {
+                shared.pool = Some(ClusterPool::new(capacity_words, clusters));
+            }
+        }
+        true
+    }
+
+    /// Loads `cluster`'s indices into its pool slot and patches its
+    /// draw template's `first_index` to the slot offset (#385):
+    /// `flat_indices` is the shared set's index stream
+    /// ([`meshlet_indices`](crate::meshlet_cull::meshlet_indices)).
+    /// Whether the cluster is resident afterwards (already resident:
+    /// a no-op `true`); `false` when nothing paged is shared, the
+    /// cluster is outside the set or `flat_indices`, or no pool hole
+    /// fits it (evict first).
+    pub(crate) fn load_shared_cluster(
+        &self,
+        queue: &wgpu::Queue,
+        flat_indices: &[u32],
+        cluster: u32,
+    ) -> bool {
+        let mut state = self.meshlet_state();
+        let Some(shared) = state.shared.as_mut() else {
+            return false;
+        };
+        let Some(meshlet) = shared.set.meshlets.get(cluster as usize) else {
+            return false;
+        };
+        let start = meshlet.triangle_offset as usize * TRIANGLE_CORNERS as usize;
+        let count = meshlet.triangle_count as usize * TRIANGLE_CORNERS as usize;
+        let Some(words) = flat_indices.get(start..start + count) else {
+            return false;
+        };
+        let Ok(word_count) = u32::try_from(count) else {
+            return false;
+        };
+        let Some(pool) = shared.pool.as_mut() else {
+            return false;
+        };
+        if pool.is_resident(cluster) {
+            return true;
+        }
+        let Some(offset) = pool.alloc(cluster, word_count) else {
+            return false;
+        };
+        queue.write_buffer(
+            &shared.geometry.indices,
+            u64::from(offset) * WORD_BYTES,
+            bytemuck::cast_slice(words),
+        );
+        let template = (u64::from(cluster) * MESHLET_DRAW_WORDS as u64 + 2) * WORD_BYTES;
+        queue.write_buffer(
+            &shared.geometry.draws,
+            template,
+            bytemuck::cast_slice(&[offset]),
+        );
+        true
+    }
+
+    /// Drops `cluster` from the pool (its slot returns to the free
+    /// list; the template keeps pointing at the slot until another
+    /// cluster loads there — see
+    /// [`MeshletGeometry::of_cluster_dag_paged`]). A no-op when nothing
+    /// paged is shared or the cluster is not resident.
+    pub(crate) fn evict_shared_cluster(&self, cluster: u32) {
+        let mut state = self.meshlet_state();
+        let Some(shared) = state.shared.as_mut() else {
+            return;
+        };
+        if let Some(pool) = shared.pool.as_mut() {
+            pool.release(cluster);
+        }
+    }
+
+    /// Whether `cluster` is loaded in the shared paged pool.
+    pub(crate) fn shared_cluster_resident(&self, cluster: u32) -> bool {
+        self.meshlet_state()
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.pool.as_ref())
+            .is_some_and(|pool| pool.is_resident(cluster))
+    }
+
+    /// Index words currently handed out of the shared pool (`0` when
+    /// nothing paged is shared).
+    pub(crate) fn shared_pool_used_words(&self) -> u32 {
+        self.meshlet_state()
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.pool.as_ref())
+            .map_or(0, ClusterPool::used_words)
+    }
+}
+
+/// The paged index pool behind a shared DAG geometry (#385): the free
+/// word ranges of the geometry's indices buffer and where each
+/// cluster's indices currently live. Allocations are best-fit;
+/// releases merge neighbours, so a fully evicted pool is one hole
+/// again.
+pub(crate) struct ClusterPool {
+    /// Word offset and length handed to each cluster slot.
+    slots: Vec<Option<(u32, u32)>>,
+    /// Free ranges, disjoint and sorted by offset.
+    free: Vec<(u32, u32)>,
+    /// Words currently handed out.
+    used_words: u32,
+}
+
+impl ClusterPool {
+    /// An empty pool of `capacity_words` for `clusters` clusters.
+    fn new(capacity_words: u32, clusters: usize) -> Self {
+        Self {
+            slots: vec![None; clusters],
+            free: vec![(0, capacity_words)],
+            used_words: 0,
+        }
+    }
+
+    /// Whether `cluster` holds a slot.
+    fn is_resident(&self, cluster: u32) -> bool {
+        matches!(self.slots.get(cluster as usize), Some(Some(_)))
+    }
+
+    /// Words currently handed out.
+    fn used_words(&self) -> u32 {
+        self.used_words
+    }
+
+    /// Hands `cluster` the smallest free range holding `words` and
+    /// returns its offset; `None` when no hole fits (or the slot is
+    /// taken or outside the pool).
+    fn alloc(&mut self, cluster: u32, words: u32) -> Option<u32> {
+        let index = cluster as usize;
+        if index >= self.slots.len() || self.slots[index].is_some() {
+            return None;
+        }
+        if words == 0 {
+            self.slots[index] = Some((0, 0));
+            return Some(0);
+        }
+        let hole = self
+            .free
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(_, len))| len >= words)
+            .min_by_key(|&(_, &(_, len))| len)
+            .map(|(hole, _)| hole)?;
+        let (offset, len) = self.free[hole];
+        if len == words {
+            self.free.remove(hole);
+        } else {
+            self.free[hole] = (offset + words, len - words);
+        }
+        self.slots[index] = Some((offset, words));
+        self.used_words += words;
+        Some(offset)
+    }
+
+    /// Returns `cluster`'s range to the free list, merging neighbours
+    /// (a release of a non-resident cluster is a no-op).
+    fn release(&mut self, cluster: u32) {
+        let Some((offset, len)) =
+            self.slots
+                .get_mut(cluster as usize)
+                .and_then(Option::take)
+        else {
+            return;
+        };
+        self.used_words -= len;
+        let at = self.free.partition_point(|&(off, _)| off < offset);
+        self.free.insert(at, (offset, len));
+        if at + 1 < self.free.len() && self.free[at].0 + self.free[at].1 == self.free[at + 1].0 {
+            let (_, next_len) = self.free.remove(at + 1);
+            self.free[at].1 += next_len;
+        }
+        if at > 0 && self.free[at - 1].0 + self.free[at - 1].1 == self.free[at].0 {
+            let (_, len) = self.free.remove(at);
+            self.free[at - 1].1 += len;
+        }
     }
 }
