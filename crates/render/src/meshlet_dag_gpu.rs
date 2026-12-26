@@ -46,11 +46,10 @@ struct DagBench {
 
 /// The test device, or `None` (gate `name` skipped) without an adapter.
 fn bench_device(name: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
-    let Some(pair) = test_util::try_device() else {
+    test_util::try_device().or_else(|| {
         eprintln!("SKIPPED ({name}): no wgpu adapter");
-        return None;
-    };
-    Some(pair)
+        None
+    })
 }
 
 impl DagBench {
