@@ -28,7 +28,7 @@ use editor_backend::ipc::GameEvent;
 use ornis_assets::{InstanceDesc, ResourceDesc};
 use ornis_core::{Entity, SmartStore};
 
-use super::{EditorSession, SceneEnvironment, publish_state};
+use super::{EditorSession, SceneEnvironment, emit, publish_state};
 
 /// Maximum number of undo steps kept by the session.
 ///
@@ -211,6 +211,11 @@ pub(super) fn undo(world: &mut EditorSession, ev_tx: &Sender<GameEvent>) -> bool
     }
     restore(world, previous);
     publish_state(world, ev_tx);
+    emit(
+        ev_tx,
+        "history_applied",
+        serde_json::json!({ "action": "undo", "version": world.version() }).to_string(),
+    );
     true
 }
 
@@ -228,6 +233,11 @@ pub(super) fn redo(world: &mut EditorSession, ev_tx: &Sender<GameEvent>) -> bool
     }
     restore(world, next);
     publish_state(world, ev_tx);
+    emit(
+        ev_tx,
+        "history_applied",
+        serde_json::json!({ "action": "redo", "version": world.version() }).to_string(),
+    );
     true
 }
 

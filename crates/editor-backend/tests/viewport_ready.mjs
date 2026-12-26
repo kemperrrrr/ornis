@@ -47,7 +47,6 @@ export function set_viewport_mode(m) { calls.push('set_viewport_mode:' + m); ret
 export function set_gizmo_mode(m) { calls.push('set_gizmo_mode:' + m); return true; }
 export function set_gizmo_space(s) { calls.push('set_gizmo_space:' + s); return true; }
 export function set_editor_mode(m) { calls.push('set_editor_mode:' + m); return true; }
-export function undo_gizmo() { calls.push('undo_gizmo'); return true; }
 export function viewport_state_json() { return JSON.stringify({ mode: 'perspective3d', dpr: 1 }); }
 export function set_snap(enabled, translate, rotateDeg, scale) {
     calls.push('set_snap');

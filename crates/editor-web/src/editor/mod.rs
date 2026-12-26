@@ -30,6 +30,10 @@ use crate::state::{
 };
 use crate::transport;
 
+use self::shortcuts::{
+    HistoryShortcut, ShortcutContext, history_shortcut, is_editing_target, is_mac_platform,
+};
+
 mod actions;
 mod bake;
 mod browser;
@@ -38,6 +42,7 @@ mod hierarchy;
 mod hierarchy_tree;
 mod icon;
 mod inspector;
+mod shortcuts;
 mod tabs;
 mod toolbar;
 
@@ -251,12 +256,25 @@ fn install_shortcuts(mut store: Store) {
         if !(event.meta_key() || event.ctrl_key()) {
             return;
         }
-        if let Some(action) = history_shortcut(&key, event.shift_key(), is_editing_target(&event)) {
+        if let Some(action) = history_shortcut(
+            &event.code(),
+            ShortcutContext {
+                shift: event.shift_key(),
+                alt: event.alt_key(),
+                editing: is_editing_target(&event),
+                mac: is_mac_platform(),
+                meta: event.meta_key(),
+            },
+        ) {
             event.prevent_default();
             match action {
                 HistoryShortcut::Undo => undo(store),
                 HistoryShortcut::Redo => redo(store),
             }
+            return;
+        }
+        // Alt combinations belong to the browser (or to nothing here).
+        if event.alt_key() {
             return;
         }
         match key.to_lowercase().as_str() {
@@ -293,43 +311,6 @@ fn focus_palette() {
     input.select();
 }
 
-/// Scene-history action of a `Ctrl/⌘` shortcut key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistoryShortcut {
-    /// `Ctrl/⌘+Z`.
-    Undo,
-    /// `Ctrl/⌘+Shift+Z` or `Ctrl+Y`.
-    Redo,
-}
-
-/// Maps a `Ctrl/⌘`-modified key to Undo / Redo.
-///
-/// Text-editing controls keep their native undo/redo, so an editing target
-/// maps to `None` and the browser handles the key.
-fn history_shortcut(key: &str, shift: bool, editing: bool) -> Option<HistoryShortcut> {
-    if editing {
-        return None;
-    }
-    match key.to_lowercase().as_str() {
-        "z" if shift => Some(HistoryShortcut::Redo),
-        "z" => Some(HistoryShortcut::Undo),
-        "y" => Some(HistoryShortcut::Redo),
-        _ => None,
-    }
-}
-
-/// Whether the shortcut target is a text-editing control.
-fn is_editing_target(event: &KeyboardEvent) -> bool {
-    let Some(target) = event.target() else {
-        return false;
-    };
-    let Ok(element) = target.dyn_into::<web_sys::HtmlElement>() else {
-        return false;
-    };
-    let tag = element.tag_name();
-    tag == "INPUT" || tag == "TEXTAREA" || tag == "SELECT" || element.is_content_editable()
-}
-
 /// The launcher hands the project over through the URL: `?new=empty`,
 /// `?path=…&name=…` or a bare `?name=…`. One project per page load —
 /// switching projects means navigating here again, never an in-place reset.
@@ -362,28 +343,7 @@ fn url_param(search: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HistoryShortcut, history_shortcut, url_param};
-
-    #[test]
-    fn history_shortcuts_map_undo_redo_and_skip_text_fields() {
-        assert_eq!(
-            history_shortcut("z", false, false),
-            Some(HistoryShortcut::Undo)
-        );
-        assert_eq!(
-            history_shortcut("Z", true, false),
-            Some(HistoryShortcut::Redo)
-        );
-        assert_eq!(
-            history_shortcut("y", false, false),
-            Some(HistoryShortcut::Redo)
-        );
-        // Text-editing controls keep their native undo/redo.
-        assert_eq!(history_shortcut("z", false, true), None);
-        assert_eq!(history_shortcut("z", true, true), None);
-        assert_eq!(history_shortcut("y", false, true), None);
-        assert_eq!(history_shortcut("k", false, false), None);
-    }
+    use super::url_param;
 
     #[test]
     fn params_decode_and_missing_keys_are_none() {

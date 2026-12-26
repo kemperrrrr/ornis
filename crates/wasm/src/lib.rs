@@ -26,7 +26,7 @@ use ornis_editor::EditorMarks;
 use ornis_editor::GizmoAxis;
 use ornis_editor::{
     EditorMode, EditorOnly, GizmoDrag, GizmoGrab, GizmoHandle, GizmoMode, GizmoRuntime, GizmoSpace,
-    GizmoTarget, Hovered, PlaneCamera, PressEdge, Selected, ViewportCamera, apply_gizmo_visibility,
+    Hovered, PlaneCamera, PressEdge, Selected, ViewportCamera, apply_gizmo_visibility,
     install_editor, install_plane_camera, pick_gizmo, pick_ray, read_plane_camera, set_selection,
 };
 use ornis_render::{
@@ -53,7 +53,7 @@ use ornis_app::{SceneSnapshot, SnapshotEntityMeta};
 use snap::snap_settings;
 use viewport::{
     PENDING_MODE, VIEWPORT_MODE, apply_mode_request, apply_pending_gizmo, gizmo_mode, gizmo_space,
-    refresh_viewport_state_json, sync_picking_camera, take_pending_undo, visible_gizmo_mode,
+    refresh_viewport_state_json, sync_picking_camera, visible_gizmo_mode,
 };
 
 /// Shared handle to the requestAnimationFrame closure (self-rescheduling
@@ -1426,8 +1426,8 @@ impl<'a> FrameState<'a> {
         }
     }
 
-    /// Applies queued toolbar requests (tool/space changes, one-step undo).
-    // qual:allow(test_quality, untested) reason: "toolbar queue + undo; the drag machine and the command body are host-tested"
+    /// Applies queued toolbar requests (tool/space changes).
+    // qual:allow(test_quality, untested) reason: "toolbar queue wiring; the drag machine and the command body are host-tested"
     fn apply_gizmo_requests(&mut self) {
         if apply_pending_gizmo(self.render_world.engine_mut()) {
             // A tool switch ends an in-flight drag instead of committing a
@@ -1442,47 +1442,6 @@ impl<'a> FrameState<'a> {
             }
             // Handle visibility moved: show it in the same frame instead of
             // waiting for the next snapshot.
-            self.upload_replica_instances();
-        }
-        if !take_pending_undo() {
-            return;
-        }
-        // Undo is editor chrome: in Play the server simulates and Stop
-        // discards its mutations, so a queued undo must not write a pose.
-        if !editor_mode().chrome_runs() {
-            return;
-        }
-        // An undo during an active drag would restore the transform the
-        // drag started from — but the drag continues and commits
-        // afterwards, so the undo would be silently overwritten. Ignore it.
-        if self.gizmo.is_dragging() {
-            return;
-        }
-        let Some(undo) = self.gizmo.take_undo() else {
-            return;
-        };
-        self.send_transform_command(undo.id, undo.generation, &undo.transform);
-        // Immediate local preview when the same entity is still selected
-        // (the snapshot confirmation follows).
-        let local = {
-            let engine = self.render_world.engine();
-            let store = engine.world().store();
-            store.and_then(|store| {
-                let selected = store.read_lane::<Selected>()?.entities.first().copied()?;
-                let server = store
-                    .read_lane::<ServerEntityId>()?
-                    .get(selected)
-                    .copied()?;
-                (server.id == undo.id).then_some((selected, undo.transform))
-            })
-        };
-        if let Some((selected, transform)) = local
-            && let Some(store) = self.render_world.engine_mut().world_mut().store_mut()
-        {
-            if let Some(mut lane) = store.write_lane::<TransformDesc>() {
-                lane.insert(selected, transform);
-            }
-            apply_gizmo_visibility(store, visible_gizmo_mode(), gizmo_space());
             self.upload_replica_instances();
         }
     }
@@ -1566,20 +1525,12 @@ impl<'a> FrameState<'a> {
             let Some(drag) = GizmoDrag::begin(&transform, handle, &ray) else {
                 return false;
             };
-            let undo = store
-                .read_lane::<ServerEntityId>()
-                .and_then(|lane| lane.get(selected).copied())
-                .map(|server| GizmoTarget {
-                    id: server.id,
-                    generation: server.generation,
-                    transform,
-                });
-            Some((drag, selected, undo))
+            Some((drag, selected))
         };
-        let Some((drag, selected, undo)) = prepared else {
+        let Some((drag, selected)) = prepared else {
             return false;
         };
-        self.gizmo.begin(drag, selected, undo);
+        self.gizmo.begin(drag, selected);
         self.set_gizmo_grab(true);
         true
     }
@@ -1640,13 +1591,12 @@ impl<'a> FrameState<'a> {
     }
 
     /// Sends the released transform through `set_component` and clears the
-    /// grab state (keeps the undo snapshot).
+    /// grab state.
     // qual:allow(test_quality, untested) reason: "browser frame edge: sends the host-tested set_component envelope"
     fn commit_gizmo_drag(&mut self) {
         let selected = self.gizmo.selected();
-        // A click on a handle without motion commits nothing: the machine
-        // promotes the undo candidate only for a drag that really moved.
-        let moved = self.gizmo.commit(editor_mode()).is_some();
+        // A click on a handle without motion commits nothing.
+        let moved = self.gizmo.commit();
         let Some(selected) = selected else {
             self.set_gizmo_grab(false);
             return;
@@ -1755,14 +1705,11 @@ impl<'a> FrameState<'a> {
 }
 
 /// Reconciles the gizmo with an authoritative mode change. Returning to
-/// Edit (Stop) abandons the drag and drops a *simulated* undo: a drag
-/// committed in Paused addresses the simulated world, so its one-step undo
-/// must not survive into the Edit world the snapshot restores (an in-flight
-/// preview is rolled back first). An undo committed in Edit names a pose of
-/// that snapshot and survives. Any mode change also re-lays the handles in
-/// the same frame — Play collapses them (chrome off), Edit/Paused shows the
-/// active tool again.
-// qual:allow(test_quality, untested) reason: "browser mode-edge wiring; the reset invariant is host-tested on GizmoRuntime"
+/// Edit (Stop) abandons an in-flight drag (its preview is rolled back
+/// first). Any mode change also re-lays the handles in the same frame —
+/// Play collapses them (chrome off), Edit/Paused shows the active tool
+/// again.
+// qual:allow(test_quality, untested) reason: "browser mode-edge wiring; the cancel invariant is host-tested on GizmoRuntime"
 fn sync_gizmo_mode(frame: &mut FrameState<'_>) {
     let mode = editor_mode();
     if mode == frame.last_mode {
@@ -1773,7 +1720,7 @@ fn sync_gizmo_mode(frame: &mut FrameState<'_>) {
         if frame.gizmo.is_dragging() {
             frame.rollback_gizmo_preview();
         }
-        frame.gizmo.reset();
+        frame.gizmo.cancel();
         frame.set_gizmo_grab(false);
     }
     if let Some(store) = frame.render_world.engine_mut().world_mut().store_mut() {

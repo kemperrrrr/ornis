@@ -577,15 +577,20 @@ impl EditorSession {
     }
 
     /// Whether the session has a recorded scene mutation that can be undone.
+    ///
+    /// Undo is authoring chrome: in Play/Paused the simulation runs and
+    /// `Stop` discards its mutations, so the history is unavailable there.
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        self.history.can_undo()
+        self.mode().is_edit() && self.history.can_undo()
     }
 
     /// Whether the session has an undone scene mutation that can be redone.
+    ///
+    /// Edit-only for the same reason as [`Self::can_undo`].
     #[must_use]
     pub fn can_redo(&self) -> bool {
-        self.history.can_redo()
+        self.mode().is_edit() && self.history.can_redo()
     }
 
     /// Current play/edit mode (PLAN §i, E4). The session starts in Edit:
@@ -2612,12 +2617,12 @@ fn apply_browser_input(world: &mut EditorSession, input: &editor_backend::ipc::B
 
 /// Whether `cmd` is a scene mutation that belongs to the Undo / Redo history.
 ///
-/// Typed mutating commands are recorded; service commands (`select`, `input`,
-/// `play`/`pause`/`stop`, `save_scene`, `bake_scene`, `list_entities`,
-/// `load_scene`, `undo`/`redo`) are not. Unknown custom commands default to
-/// recorded so future mutating commands join the history without a second
-/// switch — they fail validation without bumping the version and leave no
-/// history step.
+/// Typed mutating commands are recorded, as are the custom
+/// `create_entity` / `destroy_entity` commands. Everything else — service
+/// commands (`select`, `input`, `play`/`pause`/`stop`, `save_scene`,
+/// `bake_scene`, `list_entities`, `load_scene`, `undo`/`redo`), `ping` and
+/// unknown custom commands — is not, so it never clones the scene for a
+/// snapshot that is thrown away again.
 fn records_history(cmd: &UiCommand) -> bool {
     match cmd {
         UiCommand::CreateEntity
@@ -2627,18 +2632,9 @@ fn records_history(cmd: &UiCommand) -> bool {
         UiCommand::Select { .. } | UiCommand::Input { .. } | UiCommand::WithRequestId { .. } => {
             false
         }
-        UiCommand::Custom { cmd_type, .. } => !matches!(
-            cmd_type.as_str(),
-            "list_entities"
-                | "save_scene"
-                | "bake_scene"
-                | "load_scene"
-                | "play"
-                | "pause"
-                | "stop"
-                | "undo"
-                | "redo"
-        ),
+        UiCommand::Custom { cmd_type, .. } => {
+            matches!(cmd_type.as_str(), "create_entity" | "destroy_entity")
+        }
     }
 }
 
@@ -9148,5 +9144,235 @@ mod tests {
         }
         assert!(!world.can_undo());
         assert_transform(&world, [4.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    }
+
+    /// Undo/Redo of `destroy_entity` on a parent restores the whole subtree
+    /// with the same ids/generations, components, scene ids and hierarchy
+    /// links; multi-step Undo then walks back through the earlier commands.
+    #[test]
+    fn undo_redo_destroy_entity_restores_subtree_ids_components_and_links() {
+        let (mut world, ev_tx, _ev_rx) = world_and_events();
+        world.handle_command(&custom("create_entity", r#"{"name":"Parent"}"#), &ev_tx);
+        world.handle_command(&custom("create_entity", r#"{"name":"Child"}"#), &ev_tx);
+        let parent = world.alive[0];
+        let child = world.alive[1];
+        ornis_core::set_parent(world.world_mut().store_mut().expect("store"), child, parent)
+            .expect("parent link");
+        let default = REGISTRY
+            .by_name("Light")
+            .and_then(|meta| meta.default_json())
+            .expect("Light default");
+        world.handle_command(
+            &set_component(1, Some(0), "Light", &default.to_string()),
+            &ev_tx,
+        );
+        let parent_scene_id = world.scene_ids[&parent].clone();
+        let child_scene_id = world.scene_ids[&child].clone();
+        let destroy_parent = format!(
+            r#"{{"id":{},"generation":{}}}"#,
+            parent.id(),
+            parent.generation()
+        );
+        world.handle_command(&custom("destroy_entity", &destroy_parent), &ev_tx);
+        assert_eq!(world.entity_count(), 0, "despawn is recursive");
+        assert!(world.scene_ids.is_empty());
+        assert!(world.id_entities.is_empty());
+        assert!(world.can_undo());
+        assert!(!world.can_redo());
+
+        // Undo of the recursive destroy brings back both entities intact.
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.alive, vec![parent, child]);
+        assert_eq!(
+            world.scene_ids.get(&parent).map(String::as_str),
+            Some(parent_scene_id.as_str())
+        );
+        assert_eq!(
+            world.scene_ids.get(&child).map(String::as_str),
+            Some(child_scene_id.as_str())
+        );
+        assert_eq!(world.id_entities.get(&parent_scene_id), Some(&parent));
+        assert_eq!(world.id_entities.get(&child_scene_id), Some(&child));
+        {
+            let store = world.store().expect("store");
+            let child_of = store
+                .read_lane::<ornis_core::hierarchy::ChildOf>()
+                .expect("ChildOf lane");
+            assert_eq!(
+                child_of.get(child).copied(),
+                Some(ornis_core::hierarchy::ChildOf(parent))
+            );
+            assert_eq!(child_of.get(parent), None);
+            let children = store
+                .read_lane::<ornis_core::hierarchy::Children>()
+                .expect("Children lane");
+            assert_eq!(
+                children.get(parent).map(|list| list.as_slice()),
+                Some([child].as_slice())
+            );
+        }
+        let scene = scene_of(&world);
+        assert_eq!(scene["entities"][0]["id"], 0);
+        assert_eq!(scene["entities"][0]["generation"], 0);
+        assert_eq!(scene["entities"][0]["components"]["Name"], "Parent");
+        assert!(scene["entities"][0]["parent"].is_null());
+        assert_eq!(scene["entities"][1]["id"], 1);
+        assert_eq!(scene["entities"][1]["generation"], 0);
+        assert_eq!(scene["entities"][1]["components"]["Name"], "Child");
+        assert!(
+            scene["entities"][1]["components"].get("Light").is_some(),
+            "components survive the undo"
+        );
+        assert_eq!(scene["entities"][1]["parent"], 0);
+
+        // Redo destroys the subtree again.
+        world.handle_command(&custom("redo", ""), &ev_tx);
+        assert_eq!(world.entity_count(), 0);
+        assert!(world.scene_ids.is_empty());
+        assert!(world.id_entities.is_empty());
+
+        // Undo again, then walk back through the earlier history steps.
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.alive, vec![parent, child]);
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        let scene = scene_of(&world);
+        assert_eq!(world.entity_count(), 2);
+        assert!(scene["entities"][1]["components"].get("Light").is_none());
+        assert_eq!(scene["entities"][1]["parent"], 0, "link predates the Light");
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.alive, vec![parent]);
+        assert_eq!(
+            world.scene_ids.get(&parent).map(String::as_str),
+            Some(parent_scene_id.as_str())
+        );
+        assert!(!world.scene_ids.contains_key(&child));
+        assert!(!world.id_entities.contains_key(&child_scene_id));
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.entity_count(), 0);
+        assert!(!world.can_undo());
+        assert!(world.can_redo());
+
+        // Redo replays all four steps back to the destroyed state.
+        for _ in 0..4 {
+            world.handle_command(&custom("redo", ""), &ev_tx);
+        }
+        assert_eq!(world.entity_count(), 0);
+        assert!(!world.can_redo());
+    }
+
+    /// `can_undo`/`can_redo` are Edit-only: Play/Paused report `false` in
+    /// `/api/scene` and ignore Undo/Redo, while `Stop` keeps the history.
+    #[test]
+    fn history_flags_are_edit_only_and_survive_stop() {
+        let (mut world, ev_tx, ev_rx) = world_with_entity();
+        assert!(world.can_undo());
+        assert_eq!(scene_of(&world)["can_undo"], true);
+        drain_all(&ev_rx);
+
+        world.handle_command(&custom("play", ""), &ev_tx);
+        assert!(!world.can_undo());
+        assert!(!world.can_redo());
+        let scene = scene_of(&world);
+        assert_eq!(scene["can_undo"], false);
+        assert_eq!(scene["can_redo"], false);
+        // Undo in Play is a silent no-op and announces nothing.
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.entity_count(), 1);
+        assert_eq!(
+            custom_events(&drain_all(&ev_rx), "history_applied").len(),
+            0
+        );
+
+        world.handle_command(&custom("pause", ""), &ev_tx);
+        assert!(!world.can_undo());
+        assert!(!world.can_redo());
+        assert_eq!(scene_of(&world)["can_undo"], false);
+
+        // Stop returns to Edit and the pre-play history is still usable.
+        world.handle_command(&custom("stop", ""), &ev_tx);
+        assert!(world.can_undo());
+        assert_eq!(scene_of(&world)["can_undo"], true);
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.entity_count(), 0);
+        assert!(!world.can_undo());
+        assert!(world.can_redo());
+
+        // Play hides the redo branch; Stop exposes it again.
+        world.handle_command(&custom("play", ""), &ev_tx);
+        assert!(!world.can_redo());
+        world.handle_command(&custom("stop", ""), &ev_tx);
+        assert!(world.can_redo());
+    }
+
+    /// A real undo/redo emits `history_applied` so the UI can refresh
+    /// without waiting for the polling tick; an empty stack stays silent.
+    #[test]
+    fn history_applied_event_is_emitted_only_for_real_steps() {
+        let (mut world, ev_tx, ev_rx) = world_with_entity();
+        drain_all(&ev_rx);
+
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        let events = drain_all(&ev_rx);
+        let applied = custom_events(&events, "history_applied");
+        assert_eq!(applied.len(), 1);
+        let payload: Value = serde_json::from_str(&applied[0]).unwrap();
+        assert_eq!(payload["action"], "undo");
+        assert_eq!(payload["version"], world.version().get());
+
+        // Empty stack: no-op, no event.
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(
+            custom_events(&drain_all(&ev_rx), "history_applied").len(),
+            0
+        );
+
+        world.handle_command(&custom("redo", ""), &ev_tx);
+        let events = drain_all(&ev_rx);
+        let applied = custom_events(&events, "history_applied");
+        assert_eq!(applied.len(), 1);
+        let payload: Value = serde_json::from_str(&applied[0]).unwrap();
+        assert_eq!(payload["action"], "redo");
+    }
+
+    /// Only mutating commands are recorded: `ping`, unknown custom commands
+    /// and service commands never snapshot the scene.
+    #[test]
+    fn history_recording_allowlists_only_mutating_commands() {
+        assert!(super::records_history(&UiCommand::CreateEntity));
+        assert!(super::records_history(&custom("create_entity", "")));
+        assert!(super::records_history(&custom(
+            "destroy_entity",
+            r#"{"id":0,"generation":0}"#
+        )));
+        assert!(super::records_history(&set_component(
+            0, None, "Name", r#""x""#
+        )));
+        assert!(super::records_history(&set_field(
+            0,
+            None,
+            "Transform",
+            "translation",
+            serde_json::json!([0.0, 0.0, 0.0]),
+        )));
+
+        assert!(!super::records_history(&custom("ping", "")));
+        assert!(!super::records_history(&custom("nonsense", "")));
+        assert!(!super::records_history(&select(None, None)));
+        for tag in [
+            "play",
+            "pause",
+            "stop",
+            "undo",
+            "redo",
+            "save_scene",
+            "bake_scene",
+            "load_scene",
+            "list_entities",
+        ] {
+            assert!(
+                !super::records_history(&custom(tag, "")),
+                "{tag} must not record history"
+            );
+        }
     }
 }

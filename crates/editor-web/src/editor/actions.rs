@@ -143,13 +143,33 @@ pub fn delete_selected(mut store: Store) {
 }
 
 /// Undoes the last recorded scene mutation (`Ctrl/⌘+Z`).
+///
+/// Silent no-op outside Edit or with an empty undo stack: a shortcut must
+/// not send a command the engine would ignore and trigger a refresh.
 pub fn undo(store: Store) {
-    crate::state::send_command(store, EditorCommand::Undo, json!({}), true);
+    {
+        let state = store.read();
+        if state.mode != crate::state::EditorMode::Edit || !state.can_undo() {
+            return;
+        }
+    }
+    // The refresh is driven by the engine's `history_applied` event once the
+    // step is actually applied; refreshing right after the HTTP ACK would
+    // race the command thread and read the pre-undo snapshot.
+    crate::state::send_command(store, EditorCommand::Undo, json!({}), false);
 }
 
 /// Redoes the last undone scene mutation (`Ctrl/⌘+Shift+Z` / `Ctrl+Y`).
+///
+/// Silent no-op outside Edit or with an empty redo stack.
 pub fn redo(store: Store) {
-    crate::state::send_command(store, EditorCommand::Redo, json!({}), true);
+    {
+        let state = store.read();
+        if state.mode != crate::state::EditorMode::Edit || !state.can_redo() {
+            return;
+        }
+    }
+    crate::state::send_command(store, EditorCommand::Redo, json!({}), false);
 }
 
 /// F5: play from edit, stop otherwise.
