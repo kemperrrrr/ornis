@@ -45,21 +45,60 @@ pub fn aabb_edges(min: Vec3, max: Vec3) -> [[Vec3; 2]; AABB_EDGES] {
     box_edges(&corners)
 }
 
+/// Draw distance used for the far face of an infinite-far frustum, metres.
+const INFINITE_FAR_DRAW: f32 = 1.0e4;
+/// `|w|` at or below which an unprojected corner is treated as infinite.
+const INFINITE_W: f32 = 1.0e-6;
+
 /// The eight world-space corners of the frustum of `view_proj` (NDC `x`,
 /// `y` in `[-1, 1]`, depth in `[0, 1]`); `None` for a singular or
 /// non-finite matrix.
 pub fn frustum_corners(view_proj: &Mat4) -> Option<[Vec3; BOX_CORNERS]> {
+    frustum_corners_ex(view_proj, false, false)
+}
+
+/// [`frustum_corners`] for reverse-Z and infinite-far projections.
+///
+/// Reverse-Z swaps the near and far NDC depths (`1` near, `0` far). An
+/// infinite reverse-Z far plane unprojects `ndc.z = 0` with `w = 0`; those
+/// corners are placed 10_000 metres along the near-to-eye ray instead of
+/// producing `inf`/`NaN`.
+pub fn frustum_corners_ex(
+    view_proj: &Mat4,
+    reverse_z: bool,
+    infinite_far: bool,
+) -> Option<[Vec3; BOX_CORNERS]> {
     let inverse = view_proj.inverse();
-    let corner_at = |index: usize| {
-        let x = if index & X_BIT == 0 { -1.0 } else { 1.0 };
-        let y = if index & Y_BIT == 0 { -1.0 } else { 1.0 };
-        let z = if index & Z_BIT == 0 { 0.0 } else { 1.0 };
+    if !inverse.is_finite() {
+        return None;
+    }
+    let near_z = if reverse_z { 1.0 } else { 0.0 };
+    let far_z = if reverse_z { 0.0 } else { 1.0 };
+    let unproject = |x: f32, y: f32, z: f32| -> Option<Vec3> {
         let world = inverse * Vec4::new(x, y, z, 1.0);
-        world.truncate() / world.w
+        (world.is_finite() && world.w.abs() > INFINITE_W).then_some(world.truncate() / world.w)
     };
     let mut corners = [Vec3::ZERO; BOX_CORNERS];
     for (index, corner) in corners.iter_mut().enumerate() {
-        *corner = corner_at(index);
+        let x = if index & X_BIT == 0 { -1.0 } else { 1.0 };
+        let y = if index & Y_BIT == 0 { -1.0 } else { 1.0 };
+        let far = index & Z_BIT != 0;
+        let z = if far { far_z } else { near_z };
+        *corner = match unproject(x, y, z) {
+            Some(point) => point,
+            None if far && infinite_far => {
+                let near = unproject(x, y, near_z)?;
+                let eye = unproject(0.0, 0.0, near_z).unwrap_or(near);
+                let ray = near - eye;
+                let dir = if ray.length_squared() > 0.0 {
+                    ray.normalize()
+                } else {
+                    Vec3::NEG_Z
+                };
+                eye + dir * INFINITE_FAR_DRAW
+            }
+            None => return None,
+        };
     }
     corners
         .iter()

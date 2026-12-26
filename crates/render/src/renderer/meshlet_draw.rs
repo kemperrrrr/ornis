@@ -445,7 +445,7 @@ impl Renderer3D {
         let culler = read_lock(&self.culler);
         let camera = MeshletView {
             lod_scale: meshlet_lod_scale(view_proj, self.height, CLUSTER_LOD_THRESHOLD),
-            ..MeshletView::of_camera(view_proj, BACKFACE)
+            ..MeshletView::of_camera_ex(view_proj, BACKFACE, self.large_world.depth.is_reverse())
         };
         let mut state = self.meshlet_state();
         (state.armed, state.occluded) = (false, false);

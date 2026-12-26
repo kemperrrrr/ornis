@@ -209,6 +209,7 @@ impl Renderer3D {
             large_world,
             camera_eye: std::sync::RwLock::new([0.0; CAMERA_EYE_AXES]),
             previous_camera_eye: std::sync::RwLock::new([0.0; CAMERA_EYE_AXES]),
+            camera_infinite_far: std::sync::atomic::AtomicBool::new(false),
             textured_draw_error: std::sync::Mutex::new(
                 crate::frame_exec::TexturedDrawFault::default(),
             ),

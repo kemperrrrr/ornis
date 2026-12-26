@@ -402,7 +402,8 @@ pub fn cs_main_meshlet_triangles(
         let a = project(bindings, &vertices, rows, topology.load(first_vertex + c0));
         let b = project(bindings, &vertices, rows, topology.load(first_vertex + c1));
         let c = project(bindings, &vertices, rows, topology.load(first_vertex + c2));
-        if outside_frustum(a, b, c, guard_band(size)) {
+        let reverse_z = params.field_u32::<{ crate::REVERSE_Z_FIELD }>() > 0;
+        if outside_frustum(a, b, c, guard_band(size), reverse_z) {
             return;
         }
         if nearest_w(a, b, c) > MIN_W {

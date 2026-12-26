@@ -109,10 +109,11 @@ pub(crate) struct RecordCache {
     /// skinned palette that lost or regained its history — so no stale
     /// motion flag survives in the cache, and with it on the GPU.
     motion_valid: Vec<MotionValidity>,
-    /// Eye the cached camera-relative records were built against. A moved
-    /// camera invalidates every relative model even when the instances
-    /// themselves did not change.
-    relative_eye: Option<[f32; 3]>,
+    /// Eyes the cached camera-relative records were built against:
+    /// `(current, previous)`. A moved camera, or a camera that stopped
+    /// after a move, invalidates every relative model even when the
+    /// instances themselves did not change.
+    relative_eyes: Option<([f64; 3], [f64; 3])>,
     /// The test-util write state: the whole-frame reference switch and
     /// the staging hooks' write debt. Absent from production builds.
     #[cfg(any(test, feature = "test-util"))]
@@ -128,6 +129,30 @@ impl RecordCache {
 }
 
 impl Renderer3D {
+    /// Test-util upload keyed by dense entity ids `0..instances.len()`.
+    ///
+    /// The first call rebuilds; later calls reuse the record cache unless
+    /// the camera-relative eye pair changed. `#[doc(hidden)]`: GPU gates
+    /// only, not a stable API.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn upload_instances_cached(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[InstanceData],
+        exhaustive: bool,
+    ) {
+        let entities: Vec<Entity> = (0..instances.len() as u32).map(Entity::new).collect();
+        let motion = vec![MotionValidity::Valid; instances.len()];
+        let frame = InstanceFrame::new(instances, &motion, &entities);
+        let changed = ComponentChanges {
+            ids: Vec::new(),
+            exhaustive,
+        };
+        let _ = self.upload_instances_with_changes(device, queue, frame, &changed);
+    }
+
     /// One frame's instance upload: build the records into the cache
     /// (patching only what `changed` names when the cache can be trusted,
     /// see [`Self::stage_records`]), write their dirty runs into the
@@ -238,8 +263,11 @@ impl Renderer3D {
             .len()
             .min(self.max_objects.load(std::sync::atomic::Ordering::Relaxed) as usize);
         let identity_complete = frame.entities.len() >= count;
-        let eye = self.world_camera_eye().to_array();
-        let relative_stale = self.camera_relative() && cache.relative_eye != Some(eye);
+        let eyes = (
+            self.world_camera_eye().to_array(),
+            self.previous_world_camera_eye().to_array(),
+        );
+        let relative_stale = self.camera_relative() && cache.relative_eyes != Some(eyes);
         let reusable = !grew
             && identity_complete
             && !relative_stale
@@ -255,7 +283,7 @@ impl Renderer3D {
             }
             _ => self.rebuild_instance_records(cache, count, frame, identity_complete),
         };
-        cache.relative_eye = Some(eye);
+        cache.relative_eyes = Some(eyes);
         dirty
     }
 
@@ -630,9 +658,8 @@ mod tests {
         changed(&[])
     }
 
-    fn renderer() -> Option<(wgpu::Device, super::super::super::Renderer3D)> {
-        let (device, _queue) = test_util::try_device()?;
-        let config = wgpu::SurfaceConfiguration {
+    fn headless_config() -> wgpu::SurfaceConfiguration {
+        wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             width: 64,
@@ -642,7 +669,12 @@ mod tests {
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
-        };
+        }
+    }
+
+    fn renderer() -> Option<(wgpu::Device, super::super::super::Renderer3D)> {
+        let (device, _queue) = test_util::try_device()?;
+        let config = headless_config();
         Some((
             device.clone(),
             super::super::super::Renderer3D::new(&device, &config, 1),
@@ -882,6 +914,59 @@ mod tests {
                 crate::ik::HISTORY_SLOT_NONE,
                 crate::ik::HISTORY_SLOT_NONE
             ]
+        );
+    }
+
+    /// A camera-relative static instance rebuilds when the camera moves
+    /// and again when it stops, so `previous_model` matches the previous
+    /// eye even if the host does not re-upload a changed pose.
+    #[test]
+    fn camera_relative_records_rebuild_when_the_camera_moves_then_stops() {
+        let Some((device, queue)) = test_util::try_device() else {
+            return;
+        };
+        let renderer = super::super::super::Renderer3D::new_with_large_world(
+            &device,
+            &headless_config(),
+            1,
+            crate::LargeWorldConfig::LARGE_WORLD,
+        );
+        let model = Mat4::from_translation(Vec3::new(20_000.0, 0.0, -8.0));
+        let instances = [InstanceData {
+            model_matrix: model,
+            normal_matrix: Mat4::IDENTITY,
+            material_index: MaterialIdx::from_raw(0),
+        }];
+        let entities = [Entity::new(0)];
+        let frame = InstanceFrame::new(&instances, &[], &entities);
+        let eye_a = [20_000.0, 0.0, 0.0];
+        let eye_b = [20_000.0, 0.0, 0.001];
+        renderer.set_camera_f64(&queue, &Mat4::IDENTITY.to_cols_array_2d(), eye_a);
+        let _ = renderer.stage_instance_records(&device, frame);
+        renderer.set_camera_f64(&queue, &Mat4::IDENTITY.to_cols_array_2d(), eye_b);
+        let moved = renderer.stage_instance_records_changed(&device, frame, &no_changes());
+        assert!(
+            !moved.dirty.is_empty(),
+            "a camera move must rebuild camera-relative records"
+        );
+        let after_move = renderer.cached_records(1);
+        renderer.set_camera_f64(&queue, &Mat4::IDENTITY.to_cols_array_2d(), eye_b);
+        let stopped = renderer.stage_instance_records_changed(&device, frame, &no_changes());
+        assert!(
+            !stopped.dirty.is_empty(),
+            "a camera that stops after a move must rebuild previous_model"
+        );
+        let after_stop = renderer.cached_records(1);
+        assert_eq!(
+            after_stop[0].previous_model, after_move[0].model,
+            "previous_model after the stop must be the model relative to the stopped eye"
+        );
+        let stale_previous =
+            crate::large_world::camera_relative_model(model, glam::DVec3::from_array(eye_a));
+        assert_ne!(
+            after_stop[0].previous_model,
+            stale_previous.to_cols_array_2d(),
+            "previous_model must not stay relative to the eye before the move"
         );
     }
 }

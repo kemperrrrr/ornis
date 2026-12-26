@@ -23,9 +23,9 @@
 //! for. Every other draw — shadow views included — reads its own index
 //! buffer, as without triangle culling.
 //!
-//! The kernel assumes forward depth in `[0, w]` (the `directx` projections
-//! of [`crate::camera`], `Less` depth tests) and colour passes that cover
-//! the whole target (no viewport or scissor on the camera passes).
+//! The kernel tests the near plane in the scene camera's depth convention
+//! (standard `z`, or reverse-Z `w − z`) and colour passes that cover the
+//! whole target (no viewport or scissor on the camera passes).
 
 mod gpu;
 #[cfg(any(test, feature = "test-util"))]
@@ -122,7 +122,9 @@ pub(crate) struct CullParams {
     pub(crate) subpixel: u32,
     /// `1` drops back faces ([`CUSTOM_CULL_MODE`]), `0` keeps them.
     pub(crate) backface: u32,
-    /// Pads the record to 48 bytes.
+    /// `[reverse_z, 0]`: `reverse_z` is `1` when the scene camera uses
+    /// reverse-Z (near is `w − z`); the second word pads the record to
+    /// 48 bytes.
     pub(crate) pad: [u32; PAD_WORDS],
 }
 
@@ -209,6 +211,8 @@ pub(crate) struct FrameInputs {
     pub(crate) target: CullTarget,
     /// `max_storage_buffer_binding_size` of the device.
     pub(crate) max_bytes: u64,
+    /// Scene camera uses reverse-Z (`1` reverse, `0` standard).
+    pub(crate) reverse_z: u32,
 }
 
 impl TriangleCull {
@@ -230,7 +234,8 @@ impl TriangleCull {
         inputs: FrameInputs,
     ) -> Option<SharedFrame<CulledFrame>> {
         Some(self.mode).filter(|mode| *mode == TriangleCulling::On)?;
-        let (jobs, draws, words) = plan_frame(customs, inputs.target, inputs.max_bytes);
+        let (jobs, draws, words) =
+            plan_frame(customs, inputs.target, inputs.max_bytes, inputs.reverse_z);
         let jobs = Some(jobs)
             .filter(|jobs| !jobs.is_empty())
             .or_else(|| self.idle())?;
@@ -257,6 +262,7 @@ pub(crate) fn plan_draw<'a>(
     target: CullTarget,
     output: u32,
     max_bytes: u64,
+    reverse_z: u32,
 ) -> Option<CullJob<'a>> {
     let triangles = level.index_count / TRIANGLE_INDICES;
     let storage = wgpu::BufferUsages::STORAGE;
@@ -281,7 +287,7 @@ pub(crate) fn plan_draw<'a>(
         height: target.size.1,
         subpixel: u32::from(target.samples == 1),
         backface: BACKFACE,
-        pad: [0; PAD_WORDS],
+        pad: [reverse_z, 0],
     };
     eligible.then_some(CullJob {
         params,
@@ -296,6 +302,7 @@ pub(crate) fn plan_frame<'a>(
     customs: &[CustomGbufferDraw<'a>],
     target: CullTarget,
     max_bytes: u64,
+    reverse_z: u32,
 ) -> (Vec<CullJob<'a>>, Vec<Option<CulledDraw>>, u32) {
     let mut jobs = Vec::new();
     let mut output = 0;
@@ -303,7 +310,7 @@ pub(crate) fn plan_frame<'a>(
         .iter()
         .map(|custom| {
             let level = custom.color_level();
-            let job = plan_draw((custom, level), target, output, max_bytes)?;
+            let job = plan_draw((custom, level), target, output, max_bytes, reverse_z)?;
             let first = output;
             output += job.params.triangles * TRIANGLE_INDICES;
             jobs.push(job);
@@ -816,6 +823,7 @@ impl Renderer3D {
                 samples: self.sample_count,
             },
             max_bytes: device.limits().max_storage_buffer_binding_size,
+            reverse_z: u32::from(self.large_world.depth.is_reverse()),
         };
         let mut state = self.triangle_cull_state();
         state.frame = state.cull(

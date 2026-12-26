@@ -278,7 +278,14 @@ pub fn fs_main(
     // Nothing is behind a pixel that still holds the cleared depth.
     let depth = depth_tex.load(texel_x, texel_y);
     if is_background(aa_params, depth) {
-        store_outputs(current_r, current_g, current_b, 1.0);
+        // History alpha is the cleared far plane: `1` standard, `0` reverse-Z.
+        let reverse = aa_params.field_f32::<REVERSE_Z>();
+        let background = if reverse > REVERSE_Z_FLAG {
+            0.0
+        } else {
+            CLEAR_DEPTH
+        };
+        store_outputs(current_r, current_g, current_b, background);
         return;
     }
     // The g-buffer stores velocity in RG16F and packs previous NDC depth plus

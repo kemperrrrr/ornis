@@ -13,7 +13,7 @@
 //! tightly around casters, so reverse-Z buys little there, and every
 //! comparison sampler already assumes `LessEqual` against a `1` clear.
 
-use glam::{DVec3, Mat4, Vec3, Vec4};
+use glam::{DMat4, DVec3, DVec4, Mat4, Vec3, Vec4};
 use ornis_assets::scene::CameraProjection;
 
 use crate::camera::CameraView;
@@ -152,20 +152,70 @@ pub fn camera_view_projection_ex(
     surface_size: (u32, u32),
     config: LargeWorldConfig,
 ) -> (Mat4, Vec3) {
+    let (vp, eye) = camera_view_projection_ex_f64(
+        view,
+        view.eye.as_dvec3(),
+        view.target.as_dvec3(),
+        surface_size,
+        config,
+    );
+    (vp, eye.as_vec3())
+}
+
+/// [`camera_view_projection_ex`] from an `f64` look-at.
+///
+/// Camera-relative builds the rotation around the origin in `f64` so a
+/// 1 mm step 20 km from the world origin is not lost to `f32` eye
+/// quantization (~1.95 mm per ULP). Compatibility still uses the
+/// historical `f32` look-at.
+pub fn camera_view_projection_ex_f64(
+    view: &CameraView,
+    eye: DVec3,
+    target: DVec3,
+    surface_size: (u32, u32),
+    config: LargeWorldConfig,
+) -> (Mat4, DVec3) {
     let (w, h) = (surface_size.0 as f64, surface_size.1 as f64);
     let aspect = if h > 0.0 { w as f32 / h as f32 } else { 1.0 };
-    let view_matrix = look_at_view(view, config.origin);
-    let projection = projection_matrix(view, aspect, config);
-    (projection * view_matrix, view.eye)
+    if config == LargeWorldConfig::COMPATIBILITY {
+        let mut f32_view = *view;
+        f32_view.eye = eye.as_vec3();
+        f32_view.target = target.as_vec3();
+        let view_matrix =
+            glam::camera::rh::view::look_at_mat4(f32_view.eye, f32_view.target, f32_view.up);
+        let projection = projection_matrix(&f32_view, aspect, config);
+        return (projection * view_matrix, eye);
+    }
+    let view_matrix = look_at_view_f64(eye, target, view.up, config.origin);
+    let projection = projection_matrix(view, aspect, config).as_dmat4();
+    ((projection * view_matrix).as_mat4(), eye)
 }
 
 /// Look-at view, optionally with the translation removed.
 pub fn look_at_view(view: &CameraView, origin: WorldOrigin) -> Mat4 {
-    let view_matrix = glam::camera::rh::view::look_at_mat4(view.eye, view.target, view.up);
+    look_at_view_f64(view.eye.as_dvec3(), view.target.as_dvec3(), view.up, origin).as_mat4()
+}
+
+/// `f64` look-at. Camera-relative looks from the origin along
+/// `target - eye`, so the uploaded view carries rotation only.
+pub fn look_at_view_f64(eye: DVec3, target: DVec3, up: Vec3, origin: WorldOrigin) -> DMat4 {
     match origin {
-        WorldOrigin::World => view_matrix,
-        WorldOrigin::CameraRelative => translation_free_view(view_matrix),
+        WorldOrigin::World => look_at_rh_f64(eye, target, up.as_dvec3()),
+        WorldOrigin::CameraRelative => look_at_rh_f64(DVec3::ZERO, target - eye, up.as_dvec3()),
     }
+}
+
+/// Right-handed look-at in `f64` (same convention as glam's `look_at_mat4`).
+fn look_at_rh_f64(eye: DVec3, target: DVec3, up: DVec3) -> DMat4 {
+    let f = (target - eye).normalize();
+    let s = f.cross(up).normalize();
+    let u = s.cross(f);
+    DMat4::from_cols(
+        DVec4::new(s.x, u.x, -f.x, 0.0),
+        DVec4::new(s.y, u.y, -f.y, 0.0),
+        DVec4::new(s.z, u.z, -f.z, 0.0),
+        DVec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    )
 }
 
 /// Rotation-only view: the look-at translation lives in the fourth column.
@@ -265,10 +315,13 @@ pub fn perspective_infinite_reverse_z(fov_y_rad: f32, aspect: f32, near: f32) ->
     )
 }
 
-/// Model matrix whose translation is `world_translation - eye`, computed in
-/// `f64` so kilometre-scale worlds keep millimetre precision.
-pub fn camera_relative_model(model: Mat4, eye: Vec3) -> Mat4 {
-    camera_relative_model_f64(model, eye.as_dvec3())
+/// Model matrix whose translation is `world_translation - eye`.
+///
+/// The eye is `f64` so a 1 mm camera step 20 km from the origin is not
+/// quantized to the `f32` ULP (~1.95 mm) before the subtract. The model
+/// translation is promoted from the uploaded `f32` matrix.
+pub fn camera_relative_model(model: Mat4, eye: DVec3) -> Mat4 {
+    camera_relative_model_f64(model, eye)
 }
 
 /// [`camera_relative_model`] with an `f64` eye (the reference path).
@@ -297,15 +350,14 @@ pub fn camera_relative_model_reference(model: Mat4, eye: DVec3) -> Mat4 {
 }
 
 /// Light or shadow view-projection that expects camera-relative positions:
-/// `vp_world * T(eye)`.
-pub fn camera_relative_view_proj(view_proj: Mat4, eye: Vec3) -> Mat4 {
-    view_proj * Mat4::from_translation(eye)
+/// `vp_world * T(eye)`, multiplied in `f64` before the `f32` download.
+pub fn camera_relative_view_proj(view_proj: Mat4, eye: DVec3) -> Mat4 {
+    (view_proj.as_dmat4() * DMat4::from_translation(eye)).as_mat4()
 }
 
 /// World point expressed relative to `eye`, in `f64` then `f32`.
-pub fn camera_relative_point(point: Vec3, eye: Vec3) -> Vec3 {
-    let relative = point.as_dvec3() - eye.as_dvec3();
-    relative.as_vec3()
+pub fn camera_relative_point(point: Vec3, eye: DVec3) -> Vec3 {
+    (point.as_dvec3() - eye).as_vec3()
 }
 
 /// Positive view-space depth in meters from a reverse-Z NDC depth.
@@ -340,7 +392,12 @@ pub fn camera_relative_view_proj_f64(
     aspect: f32,
     config: LargeWorldConfig,
 ) -> glam::DMat4 {
-    let view_f = look_at_view(view, config.origin).as_dmat4();
+    let view_f = look_at_view_f64(
+        view.eye.as_dvec3(),
+        view.target.as_dvec3(),
+        view.up,
+        config.origin,
+    );
     let proj = projection_matrix(view, aspect, config).as_dmat4();
     proj * view_f
 }
@@ -490,10 +547,10 @@ mod tests {
 
     #[test]
     fn camera_relative_model_matches_f64_reference() {
-        let eye = Vec3::new(20_000.0, 3.0, -4_000.0);
+        let eye = DVec3::new(20_000.0, 3.0, -4_000.0);
         let model = Mat4::from_translation(Vec3::new(20_000.5, 3.25, -4_000.125));
         let got = camera_relative_model(model, eye);
-        let reference = camera_relative_model_reference(model, eye.as_dvec3());
+        let reference = camera_relative_model_reference(model, eye);
         assert!(
             (got.w_axis - reference.w_axis).length() < 1e-6,
             "{:?} vs {:?}",
@@ -502,9 +559,9 @@ mod tests {
         );
         let naive = {
             let mut m = model;
-            m.w_axis.x -= eye.x;
-            m.w_axis.y -= eye.y;
-            m.w_axis.z -= eye.z;
+            m.w_axis.x -= eye.x as f32;
+            m.w_axis.y -= eye.y as f32;
+            m.w_axis.z -= eye.z as f32;
             m
         };
         // The f64 path is the one we ship; it must agree with the reference
@@ -523,7 +580,7 @@ mod tests {
         };
         let (rel_vp, _) = camera_view_projection_ex(&view, (1, 1), relative_cfg);
         let world_pt = Vec3::new(0.2, -0.1, 0.0);
-        let rel_pt = camera_relative_point(world_pt, eye);
+        let rel_pt = camera_relative_point(world_pt, eye.as_dvec3());
         let world_clip = world_vp * world_pt.extend(1.0);
         let rel_clip = rel_vp * rel_pt.extend(1.0);
         let world_ndc = world_clip.truncate() / world_clip.w;
@@ -536,10 +593,13 @@ mod tests {
 
     #[test]
     fn millimetre_step_20km_from_origin_moves_camera_relative_ndc() {
-        let eye = Vec3::new(20_000.0, 0.0, 0.0);
+        // A real 1 mm step is below the f32 ULP at 20 km (~1.95 mm). The
+        // f64 eye keeps it; strafing eye and target together keeps the
+        // look direction so the object is not re-centred.
+        let eye = DVec3::new(20_000.0, 0.0, 0.0);
         let object = Vec3::new(20_000.0, 0.0, -5.0);
-        let view_a = CameraView {
-            eye,
+        let view = CameraView {
+            eye: eye.as_vec3(),
             target: object,
             up: Vec3::Y,
             projection: CameraProjection::Perspective,
@@ -547,25 +607,60 @@ mod tests {
             near: Meters::new(0.1),
             far: Meters::new(100.0),
         };
-        let mut view_b = view_a;
-        view_b.eye.x += 0.001;
+        let step = DVec3::new(0.001, 0.0, 0.0);
         let cfg = LargeWorldConfig::LARGE_WORLD;
-        let (vp_a, _) = camera_view_projection_ex(&view_a, (128, 128), cfg);
-        let (vp_b, _) = camera_view_projection_ex(&view_b, (128, 128), cfg);
-        let rel_a = camera_relative_point(object, view_a.eye);
-        let rel_b = camera_relative_point(object, view_b.eye);
+        let (vp_a, eye_a) =
+            camera_view_projection_ex_f64(&view, eye, object.as_dvec3(), (128, 128), cfg);
+        let (vp_b, eye_b) = camera_view_projection_ex_f64(
+            &view,
+            eye + step,
+            object.as_dvec3() + step,
+            (128, 128),
+            cfg,
+        );
+        assert!(
+            (eye_b.x - eye_a.x - 0.001).abs() < 1.0e-12,
+            "the f64 eye must keep the 1 mm step, delta {}",
+            eye_b.x - eye_a.x
+        );
+        let rel_a = camera_relative_point(object, eye_a);
+        let rel_b = camera_relative_point(object, eye_b);
+        assert!(
+            (rel_b.x + 0.001).abs() < 1.0e-6,
+            "camera-relative x must keep the 1 mm, got {}",
+            rel_b.x
+        );
         let ndc = |vp: Mat4, p: Vec3| {
             let c = vp * p.extend(1.0);
             (c / c.w).truncate()
         };
-        let delta = (ndc(vp_a, rel_a) - ndc(vp_b, rel_b)).truncate().length();
+        let ndc_a = ndc(vp_a, rel_a);
+        let ndc_b = ndc(vp_b, rel_b);
+        let delta = (ndc_a - ndc_b).truncate().length();
         assert!(
-            delta > 0.0,
-            "a 1 mm camera step must change the camera-relative NDC, delta {delta}"
+            delta > 1.0e-4,
+            "a 1 mm camera strafe must change the camera-relative NDC, delta {delta}"
         );
         assert!(
             delta < 0.01,
             "a 1 mm step must stay a sub-pixel shift, delta {delta}"
+        );
+        let ndc64 = |eye: DVec3, target: DVec3| {
+            let vp = look_at_view_f64(eye, target, view.up, cfg.origin);
+            let proj = projection_matrix(&view, 1.0, cfg).as_dmat4();
+            let rel = object.as_dvec3() - eye;
+            let clip = (proj * vp) * rel.extend(1.0);
+            (clip / clip.w).truncate().as_vec3()
+        };
+        assert!(
+            (ndc_a - ndc64(eye, object.as_dvec3())).length() < 1.0e-5,
+            "{ndc_a:?} vs f64 {:?}",
+            ndc64(eye, object.as_dvec3())
+        );
+        assert!(
+            (ndc_b - ndc64(eye + step, object.as_dvec3() + step)).length() < 1.0e-5,
+            "{ndc_b:?} vs f64 {:?}",
+            ndc64(eye + step, object.as_dvec3() + step)
         );
     }
 

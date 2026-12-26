@@ -1918,7 +1918,7 @@ impl Renderer3D {
             let uniform = read_lock(&self.camera_cpu);
             let mut camera = ParticleCamera::from_uniform(&uniform);
             if self.camera_relative() {
-                camera.view_origin = self.world_camera_eye();
+                camera.view_origin = self.world_camera_eye().as_vec3();
             }
             camera
         };

@@ -448,11 +448,16 @@ pub struct Renderer3D {
     /// keeps master depth, clear and matrix uploads.
     large_world: crate::large_world::LargeWorldConfig,
     /// World-space eye of the last [`set_camera`](Self::set_camera), used
-    /// to rebuild camera-relative models and lights.
-    camera_eye: std::sync::RwLock<[f32; 3]>,
+    /// to rebuild camera-relative models and lights. Stored in `f64` so a
+    /// 1 mm step 20 km from the origin survives the camera-relative subtract.
+    camera_eye: std::sync::RwLock<[f64; 3]>,
     /// Eye of the preceding [`set_camera`](Self::set_camera), so previous
     /// models convert into the previous camera-relative frame.
-    previous_camera_eye: std::sync::RwLock<[f32; 3]>,
+    previous_camera_eye: std::sync::RwLock<[f64; 3]>,
+    /// Whether the uploaded scene projection has an infinite far plane.
+    /// Orthographic cameras and [`adapt_world_view_proj`](Self::adapt_world_view_proj)
+    /// stay finite even when [`LargeWorldConfig::far`] is infinite.
+    camera_infinite_far: std::sync::atomic::AtomicBool,
     /// First textured draw skipped in the current present. Cleared at the
     /// start of the next present.
     textured_draw_error: std::sync::Mutex<crate::frame_exec::TexturedDrawFault>,
@@ -1213,13 +1218,51 @@ impl Renderer3D {
         view: &crate::camera::CameraView,
         surface_size: (u32, u32),
     ) -> (glam::Mat4, glam::Vec3) {
-        crate::large_world::camera_view_projection_ex(view, surface_size, self.large_world)
+        let (vp, eye) = self.gpu_view_projection_f64(
+            view,
+            view.eye.as_dvec3(),
+            view.target.as_dvec3(),
+            surface_size,
+        );
+        (vp, eye.as_vec3())
+    }
+
+    /// [`Self::gpu_view_projection`] from an `f64` look-at, so a 1 mm
+    /// camera step 20 km from the origin is not quantized to `f32`.
+    pub fn gpu_view_projection_f64(
+        &self,
+        view: &crate::camera::CameraView,
+        eye: glam::DVec3,
+        target: glam::DVec3,
+        surface_size: (u32, u32),
+    ) -> (glam::Mat4, glam::DVec3) {
+        let infinite = matches!(self.large_world.far, crate::large_world::FarPlane::Infinite)
+            && matches!(
+                view.projection,
+                ornis_assets::scene::CameraProjection::Perspective
+            );
+        self.camera_infinite_far
+            .store(infinite, std::sync::atomic::Ordering::Relaxed);
+        crate::large_world::camera_view_projection_ex_f64(
+            view,
+            eye,
+            target,
+            surface_size,
+            self.large_world,
+        )
     }
 
     /// Historical world-space `view_proj` remapped to this renderer's GPU
     /// convention. Infinite far cannot be recovered from a finite matrix;
     /// [`Self::gpu_view_projection`] rebuilds that from the camera.
     pub fn adapt_world_view_proj(&self, world_vp: glam::Mat4, eye: glam::Vec3) -> glam::Mat4 {
+        self.adapt_world_view_proj_f64(world_vp, eye.as_dvec3())
+    }
+
+    /// [`Self::adapt_world_view_proj`] with an `f64` eye.
+    pub fn adapt_world_view_proj_f64(&self, world_vp: glam::Mat4, eye: glam::DVec3) -> glam::Mat4 {
+        self.camera_infinite_far
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let mut vp = world_vp;
         if self.large_world.depth.is_reverse() {
             vp = crate::large_world::reverse_z_projection(vp);
@@ -1245,10 +1288,32 @@ impl Renderer3D {
     /// reprojects through it. Every other mode uploads the matrix
     /// untouched, so the frame stays pixel-identical.
     pub fn set_camera(&self, queue: &wgpu::Queue, view_proj: &[[f32; 4]; 4], camera_pos: [f32; 3]) {
+        self.set_camera_f64(
+            queue,
+            view_proj,
+            [
+                f64::from(camera_pos[0]),
+                f64::from(camera_pos[1]),
+                f64::from(camera_pos[2]),
+            ],
+        );
+    }
+
+    /// [`Self::set_camera`] with an `f64` world eye.
+    pub fn set_camera_f64(
+        &self,
+        queue: &wgpu::Queue,
+        view_proj: &[[f32; 4]; 4],
+        camera_pos: [f64; 3],
+    ) {
         let previous_eye = *read_lock(&self.camera_eye);
         *write_lock(&self.previous_camera_eye) = previous_eye;
         *write_lock(&self.camera_eye) = camera_pos;
         let base = glam::Mat4::from_cols_array_2d(view_proj);
+        self.camera_infinite_far.store(
+            uploaded_projection_has_infinite_far(base, self.large_world.depth.is_reverse()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let jittered = self.aa_frame_camera(base);
         let frames = self.aa_state.camera_frames();
         let inv_view_proj = jittered.inverse().to_cols_array_2d();
@@ -1261,7 +1326,11 @@ impl Renderer3D {
         {
             [0.0, 0.0, 0.0]
         } else {
-            camera_pos
+            [
+                camera_pos[0] as f32,
+                camera_pos[1] as f32,
+                camera_pos[2] as f32,
+            ]
         };
         let uniform = CameraUniform {
             view_proj: jittered.to_cols_array_2d(),
@@ -1281,8 +1350,19 @@ impl Renderer3D {
     }
 
     /// World-space eye of the last [`set_camera`](Self::set_camera).
-    pub(crate) fn world_camera_eye(&self) -> glam::Vec3 {
-        glam::Vec3::from_array(*read_lock(&self.camera_eye))
+    pub(crate) fn world_camera_eye(&self) -> glam::DVec3 {
+        glam::DVec3::from_array(*read_lock(&self.camera_eye))
+    }
+
+    /// Eye of the preceding [`set_camera`](Self::set_camera).
+    pub(crate) fn previous_world_camera_eye(&self) -> glam::DVec3 {
+        glam::DVec3::from_array(*read_lock(&self.previous_camera_eye))
+    }
+
+    /// Whether the uploaded scene projection has an infinite far plane.
+    pub(crate) fn camera_has_infinite_far(&self) -> bool {
+        self.camera_infinite_far
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether uploads are rebuilt relative to the eye.
@@ -1296,7 +1376,7 @@ impl Renderer3D {
             return model;
         }
         let eye = if previous_frame {
-            glam::Vec3::from_array(*read_lock(&self.previous_camera_eye))
+            self.previous_world_camera_eye()
         } else {
             self.world_camera_eye()
         };
@@ -1556,3 +1636,20 @@ mod meshlet_stream_gpu;
 #[cfg(test)]
 #[path = "../motion_history_gpu.rs"]
 mod motion_history_gpu;
+
+/// `|w|` at or below which an unprojected far corner is treated as infinite.
+const INFINITE_FAR_W: f32 = 1.0e-5;
+
+/// Whether unprojecting the far NDC of `view_proj` lands at infinity.
+///
+/// Reverse-Z far is NDC `0`; standard-Z far is NDC `1`. Orthographic and
+/// finite-far perspective matrices unproject to a finite point.
+fn uploaded_projection_has_infinite_far(view_proj: Mat4, reverse_z: bool) -> bool {
+    let inverse = view_proj.inverse();
+    if !inverse.is_finite() {
+        return false;
+    }
+    let far_z = if reverse_z { 0.0 } else { 1.0 };
+    let clip = inverse * glam::Vec4::new(0.0, 0.0, far_z, 1.0);
+    !clip.is_finite() || clip.w.abs() <= INFINITE_FAR_W
+}

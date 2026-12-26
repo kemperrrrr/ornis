@@ -58,6 +58,7 @@ const _: () = {
     assert!(offset_of!(MeshletParams, height) == field(kernel::HEIGHT_FIELD));
     assert!(offset_of!(MeshletParams, lod_first) == field(kernel::LOD_FIRST_FIELD));
     assert!(offset_of!(MeshletParams, lod_scale) == field(kernel::LOD_SCALE_FIELD));
+    assert!(offset_of!(MeshletParams, padding) == field(kernel::REVERSE_Z_FIELD));
     assert!(offset_of!(MeshletParams, view_proj) == field(kernel::VIEW_PROJ_FIELD));
     assert!(
         kernel::VIEW_PROJ_FIELD == kernel::EYE_FIELD + 1 + kernel::PARAMS_WORDS,
@@ -103,6 +104,7 @@ fn view_towards(eye: Vec3, target: Vec3, backface: bool) -> MeshletView {
         backface,
         screen: None,
         lod_scale: None,
+        reverse_z: false,
     }
 }
 
@@ -246,6 +248,17 @@ fn the_level_record_matches_the_kernel_layout() {
     let at = |index: usize| words[field(index) / WORD];
     assert_eq!(at(kernel::LOD_FIRST_FIELD), 96);
     assert_eq!(at(kernel::LOD_SCALE_FIELD), 540.0_f32.to_bits());
+    let reverse = MeshletView {
+        reverse_z: true,
+        ..view
+    };
+    let reverse_record = MeshletFrame::new(&reverse, 100, 128).level(0, &(0..1));
+    let reverse_words: &[u32] = bytemuck::cast_slice(bytemuck::bytes_of(&reverse_record));
+    assert_eq!(
+        reverse_words[field(kernel::REVERSE_Z_FIELD) / WORD],
+        1,
+        "padding[0] is the reverse-Z switch"
+    );
 }
 
 /// The triangle `corners` rotated to start at its lowest corner (the same

@@ -14,8 +14,8 @@ use crate::shaders::helpers::{DEPTH_EDGE, NORMAL_AGREE};
 /// One g-buffer sample the deferred lighting pass may shade.
 #[derive(Clone, Copy, Debug)]
 pub struct DeferredSample {
-    /// Hardware NDC depth. Standard-Z treats [`CLEAR_DEPTH`] as background;
-    /// reverse-Z treats `0` as background.
+    /// Hardware NDC depth. Standard-Z treats [`crate::shaders::helpers::CLEAR_DEPTH`]
+    /// as background; reverse-Z treats `0` as background.
     pub depth: f32,
     /// Material table index.
     pub material: u32,

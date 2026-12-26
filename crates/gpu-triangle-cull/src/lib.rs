@@ -110,6 +110,8 @@ pub const SUBPIXEL_FIELD: usize = 8;
 /// the copy culls back faces (`cull_mode: Back`, `front_face: Ccw`), `0`
 /// skips the test (a pipeline drawing both faces would lose them).
 pub const BACKFACE_FIELD: usize = 9;
+/// Reverse-Z switch: `1` when near is `w − z`, `0` when near is `z`.
+pub const REVERSE_Z_FIELD: usize = 10;
 
 /// Field of the view-projection's first column in [`Camera`].
 const COLUMN_X: usize = 0;
@@ -296,7 +298,8 @@ fn project(
 /// `DEPTH_SLACK`, every vertex's distances by its rounding bound. Linear
 /// in clip space, so it holds for any `w`.
 #[inline(always)]
-pub fn outside_frustum(a: Clip, b: Clip, c: Clip, (guard_x, guard_y): (f32, f32)) -> bool {
+pub fn outside_frustum(a: Clip, b: Clip, c: Clip, guard: (f32, f32), reverse_z: bool) -> bool {
+    let (guard_x, guard_y) = guard;
     let left = greater(
         greater(a.x + a.w * guard_x + a.error, b.x + b.w * guard_x + b.error),
         c.x + c.w * guard_x + c.error,
@@ -313,12 +316,17 @@ pub fn outside_frustum(a: Clip, b: Clip, c: Clip, (guard_x, guard_y): (f32, f32)
         greater(a.w * guard_y - a.y + a.error, b.w * guard_y - b.y + b.error),
         c.w * guard_y - c.y + c.error,
     );
+    let (za, zb, zc) = if reverse_z {
+        (a.w - a.z, b.w - b.z, c.w - c.z)
+    } else {
+        (a.z, b.z, c.z)
+    };
     let near = greater(
         greater(
-            a.z + abs(a.w) * DEPTH_SLACK + a.error,
-            b.z + abs(b.w) * DEPTH_SLACK + b.error,
+            za + abs(a.w) * DEPTH_SLACK + a.error,
+            zb + abs(b.w) * DEPTH_SLACK + b.error,
         ),
-        c.z + abs(c.w) * DEPTH_SLACK + c.error,
+        zc + abs(c.w) * DEPTH_SLACK + c.error,
     );
     // Each plane's value is the largest signed distance of the three
     // vertices: negative when all three lie beyond it. One such plane
@@ -453,6 +461,7 @@ pub fn cs_main(
     );
     let subpixel = params.field_u32::<SUBPIXEL_FIELD>();
     let backface = params.field_u32::<BACKFACE_FIELD>() as f32;
+    let reverse_z = params.field_u32::<REVERSE_Z_FIELD>() > 0;
     if id >= triangles {
         return;
     }
@@ -465,20 +474,14 @@ pub fn cs_main(
     let i0 = indices.load(source);
     let i1 = indices.load(source + 1);
     let i2 = indices.load(source + 2);
-    if i0 == i1 {
-        return;
-    }
-    if i1 == i2 {
-        return;
-    }
-    if i0 == i2 {
+    if i0 == i1 || i1 == i2 || i0 == i2 {
         return;
     }
     let bindings = (&camera, &objects);
     let a = project(bindings, &vertices, rows, i0);
     let b = project(bindings, &vertices, rows, i1);
     let c = project(bindings, &vertices, rows, i2);
-    if outside_frustum(a, b, c, guard_band(size)) {
+    if outside_frustum(a, b, c, guard_band(size), reverse_z) {
         return;
     }
     if nearest_w(a, b, c) > MIN_W {
@@ -550,17 +553,37 @@ mod tests {
     fn frustum_drops_only_triangles_past_one_plane() {
         let guard = guard_band((64.0, 64.0));
         let right = (ndc(1.5, 0.0, 0.5), ndc(2.0, 0.5, 0.5), ndc(1.8, -0.5, 0.5));
-        assert!(outside_frustum(right.0, right.1, right.2, guard));
+        assert!(outside_frustum(right.0, right.1, right.2, guard, false));
         let straddle = (ndc(0.9, 0.0, 0.5), ndc(2.0, 0.5, 0.5), ndc(1.8, -0.5, 0.5));
-        assert!(!outside_frustum(straddle.0, straddle.1, straddle.2, guard));
+        assert!(!outside_frustum(
+            straddle.0, straddle.1, straddle.2, guard, false
+        ));
         let corners = (ndc(1.5, 0.0, 0.5), ndc(0.0, 1.5, 0.5), ndc(-1.5, -1.5, 0.5));
-        assert!(!outside_frustum(corners.0, corners.1, corners.2, guard));
+        assert!(!outside_frustum(
+            corners.0, corners.1, corners.2, guard, false
+        ));
         let behind = (
             ndc(0.0, 0.0, -0.5),
             ndc(0.5, 0.0, -0.5),
             ndc(0.0, 0.5, -0.5),
         );
-        assert!(outside_frustum(behind.0, behind.1, behind.2, guard));
+        assert!(outside_frustum(behind.0, behind.1, behind.2, guard, false));
+        // Reverse-Z near is `w − z`: NDC 1.5 is closer than the near plane.
+        let reverse_near = (ndc(0.0, 0.0, 1.5), ndc(0.5, 0.0, 1.5), ndc(0.0, 0.5, 1.5));
+        assert!(outside_frustum(
+            reverse_near.0,
+            reverse_near.1,
+            reverse_near.2,
+            guard,
+            true
+        ));
+        assert!(!outside_frustum(
+            reverse_near.0,
+            reverse_near.1,
+            reverse_near.2,
+            guard,
+            false
+        ));
     }
 
     /// A vertex's rounding bound widens every plane: a triangle just past
@@ -569,12 +592,12 @@ mod tests {
     fn frustum_keeps_triangles_within_the_rounding_bound() {
         let guard = guard_band((64.0, 64.0));
         let past = (ndc(1.2, 0.0, 0.5), ndc(1.4, 0.5, 0.5), ndc(1.3, -0.5, 0.5));
-        assert!(outside_frustum(past.0, past.1, past.2, guard));
+        assert!(outside_frustum(past.0, past.1, past.2, guard, false));
         let unsure = Clip {
             error: 0.25,
             ..past.0
         };
-        assert!(!outside_frustum(unsure, past.1, past.2, guard));
+        assert!(!outside_frustum(unsure, past.1, past.2, guard, false));
     }
 
     /// The guard band keeps a triangle within the slack of the edge.
@@ -588,7 +611,7 @@ mod tests {
             ndc(inside_slack + 0.5, 0.5, 0.5),
             ndc(inside_slack + 0.5, -0.5, 0.5),
         );
-        assert!(!outside_frustum(edge.0, edge.1, edge.2, guard));
+        assert!(!outside_frustum(edge.0, edge.1, edge.2, guard, false));
     }
 
     /// Counter-clockwise (y up) is front-facing, clockwise back-facing; a

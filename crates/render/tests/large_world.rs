@@ -9,16 +9,18 @@
 //! as the other headless gates; CI provides lavapipe). `ORNIS_REQUIRE_GPU=1`
 //! panics when no adapter exists.
 
+#[path = "common/byte_deltas.rs"]
+mod byte_deltas;
 #[allow(dead_code)]
 mod common;
 
 use common::sized::{FrameSpec, render_and_readback};
-use glam::{Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3};
 use ornis_core::units::{Degrees, LinearRgb, Meters};
 use ornis_render::mesh::create_quad;
 use ornis_render::{
     CameraView, InstanceData, LargeWorldConfig, MaterialIdx, Mesh, OpenPBRMaterial, Renderer3D,
-    camera_view_projection_ex, unlit_material,
+    camera_view_projection_ex, camera_view_projection_ex_f64, unlit_material,
 };
 
 const W: u32 = 128;
@@ -32,7 +34,7 @@ const CHANNEL_GAP: u8 = 20;
 const SPHERE_STACKS: u32 = 16;
 const SPHERE_SLICES: u32 = 12;
 /// Byte delta above which a large-world pixel is counted as drifted.
-const TOLERANCE: u8 = 8;
+const TOLERANCE: u8 = 4;
 
 fn frame_spec() -> FrameSpec {
     FrameSpec {
@@ -91,6 +93,18 @@ fn open_renderer(device: &wgpu::Device, config: Option<LargeWorldConfig>) -> Ren
 fn aim(queue: &wgpu::Queue, renderer: &Renderer3D, view: &CameraView, config: LargeWorldConfig) {
     let (vp, eye) = camera_view_projection_ex(view, (W, H), config);
     renderer.set_camera(queue, &vp.to_cols_array_2d(), eye.to_array());
+}
+
+fn aim_f64(
+    queue: &wgpu::Queue,
+    renderer: &Renderer3D,
+    view: &CameraView,
+    eye: DVec3,
+    target: DVec3,
+    config: LargeWorldConfig,
+) {
+    let (vp, eye) = camera_view_projection_ex_f64(view, eye, target, (W, H), config);
+    renderer.set_camera_f64(queue, &vp.to_cols_array_2d(), eye.to_array());
 }
 
 fn render_frame(
@@ -215,34 +229,44 @@ fn millimetre_camera_step_twenty_kilometres_from_origin_is_pixel_stable() {
     let renderer = open_renderer(&device, Some(LargeWorldConfig::LARGE_WORLD));
     let mesh = create_quad(&device, [4.0, 4.0]);
     renderer.upload_materials(&device, &queue, &[unlit([1.0, 1.0, 1.0])]);
-    let origin = Vec3::new(20_000.0, 0.0, 0.0);
+    let origin = DVec3::new(20_000.0, 0.0, 0.0);
     renderer.set_lights(&queue, [0.0, 0.0, 0.0], &[]);
-    let model = Mat4::from_translation(origin + Vec3::new(0.0, 0.0, -8.0));
+    let model = Mat4::from_translation(Vec3::new(20_000.0, 0.0, -8.0));
+    let view = look_neg_z(origin.as_vec3(), 8.0);
+    let instances = [instance(model, 0)];
+    renderer.upload_instances_cached(&device, &queue, &instances, true);
 
-    let render_at = |eye: Vec3| {
-        aim(
+    let render_at = |eye: DVec3, exhaustive: bool| {
+        aim_f64(
             &queue,
             &renderer,
-            &look_neg_z(eye, 8.0),
+            &view,
+            eye,
+            eye + DVec3::new(0.0, 0.0, -8.0),
             LargeWorldConfig::LARGE_WORLD,
         );
-        renderer.upload_instances(&device, &queue, &[instance(model, 0)]);
+        renderer.upload_instances_cached(&device, &queue, &instances, exhaustive);
         render_frame(&device, &queue, &renderer, &mesh, 1)
     };
 
-    let first = render_at(origin);
-    let repeat = render_at(origin);
+    let first = render_at(origin, true);
+    let repeat = render_at(origin, false);
     assert_eq!(
         first, repeat,
         "the same camera pose must be pixel-identical"
     );
-    let stepped = render_at(origin + Vec3::new(0.001, 0.0, 0.0));
+    let stepped = render_at(origin + DVec3::new(0.001, 0.0, 0.0), false);
     let a = lit_centroid(&first).expect("object visible");
     let b = lit_centroid(&stepped).expect("object visible after 1 mm");
     let shift = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
     assert!(
-        shift < 2.0,
-        "a 1 mm camera step must not jitter the silhouette, centroid shift {shift} px"
+        shift < 0.5,
+        "a 1 mm camera step must stay sub-pixel, centroid shift {shift} px"
+    );
+    let stopped = render_at(origin + DVec3::new(0.001, 0.0, 0.0), false);
+    assert_eq!(
+        stepped, stopped,
+        "a camera that stops after a 1 mm step must stay pixel-identical"
     );
 }
 
@@ -268,18 +292,10 @@ fn large_world_near_origin_scene_matches_compatibility_within_tolerance() {
         LargeWorldConfig::LARGE_WORLD,
         ([0.8, 0.3, 0.2], 1.2, Vec3::new(0.25, 0.5, 1.0)),
     );
-    let mut max_delta = 0u8;
-    let mut over = 0usize;
-    for (a, b) in compat.iter().zip(large.iter()) {
-        let delta = a.abs_diff(*b);
-        max_delta = max_delta.max(delta);
-        if delta > TOLERANCE {
-            over += 1;
-        }
-    }
+    let (over, max_delta) = byte_deltas::byte_deltas(&compat, &large, TOLERANCE);
     assert!(
-        over * 20 < compat.len(),
-        "large-world near scene drifted from compatibility: {over} bytes over 8, max {max_delta}"
+        over * 100 < compat.len() && max_delta <= 12,
+        "large-world near scene drifted from compatibility: {over} bytes over {TOLERANCE}, max {max_delta}"
     );
 }
 

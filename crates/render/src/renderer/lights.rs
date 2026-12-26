@@ -1132,7 +1132,7 @@ impl Renderer3D {
             direction.get(),
             casters,
             self.large_world.depth.is_reverse(),
-            matches!(self.large_world.far, crate::large_world::FarPlane::Infinite),
+            self.camera_has_infinite_far(),
         )
         .map(|block| (index, block))
     }
@@ -1250,7 +1250,7 @@ impl Renderer3D {
         fit: Option<([f32; 3], f32)>,
         csm_owner: Option<usize>,
     ) -> Vec<shadow_atlas::AtlasRequest> {
-        let camera = self.world_camera_eye().to_array();
+        let camera = self.world_camera_eye().as_vec3().to_array();
         let head = lights.len().min(MAX_LIGHTS);
         let tail = self
             .clustered_enabled

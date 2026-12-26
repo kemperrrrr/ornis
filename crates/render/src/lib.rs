@@ -338,8 +338,8 @@ pub use cull_bvh::{
 };
 pub use debug_draw::{
     AABB_EDGES, BOX_CORNERS, DebugDepth, DebugDraw, DebugLifetime, DebugLine, DebugStyle,
-    FRUSTUM_EDGES, SPHERE_CIRCLES, SPHERE_SEGMENTS, aabb_edges, frustum_corners, frustum_edges,
-    install_debug_draw, sphere_edges,
+    FRUSTUM_EDGES, SPHERE_CIRCLES, SPHERE_SEGMENTS, aabb_edges, frustum_corners,
+    frustum_corners_ex, frustum_edges, install_debug_draw, sphere_edges,
 };
 pub use detail_cull::{DetailCulling, DetailView};
 pub use extraction::{
@@ -370,7 +370,8 @@ pub use ibl::{
 pub use large_world::{
     DepthConvention, FarPlane, LargeWorldConfig, WorldOrigin, camera_relative_model,
     camera_relative_model_f64, camera_relative_point, camera_relative_view_proj,
-    camera_view_projection_ex, linear_view_depth_reverse_z, pack_hiz_levels,
+    camera_view_projection_ex, camera_view_projection_ex_f64, linear_view_depth_reverse_z,
+    pack_hiz_levels,
 };
 pub use light::{DirectionalLight, StudioLights};
 pub use lod::{

@@ -836,7 +836,15 @@ fn record_camera_pass(
     let (camera_customs, camera_textured) = camera_draws(pass, state, customs, handle);
     let GpuFrameState { renderer, frame3d } = &mut *fs;
     let gpu_vp = renderer.adapt_world_view_proj(pass.view_proj, pass.eye);
-    renderer.set_camera(queue, &gpu_vp.to_cols_array_2d(), pass.eye.to_array());
+    renderer.set_camera_f64(
+        queue,
+        &gpu_vp.to_cols_array_2d(),
+        [
+            f64::from(pass.eye.x),
+            f64::from(pass.eye.y),
+            f64::from(pass.eye.z),
+        ],
+    );
     renderer.upload_instances(device, queue, &instances);
     renderer.set_output_format(Some(pass.gpu_format()));
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -908,7 +916,11 @@ fn render_camera_passes(
     renderer.restore_instance_history(history);
     if let Some((view_proj, eye)) = state.main_camera {
         let gpu_vp = renderer.adapt_world_view_proj(view_proj, eye);
-        renderer.set_camera(queue, &gpu_vp.to_cols_array_2d(), eye.to_array());
+        renderer.set_camera_f64(
+            queue,
+            &gpu_vp.to_cols_array_2d(),
+            [f64::from(eye.x), f64::from(eye.y), f64::from(eye.z)],
+        );
     }
     renderer.upload_instances_with_motion_flags(
         device,
@@ -1523,10 +1535,14 @@ impl System for RenderSubmit {
             .find(|pass| pass.primary)
             .map_or(surface_state.size, |pass| pass.size(surface_state.size));
         let (gpu_view_proj, _) = fs.renderer.gpu_view_projection(&view, size);
-        fs.renderer.set_camera(
+        fs.renderer.set_camera_f64(
             &queue.0,
             &gpu_view_proj.to_cols_array_2d(),
-            cam_pos.to_array(),
+            [
+                f64::from(cam_pos.x),
+                f64::from(cam_pos.y),
+                f64::from(cam_pos.z),
+            ],
         );
         // Particle emitters extracted this frame advance their spawn
         // accounting once per submit; the forces and the bounded physics

@@ -638,6 +638,7 @@ impl FrameCull {
     /// camera volume.
     pub(crate) fn note_camera(&mut self, view_proj: Mat4) {
         self.audit.camera = Some(view_proj);
+        self.audit.camera_reverse_z = self.reverse_z;
     }
 
     /// Writes the ascending slots below `limit` visible in `view_proj` into

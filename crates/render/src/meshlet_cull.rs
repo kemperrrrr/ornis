@@ -61,7 +61,7 @@ use wgpu::util::DeviceExt;
 
 use crate::gpu_culling::{
     FRUSTUM_PLANE_COUNT, INDIRECT_ARGS_WORD_BYTES, INSTANCE_COUNT_WORD, LEVEL_ARGS_BYTES,
-    cull_params,
+    cull_params_with_detail_ex,
 };
 
 mod dag;
@@ -160,7 +160,9 @@ pub struct MeshletParams {
     pub lod_first: u32,
     /// The view's LOD scale (see [`MeshletView::lod_scale`]).
     pub lod_scale: f32,
-    /// Pads the view-projection to a `vec4` boundary.
+    /// `[reverse_z, 0]`: `reverse_z` is `1` when the scene camera uses
+    /// reverse-Z near (`w − z`); the second word pads the view-projection
+    /// to a `vec4` boundary.
     pub padding: [u32; 2],
     /// The view-projection the vertex stage draws with, which the pixel
     /// test projects through (columns).
@@ -207,6 +209,8 @@ pub struct MeshletView {
     /// or without a finite [`eye`](Self::eye): there is no silent fallback
     /// to its roots. `Some(0.0)` draws the roots on purpose.
     pub lod_scale: Option<f32>,
+    /// Scene camera uses reverse-Z frustum planes.
+    pub reverse_z: bool,
 }
 
 impl MeshletView {
@@ -228,6 +232,16 @@ impl MeshletView {
             backface: backface && finite,
             screen: None,
             lod_scale: None,
+            reverse_z: false,
+        }
+    }
+
+    /// [`Self::of_camera`] with reverse-Z frustum planes when `reverse_z`.
+    #[must_use]
+    pub fn of_camera_ex(view_proj: Mat4, backface: bool, reverse_z: bool) -> Self {
+        Self {
+            reverse_z,
+            ..Self::of_camera(view_proj, backface)
         }
     }
 
@@ -269,6 +283,8 @@ pub struct MeshletFrame {
     /// The view's LOD scale; `0` without one (only geometry without LOD
     /// records is culled then).
     pub lod_scale: f32,
+    /// Scene camera uses reverse-Z (`1` reverse, `0` standard).
+    pub reverse_z: bool,
 }
 
 impl MeshletFrame {
@@ -284,7 +300,13 @@ impl MeshletFrame {
             (screen.size, screen.view_proj)
         });
         Self {
-            planes: cull_params(&view.view_proj, 0).planes,
+            planes: cull_params_with_detail_ex(
+                &view.view_proj,
+                0,
+                crate::DetailCulling::OFF,
+                view.reverse_z,
+            )
+            .planes,
             eye: view.eye.extend(0.0).to_array(),
             backface: u32::from(view.backface),
             region,
@@ -295,6 +317,7 @@ impl MeshletFrame {
             view_proj: screen.1.to_cols_array_2d(),
             lod_first: 0,
             lod_scale: view.lod_scale.unwrap_or(0.0),
+            reverse_z: view.reverse_z,
         }
     }
 
@@ -319,7 +342,7 @@ impl MeshletFrame {
             height: self.size.1,
             lod_first: self.lod_first,
             lod_scale: self.lod_scale,
-            padding: [0; 2],
+            padding: [u32::from(self.reverse_z), 0],
             view_proj: self.view_proj,
         }
     }
