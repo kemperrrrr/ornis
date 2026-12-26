@@ -139,8 +139,8 @@ fn cluster_sphere(
         }
     }
     let bounds = posed?;
-    let center = std::array::from_fn(|lane| (bounds.min[lane] + bounds.max[lane]) * 0.5);
-    let half = std::array::from_fn(|lane| (bounds.max[lane] - bounds.min[lane]) * 0.5);
+    let center = std::array::from_fn(|lane| (bounds.min[lane] + bounds.max[lane]) / 2.0);
+    let half: [f32; 3] = std::array::from_fn(|lane| (bounds.max[lane] - bounds.min[lane]) / 2.0);
     let radius = half.iter().map(|lane| lane * lane).sum::<f32>().sqrt();
     Some(PosedSphere {
         center,
@@ -189,14 +189,7 @@ impl ClusterDag {
         let set = &self.clusters;
         set.meshlets
             .iter()
-            .map(|meshlet| {
-                cluster_sphere(
-                    set.meshlet_vertices(meshlet),
-                    positions,
-                    skin,
-                    palette,
-                )
-            })
+            .map(|meshlet| cluster_sphere(set.meshlet_vertices(meshlet), positions, skin, palette))
             .collect()
     }
 

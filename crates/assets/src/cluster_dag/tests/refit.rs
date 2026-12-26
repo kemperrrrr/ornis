@@ -5,6 +5,9 @@ use std::collections::BTreeSet;
 use super::skin::bone_grid;
 use super::*;
 
+/// Rounding slack of the containment checks.
+const SLACK: f32 = 1.0e-5;
+
 /// The two-bone pose of `bone_grid`: joint 0 identity, joint 1 a quarter
 /// turn about Z (column-major, translation in the last column).
 fn pose() -> [JointMatrix; 2] {
@@ -52,25 +55,81 @@ fn holds(sphere: &PosedSphere, point: [f32; 3]) -> bool {
         .map(|lane| lane * lane)
         .sum::<f32>()
         .sqrt();
-    distance <= sphere.radius + 1.0e-5
+    distance <= sphere.radius + SLACK
 }
 
-/// The posed vertex `vertex` of the `bone_grid` skinning under `palette`.
-fn posed_vertex(
-    vertex: u32,
-    positions: &[[f32; 3]],
-    joints: &[[u16; 4]],
-    weights: &[[f32; 4]],
-    palette: &[JointMatrix],
-) -> [f32; 3] {
-    let at = vertex as usize;
-    skinned(positions[at], joints[at], weights[at], palette)
+/// The posed checks' inputs: the DAG, its mesh, its lanes, one pose.
+struct Case {
+    /// The DAG under its two-bone skinning.
+    dag: ClusterDag,
+    /// The mesh positions.
+    positions: Vec<[f32; 3]>,
+    /// Per-vertex dominant joints.
+    joints: Vec<[u16; 4]>,
+    /// Per-vertex skinning weights.
+    weights: Vec<[f32; 4]>,
+    /// The pose: two joint matrices.
+    palette: [JointMatrix; 2],
 }
 
-/// The DAG of the flat grid under the two-bone skinning, with its lanes.
-fn skinned_grid() -> Case {
+impl Case {
+    /// The case's skinning lanes.
+    fn skin(&self) -> DagSkin<'_> {
+        DagSkin {
+            joints: &self.joints,
+            weights: &self.weights,
+        }
+    }
+
+    /// The clusters' posed spheres (the pose inputs are valid).
+    fn spheres(&self) -> Vec<PosedSphere> {
+        self.dag
+            .posed_spheres(&self.positions, &self.skin(), &self.palette)
+            .expect("the pose inputs are valid")
+    }
+
+    /// The hierarchy's posed spheres (the pose inputs are valid).
+    fn bvh_spheres(&self) -> Vec<PosedSphere> {
+        self.dag
+            .posed_bvh_spheres(&self.positions, &self.skin(), &self.palette)
+            .expect("the pose inputs are valid")
+    }
+
+    /// The posed vertex `vertex` under the case's pose.
+    fn posed_point(&self, vertex: u32) -> [f32; 3] {
+        let at = vertex as usize;
+        skinned(
+            self.positions[at],
+            self.joints[at],
+            self.weights[at],
+            &self.palette,
+        )
+    }
+
+    /// Asserts every posed vertex of `cluster` lies in `sphere`.
+    fn assert_inside(&self, cluster: u32, sphere: &PosedSphere) {
+        let meshlet = &self.dag.clusters.meshlets[cluster as usize];
+        for &vertex in self.dag.clusters.meshlet_vertices(meshlet) {
+            let point = self.posed_point(vertex);
+            assert!(
+                holds(sphere, point),
+                "cluster {cluster} vertex {vertex} posed outside its sphere"
+            );
+        }
+    }
+
+    /// Asserts every cluster's posed vertices lie in their spheres.
+    fn assert_all_inside(&self, spheres: &[PosedSphere]) {
+        for (cluster, sphere) in spheres.iter().enumerate() {
+            self.assert_inside(cluster as u32, sphere);
+        }
+    }
+}
+
+/// The DAG of the flat grid under the two-bone skinning with `weights`.
+fn skinned_case(weights: Vec<[f32; 4]>) -> Case {
     let ((positions, indices), _) = flat_grid(CELLS);
-    let (joints, weights) = bone_grid(CELLS);
+    let (joints, _) = bone_grid(CELLS);
     let attributes = DagAttributes {
         normals: None,
         uvs: None,
@@ -90,86 +149,43 @@ fn skinned_grid() -> Case {
     }
 }
 
-/// The posed checks' inputs: the DAG, its mesh, its lanes, one pose.
-struct Case {
-    /// The DAG under its two-bone skinning.
-    dag: ClusterDag,
-    /// The mesh positions.
-    positions: Vec<[f32; 3]>,
-    /// Per-vertex dominant joints.
-    joints: Vec<[u16; 4]>,
-    /// Per-vertex skinning weights.
-    weights: Vec<[f32; 4]>,
-    /// The pose: two joint matrices.
-    palette: [JointMatrix; 2],
+/// The `bone_grid` case: the flat grid under its two-bone skinning.
+fn skinned_grid() -> Case {
+    skinned_case(bone_grid(CELLS).1)
 }
 
-impl Case {
-    /// Asserts every posed vertex of `cluster` lies in `sphere`.
-    fn assert_inside(&self, cluster: u32, sphere: &PosedSphere) {
-        let meshlet = &self.dag.clusters.meshlets[cluster as usize];
-        for &vertex in self.dag.clusters.meshlet_vertices(meshlet) {
-            let point = posed_vertex(
-                vertex,
-                &self.positions,
-                &self.joints,
-                &self.weights,
-                &self.palette,
-            );
-            assert!(
-                holds(sphere, point),
-                "cluster {cluster} vertex {vertex} posed outside its sphere"
-            );
-        }
-    }
+/// Asserts a refit call failed closed.
+fn assert_none(result: Option<Vec<PosedSphere>>) {
+    assert_eq!(result, None);
 }
 
 #[test]
 fn posed_spheres_hold_the_posed_geometry_the_static_spheres_miss() {
     let case = skinned_grid();
-    let skin = DagSkin {
-        joints: &case.joints,
-        weights: &case.weights,
-    };
-    let spheres = case
-        .dag
-        .posed_spheres(&case.positions, &skin, &case.palette)
-        .expect("the pose inputs are valid");
+    let spheres = case.spheres();
     assert_eq!(spheres.len(), case.dag.lods().len());
+    case.assert_all_inside(&spheres);
     let mut static_misses = 0;
-    for (cluster, sphere) in spheres.iter().enumerate() {
-        case.assert_inside(cluster as u32, sphere);
-        let own = &case.dag.lods[cluster].own;
+    for (cluster, lod) in case.dag.lods().iter().enumerate() {
         let statik = PosedSphere {
-            center: own.center,
-            radius: own.radius,
+            center: lod.own.center,
+            radius: lod.own.radius,
         };
         let meshlet = &case.dag.clusters.meshlets[cluster];
         for &vertex in case.dag.clusters.meshlet_vertices(meshlet) {
-            let point = posed_vertex(
-                vertex,
-                &case.positions,
-                &case.joints,
-                &case.weights,
-                &case.palette,
-            );
-            static_misses += usize::from(!holds(&statik, point));
+            static_misses += usize::from(!holds(&statik, case.posed_point(vertex)));
         }
     }
-    assert!(static_misses > 0, "the static spheres miss the posed geometry");
+    assert!(
+        static_misses > 0,
+        "the static spheres miss the posed geometry"
+    );
 }
 
 #[test]
 fn posed_bvh_spheres_hold_their_clusters() {
     let case = skinned_grid();
-    let skin = DagSkin {
-        joints: &case.joints,
-        weights: &case.weights,
-    };
-    let nodes = case
-        .dag
-        .posed_bvh_spheres(&case.positions, &skin, &case.palette)
-        .expect("the pose inputs are valid");
+    let nodes = case.bvh_spheres();
     assert_eq!(nodes.len(), case.dag.bvh().nodes.len());
     // The clusters below each node, by the hierarchy's own ranges.
     fn below(bvh: &DagBvh, node: u32, found: &mut BTreeSet<u32>) {
@@ -195,64 +211,31 @@ fn posed_bvh_spheres_hold_their_clusters() {
 
 #[test]
 fn unnormalized_blends_stay_inside_the_refit() {
-    let ((positions, indices), _) = flat_grid(CELLS);
-    let (joints, weights) = bone_grid(CELLS);
+    let (_, weights) = bone_grid(CELLS);
     let weights: Vec<[f32; 4]> = weights.iter().map(|lane| lane.map(|w| w * 2.0)).collect();
-    let attributes = DagAttributes {
-        normals: None,
-        uvs: None,
-        skin: Some(DagSkin {
-            joints: &joints,
-            weights: &weights,
-        }),
-    };
-    let dag = ClusterDag::build_with_attributes(&positions, &indices, &attributes);
-    assert!(!dag.lods().is_empty(), "the skinning lanes are valid");
-    let palette = pose();
-    let skin = DagSkin {
-        joints: &joints,
-        weights: &weights,
-    };
-    let spheres = dag
-        .posed_spheres(&positions, &skin, &palette)
-        .expect("unnormalized weights are a valid pose input");
-    for (cluster, sphere) in spheres.iter().enumerate() {
-        let meshlet = &dag.clusters.meshlets[cluster];
-        for &vertex in dag.clusters.meshlet_vertices(meshlet) {
-            let point = posed_vertex(vertex, &positions, &joints, &weights, &palette);
-            assert!(
-                holds(sphere, point),
-                "cluster {cluster} vertex {vertex} posed outside its refit sphere"
-            );
-        }
-    }
+    let case = skinned_case(weights);
+    case.assert_all_inside(&case.spheres());
 }
 
 #[test]
 fn invalid_pose_inputs_fail_closed() {
     let case = skinned_grid();
-    let skin = DagSkin {
-        joints: &case.joints,
-        weights: &case.weights,
-    };
+    let skin = case.skin();
     // A palette missing joint 1.
-    assert_eq!(case.dag.posed_spheres(&case.positions, &skin, &case.palette[..1]), None);
-    assert_eq!(
-        case.dag.posed_bvh_spheres(&case.positions, &skin, &case.palette[..1]),
-        None
-    );
+    assert_none(case.dag.posed_spheres(&case.positions, &skin, &case.palette[..1]));
+    assert_none(case.dag.posed_bvh_spheres(&case.positions, &skin, &case.palette[..1]));
     // A non-finite matrix lane.
     let mut broken = case.palette;
     broken[1][0][0] = f32::NAN;
-    assert_eq!(case.dag.posed_spheres(&case.positions, &skin, &broken), None);
+    assert_none(case.dag.posed_spheres(&case.positions, &skin, &broken));
     // Skinning lanes of another count than the positions.
     let short = DagSkin {
         joints: &case.joints[1..],
         weights: &case.weights,
     };
-    assert_eq!(case.dag.posed_spheres(&case.positions, &short, &case.palette), None);
+    assert_none(case.dag.posed_spheres(&case.positions, &short, &case.palette));
     // A non-finite position.
     let mut holed = case.positions.clone();
     holed[1] = [f32::INFINITY, 0.0, 0.0];
-    assert_eq!(case.dag.posed_spheres(&holed, &skin, &case.palette), None);
+    assert_none(case.dag.posed_spheres(&holed, &skin, &case.palette));
 }
