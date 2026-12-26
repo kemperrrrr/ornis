@@ -8,11 +8,14 @@ use super::{DOF, LINEAR, SIDE_VERTEX, SIDE_WEIGHT, SIDE_WORDS, Sweep, VEC_EPS};
 use crate::gpu::GpuAvbdPose;
 use ornis_gpu_avbd::{
     ALPHA, C_EPS, MARGIN, PENALTY_MAX, SCENE_PAIR_A, SCENE_PAIR_B, SCENE_PAIR_POINT_COUNT,
-    SCENE_PAIR_POINT_START, SCENE_PAIR_WORDS, SCENE_POINT_LAM, SCENE_POINT_PEN, SCENE_POINT_RB,
-    SCENE_POINT_WORDS, contact_force, quat_apply,
+    SCENE_PAIR_POINT_START, SCENE_PAIR_WORDS, SCENE_POINT_LAM, SCENE_POINT_PEN, SCENE_POINT_WORDS,
+    contact_force,
 };
 
-use super::frame::{ContactFrame, LinearRow, dot3, pos0_of, row_live, stamp, vec3_at};
+use super::frame::{
+    ContactFrame, LinearRow, dot3, point_rb_local, pos0_of, rigid_point_velocity, row_live, stamp,
+    vec3_at,
+};
 
 /// One packed contact side resolved for the sweeping vertex.
 pub(super) struct PairSide {
@@ -39,11 +42,9 @@ impl Sweep<'_> {
         vertex: usize,
     ) -> Option<PairSide> {
         let base = pair * SCENE_PAIR_WORDS as usize;
-        let a = words[base + SCENE_PAIR_A as usize] as u32 as usize;
-        let other = words[base + SCENE_PAIR_B as usize] as u32 as usize;
-        let a_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize] as u32;
-        let b_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
-        if a_count + b_count > 0 {
+        let hdr = super::frame::PairHeader::load(words, base);
+        let (a, other) = (hdr.a, hdr.b);
+        if hdr.ranges.a_count + hdr.ranges.b_count > 0 {
             return self.weighted_pair_side(words, poses, pair, vertex);
         }
         let is_a = a == vertex;
@@ -97,10 +98,13 @@ impl Sweep<'_> {
         vertex: usize,
     ) -> Option<PairSide> {
         let base = pair * SCENE_PAIR_WORDS as usize;
-        let a_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A as usize] as u32;
-        let a_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_A_COUNT as usize] as u32;
-        let b_start = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B as usize] as u32;
-        let b_count = words[base + ornis_gpu_avbd::SCENE_PAIR_SIDE_B_COUNT as usize] as u32;
+        let ranges = super::frame::SideRanges::load(words, base);
+        let (a_start, a_count, b_start, b_count) = (
+            ranges.a_start,
+            ranges.a_count,
+            ranges.b_start,
+            ranges.b_count,
+        );
         let b_body = words[base + SCENE_PAIR_B as usize] as u32 as usize;
         // Rigid side B (`b_count == 0`, #629): the rigid body is `b` and is not
         // in the particle side list, so it matches by vertex index with unit
@@ -121,11 +125,9 @@ impl Sweep<'_> {
         }
         let frame = ContactFrame::load(words, base);
         let point_start = words[base + SCENE_PAIR_POINT_START as usize] as u32 as usize;
-        let rb_local = self.point_rb_local(words, point_start);
-        let axis = |u: [f32; LINEAR]| {
-            self.axis_delta(words, poses, a_start, a_count, u)
-                - self.side_b_axis_delta(words, poses, b_start, b_count, b_body, rb_local, u)
-        };
+        let rb_local = point_rb_local(words, self.points_off, point_start);
+        let axis =
+            |u: [f32; LINEAR]| self.weighted_axis_delta(words, poses, ranges, b_body, rb_local, u);
         Some(PairSide {
             sign: sign * weight,
             frame,
@@ -143,81 +145,12 @@ impl Sweep<'_> {
                 },
             a_vel: self.side_velocity(words, a_start, a_count),
             b_vel: if b_count == 0 {
-                self.rigid_point_velocity(poses, b_body, rb_local)
+                rigid_point_velocity(&self.systems[b_body], &poses[b_body], rb_local)
             } else {
                 self.side_velocity(words, b_start, b_count)
             },
             weighted: true,
         })
-    }
-
-    /// Material anchor `rb` of the point at `point_start` (#629).
-    pub(super) fn point_rb_local(&self, words: &[f32], point_start: usize) -> [f32; LINEAR] {
-        vec3_at(
-            words,
-            self.points_off + point_start * SCENE_POINT_WORDS as usize + SCENE_POINT_RB as usize,
-        )
-    }
-
-    /// Axis displacement of side B of a weighted pair: particle side sum, or
-    /// rigid material-anchor delta when `b_count == 0` (#629).
-    pub(super) fn side_b_axis_delta(
-        &self,
-        words: &[f32],
-        poses: &[GpuAvbdPose],
-        start: u32,
-        count: u32,
-        b_body: usize,
-        rb_local: [f32; LINEAR],
-        u: [f32; LINEAR],
-    ) -> f32 {
-        if count == 0 {
-            self.rigid_anchor_delta(poses, b_body, rb_local, u)
-        } else {
-            self.axis_delta(words, poses, start, count, u)
-        }
-    }
-
-    /// Rigid material-anchor displacement along `u` in the kernel's exact
-    /// scalar order (`rigid_anchor_axis_delta`, #629).
-    pub(super) fn rigid_anchor_delta(
-        &self,
-        poses: &[GpuAvbdPose],
-        body: usize,
-        rb_local: [f32; LINEAR],
-        u: [f32; LINEAR],
-    ) -> f32 {
-        let system = &self.systems[body];
-        let pos = poses[body].position;
-        let pos0 = system.pos0;
-        let ra_now = quat_apply(poses[body].orientation, rb_local);
-        let ra0 = quat_apply(system.rot0, rb_local);
-        dot3(
-            u,
-            [
-                (pos[0] + ra_now[0]) - (pos0[0] + ra0[0]),
-                (pos[1] + ra_now[1]) - (pos0[1] + ra0[1]),
-                (pos[2] + ra_now[2]) - (pos0[2] + ra0[2]),
-            ],
-        )
-    }
-
-    /// Velocity of a rigid material anchor point `v + ω × r` (#629).
-    pub(super) fn rigid_point_velocity(
-        &self,
-        poses: &[GpuAvbdPose],
-        body: usize,
-        rb_local: [f32; LINEAR],
-    ) -> [f32; LINEAR] {
-        let system = &self.systems[body];
-        let r = quat_apply(poses[body].orientation, rb_local);
-        let w = system.state.angular;
-        let v = system.state.velocity;
-        [
-            v[0] + (w[1] * r[2] - w[2] * r[1]),
-            v[1] + (w[2] * r[0] - w[0] * r[2]),
-            v[2] + (w[0] * r[1] - w[1] * r[0]),
-        ]
     }
 
     /// Weight of `vertex` on one weighted side.
