@@ -8,6 +8,7 @@ use super::Renderer3D;
 use super::read_lock;
 use super::write_lock;
 use crate::gpu_culling::LevelRanges;
+use crate::mesh::Mesh;
 use glam::Mat4;
 
 impl Renderer3D {
@@ -154,6 +155,29 @@ impl Renderer3D {
     /// buffer holds every frame's writes either way).
     pub(crate) fn stage_batch_inputs(&self, view_proj: Mat4, count: usize) {
         *write_lock(&self.staged_batch) = Some((view_proj, record_count(count)));
+    }
+
+    /// Stages and prepares this frame's shared batch in one call: the
+    /// camera `view_proj` and the first `instance_count` records of the
+    /// per-object buffer — uploaded already
+    /// ([`upload_instances`](Self::upload_instances)) — compacted for
+    /// `mesh`'s levels ([`LevelRanges::of`]) when the indirect opt-in
+    /// is on. Hosts without the ECS present systems (the shell
+    /// viewport) call it once per frame after publishing the camera
+    /// and before recording the frame; the ECS hosts stage inside
+    /// `RenderSubmit` and prepare inside `RenderPresent` instead.
+    /// Returns whether an indirect batch is armed for this frame.
+    pub fn prepare_indirect_batch_frame(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view_proj: Mat4,
+        instance_count: usize,
+        mesh: &Mesh,
+    ) -> bool {
+        self.stage_batch_inputs(view_proj, instance_count);
+        self.prepare_indirect_batch(device, queue, LevelRanges::of(mesh));
+        self.indirect_batch_ready()
     }
 
     /// Whether the last [`prepare_indirect_batch`](Self::prepare_indirect_batch)

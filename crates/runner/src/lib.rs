@@ -58,6 +58,7 @@ pub const NATIVE_USAGE: &str = "Native rendering options:\n\
   --detail-culling SPEC          off|DIST|DIST,SIZE camera distance/size culling\n\
   --lod SPEC                     off|A,B,C mesh LOD screen sizes (default: off)\n\
   --cull-debug                   draw what culling dropped (or ORNIS_CULL_DEBUG=1)\n\
+  --meshlet-culling              cluster-DAG meshlet culling (or ORNIS_MESHLET_CULLING=1)\n\
   --record PATH                  record the window to an H.264/MP4 file (F9 toggles)\n\
   --record-fps N                 recording frame rate (default: 30)\n\
   --record-size WxH              recording resolution (default: window size)\n\
@@ -104,7 +105,7 @@ pub type BuildWorld = Box<dyn FnOnce() -> (GameWorld, u32)>;
 
 /// Native run options: window title plus the CLI conventions
 /// (`--remote-editor`, `--frames N`, `--aa MODE`, `--frame-culling MODE`,
-/// `--detail-culling SPEC`, `--lod SPEC`, `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`,
+/// `--detail-culling SPEC`, `--lod SPEC`, `--meshlet-culling`, `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`,
 /// `--record PATH`, `--record-fps N`, `--record-size WxH`); see
 /// [`NativeOptions::from_env`].
 pub struct NativeOptions {
@@ -139,6 +140,15 @@ pub struct NativeOptions {
     /// Mesh LOD selection of the camera view (#126): `--lod off|A,B,C`,
     /// else [`ornis_render::LOD_ENV`], else off.
     pub lod: LodSelection,
+    /// Meshlet culling of the shared batch (#385): `--meshlet-culling`,
+    /// else [`ornis_render::MESHLET_CULLING_ENV`]
+    /// ([`ornis_render::meshlet_culling_from_env`]), else off.
+    pub meshlet_culling: bool,
+    /// Whether `--meshlet-culling` was given explicitly, as opposed to
+    /// the environment alone: an explicit flag combined with the
+    /// textured hosts is a launch error, while the environment alone
+    /// only warns and is ignored there (`initialize`).
+    pub meshlet_culling_explicit: bool,
     /// Video recording (#493): output path from `--record PATH` (started at
     /// launch), rate from `--record-fps N`, resolution from
     /// `--record-size WxH`. `F9` starts and stops a recording at runtime.
@@ -184,6 +194,7 @@ impl NativeOptions {
         let mut frame_culling = None;
         let mut detail_culling = None;
         let mut lod = None;
+        let mut meshlet_culling = false;
         let mut textured_materials = false;
         let mut textured_forward = false;
         let mut ambient_occlusion = Ok(None);
@@ -220,6 +231,7 @@ impl NativeOptions {
                     detail_culling = next_option_value(&mut args).map(known_detail_culling);
                 }
                 "--lod" => lod = next_option_value(&mut args).map(known_lod),
+                "--meshlet-culling" => meshlet_culling = true,
                 "--frame-culling" => assign_frame_culling(
                     &mut frame_culling,
                     &mut argument_error,
@@ -275,6 +287,8 @@ impl NativeOptions {
             lod: lod
                 .flatten()
                 .unwrap_or_else(ornis_render::lod_selection_from_env),
+            meshlet_culling: meshlet_culling || ornis_render::meshlet_culling_from_env(),
+            meshlet_culling_explicit: meshlet_culling,
             record,
         }
     }
@@ -509,6 +523,8 @@ struct RenderOptions {
     detail_culling: DetailCulling,
     /// Mesh LOD selection of the camera view.
     lod: LodSelection,
+    /// Meshlet culling of the shared batch is armed (#385).
+    meshlet_culling: bool,
     /// Textured deferred materials are active.
     textured_materials: bool,
     /// Textured forward replaces textured deferred.
@@ -592,6 +608,7 @@ pub fn run_native(
         return Err("textured forward requires textured materials".into());
     }
     let ambient_occlusion = validate_ao_options(&options)?;
+    validate_meshlet_culling_options(&options)?;
     let event_loop = EventLoop::new()?;
     let mut app = GameApp {
         context: None,
@@ -614,6 +631,23 @@ fn validate_ao_options(options: &NativeOptions) -> Result<Option<AoSettings>, Na
         return Err(NativeAoError::RequiresTexturedDeferred);
     }
     Ok(ao)
+}
+
+/// `--meshlet-culling` arms an indirect draw, which the native
+/// textured hosts reject on every frame (no indirect drawing there):
+/// an explicit flag combined with `--textured-materials` or
+/// `--textured-forward` is a launch error instead of a window that
+/// silently presents nothing. The environment alone
+/// (`ORNIS_MESHLET_CULLING=1`) passes: `initialize` warns and ignores
+/// it under the textured hosts, so a textured launch keeps working.
+fn validate_meshlet_culling_options(options: &NativeOptions) -> Result<(), &'static str> {
+    if options.meshlet_culling_explicit && (options.textured_materials || options.textured_forward)
+    {
+        return Err(
+            "--meshlet-culling is not supported by the native textured host (no indirect drawing); drop --textured-materials/--textured-forward or the flag",
+        );
+    }
+    Ok(())
 }
 
 fn textured_deferred_plan(
@@ -852,6 +886,7 @@ impl GameApp {
             frame_culling,
             detail_culling,
             lod,
+            meshlet_culling,
             textured_materials,
             textured_forward,
             ambient_occlusion,
@@ -1017,6 +1052,27 @@ impl GameApp {
             1.0,
             &ornis_render::sphere_lod_chain((DEFAULT_SPHERE_SEGMENTS, DEFAULT_SPHERE_RINGS)),
         );
+        // The textured hosts reject an armed indirect draw on every
+        // frame, so the culling is never armed under them: an
+        // explicit flag was already refused at launch
+        // (`validate_meshlet_culling_options`); reaching here with
+        // both on means the environment asked — warn and ignore it
+        // instead of arming a draw the host cannot present.
+        if meshlet_culling && textured_materials {
+            eprintln!(
+                "meshlet culling: ignored — the native textured host does not support indirect drawing"
+            );
+        } else if meshlet_culling
+            && !renderer3d.arm_sphere_meshlet_culling(
+                &device,
+                &sphere_mesh,
+                1.0,
+                DEFAULT_SPHERE_SEGMENTS,
+                DEFAULT_SPHERE_RINGS,
+            )
+        {
+            eprintln!("meshlet culling: the sphere DAG was refused; drawing instances");
+        }
 
         let (mut runtime, entity_count) = build();
         // Native pointer deltas are physical pixels: publish the window scale
@@ -1272,6 +1328,7 @@ impl ApplicationHandler for GameApp {
                 frame_culling: self.options.frame_culling,
                 detail_culling: self.options.detail_culling,
                 lod: self.options.lod,
+                meshlet_culling: self.options.meshlet_culling,
                 textured_materials: self.options.textured_materials,
                 textured_forward: self.options.textured_forward,
                 ambient_occlusion: self.ambient_occlusion,
@@ -1519,12 +1576,44 @@ mod tests {
         anti_alias_by_name, cull_debug_requested, default_recording_path, known_detail_culling,
         known_frame_culling, known_lod, pointer_dpr, publish_frame_time, start_recording,
         stop_recording, textured_deferred_plan, toggle_recording, unix_seconds,
-        validate_ao_options, validate_textured_options,
+        validate_ao_options, validate_meshlet_culling_options, validate_textured_options,
     };
 
     fn options(args: &[&str]) -> NativeOptions {
         let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
         NativeOptions::from_args("test", &args, None)
+    }
+
+    #[test]
+    fn meshlet_culling_flag_opts_in() {
+        assert!(options(&["--meshlet-culling"]).meshlet_culling);
+        assert!(options(&["--meshlet-culling"]).meshlet_culling_explicit);
+        assert!(!options(&[]).meshlet_culling_explicit);
+    }
+
+    #[test]
+    fn explicit_meshlet_culling_rejects_the_textured_host() {
+        // The textured hosts reject an armed indirect draw per frame,
+        // so the explicit flag with them fails launch validation
+        // instead of presenting nothing.
+        for args in [
+            &["--meshlet-culling", "--textured-materials"][..],
+            &["--meshlet-culling", "--textured-forward"][..],
+        ] {
+            assert!(
+                validate_meshlet_culling_options(&options(args)).is_err(),
+                "{args:?} must be refused"
+            );
+        }
+        // The environment alone (culling on, flag absent) must not
+        // break a textured launch: validation passes and `initialize`
+        // warns and ignores it.
+        let mut env_only = options(&["--textured-materials"]);
+        env_only.meshlet_culling = true;
+        assert!(validate_meshlet_culling_options(&env_only).is_ok());
+        // The plain host arms from either source.
+        assert!(validate_meshlet_culling_options(&options(&["--meshlet-culling"])).is_ok());
+        assert!(validate_meshlet_culling_options(&options(&[])).is_ok());
     }
 
     #[test]

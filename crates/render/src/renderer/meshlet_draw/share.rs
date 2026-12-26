@@ -5,7 +5,7 @@ use ornis_assets::cluster_dag::ClusterDag;
 use ornis_assets::meshlets::MeshletSet;
 
 use super::{SharedMeshlets, fits_mesh};
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, sphere_cluster_dag};
 use crate::meshlet_cull::{DagWalkMode, MeshletGeometry};
 use crate::renderer::Renderer3D;
 
@@ -28,7 +28,9 @@ impl Renderer3D {
     /// target: see `meshlet_lod_scale`) does not cull the DAG: such frames
     /// keep the instance draw of the mesh's own LOD levels
     /// ([`MeshletDrawStatus::NoLodScale`](super::MeshletDrawStatus::NoLodScale)).
-    // qual:api — public upload; only the DAG pixel gates (`meshlet_dag_gpu`) call it in-crate.
+    // qual:api — public upload; the production hosts arm it through
+    // `arm_sphere_meshlet_culling` (runner, shell viewport) and the DAG
+    // pixel gates (`meshlet_dag_gpu`) share it directly.
     pub fn set_shared_cluster_dag(
         &self,
         device: &wgpu::Device,
@@ -38,6 +40,47 @@ impl Renderer3D {
         let levels = mesh.lods.len().max(1);
         let uploaded = MeshletGeometry::of_cluster_dag(device, dag, levels);
         self.share_meshlets(mesh, uploaded)
+    }
+
+    /// Arms the meshlet culling over the shared batch's sphere `mesh`
+    /// (#385): the indirect batch, the culling itself, and the sphere's
+    /// cluster DAG at `(sectors, stacks)` ([`sphere_cluster_dag`])
+    /// shared for `mesh` — [`create_sphere_lods`](crate::create_sphere_lods)
+    /// with this tessellation heading its chain, or
+    /// [`create_sphere`](crate::create_sphere) alone. Whether the DAG
+    /// took; the culling stays armed either way and falls back to the
+    /// instance draw until a mesh it fits is shared.
+    pub fn arm_sphere_meshlet_culling(
+        &self,
+        device: &wgpu::Device,
+        mesh: &Mesh,
+        radius: f32,
+        sectors: u32,
+        stacks: u32,
+    ) -> bool {
+        self.set_indirect_draw(true);
+        self.set_meshlet_culling(true);
+        let dag = sphere_cluster_dag(radius, sectors, stacks);
+        self.set_shared_cluster_dag(device, mesh, &dag)
+    }
+
+    /// Whether the meshlet culling is on (the armed state, whatever
+    /// the last frame drew): the present systems rebind a rebuilt
+    /// shared mesh only while it holds.
+    pub(crate) fn meshlet_culling_enabled(&self) -> bool {
+        self.meshlet_state().enabled
+    }
+
+    /// Whether the meshlets shared for the batch are `mesh`'s
+    /// ([`SharedMeshlets::of`]): a rebuilt shared mesh (new vertex
+    /// buffer or levels) makes this false until the meshlets are
+    /// shared for it again, and its frames keep the instance draw
+    /// ([`MeshletDrawStatus::OtherMesh`]) meanwhile.
+    pub(crate) fn shared_meshlets_match(&self, mesh: &Mesh) -> bool {
+        self.meshlet_state()
+            .shared
+            .as_ref()
+            .is_some_and(|shared| shared.of(mesh))
     }
 
     /// Whether the meshlet culling of a cluster DAG shared with

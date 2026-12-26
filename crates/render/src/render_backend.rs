@@ -141,6 +141,32 @@ pub fn frame_culling_from_env() -> FrameCulling {
     frame_culling_for(std::env::var(FRAME_CULLING_ENV).ok().as_deref())
 }
 
+/// Environment variable opting the shared batch into meshlet culling
+/// (#385): `1`, `on` or `true` enables it, `0`, `off` or `false`
+/// disables it (case-insensitive). Unset or unknown keeps it off: the
+/// culling stays opt-in, because over low-poly batches its
+/// per-meshlet draws cost more than the cone test saves.
+pub const MESHLET_CULLING_ENV: &str = "ORNIS_MESHLET_CULLING";
+
+/// Meshlet culling for a given [`MESHLET_CULLING_ENV`] value: on for
+/// `1`/`on`/`true`, off otherwise (unset or unknown included).
+#[must_use]
+pub fn meshlet_culling_for(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .map(|spec| spec.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "on" | "true")
+    )
+}
+
+/// Meshlet culling every host applies: the [`MESHLET_CULLING_ENV`]
+/// choice, off otherwise.
+#[must_use]
+pub fn meshlet_culling_from_env() -> bool {
+    meshlet_culling_for(std::env::var(MESHLET_CULLING_ENV).ok().as_deref())
+}
+
 /// Environment variable selecting the distance and screen-size culling of
 /// the camera view (#233): `off`, `DISTANCE`, or `DISTANCE,SIZE`
 /// ([`DetailCulling::from_spec`]). Unset or unknown keeps

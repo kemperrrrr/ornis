@@ -459,6 +459,26 @@ fn frame_culling_defaults_auto_and_env_names_every_mode() {
 }
 
 #[test]
+fn meshlet_culling_defaults_off_and_env_opts_in() {
+    use crate::render_backend::{
+        MESHLET_CULLING_ENV, meshlet_culling_for, meshlet_culling_from_env,
+    };
+    assert!(!meshlet_culling_for(None));
+    assert!(!meshlet_culling_for(Some("banana")));
+    for name in ["1", "on", " TRUE "] {
+        assert!(meshlet_culling_for(Some(name)), "{name}");
+    }
+    for name in ["0", "off", "false"] {
+        assert!(!meshlet_culling_for(Some(name)), "{name}");
+    }
+    let env = std::env::var(MESHLET_CULLING_ENV).ok();
+    assert_eq!(
+        meshlet_culling_from_env(),
+        meshlet_culling_for(env.as_deref())
+    );
+}
+
+#[test]
 fn detail_culling_defaults_off_and_env_reads_a_spec() {
     use crate::DetailCulling;
     use crate::render_backend::{DETAIL_CULLING_ENV, detail_culling_for, detail_culling_from_env};

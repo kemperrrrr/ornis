@@ -379,7 +379,7 @@ pub use lod::{
 };
 pub use mesh::{
     LodLevel, Mesh, SkinnedVertex, Vertex, create_box, create_plane, create_sphere,
-    create_sphere_lods, sphere_lod_chain, sphere_lod_meshlets, sphere_soup,
+    create_sphere_lods, sphere_cluster_dag, sphere_lod_chain, sphere_lod_meshlets, sphere_soup,
 };
 pub use mesh_upload::{
     ConvertedSoup, SoupCache, SoupHash, UploadCache, UploadError, to_vertices, upload_mesh_data,
@@ -391,11 +391,12 @@ pub use ornis_core::{OPENPBR_MATERIAL_SIZE, OPENPBR_MATERIAL_VEC4_COUNT, OpenPBR
 pub use ornis_schedule::OrderError;
 pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use render_backend::{
-    CULL_DEBUG_ENV, DEBUG_DRAW_ENV, DETAIL_CULLING_ENV, FRAME_CULLING_ENV, LOD_ENV, NO_VSYNC_ENV,
-    RenderBackend, RenderBackendConfig, RenderContext, create_render_backend, cull_debug_for,
-    cull_debug_from_env, debug_draw_for, debug_draw_from_env, detail_culling_for,
-    detail_culling_from_env, frame_culling_for, frame_culling_from_env, lod_selection_for,
-    lod_selection_from_env, present_mode_for, surface_present_mode,
+    CULL_DEBUG_ENV, DEBUG_DRAW_ENV, DETAIL_CULLING_ENV, FRAME_CULLING_ENV, LOD_ENV,
+    MESHLET_CULLING_ENV, NO_VSYNC_ENV, RenderBackend, RenderBackendConfig, RenderContext,
+    create_render_backend, cull_debug_for, cull_debug_from_env, debug_draw_for,
+    debug_draw_from_env, detail_culling_for, detail_culling_from_env, frame_culling_for,
+    frame_culling_from_env, lod_selection_for, lod_selection_from_env, meshlet_culling_for,
+    meshlet_culling_from_env, present_mode_for, surface_present_mode,
 };
 pub use renderer::{
     AoBlurInputs, AoRawInputs, BlendMode, CameraUniform, CompositeInputs, CompositePass,

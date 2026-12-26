@@ -99,7 +99,7 @@ impl ViewportFrame {
             Bloom::Off,
             AaWiring::new(AntiAliasMode::Fxaa),
         );
-        Self {
+        let frame = Self {
             mesh: ornis_render::create_sphere(&device, 1.0, PLACEHOLDER_MESH.0, PLACEHOLDER_MESH.1),
             device,
             queue,
@@ -110,6 +110,25 @@ impl ViewportFrame {
             instance_count: 0,
             version: 0,
             size: (config.width, config.height),
+        };
+        frame.arm_meshlet_culling();
+        frame
+    }
+
+    /// Arms the meshlet culling of the placeholder sphere when
+    /// `ORNIS_MESHLET_CULLING` asks for it (#385), as the native runner
+    /// arms it; a refused DAG logs and the instances draw as before.
+    fn arm_meshlet_culling(&self) {
+        if ornis_render::meshlet_culling_from_env()
+            && !self.renderer.arm_sphere_meshlet_culling(
+                &self.device,
+                &self.mesh,
+                1.0,
+                self.mesh_params.0,
+                self.mesh_params.1,
+            )
+        {
+            eprintln!("shell viewport: the sphere DAG was refused; drawing instances");
         }
     }
 
@@ -173,6 +192,7 @@ impl ViewportFrame {
                 upload.mesh_params.1,
             );
             self.mesh_params = upload.mesh_params;
+            self.arm_meshlet_culling();
         }
         self.renderer
             .upload_materials(&self.device, &self.queue, &upload.materials);
@@ -218,7 +238,14 @@ impl ViewportFrame {
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
-    /// Publishes the orbit camera for the current drawable size.
+    /// Publishes the orbit camera for the current drawable size and
+    /// prepares this frame's shared batch (#385): outside the ECS
+    /// present systems the host stages and prepares the armed
+    /// indirect batch itself, once the camera is published and the
+    /// frame's records are uploaded — without this step an armed
+    /// meshlet culling would never reach the draw and the DAG upload
+    /// would be wasted work. With the culling off the prepare is the
+    /// direct-batch reset the ECS present path runs every frame.
     fn sync_camera(&mut self) {
         let Some(camera) = read_orbit_camera(self.world.engine()) else {
             return;
@@ -226,6 +253,13 @@ impl ViewportFrame {
         let (view_proj, eye) = camera_view_projection(&camera.view_parameters(), self.size);
         self.renderer
             .set_camera(&self.queue, &view_proj.to_cols_array_2d(), eye.to_array());
+        self.renderer.prepare_indirect_batch_frame(
+            &self.device,
+            &self.queue,
+            view_proj,
+            usize::try_from(self.instance_count).unwrap_or(usize::MAX),
+            &self.mesh,
+        );
     }
 
     /// Applies one forwarded viewport input snapshot (see the crate's
