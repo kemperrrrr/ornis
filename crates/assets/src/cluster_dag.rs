@@ -93,6 +93,17 @@
 //! subtree whose groups' parent errors cannot show
 //! ([`ClusterDag::walk`](crate::cluster_dag::ClusterDag::walk)), instead of
 //! testing every cluster.
+//!
+//! # Posed bounds
+//!
+//! With skinning lanes and one pose (a palette of joint matrices), the
+//! clusters' and hierarchy's posed geometry bounds refit
+//! ([`ClusterDag::posed_spheres`](crate::cluster_dag::ClusterDag::posed_spheres),
+//! [`ClusterDag::posed_bvh_spheres`](crate::cluster_dag::ClusterDag::posed_bvh_spheres),
+//! `refit.rs`): per joint, the bind box of the cluster's influenced
+//! vertices, transformed and unioned. Only geometry refits — LOD errors
+//! and walk skipping stay bind-pose quantities, so posed selection is a
+//! later step, not claimed here.
 
 use std::ops::Range;
 
@@ -104,6 +115,7 @@ mod group;
 mod input;
 mod provenance;
 mod reduce;
+mod refit;
 mod select;
 
 use bvh::SimplifiedGroup;
@@ -115,6 +127,7 @@ pub(crate) use input::DagOptions;
 use input::{ATTRIBUTES, Corner};
 pub use input::{DagAttributes, DagSkin};
 pub use provenance::{DagProvenance, DagReduction};
+pub use refit::{JointMatrix, PosedSphere};
 pub use select::DagView;
 
 /// A point or offset in object space.
