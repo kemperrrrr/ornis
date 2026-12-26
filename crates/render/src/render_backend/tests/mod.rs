@@ -479,6 +479,17 @@ fn meshlet_culling_defaults_off_and_env_opts_in() {
 }
 
 #[test]
+fn meshlet_pool_defaults_whole_and_env_reads_bytes() {
+    use crate::render_backend::{MESHLET_POOL_ENV, meshlet_pool_for, meshlet_pool_from_env};
+    assert_eq!(meshlet_pool_for(None), None);
+    assert_eq!(meshlet_pool_for(Some("banana")), None);
+    assert_eq!(meshlet_pool_for(Some("0")), None);
+    assert_eq!(meshlet_pool_for(Some(" 1048576 ")), Some(1 << 20));
+    let env = std::env::var(MESHLET_POOL_ENV).ok();
+    assert_eq!(meshlet_pool_from_env(), meshlet_pool_for(env.as_deref()));
+}
+
+#[test]
 fn detail_culling_defaults_off_and_env_reads_a_spec() {
     use crate::DetailCulling;
     use crate::render_backend::{DETAIL_CULLING_ENV, detail_culling_for, detail_culling_from_env};

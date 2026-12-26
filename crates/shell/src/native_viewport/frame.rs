@@ -23,6 +23,10 @@ use ornis_render::{
     RenderFrame3D, RenderLights, Renderer3D, Technique, camera_view_projection, read_orbit_camera,
 };
 
+mod pool;
+
+use pool::PoolState;
+
 /// Outline flag for a selected instance (the WASM viewport's mapping).
 const OUTLINE_SELECTED: u32 = 2;
 /// Outline flag for a hovered instance.
@@ -60,6 +64,12 @@ pub struct ViewportFrame {
     mesh: ornis_render::Mesh,
     mesh_params: (u32, u32),
     instance_count: u32,
+    /// Transforms of the last applied snapshot: the paged pool's
+    /// per-frame residency demand is computed from them (`pool`).
+    instances: Vec<ornis_render::InstanceData>,
+    /// Host state of the paged meshlet pool, when it armed the sphere
+    /// paged (`ORNIS_MESHLET_POOL_BYTES`, #385).
+    pool: Option<PoolState>,
     version: u64,
     size: (u32, u32),
 }
@@ -99,7 +109,7 @@ impl ViewportFrame {
             Bloom::Off,
             AaWiring::new(AntiAliasMode::Fxaa),
         );
-        let frame = Self {
+        let mut frame = Self {
             mesh: ornis_render::create_sphere(&device, 1.0, PLACEHOLDER_MESH.0, PLACEHOLDER_MESH.1),
             device,
             queue,
@@ -108,6 +118,8 @@ impl ViewportFrame {
             world,
             mesh_params: PLACEHOLDER_MESH,
             instance_count: 0,
+            instances: Vec::new(),
+            pool: None,
             version: 0,
             size: (config.width, config.height),
         };
@@ -118,16 +130,38 @@ impl ViewportFrame {
     /// Arms the meshlet culling of the placeholder sphere when
     /// `ORNIS_MESHLET_CULLING` asks for it (#385), as the native runner
     /// arms it; a refused DAG logs and the instances draw as before.
-    fn arm_meshlet_culling(&self) {
-        if ornis_render::meshlet_culling_from_env()
-            && !self.renderer.arm_sphere_meshlet_culling(
+    /// `ORNIS_MESHLET_POOL_BYTES` instead arms the DAG paged (its
+    /// indices stream per frame, see `pool`); a refused paged DAG
+    /// falls back to the whole upload.
+    fn arm_meshlet_culling(&mut self) {
+        self.pool = None;
+        if !ornis_render::meshlet_culling_from_env() {
+            return;
+        }
+        if let Some(budget) = ornis_render::meshlet_pool_from_env() {
+            match self.renderer.arm_sphere_paged_meshlet_culling(
                 &self.device,
                 &self.mesh,
-                1.0,
                 self.mesh_params.0,
                 self.mesh_params.1,
-            )
-        {
+                budget,
+            ) {
+                Some((dag, flat)) => {
+                    self.pool = Some(PoolState::new(dag, flat, budget));
+                    return;
+                }
+                None => {
+                    eprintln!("shell viewport: the paged sphere DAG was refused; arming it whole");
+                }
+            }
+        }
+        if !self.renderer.arm_sphere_meshlet_culling(
+            &self.device,
+            &self.mesh,
+            1.0,
+            self.mesh_params.0,
+            self.mesh_params.1,
+        ) {
             eprintln!("shell viewport: the sphere DAG was refused; drawing instances");
         }
     }
@@ -198,6 +232,8 @@ impl ViewportFrame {
             .upload_materials(&self.device, &self.queue, &upload.materials);
         self.renderer
             .upload_instances(&self.device, &self.queue, &upload.instances);
+        // The paged pool's demand reads the transforms (`pool`).
+        self.instances = upload.instances.clone();
         // `Color` stores linear RGB; the renderer's ambient argument is that
         // triple (alpha is not part of the lighting uniform).
         let ambient = lights.ambient.to_linear_rgb().as_array();
@@ -253,6 +289,9 @@ impl ViewportFrame {
         let (view_proj, eye) = camera_view_projection(&camera.view_parameters(), self.size);
         self.renderer
             .set_camera(&self.queue, &view_proj.to_cols_array_2d(), eye.to_array());
+        // The paged pool streams this frame's demand before the
+        // prepare below lets the culling keep clusters (#385).
+        self.apply_pool_demand(view_proj, eye);
         self.renderer.prepare_indirect_batch_frame(
             &self.device,
             &self.queue,

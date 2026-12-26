@@ -18,7 +18,9 @@
 //!   back to the instance draw for good.
 
 use glam::{Mat4, Vec3};
-use ornis_assets::cluster_dag::ClusterDag;
+use ornis_assets::cluster_dag::{
+    ClusterDag, DagView, ResidencyTracker, demand, payload_bytes, total_payload_bytes,
+};
 use ornis_assets::meshlets::MeshletSet;
 
 use super::indirect_draw_gpu::offscreen_frame;
@@ -26,8 +28,13 @@ use super::meshlet_draw_gpu::{
     EYE, FIELD_LOD, TARGET, TESSELLATION, camera_vp, field, lit_renderer, renderer, sphere_batch,
 };
 use super::{InstanceData, MeshletDrawStatus, Renderer3D, test_util};
-use crate::mesh::{Mesh, create_sphere, create_sphere_lods, sphere_lod_chain, sphere_soup};
-use crate::meshlet_cull::cluster_dag_meshlets;
+
+use crate::mesh::{
+    Mesh, create_sphere, create_sphere_lods, sphere_cluster_dag, sphere_lod_chain, sphere_soup,
+};
+use crate::meshlet_cull::{
+    CLUSTER_LOD_THRESHOLD, cluster_dag_meshlets, meshlet_indices, meshlet_lod_scale,
+};
 
 /// Frames of a run: the third reads the first readback back.
 const FRAMES: usize = 4;
@@ -281,5 +288,159 @@ fn armed_sphere_rebinds_after_mesh_rebuild() {
         renderer.meshlet_draw_status(),
         MeshletDrawStatus::Drawn,
         "the rebound mesh draws meshlets again"
+    );
+}
+
+/// Height of the gates' offscreen frame in pixels (320 × 180).
+const FRAME_HEIGHT: u32 = 180;
+
+/// The gates' perspective view-projection from `eye` (the
+/// [`camera_vp`] framing at another eye).
+fn camera_vp_at(eye: Vec3) -> Mat4 {
+    let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::from(TARGET), Vec3::Y);
+    let proj =
+        glam::camera::rh::proj::directx::perspective(55.0f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+    proj * view
+}
+
+/// Pixels one object unit covers at distance one for `view_proj` at the
+/// gates' threshold: the value a [`DagView`] carries.
+fn pixels_per_unit(view_proj: Mat4) -> f32 {
+    meshlet_lod_scale(view_proj, FRAME_HEIGHT, CLUSTER_LOD_THRESHOLD)
+        .expect("a perspective view has a lod scale")
+        * CLUSTER_LOD_THRESHOLD
+}
+
+/// One [`DagView`] per instance for the world-space `eye`: the eye in
+/// each instance's object space (the instances are uniformly scaled,
+/// as `DagView` assumes).
+fn demand_views(instances: &[InstanceData], eye: Vec3, pixels_per_unit: f32) -> Vec<DagView> {
+    instances
+        .iter()
+        .map(|instance| {
+            let object_eye = (instance.model_matrix.inverse() * eye.extend(1.0)).truncate();
+            DagView {
+                eye: object_eye.to_array(),
+                pixels_per_unit,
+                threshold: CLUSTER_LOD_THRESHOLD,
+            }
+        })
+        .collect()
+}
+
+/// Residency streaming (#385): under a pool budget below the DAG's
+/// whole payload, the demanded clusters — and only they — load, and
+/// the frames draw meshlets pixel-identical to the full upload: the
+/// demand from the CPU cut (widened) covers every pair the GPU culling
+/// keeps. Moving the eye far away shifts the demand to coarser
+/// clusters: the tracker evicts the fine ones, loads the coarse, and
+/// the frames still match the full upload.
+#[test]
+fn paged_dag_streams_demand_and_matches_full_upload() {
+    let name = "paged_dag_streams_demand_and_matches_full_upload";
+    let Some((device, queue)) = bench_device(name) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mesh = create_sphere_lods(&device, 1.0, &sphere_lod_chain((64, 48)));
+    let dag = sphere_cluster_dag(1.0, 64, 48);
+    let set = cluster_dag_meshlets(&dag, 3).expect("the DAG fits meshlets");
+    let flat = meshlet_indices(&set);
+    let instances = field();
+    let total = total_payload_bytes(&dag);
+
+    let apply_plan =
+        |renderer: &Renderer3D, vp: Mat4, eye: Vec3, tracker: &mut ResidencyTracker| {
+            let demanded = demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)));
+            let plan = tracker.update(&dag, &demanded);
+            assert!(
+                plan.unmet.is_empty(),
+                "demand unmet {:?} (budget {}B of {total}B)",
+                plan.unmet,
+                tracker.budget_bytes()
+            );
+            for &cluster in &plan.evict {
+                renderer.evict_shared_cluster(cluster);
+            }
+            for &cluster in &plan.load {
+                assert!(
+                    renderer.load_shared_cluster(&queue, &flat, cluster),
+                    "cluster {cluster} loads"
+                );
+                assert!(
+                    renderer.shared_cluster_resident(cluster),
+                    "cluster {cluster} is resident"
+                );
+            }
+        };
+
+    let vp1 = camera_vp();
+    let demanded1 = demand(
+        &dag,
+        &demand_views(&instances, Vec3::from(EYE), pixels_per_unit(vp1)),
+    );
+    let need1: u64 = demanded1.iter().map(|&c| payload_bytes(&dag, c)).sum();
+    let budget = need1 + need1 / 4;
+    assert!(
+        need1 > 0 && budget < total,
+        "demand {need1}B streams in a strict subset of the {total}B payload (budget {budget}B)"
+    );
+
+    let full = lit_renderer(&device, &queue);
+    full.set_indirect_draw(true);
+    full.set_meshlet_culling(true);
+    assert!(
+        full.set_shared_cluster_dag(&device, &mesh, &dag),
+        "the full DAG takes"
+    );
+    let paged = lit_renderer(&device, &queue);
+    paged.set_indirect_draw(true);
+    paged.set_meshlet_culling(true);
+    assert!(
+        paged.set_shared_paged_cluster_dag(&device, &mesh, &dag, budget),
+        "the paged DAG shares"
+    );
+    let mut tracker = ResidencyTracker::new(budget);
+    apply_plan(&paged, vp1, Vec3::from(EYE), &mut tracker);
+    assert_eq!(
+        u64::from(paged.shared_pool_used_words()),
+        tracker.resident_bytes() / 4,
+        "the pool holds exactly the tracker's resident payload"
+    );
+    let mut pixels_paged = Vec::new();
+    for index in 0..FRAMES {
+        pixels_paged = frame_under(gpu, &paged, (&mesh, &instances), vp1);
+        assert_eq!(
+            paged.meshlet_draw_status(),
+            MeshletDrawStatus::Drawn,
+            "paged frame {index}"
+        );
+    }
+    let pixels_full = frame_under(gpu, &full, (&mesh, &instances), vp1);
+    assert_eq!(
+        pixels_paged, pixels_full,
+        "the streamed subset draws the full frame"
+    );
+
+    // The far eye: demand shifts coarse, the pool follows.
+    let eye2 = Vec3::new(0.0, 6.0, 45.0);
+    let vp2 = camera_vp_at(eye2);
+    for renderer in [&full, &paged] {
+        renderer.set_camera(&queue, &vp2.to_cols_array_2d(), eye2.to_array());
+    }
+    apply_plan(&paged, vp2, eye2, &mut tracker);
+    let mut pixels_paged = Vec::new();
+    for index in 0..FRAMES {
+        pixels_paged = frame_under(gpu, &paged, (&mesh, &instances), vp2);
+        assert_eq!(
+            paged.meshlet_draw_status(),
+            MeshletDrawStatus::Drawn,
+            "paged far frame {index}"
+        );
+    }
+    let pixels_full = frame_under(gpu, &full, (&mesh, &instances), vp2);
+    assert_eq!(
+        pixels_paged, pixels_full,
+        "the streamed subset draws the full far frame"
     );
 }

@@ -594,4 +594,6 @@ mod provenance;
 
 mod refit;
 
+mod residency;
+
 mod skin;

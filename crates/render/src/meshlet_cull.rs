@@ -94,7 +94,7 @@ pub use reference::{
 // library); `tests.rs` pins every one of them.
 
 /// Corners of one triangle.
-const TRIANGLE_CORNERS: u32 = 3;
+pub(crate) const TRIANGLE_CORNERS: u32 = 3;
 
 /// Words of one meshlet's draw record (a `DrawIndexedIndirectArgs`).
 pub const MESHLET_DRAW_WORDS: usize = 5;

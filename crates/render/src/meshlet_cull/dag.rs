@@ -14,7 +14,11 @@ use ornis_assets::cluster_dag::{ClusterDag, GpuBvh};
 use ornis_assets::meshlets::MeshletSet;
 use wgpu::util::DeviceExt;
 
-use super::{MeshletGeometry, meshlet_count};
+use super::{MESHLET_DRAW_WORDS, MeshletGeometry, meshlet_count, meshlet_draws};
+
+/// Bytes of one index word (a `u32`).
+const WORD_BYTES: u64 = std::mem::size_of::<u32>() as u64;
+
 use crate::cluster_lod::lod_scale_of;
 use crate::detail_cull::perspective;
 use seeds::walk_seeds;
@@ -88,6 +92,59 @@ impl MeshletGeometry {
         Some((geometry, set))
     }
 
+    /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
+    /// levels)` into a paged index pool of `budget_bytes` (the
+    /// residency streaming of #385): the bounds and LOD records upload
+    /// whole, but the indices buffer is the budget-sized pool and
+    /// starts empty — a cluster's indices are written into their pool
+    /// slot only when loaded (`Renderer3D::load_shared_cluster`), with
+    /// the draw template's `first_index` patched to the slot offset.
+    /// The pool's word count rides along (its capacity, for the
+    /// caller's slot bookkeeping). [`None`] where
+    /// [`Self::of_cluster_dag`] gives none, or the budget holds not
+    /// one index word.
+    ///
+    /// The geometry must only be culled once every cluster the culling
+    /// may keep is resident (the host loads the frame's residency
+    /// demand first; see `ornis_assets::cluster_dag::residency`): a
+    /// non-resident cluster's template still points at its last slot,
+    /// whose contents belong to whatever loaded there since.
+    #[must_use]
+    pub fn of_cluster_dag_paged(
+        device: &wgpu::Device,
+        dag: &ClusterDag,
+        levels: usize,
+        budget_bytes: u64,
+    ) -> Option<(Self, MeshletSet, u32)> {
+        let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
+        meshlet_count(&set)?;
+        let (pool_words, pool_bytes) = paged_pool(budget_bytes)?;
+        // The whole upload, with its indices buffer swapped for the
+        // empty pool and its draw template zeroed at `first_index`
+        // (patched per load; see the doc above).
+        let (index_usage, draws_usage) = paged_usages();
+        let mut geometry = Self::upload(device, &set, &dag.gpu_lods())?;
+        geometry.indices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("meshlet indices (paged)"),
+            size: pool_bytes,
+            usage: index_usage,
+            mapped_at_creation: false,
+        });
+        let mut draws = meshlet_draws(&set);
+        draws
+            .iter_mut()
+            .skip(2)
+            .step_by(MESHLET_DRAW_WORDS)
+            .for_each(|word| *word = 0);
+        geometry.draws = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("meshlet draws (paged)"),
+            contents: bytemuck::cast_slice(&draws),
+            usage: draws_usage,
+        });
+        geometry.tree = DagTree::upload(device, &dag.gpu_bvh());
+        Some((geometry, set, pool_words))
+    }
+
     /// Whether this geometry carries LOD records (a DAG's): its culling
     /// needs a view with a LOD cut ([`has_lod_cut`]).
     pub(crate) fn has_cluster_lod(&self) -> bool {
@@ -154,6 +211,23 @@ fn hierarchy_words(bvh: &GpuBvh, seeds: &[u32]) -> Vec<u32> {
 /// `set.triangles`, its `vertex_count` vertices in `set.vertices`, and
 /// every local vertex of its triangles among those.
 #[must_use]
+/// The paged pool's shape under `budget_bytes`: its index words and
+/// their byte size; [`None`] when the budget holds not one word.
+/// The paged buffers' usages: the indices are read by the culling's
+/// indirect draw and written by the host per load; the draws template
+/// is copied into the indirect buffer per frame and patched per load.
+fn paged_usages() -> (wgpu::BufferUsages, wgpu::BufferUsages) {
+    (
+        super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST,
+        wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+    )
+}
+
+fn paged_pool(budget_bytes: u64) -> Option<(u32, u64)> {
+    let words = u32::try_from(budget_bytes / WORD_BYTES).ok()?;
+    (words > 0).then_some((words, u64::from(words) * WORD_BYTES))
+}
+
 pub(crate) fn meshlets_in_bounds(set: &MeshletSet) -> bool {
     set.meshlets.iter().all(|meshlet| {
         let triangles = set
