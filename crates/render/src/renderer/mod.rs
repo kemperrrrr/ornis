@@ -1587,6 +1587,40 @@ mod tests {
         renderer.set_exposure(0.5);
         assert_eq!(renderer.exposure(), 0.5);
     }
+
+    /// Finite far of the large-world classification fixture, metres.
+    const LARGE_FINITE_FAR: f32 = 200_000.0;
+    /// Near plane of the large-world classification fixture, metres.
+    const CLASSIFY_NEAR: f32 = 0.1;
+    /// Vertical field of view of the classification fixture, radians (`90°`).
+    const CLASSIFY_FOV_Y: f32 = std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn a_200km_finite_far_is_not_classified_as_infinite() {
+        let view = glam::camera::rh::view::look_at_mat4(
+            glam::Vec3::new(0.0, 0.0, 5.0),
+            glam::Vec3::ZERO,
+            glam::Vec3::Y,
+        );
+        let finite =
+            crate::large_world::reverse_z_projection(glam::camera::rh::proj::directx::perspective(
+                CLASSIFY_FOV_Y,
+                1.0,
+                CLASSIFY_NEAR,
+                LARGE_FINITE_FAR,
+            )) * view;
+        let infinite =
+            crate::large_world::perspective_infinite_reverse_z(CLASSIFY_FOV_Y, 1.0, CLASSIFY_NEAR)
+                * view;
+        assert!(
+            !uploaded_projection_has_infinite_far(finite, true),
+            "finite far {LARGE_FINITE_FAR} m must stay finite"
+        );
+        assert!(
+            uploaded_projection_has_infinite_far(infinite, true),
+            "infinite reverse-Z must classify as infinite"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1638,7 +1672,7 @@ mod meshlet_stream_gpu;
 mod motion_history_gpu;
 
 /// `|w|` at or below which an unprojected far corner is treated as infinite.
-const INFINITE_FAR_W: f32 = 1.0e-5;
+const INFINITE_FAR_W: f32 = 1.0e-7;
 
 /// Whether unprojecting the far NDC of `view_proj` lands at infinity.
 ///

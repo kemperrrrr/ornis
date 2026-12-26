@@ -47,6 +47,9 @@ pub fn aabb_edges(min: Vec3, max: Vec3) -> [[Vec3; 2]; AABB_EDGES] {
 
 /// Draw distance used for the far face of an infinite-far frustum, metres.
 const INFINITE_FAR_DRAW: f32 = 1.0e4;
+/// NDC depth of a finite sample on the same corner ray as the near corner.
+/// Reverse-Z near is `1` and infinite far is `0`, so `0.5` is strictly deeper.
+const INFINITE_FAR_SAMPLE_NDC: f32 = 0.5;
 /// `|w|` at or below which an unprojected corner is treated as infinite.
 const INFINITE_W: f32 = 1.0e-6;
 
@@ -61,8 +64,8 @@ pub fn frustum_corners(view_proj: &Mat4) -> Option<[Vec3; BOX_CORNERS]> {
 ///
 /// Reverse-Z swaps the near and far NDC depths (`1` near, `0` far). An
 /// infinite reverse-Z far plane unprojects `ndc.z = 0` with `w = 0`; those
-/// corners are placed 10_000 metres along the near-to-eye ray instead of
-/// producing `inf`/`NaN`.
+/// corners are placed 10_000 metres along the same corner ray, sampled
+/// from a deeper finite NDC depth, instead of producing `inf`/`NaN`.
 pub fn frustum_corners_ex(
     view_proj: &Mat4,
     reverse_z: bool,
@@ -88,14 +91,9 @@ pub fn frustum_corners_ex(
             Some(point) => point,
             None if far && infinite_far => {
                 let near = unproject(x, y, near_z)?;
-                let eye = unproject(0.0, 0.0, near_z).unwrap_or(near);
-                let ray = near - eye;
-                let dir = if ray.length_squared() > 0.0 {
-                    ray.normalize()
-                } else {
-                    Vec3::NEG_Z
-                };
-                eye + dir * INFINITE_FAR_DRAW
+                let deeper = unproject(x, y, INFINITE_FAR_SAMPLE_NDC)?;
+                let dir = (deeper - near).normalize_or(Vec3::NEG_Z);
+                near + dir * INFINITE_FAR_DRAW
             }
             None => return None,
         };
@@ -162,4 +160,54 @@ fn box_edges(corners: &[Vec3; BOX_CORNERS]) -> [[Vec3; 2]; AABB_EDGES] {
     }
     debug_assert_eq!(next, AABB_EDGES);
     edges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Camera `5` m back on `+Z`, looking at the origin.
+    const EYE_Z: f32 = 5.0;
+    /// Near plane used by the infinite reverse-Z fixture, metres.
+    const NEAR: f32 = 0.1;
+    /// Vertical field of view of the fixture, radians (`90°`).
+    const FOV_Y: f32 = std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn infinite_reverse_z_far_corners_follow_the_view_rays() {
+        let eye = Vec3::new(0.0, 0.0, EYE_Z);
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let proj = crate::large_world::perspective_infinite_reverse_z(FOV_Y, 1.0, NEAR);
+        let corners = frustum_corners_ex(&(proj * view), true, true).expect("finite corners");
+        let view_dir = (Vec3::ZERO - eye).normalize();
+        let near_center = {
+            let mut sum = Vec3::ZERO;
+            for (index, corner) in corners.iter().enumerate() {
+                if index & Z_BIT == 0 {
+                    sum += *corner;
+                }
+            }
+            sum / 4.0
+        };
+        for index in 0..BOX_CORNERS {
+            if index & Z_BIT == 0 {
+                continue;
+            }
+            let near = corners[index & !Z_BIT];
+            let far = corners[index];
+            assert!(far.is_finite(), "far corner {index} is finite");
+            let ahead = (far - near).dot(view_dir);
+            assert!(
+                ahead > 0.0,
+                "far corner {index} must lie ahead of the near plane: near={near:?} far={far:?}"
+            );
+            let near_offset = near - near_center;
+            let far_offset = far - near_center;
+            assert!(
+                far_offset.x.abs() > near_offset.x.abs()
+                    && far_offset.y.abs() > near_offset.y.abs(),
+                "far corner {index} must diverge outward, not slide in the near plane: near={near:?} far={far:?}"
+            );
+        }
+    }
 }
