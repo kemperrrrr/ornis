@@ -641,10 +641,11 @@ fn validate_ao_options(options: &NativeOptions) -> Result<Option<AoSettings>, Na
 /// (`ORNIS_MESHLET_CULLING=1`) passes: `initialize` warns and ignores
 /// it under the textured hosts, so a textured launch keeps working.
 fn validate_meshlet_culling_options(options: &NativeOptions) -> Result<(), &'static str> {
-    if options.meshlet_culling_explicit
-        && (options.textured_materials || options.textured_forward)
+    if options.meshlet_culling_explicit && (options.textured_materials || options.textured_forward)
     {
-        return Err("--meshlet-culling is not supported by the native textured host (no indirect drawing); drop --textured-materials/--textured-forward or the flag");
+        return Err(
+            "--meshlet-culling is not supported by the native textured host (no indirect drawing); drop --textured-materials/--textured-forward or the flag",
+        );
     }
     Ok(())
 }

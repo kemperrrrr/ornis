@@ -26,7 +26,6 @@ use super::meshlet_draw_gpu::{
     EYE, FIELD_LOD, TARGET, TESSELLATION, camera_vp, field, lit_renderer, renderer, sphere_batch,
 };
 use super::{InstanceData, MeshletDrawStatus, Renderer3D, test_util};
-use crate::gpu_culling::LevelRanges;
 use crate::mesh::{Mesh, create_sphere, create_sphere_lods, sphere_lod_chain, sphere_soup};
 use crate::meshlet_cull::cluster_dag_meshlets;
 
@@ -81,7 +80,11 @@ fn finest_dag() -> ClusterDag {
 }
 
 /// One frame of `instances` over the batch `mesh` through `renderer`,
-/// culled under `view_proj`.
+/// culled under `view_proj`: the records uploaded, the batch staged
+/// and prepared through the public one-shot
+/// [`Renderer3D::prepare_indirect_batch_frame`] — the step a host
+/// outside the ECS present systems (the shell viewport) runs per
+/// frame.
 pub(super) fn frame_under(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderer: &Renderer3D,
@@ -89,9 +92,10 @@ pub(super) fn frame_under(
     view_proj: Mat4,
 ) -> Vec<u8> {
     renderer.upload_instances(device, queue, instances);
-    renderer.stage_batch_inputs(view_proj, instances.len());
-    renderer.prepare_indirect_batch(device, queue, LevelRanges::of(mesh));
-    assert!(renderer.indirect_batch_ready(), "the compaction is armed");
+    assert!(
+        renderer.prepare_indirect_batch_frame(device, queue, view_proj, instances.len(), mesh),
+        "the compaction is armed"
+    );
     let count = instances.len() as u32;
     offscreen_frame(device, queue, renderer, |encoder, g| {
         renderer.render_gbuffer_with_custom(device, encoder, g, mesh, count, &[]);
@@ -184,28 +188,6 @@ fn meshlet_draw_keeps_the_instance_draw_of_a_dag_without_lod_scale() {
     }
 }
 
-/// One host frame of `instances` over `mesh` through `renderer`: the
-/// records uploaded, the batch staged and prepared through the public
-/// one-shot [`Renderer3D::prepare_indirect_batch_frame`] — the step a
-/// host outside the ECS present systems (the shell viewport) runs per
-/// frame — then the g-buffer recorded.
-fn host_frame(
-    (device, queue): (&wgpu::Device, &wgpu::Queue),
-    renderer: &Renderer3D,
-    (mesh, instances): (&Mesh, &[InstanceData]),
-    view_proj: Mat4,
-) -> Vec<u8> {
-    renderer.upload_instances(device, queue, instances);
-    assert!(
-        renderer.prepare_indirect_batch_frame(device, queue, view_proj, instances.len(), mesh),
-        "the host prepare arms the indirect batch"
-    );
-    let count = instances.len() as u32;
-    offscreen_frame(device, queue, renderer, |encoder, g| {
-        renderer.render_gbuffer_with_custom(device, encoder, g, mesh, count, &[]);
-    })
-}
-
 /// The shell viewport's host path: a plain single-level sphere armed
 /// through [`Renderer3D::arm_sphere_meshlet_culling`] draws its kept
 /// meshlets when each frame is prepared through the public one-shot.
@@ -221,18 +203,17 @@ fn armed_sphere_host_path_draws_meshlets() {
     let mesh = create_sphere(&device, 1.0, TESSELLATION.0, TESSELLATION.1);
     let renderer = lit_renderer(&device, &queue);
     assert!(
-        renderer.arm_sphere_meshlet_culling(
-            &device,
-            &mesh,
-            1.0,
-            TESSELLATION.0,
-            TESSELLATION.1,
-        ),
+        renderer.arm_sphere_meshlet_culling(&device, &mesh, 1.0, TESSELLATION.0, TESSELLATION.1,),
         "the sphere DAG takes"
     );
     let instances = field();
     for index in 0..FRAMES {
-        let pixels = host_frame((&device, &queue), &renderer, (&mesh, &instances), camera_vp());
+        let pixels = frame_under(
+            (&device, &queue),
+            &renderer,
+            (&mesh, &instances),
+            camera_vp(),
+        );
         assert_eq!(
             renderer.meshlet_draw_status(),
             MeshletDrawStatus::Drawn,
@@ -264,16 +245,10 @@ fn armed_sphere_rebinds_after_mesh_rebuild() {
     let instances = field();
     let first = create_sphere_lods(&device, 1.0, &sphere_lod_chain(TESSELLATION));
     assert!(
-        renderer.arm_sphere_meshlet_culling(
-            &device,
-            &first,
-            1.0,
-            TESSELLATION.0,
-            TESSELLATION.1,
-        ),
+        renderer.arm_sphere_meshlet_culling(&device, &first, 1.0, TESSELLATION.0, TESSELLATION.1,),
         "the sphere DAG takes"
     );
-    host_frame(gpu, &renderer, (&first, &instances), camera_vp());
+    frame_under(gpu, &renderer, (&first, &instances), camera_vp());
     assert_eq!(
         renderer.meshlet_draw_status(),
         MeshletDrawStatus::Drawn,
@@ -288,7 +263,7 @@ fn armed_sphere_rebinds_after_mesh_rebuild() {
     // The rebuild at new tessellation, not yet rebound.
     let rebuilt = create_sphere_lods(&device, 1.0, &sphere_lod_chain((32, 24)));
     assert!(!renderer.shared_meshlets_match(&rebuilt));
-    host_frame(gpu, &renderer, (&rebuilt, &instances), camera_vp());
+    frame_under(gpu, &renderer, (&rebuilt, &instances), camera_vp());
     assert_eq!(
         renderer.meshlet_draw_status(),
         MeshletDrawStatus::OtherMesh,
@@ -298,7 +273,7 @@ fn armed_sphere_rebinds_after_mesh_rebuild() {
     // The rebind RenderPresent now runs before preparing the batch.
     assert!(renderer.arm_sphere_meshlet_culling(&device, &rebuilt, 1.0, 32, 24));
     assert!(renderer.shared_meshlets_match(&rebuilt));
-    host_frame(gpu, &renderer, (&rebuilt, &instances), camera_vp());
+    frame_under(gpu, &renderer, (&rebuilt, &instances), camera_vp());
     assert_eq!(
         renderer.meshlet_draw_status(),
         MeshletDrawStatus::Drawn,
