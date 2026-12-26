@@ -64,7 +64,7 @@
 //!   missing or malformed file emits `error` and leaves the world untouched;
 //!   a successful load resets the Undo / Redo history;
 //! * `undo` / `redo` — no payload; step the bounded scene-mutation history
-//!   (Edit only, see [`history`](self::history)). Recorded mutations are
+//!   (Edit only, see the `history` module). Recorded mutations are
 //!   `create_entity`, `destroy_entity`, `set_component` (including inspector
 //!   field writes and component additions) and `set_field`; one completed
 //!   gizmo drag arrives as one `set_component` and is one history step.
