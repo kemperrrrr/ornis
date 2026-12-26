@@ -274,6 +274,8 @@ pub(crate) struct FrameCull {
     /// Slots whose pose is decided on the GPU (attached objects): the host
     /// sphere is a reference the pass may overwrite, so these are kept.
     pinned: Vec<u32>,
+    /// Camera view uses reverse-Z planes; shadow views stay standard-Z.
+    pub(crate) reverse_z: bool,
 }
 
 /// Mesh LOD of the listed views (#126, #373): the selection, the camera
@@ -648,7 +650,11 @@ impl FrameCull {
         limit: u32,
         out: &mut Vec<u32>,
     ) {
-        let frustum = Frustum::from_view_proj_padded(view_proj, PLANE_ERR_ULPS);
+        let frustum = if camera && self.reverse_z {
+            Frustum::from_view_proj_reverse_z_padded(view_proj, PLANE_ERR_ULPS)
+        } else {
+            Frustum::from_view_proj_padded(view_proj, PLANE_ERR_ULPS)
+        };
         let limit = limit as usize;
         let tree_current = self.bvh_epoch == Some(self.bvh.epoch());
         match view_scan(self.mode, tree_current) {

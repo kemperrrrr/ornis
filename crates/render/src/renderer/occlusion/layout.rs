@@ -119,3 +119,15 @@ pub(crate) fn pyramid_params(
         pad: 0,
     }
 }
+
+/// [`pyramid_params`] with reverse-Z reduction (`pad = 1`).
+pub(crate) fn pyramid_params_ex(
+    levels: &[PyramidLevel],
+    index: usize,
+    size: (u32, u32),
+    reverse_z: bool,
+) -> PyramidParams {
+    let mut params = pyramid_params(levels, index, size);
+    params.pad = u32::from(reverse_z);
+    params
+}

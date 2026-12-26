@@ -2,7 +2,7 @@
 use super::clusters::MAX_CLUSTERED_LIGHTS;
 use super::shadows::{
     CUBE_FACE_COUNT, cascade_shadow_vp, cascade_splits, dir_shadow_vp, dir_shadow_vp_fitted,
-    frustum_slice_corners, point_cube_face_vp, spot_shadow_vp,
+    frustum_slice_corners_ex, point_cube_face_vp, spot_shadow_vp,
 };
 use super::*;
 /// One GPU light: direction + color packed as `vec4`s.
@@ -934,13 +934,26 @@ fn first_shadowed_directional_index(lights: &[LightDesc]) -> Option<usize> {
 /// ortho box per slice, and packs the VPs with the slice boundaries.
 /// `casters` widens every cascade's depth to the scene AABB (same box
 /// [`shadow_fit_for_bounds`](super::shadow_fit_for_bounds) describes).
+#[cfg(test)]
 pub(super) fn build_csm(
     inv_view_proj: [[f32; 4]; 4],
     camera: CsmCamera,
     to_light: glam::Vec3,
     casters: Option<([f32; 3], [f32; 3])>,
 ) -> Option<CsmBlock> {
-    // facade: validate the camera, split the range, fit every slice.
+    build_csm_ex(inv_view_proj, camera, to_light, casters, false, false)
+}
+
+/// [`build_csm`] under the scene depth convention. Reverse-Z remaps the
+/// split depths before unprojection; infinite far uses `near/depth`.
+pub(super) fn build_csm_ex(
+    inv_view_proj: [[f32; 4]; 4],
+    camera: CsmCamera,
+    to_light: glam::Vec3,
+    casters: Option<([f32; 3], [f32; 3])>,
+    reverse_z: bool,
+    infinite_far: bool,
+) -> Option<CsmBlock> {
     if !(camera.near > 0.0 && camera.far > camera.near) {
         return None;
     }
@@ -952,19 +965,26 @@ pub(super) fn build_csm(
         return None;
     }
     let splits = cascade_splits(camera.near, camera.far, CSM_CASCADES, CSM_SPLIT_LAMBDA);
-    // Depth spans the whole frustum so casters outside a slice still
-    // darken it (see `cascade_shadow_vp`).
-    let frustum = frustum_slice_corners(
+    let frustum = frustum_slice_corners_ex(
         inv_view_proj,
         camera.near,
         camera.far,
         camera.near,
         camera.far,
+        reverse_z,
+        infinite_far,
     )?;
     let mut vps = [CsmVp { cols: NO_SHADOW_VP }; CSM_CASCADES];
     for (i, pair) in splits.windows(2).enumerate() {
-        let corners =
-            frustum_slice_corners(inv_view_proj, camera.near, camera.far, pair[0], pair[1])?;
+        let corners = frustum_slice_corners_ex(
+            inv_view_proj,
+            camera.near,
+            camera.far,
+            pair[0],
+            pair[1],
+            reverse_z,
+            infinite_far,
+        )?;
         vps[i] = CsmVp {
             cols: cascade_shadow_vp(to_light, corners, frustum, casters, SHADOW_SIZE),
         };
@@ -982,13 +1002,33 @@ pub(super) fn build_csm(
 
 /// Cascade view-projections exactly as [`build_csm`] uploads them, for CPU
 /// caster queries (`cull_bvh::shadow_views::cascades`, #239).
+#[cfg(test)]
 pub(crate) fn csm_cascade_vps(
     inv_view_proj: [[f32; 4]; 4],
     camera: CsmCamera,
     to_light: glam::Vec3,
     casters: Option<([f32; 3], [f32; 3])>,
 ) -> Option<[[[f32; 4]; 4]; CSM_CASCADES]> {
-    let block = build_csm(inv_view_proj, camera, to_light, casters)?;
+    csm_cascade_vps_ex(inv_view_proj, camera, to_light, casters, false, false)
+}
+
+/// [`csm_cascade_vps`] under reverse-Z / infinite far.
+pub(crate) fn csm_cascade_vps_ex(
+    inv_view_proj: [[f32; 4]; 4],
+    camera: CsmCamera,
+    to_light: glam::Vec3,
+    casters: Option<([f32; 3], [f32; 3])>,
+    reverse_z: bool,
+    infinite_far: bool,
+) -> Option<[[[f32; 4]; 4]; CSM_CASCADES]> {
+    let block = build_csm_ex(
+        inv_view_proj,
+        camera,
+        to_light,
+        casters,
+        reverse_z,
+        infinite_far,
+    )?;
     Some(block.vps.map(|vp| vp.cols))
 }
 
@@ -1076,8 +1116,25 @@ impl Renderer3D {
         let LightDesc::Directional { direction, .. } = &lights[index] else {
             return None;
         };
-        let casters = self.csm_caster_aabb();
-        build_csm(inv_view_proj, camera, direction.get(), casters).map(|block| (index, block))
+        let casters = self.csm_caster_aabb().map(|(min, max)| {
+            if self.camera_relative() {
+                (
+                    self.uploaded_point(glam::Vec3::from_array(min)).to_array(),
+                    self.uploaded_point(glam::Vec3::from_array(max)).to_array(),
+                )
+            } else {
+                (min, max)
+            }
+        });
+        build_csm_ex(
+            inv_view_proj,
+            camera,
+            direction.get(),
+            casters,
+            self.large_world.depth.is_reverse(),
+            matches!(self.large_world.far, crate::large_world::FarPlane::Infinite),
+        )
+        .map(|block| (index, block))
     }
 
     /// [`set_lights`](Self::set_lights) with IBL-minimum multipliers and
@@ -1154,6 +1211,7 @@ impl Renderer3D {
             debug_view,
             &ies_slots,
         );
+        self.apply_camera_relative_lighting(&mut built);
         if let Some((_, block)) = csm {
             built.uniform.csm = block;
             self.publish_csm_buffers(queue, block);
@@ -1192,7 +1250,7 @@ impl Renderer3D {
         fit: Option<([f32; 3], f32)>,
         csm_owner: Option<usize>,
     ) -> Vec<shadow_atlas::AtlasRequest> {
-        let camera = read_lock(&self.camera_cpu).camera_pos;
+        let camera = self.world_camera_eye().to_array();
         let head = lights.len().min(MAX_LIGHTS);
         let tail = self
             .clustered_enabled
@@ -1265,6 +1323,9 @@ impl Renderer3D {
                 continue;
             };
             let (vp, mirrored) = atlas_tile_vp(light, tile.face as usize, fit);
+            let vp = self
+                .uploaded_view_proj(glam::Mat4::from_cols_array_2d(&vp))
+                .to_cols_array_2d();
             if tile.face == 0
                 && let Some(gpu) = built.uniform.lights.get_mut(tile.id as usize)
             {
@@ -1324,6 +1385,18 @@ impl Renderer3D {
                 self.atlas_side as f32,
             );
         }
+        if self.camera_relative() {
+            for light in &mut cluster_records {
+                let position = self.uploaded_point(glam::Vec3::new(
+                    light.position[0],
+                    light.position[1],
+                    light.position[2],
+                ));
+                light.position[0] = position.x;
+                light.position[1] = position.y;
+                light.position[2] = position.z;
+            }
+        }
         let params = ClusterParams {
             light_count: head.len() as u32 + cluster_records.len() as u32,
             head_count: head.len() as u32,
@@ -1336,6 +1409,36 @@ impl Renderer3D {
             clustered: cluster_records.len() as u32,
             dropped,
             ..Default::default()
+        }
+    }
+
+    /// Shifts light positions and shadow view-projections into the
+    /// camera-relative frame so they match the uploaded instance models.
+    fn apply_camera_relative_lighting(&self, built: &mut BuiltLighting) {
+        if !self.camera_relative() {
+            return;
+        }
+        for light in &mut built.uniform.lights {
+            let position = self.uploaded_point(glam::Vec3::new(
+                light.position[0],
+                light.position[1],
+                light.position[2],
+            ));
+            light.position[0] = position.x;
+            light.position[1] = position.y;
+            light.position[2] = position.z;
+            let vp = self.uploaded_view_proj(glam::Mat4::from_cols_array_2d(&light.shadow_vp));
+            light.shadow_vp = vp.to_cols_array_2d();
+        }
+        for vp in &mut built.shadow_layer_vps {
+            *vp = self
+                .uploaded_view_proj(glam::Mat4::from_cols_array_2d(vp))
+                .to_cols_array_2d();
+        }
+        for vp in &mut built.cube_face_vps {
+            *vp = self
+                .uploaded_view_proj(glam::Mat4::from_cols_array_2d(vp))
+                .to_cols_array_2d();
         }
     }
 

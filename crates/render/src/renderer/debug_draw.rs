@@ -66,7 +66,12 @@ impl Renderer3D {
             inputs.target.texture().sample_count(),
         );
         if overlay.gpu.as_ref().is_none_or(|gpu| gpu.key != key) {
-            overlay.gpu = Some(DebugDrawGpu::new(device, key, &self.camera_buffer));
+            overlay.gpu = Some(DebugDrawGpu::new(
+                device,
+                key,
+                &self.camera_buffer,
+                self.large_world.depth.depth_compare_equal(),
+            ));
         }
         // The pass target is single-sample, so a depth view of another
         // sample count cannot be attached (the pool has no depth resolve);
@@ -101,6 +106,12 @@ impl Renderer3D {
     /// slots the camera culler kept or dropped.
     fn debug_lines(&self, draw: &DebugDraw) -> Vec<DebugLine> {
         let mut lines = draw.lines();
+        if self.camera_relative() {
+            for line in &mut lines {
+                line.from = self.uploaded_point(line.from);
+                line.to = self.uploaded_point(line.to);
+            }
+        }
         let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
         if draw.shows_camera_frustum() {
             push_frustum(&mut lines, &view_proj, CAMERA_FRUSTUM);

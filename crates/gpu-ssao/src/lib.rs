@@ -53,6 +53,12 @@ impl GpuStruct for AoParams {
 }
 
 const CLEAR_DEPTH: f32 = 1.0;
+/// `camera_pos.w` below this marks reverse-Z (`0` reverse, `1` standard).
+const REVERSE_Z_W: f32 = 0.5;
+/// `CameraUniform` field of the transposed eye position.
+const CAMERA_POS: usize = 8;
+/// Lane of the homogeneous `w` / reverse-Z flag.
+const W_LANE: usize = 3;
 const EPS: f32 = 1.0e-6;
 /// One full turn in radians, matching the former hand-written literal.
 const TURN: f32 = core::f32::consts::TAU;
@@ -86,6 +92,16 @@ fn inv_view_lane<const LANE: usize>(camera: CameraUniform, x: f32, y: f32, z: f3
         + camera.vec4_lane::<5, LANE>() * y
         + camera.vec4_lane::<6, LANE>() * z
         + camera.vec4_lane::<7, LANE>()
+}
+
+/// Whether `depth` is the cleared far plane under the uploaded convention.
+#[inline(always)]
+fn is_background(camera: CameraUniform, depth: f32) -> bool {
+    if camera.vec4_lane::<CAMERA_POS, W_LANE>() < REVERSE_Z_W {
+        depth <= 0.0
+    } else {
+        depth >= CLEAR_DEPTH
+    }
 }
 
 #[inline(always)]
@@ -164,7 +180,11 @@ fn tap(
     let probe_z = oz + dz * radius;
     let clip_w = f32::max(view_lane::<3>(camera, probe_x, probe_y, probe_z), EPS);
     let ndc_z = view_lane::<2>(camera, probe_x, probe_y, probe_z) / clip_w;
-    if ndc_z > 1.0 {
+    // Standard-Z: `ndc_z > 1` is past the far plane. Reverse-Z also rejects
+    // `ndc_z < 0` (past the far plane) while keeping the historical test on
+    // the compatibility path.
+    let reverse = camera.vec4_lane::<CAMERA_POS, W_LANE>() < REVERSE_Z_W;
+    if ndc_z > 1.0 || (reverse && ndc_z < 0.0) {
         return 0.0;
     }
     let suv_x = view_lane::<0>(camera, probe_x, probe_y, probe_z) / clip_w * 0.5 + 0.5;
@@ -178,7 +198,7 @@ fn tap(
     let sx = (suv_x * dims_x) as u32;
     let sy = (suv_y * dims_y) as u32;
     let sample_depth = depth_tex.load(sx, sy);
-    if sample_depth >= CLEAR_DEPTH {
+    if is_background(camera, sample_depth) {
         return 0.0;
     }
     let sample_x = world_lane::<0>(camera, suv_x, suv_y, sample_depth);
@@ -214,7 +234,7 @@ pub fn fs_main(
     let xi = (uvx * dims_x) as u32;
     let yi = (uvy * dims_y) as u32;
     let depth = depth_tex.load(xi, yi);
-    if depth >= CLEAR_DEPTH {
+    if is_background(camera, depth) {
         fragment_store(1.0, 1.0, 1.0, 1.0);
         return;
     }

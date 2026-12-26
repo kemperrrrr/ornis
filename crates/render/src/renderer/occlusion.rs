@@ -143,6 +143,7 @@ impl Renderer3D {
                 (layout, indices),
                 (view_proj, levels),
                 (self.width, self.height),
+                self.large_world.depth.is_reverse(),
             );
         state.armed = true;
     }
@@ -191,8 +192,14 @@ impl Renderer3D {
         Some(MeshletOcclusionView {
             view_proj,
             size,
-            early_levels: gpu.previous_levels(size),
-            late_levels: gpu::current_levels(size),
+            early_levels: crate::large_world::pack_hiz_levels(
+                gpu.previous_levels(size),
+                self.large_world.depth.is_reverse(),
+            ),
+            late_levels: crate::large_world::pack_hiz_levels(
+                gpu::current_levels(size),
+                self.large_world.depth.is_reverse(),
+            ),
         })
     }
 

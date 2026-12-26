@@ -130,6 +130,7 @@ impl Renderer3D {
         let index_count = ranges.level(0).index_count;
         let ready = read_lock(&self.culler).as_ref().is_some_and(|culler| {
             culler.set_detail_culling(detail);
+            culler.set_reverse_z(self.large_world.depth.is_reverse());
             culler.set_lod(selection, ranges);
             culler
                 .compact_resident(queue, &view_proj, index_count, count)

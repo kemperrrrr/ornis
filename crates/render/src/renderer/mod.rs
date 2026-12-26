@@ -123,7 +123,9 @@ pub use shadows::{
     SHADOW_LAYERS, SHADOW_ORTHO_HALF, SHADOW_SIZE, shadow_fit_for_bounds,
 };
 
+#[cfg(test)]
 pub(crate) use lights::csm_cascade_vps;
+pub(crate) use lights::csm_cascade_vps_ex;
 pub(crate) use shadows::{dir_shadow_vp, dir_shadow_vp_fitted, point_cube_face_vp, spot_shadow_vp};
 
 use frame_cull::{ListedBatch, ShadowDraw, ShadowView, ShadowViewSet};
@@ -442,6 +444,15 @@ pub struct Renderer3D {
     /// (the backend factory forwards
     /// [`crate::render_backend::RenderBackendConfig::material_anisotropy`]).
     material_anisotropy: AnisotropyLevel,
+    /// Large-world convention of this renderer. Compatibility (the default)
+    /// keeps master depth, clear and matrix uploads.
+    large_world: crate::large_world::LargeWorldConfig,
+    /// World-space eye of the last [`set_camera`](Self::set_camera), used
+    /// to rebuild camera-relative models and lights.
+    camera_eye: std::sync::RwLock<[f32; 3]>,
+    /// Eye of the preceding [`set_camera`](Self::set_camera), so previous
+    /// models convert into the previous camera-relative frame.
+    previous_camera_eye: std::sync::RwLock<[f32; 3]>,
     /// First textured draw skipped in the current present. Cleared at the
     /// start of the next present.
     textured_draw_error: std::sync::Mutex<crate::frame_exec::TexturedDrawFault>,
@@ -1024,25 +1035,7 @@ impl Renderer3D {
         let (width, height) = (width.max(1), height.max(1));
         (self.width, self.height) = (width, height);
 
-        self.pbr_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pbr render target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            // Fullscreen lighting output: single-sample in all modes (see `new`).
-            sample_count: SINGLE_SAMPLE_COUNT,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEFERRED_HDR_FORMAT,
-            usage: RENDER_TARGET_USAGE,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        self.pbr_texture_view = self
-            .pbr_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.recreate_pbr_target(device, width, height);
 
         self.gbuffer = Self::create_gbuffer(device, width, height, self.sample_count);
         let (
@@ -1059,6 +1052,7 @@ impl Renderer3D {
             &read_lock(&self.per_object_buffer),
             &read_lock(&self.material_buffer),
             self.sample_count,
+            self.large_world.depth.depth_compare(),
         );
         self.gbuffer_pipeline = gbuffer_pipeline;
         self.gbuffer_motion_pipeline = gbuffer_motion_pipeline;
@@ -1090,6 +1084,7 @@ impl Renderer3D {
             height,
             self.sample_count,
             self.transparency,
+            self.large_world.depth.depth_compare(),
         );
 
         self.composite_pass = Self::create_composite_pass(device, self.format);
@@ -1098,6 +1093,29 @@ impl Renderer3D {
         // not belong to the new extent, so the history starts empty.
         self.aa_passes.resize_history(device, width, height);
         self.aa_state.invalidate_history();
+    }
+
+    /// Recreate the single-sample HDR lighting target at the new extent.
+    fn recreate_pbr_target(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.pbr_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pbr render target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            // Fullscreen lighting output: single-sample in all modes (see `new`).
+            sample_count: SINGLE_SAMPLE_COUNT,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEFERRED_HDR_FORMAT,
+            usage: RENDER_TARGET_USAGE,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.pbr_texture_view = self
+            .pbr_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
     }
 
     /// View of the final lit HDR image produced by the legacy-path lighting pass.
@@ -1181,8 +1199,45 @@ impl Renderer3D {
             * size.depth_or_array_layers as u64
     }
 
+    /// Depth the scene passes clear to (`1` standard, `0` reverse-Z).
+    pub(crate) fn scene_clear_depth(&self) -> f32 {
+        self.large_world.depth.clear_depth()
+    }
+
+    /// GPU view-projection of `view` under this renderer's convention.
+    ///
+    /// Compatibility returns the historical world-space matrix. Reverse-Z
+    /// remaps depth; camera-relative drops the view translation.
+    pub fn gpu_view_projection(
+        &self,
+        view: &crate::camera::CameraView,
+        surface_size: (u32, u32),
+    ) -> (glam::Mat4, glam::Vec3) {
+        crate::large_world::camera_view_projection_ex(view, surface_size, self.large_world)
+    }
+
+    /// Historical world-space `view_proj` remapped to this renderer's GPU
+    /// convention. Infinite far cannot be recovered from a finite matrix;
+    /// [`Self::gpu_view_projection`] rebuilds that from the camera.
+    pub fn adapt_world_view_proj(&self, world_vp: glam::Mat4, eye: glam::Vec3) -> glam::Mat4 {
+        let mut vp = world_vp;
+        if self.large_world.depth.is_reverse() {
+            vp = crate::large_world::reverse_z_projection(vp);
+        }
+        if self.camera_relative() {
+            vp = crate::large_world::camera_relative_view_proj(vp, eye);
+        }
+        vp
+    }
+
     /// Upload the camera uniform: view-projection, its inverse (computed here)
     /// and eye position. Call once per frame before rendering.
+    ///
+    /// `view_proj` is the matrix the shaders will use (already reverse-Z
+    /// and camera-relative when those modes are on). `camera_pos` is the
+    /// world-space eye: camera-relative uploads store it on the CPU and
+    /// write `(0, 0, 0)` to the GPU so shading stays near the origin.
+    /// `camera_pos.w` is `1` for standard depth and `0` for reverse-Z.
     ///
     /// In the temporal anti-aliasing mode the projection carries a
     /// sub-pixel jitter (see [`set_anti_alias`](Self::set_anti_alias)): the
@@ -1190,6 +1245,9 @@ impl Renderer3D {
     /// reprojects through it. Every other mode uploads the matrix
     /// untouched, so the frame stays pixel-identical.
     pub fn set_camera(&self, queue: &wgpu::Queue, view_proj: &[[f32; 4]; 4], camera_pos: [f32; 3]) {
+        let previous_eye = *read_lock(&self.camera_eye);
+        *write_lock(&self.previous_camera_eye) = previous_eye;
+        *write_lock(&self.camera_eye) = camera_pos;
         let base = glam::Mat4::from_cols_array_2d(view_proj);
         let jittered = self.aa_frame_camera(base);
         let frames = self.aa_state.camera_frames();
@@ -1199,16 +1257,69 @@ impl Renderer3D {
         } else {
             jittered
         };
+        let gpu_eye = if self.large_world.origin == crate::large_world::WorldOrigin::CameraRelative
+        {
+            [0.0, 0.0, 0.0]
+        } else {
+            camera_pos
+        };
         let uniform = CameraUniform {
             view_proj: jittered.to_cols_array_2d(),
             inv_view_proj,
-            camera_pos: [camera_pos[0], camera_pos[1], camera_pos[2], 1.0],
+            camera_pos: [
+                gpu_eye[0],
+                gpu_eye[1],
+                gpu_eye[2],
+                self.large_world.depth.camera_pos_w(),
+            ],
             previous_view_proj: previous_view_proj.to_cols_array_2d(),
         };
         *write_lock(&self.camera_cpu) = uniform;
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
         self.rewind_cull_lists();
         self.rewind_triangle_cull();
+    }
+
+    /// World-space eye of the last [`set_camera`](Self::set_camera).
+    pub(crate) fn world_camera_eye(&self) -> glam::Vec3 {
+        glam::Vec3::from_array(*read_lock(&self.camera_eye))
+    }
+
+    /// Whether uploads are rebuilt relative to the eye.
+    pub(crate) fn camera_relative(&self) -> bool {
+        self.large_world.origin == crate::large_world::WorldOrigin::CameraRelative
+    }
+
+    /// Model matrix uploaded for `model` under the current origin.
+    pub(crate) fn uploaded_model(&self, model: glam::Mat4, previous_frame: bool) -> glam::Mat4 {
+        if !self.camera_relative() {
+            return model;
+        }
+        let eye = if previous_frame {
+            glam::Vec3::from_array(*read_lock(&self.previous_camera_eye))
+        } else {
+            self.world_camera_eye()
+        };
+        crate::large_world::camera_relative_model(model, eye)
+    }
+
+    /// World point uploaded under the current origin.
+    pub(crate) fn uploaded_point(&self, point: glam::Vec3) -> glam::Vec3 {
+        if self.camera_relative() {
+            crate::large_world::camera_relative_point(point, self.world_camera_eye())
+        } else {
+            point
+        }
+    }
+
+    /// View-projection uploaded for a shadow or light that expects the
+    /// same origin as the instance models.
+    pub(crate) fn uploaded_view_proj(&self, view_proj: glam::Mat4) -> glam::Mat4 {
+        if self.camera_relative() {
+            crate::large_world::camera_relative_view_proj(view_proj, self.world_camera_eye())
+        } else {
+            view_proj
+        }
     }
 
     /// Opt into cascaded shadows for the next [`set_lights`](Self::set_lights)

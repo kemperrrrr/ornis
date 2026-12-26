@@ -187,17 +187,18 @@ fn render_window_views(
     let history = fs.renderer.take_instance_history();
     let mut filtered = false;
     for (index, pass) in data.passes.iter().enumerate() {
+        let gpu_vp = fs.renderer.adapt_world_view_proj(pass.view_proj, pass.eye);
+        fs.renderer
+            .set_camera(queue, &gpu_vp.to_cols_array_2d(), pass.eye.to_array());
         let count = if pass.sees_all() {
-            if filtered {
-                fs.renderer.upload_instances_with_motion_flags(
-                    device,
-                    queue,
-                    &data.instances,
-                    &data.motion,
-                    &data.entities,
-                );
-                filtered = false;
-            }
+            fs.renderer.upload_instances_with_motion_flags(
+                device,
+                queue,
+                &data.instances,
+                &data.motion,
+                &data.entities,
+            );
+            filtered = false;
             data.sphere_count
         } else {
             let instances = filtered_instances(pass, data);
@@ -206,11 +207,6 @@ fn render_window_views(
             filtered = true;
             count
         };
-        fs.renderer.set_camera(
-            queue,
-            &pass.view_proj.to_cols_array_2d(),
-            pass.eye.to_array(),
-        );
         fs.renderer.set_window_view(pass.viewport, index > 0);
         record(fs, pass, count);
     }

@@ -109,6 +109,10 @@ pub(crate) struct RecordCache {
     /// skinned palette that lost or regained its history — so no stale
     /// motion flag survives in the cache, and with it on the GPU.
     motion_valid: Vec<MotionValidity>,
+    /// Eye the cached camera-relative records were built against. A moved
+    /// camera invalidates every relative model even when the instances
+    /// themselves did not change.
+    relative_eye: Option<[f32; 3]>,
     /// The test-util write state: the whole-frame reference switch and
     /// the staging hooks' write debt. Absent from production builds.
     #[cfg(any(test, feature = "test-util"))]
@@ -234,20 +238,25 @@ impl Renderer3D {
             .len()
             .min(self.max_objects.load(std::sync::atomic::Ordering::Relaxed) as usize);
         let identity_complete = frame.entities.len() >= count;
+        let eye = self.world_camera_eye().to_array();
+        let relative_stale = self.camera_relative() && cache.relative_eye != Some(eye);
         let reusable = !grew
             && identity_complete
+            && !relative_stale
             && cache.records.len() == count
             && cache.entities.len() == count
             && cache.motion_valid.len() == frame.motion_valid.len().min(count)
             && cache.entities == frame.entities[..count];
-        match changed {
+        let dirty = match changed {
             Some(changed)
                 if reusable && !changed.exhaustive && !names_most_of_the_frame(changed, count) =>
             {
                 self.patch_instance_records(cache, frame, changed)
             }
             _ => self.rebuild_instance_records(cache, count, frame, identity_complete),
-        }
+        };
+        cache.relative_eye = Some(eye);
+        dirty
     }
 
     /// Full rebuild of every record: the pre-change-detection path, the
@@ -291,7 +300,7 @@ impl Renderer3D {
             if identity_complete && let Some(entity) = entity {
                 next_by_entity.insert(entity, inst.model_matrix);
             }
-            records.push(record_for(inst, previous, validity));
+            records.push(self.record_for(inst, previous, validity));
         }
         drop(previous_by_entity);
         *write_lock(&self.previous_instance_models) = if identity_complete {
@@ -372,7 +381,7 @@ impl Renderer3D {
                 true,
             );
             next_by_entity.insert(entity, inst.model_matrix);
-            records[index as usize] = record_for(inst, previous, validity);
+            records[index as usize] = self.record_for(inst, previous, validity);
         }
         drop(previous_by_entity);
         {
@@ -493,15 +502,28 @@ fn validity_changes(cached: &[MotionValidity], frame: &[MotionValidity]) -> Vec<
         .collect()
 }
 
-/// One record for `inst` with its already-resolved temporal history.
-fn record_for(inst: &InstanceData, previous: glam::Mat4, validity: MotionValidity) -> PerObjectGpu {
-    PerObjectGpu {
-        model: inst.model_matrix.to_cols_array_2d(),
-        normal_matrix: inst.normal_matrix.to_cols_array_2d(),
-        previous_model: previous.to_cols_array_2d(),
-        material_index: inst.material_index,
-        motion_valid: validity.shader_flag(),
-        _padding: [0; 2],
+impl Renderer3D {
+    /// One record for `inst` with its already-resolved temporal history.
+    ///
+    /// Camera-relative renderers subtract the current (and previous) eye
+    /// in `f64` so kilometre-scale translations stay millimetre-stable.
+    /// Compatibility uploads the world matrix unchanged.
+    fn record_for(
+        &self,
+        inst: &InstanceData,
+        previous: glam::Mat4,
+        validity: MotionValidity,
+    ) -> PerObjectGpu {
+        let model = self.uploaded_model(inst.model_matrix, false);
+        let previous = self.uploaded_model(previous, true);
+        PerObjectGpu {
+            model: model.to_cols_array_2d(),
+            normal_matrix: inst.normal_matrix.to_cols_array_2d(),
+            previous_model: previous.to_cols_array_2d(),
+            material_index: inst.material_index,
+            motion_valid: validity.shader_flag(),
+            _padding: [0; 2],
+        }
     }
 }
 

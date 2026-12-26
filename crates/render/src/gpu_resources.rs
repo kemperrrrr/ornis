@@ -835,12 +835,9 @@ fn record_camera_pass(
     let instances = camera_instances(pass, state);
     let (camera_customs, camera_textured) = camera_draws(pass, state, customs, handle);
     let GpuFrameState { renderer, frame3d } = &mut *fs;
+    let gpu_vp = renderer.adapt_world_view_proj(pass.view_proj, pass.eye);
+    renderer.set_camera(queue, &gpu_vp.to_cols_array_2d(), pass.eye.to_array());
     renderer.upload_instances(device, queue, &instances);
-    renderer.set_camera(
-        queue,
-        &pass.view_proj.to_cols_array_2d(),
-        pass.eye.to_array(),
-    );
     renderer.set_output_format(Some(pass.gpu_format()));
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("camera render target"),
@@ -909,6 +906,10 @@ fn render_camera_passes(
     // main frame.
     let GpuFrameState { renderer, .. } = &mut *fs;
     renderer.restore_instance_history(history);
+    if let Some((view_proj, eye)) = state.main_camera {
+        let gpu_vp = renderer.adapt_world_view_proj(view_proj, eye);
+        renderer.set_camera(queue, &gpu_vp.to_cols_array_2d(), eye.to_array());
+    }
     renderer.upload_instances_with_motion_flags(
         device,
         queue,
@@ -916,9 +917,6 @@ fn render_camera_passes(
         &state.frame_motion,
         &state.frame_entities,
     );
-    if let Some((view_proj, eye)) = state.main_camera {
-        renderer.set_camera(queue, &view_proj.to_cols_array_2d(), eye.to_array());
-    }
 }
 
 /// Registers [`GpuMesh`] in the world plus its rebuild system (X2).
@@ -1517,9 +1515,19 @@ impl System for RenderSubmit {
         }
         // S7: the camera math lives in `camera_view_projection` — `run`
         // stays pure orchestration (IOSP). `view`/`view_proj` were computed
-        // before extraction (decal culling).
-        fs.renderer
-            .set_camera(&queue.0, &view_proj.to_cols_array_2d(), cam_pos.to_array());
+        // before extraction (decal culling). GPU uploads use the renderer's
+        // large-world convention (reverse-Z, infinite far, camera-relative).
+        let size = cameras
+            .window
+            .iter()
+            .find(|pass| pass.primary)
+            .map_or(surface_state.size, |pass| pass.size(surface_state.size));
+        let (gpu_view_proj, _) = fs.renderer.gpu_view_projection(&view, size);
+        fs.renderer.set_camera(
+            &queue.0,
+            &gpu_view_proj.to_cols_array_2d(),
+            cam_pos.to_array(),
+        );
         // Particle emitters extracted this frame advance their spawn
         // accounting once per submit; the forces and the bounded physics
         // collider set are optional resources (see [`submit_particles`]).
@@ -1599,7 +1607,7 @@ impl System for RenderSubmit {
             &changes,
         );
         fs.renderer
-            .stage_batch_inputs(view_proj, extracted.instances.len());
+            .stage_batch_inputs(gpu_view_proj, extracted.instances.len());
         report_frame_cull(&fs.renderer);
         *custom_meshes
             .0

@@ -47,6 +47,11 @@ const LAST_COLUMN: usize = 3;
 const FOG_PARAMS: usize = 0;
 /// Lane of that slot the density sits in.
 const DENSITY_LANE: usize = 3;
+/// `camera_pos.w` below this marks reverse-Z (`0` reverse, `1` standard).
+const REVERSE_Z_W: f32 = 0.5;
+/// Reverse-Z background is depth `0`; unprojecting it is undefined at an
+/// infinite far plane, so fog reconstructs this tiny positive stand-in.
+const REVERSE_Z_FAR_STANDIN: f32 = 1.0e-4;
 
 /// ACES fit coefficients (`x * (a·x + b) / (x · (c·x + d) + e)`).
 const ACES_FIT_A: f32 = 2.51;
@@ -141,13 +146,26 @@ pub fn fs_main(
     let width = depth_tex.width() as f32;
     let height = depth_tex.height() as f32;
     let depth = depth_tex.load((u * width) as u32, (v * height) as u32);
+    // Reverse-Z clears to 0; the infinite far plane cannot unproject that
+    // sample, so fog treats it as a distant stand-in. Standard-Z keeps the
+    // raw depth, including the historical clear of 1.
+    let reverse = camera.vec4_lane::<CAMERA_POS, W_LANE>() < REVERSE_Z_W;
+    let sample_z = if reverse {
+        if depth <= 0.0 {
+            REVERSE_Z_FAR_STANDIN
+        } else {
+            depth
+        }
+    } else {
+        depth
+    };
     // NDC from the UV (y flips) and the depth, back to world space by `w`.
     let ndc_x = u * 2.0 - 1.0;
     let ndc_y = 1.0 - v * 2.0;
-    let w = view_lane::<W_LANE>(&camera, ndc_x, ndc_y, depth);
-    let world_x = view_lane::<X_LANE>(&camera, ndc_x, ndc_y, depth) / w;
-    let world_y = view_lane::<Y_LANE>(&camera, ndc_x, ndc_y, depth) / w;
-    let world_z = view_lane::<Z_LANE>(&camera, ndc_x, ndc_y, depth) / w;
+    let w = view_lane::<W_LANE>(&camera, ndc_x, ndc_y, sample_z);
+    let world_x = view_lane::<X_LANE>(&camera, ndc_x, ndc_y, sample_z) / w;
+    let world_y = view_lane::<Y_LANE>(&camera, ndc_x, ndc_y, sample_z) / w;
+    let world_z = view_lane::<Z_LANE>(&camera, ndc_x, ndc_y, sample_z) / w;
     let dist = length3(
         camera.vec4_lane::<CAMERA_POS, X_LANE>() - world_x,
         camera.vec4_lane::<CAMERA_POS, Y_LANE>() - world_y,

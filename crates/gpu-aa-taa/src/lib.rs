@@ -42,6 +42,8 @@ const FEEDBACK: usize = 0;
 const CLAMP_RADIUS: usize = 2;
 /// Field of the history-valid flag in [`AaParams`].
 const HISTORY_VALID: usize = 3;
+/// Field of the reverse-Z flag in [`AaParams`] (`1` reverse, `0` standard).
+const REVERSE_Z: usize = 5;
 
 /// Depth the renderer clears the g-buffer to: nothing is behind such a pixel.
 const CLEAR_DEPTH: f32 = 1.0;
@@ -55,6 +57,8 @@ const DEPTH_GAP_LIMIT: f32 = 0.002;
 const SIGMA_SCALE: f32 = 1.25;
 /// Flag value that marks a valid history buffer.
 const HISTORY_VALID_FLAG: f32 = 0.5;
+/// Reverse-Z flag above this value (`AaParams` field [`REVERSE_Z`]).
+const REVERSE_Z_FLAG: f32 = 0.5;
 
 /// YCoCg encode weights: luma, orange chroma, green chroma.
 const YCOCG_LUMA: f32 = 0.25;
@@ -234,6 +238,17 @@ fn neighbourhood_bounds(
     bounds.narrowed(mean_y, mean_co, mean_cg, sigma_y, sigma_co, sigma_cg)
 }
 
+/// Whether `depth` is the cleared far plane under the uploaded convention.
+#[inline(always)]
+fn is_background(aa_params: Uniform<AaParams, 0, 6>, depth: f32) -> bool {
+    let reverse = aa_params.field_f32::<REVERSE_Z>();
+    if reverse > REVERSE_Z_FLAG {
+        depth <= 0.0
+    } else {
+        depth >= CLEAR_DEPTH
+    }
+}
+
 /// TAA fragment stage: reproject, clamp the history, blend.
 ///
 /// Writes `@location(0)` (presented image) and `@location(1)` (history).
@@ -262,7 +277,7 @@ pub fn fs_main(
     let current_b = src_tex.sample_lane::<0, { SRC_SAMPLER }, 2>(src_sampler, u, v);
     // Nothing is behind a pixel that still holds the cleared depth.
     let depth = depth_tex.load(texel_x, texel_y);
-    if depth >= CLEAR_DEPTH {
+    if is_background(aa_params, depth) {
         store_outputs(current_r, current_g, current_b, 1.0);
         return;
     }
@@ -282,6 +297,31 @@ pub fn fs_main(
         return;
     }
     let previous_depth = packed_previous_depth as f32 / PREVIOUS_DEPTH_SCALE;
+    let (result_r, result_g, result_b) = blend_history(
+        src_tex,
+        src_sampler,
+        history_tex,
+        aa_params,
+        (u, v, prev_u, prev_v),
+        (width, height, previous_depth),
+        (current_r, current_g, current_b),
+    );
+    store_outputs(result_r, result_g, result_b, depth);
+}
+
+/// Blend the current colour with the clamped history when the previous
+/// surface still matches `previous_depth`.
+// qual:allow(srp, max_parameters=7) reason: "the resolve needs the current layer, the history, the uniform, the UVs, the extent with previous depth, and the current colour"
+#[inline(always)]
+fn blend_history(
+    src_tex: Texture2d<0, 0>,
+    src_sampler: Sampler<0, 1>,
+    history_tex: Texture2d<0, 5>,
+    aa_params: Uniform<AaParams, 0, 6>,
+    (u, v, prev_u, prev_v): (f32, f32, f32, f32),
+    (width, height, previous_depth): (f32, f32, f32),
+    (current_r, current_g, current_b): (f32, f32, f32),
+) -> (f32, f32, f32) {
     let radius = aa_params.field_f32::<CLAMP_RADIUS>() as i32;
     let bounds = neighbourhood_bounds(src_tex, src_sampler, u, v, width, height, radius);
     let history_valid = aa_params.field_f32::<HISTORY_VALID>();
@@ -326,5 +366,5 @@ pub fn fs_main(
             result_b = mix(current_b, clamped_y - clamped_co - clamped_cg, feedback);
         }
     }
-    store_outputs(result_r, result_g, result_b, depth);
+    (result_r, result_g, result_b)
 }

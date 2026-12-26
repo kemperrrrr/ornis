@@ -73,7 +73,22 @@ pub fn cull_params(view_proj: &Mat4, count: u32) -> CullParams {
 /// kernel skips. Every instance lands in level 0 of a `count`-slot region;
 /// [`with_lod`](super::lod::with_lod) adds the LOD selection.
 pub fn cull_params_with_detail(view_proj: &Mat4, count: u32, detail: DetailCulling) -> CullParams {
-    let planes: [Vec4; FRUSTUM_PLANE_COUNT] = Frustum::from_view_proj(view_proj).planes();
+    cull_params_with_detail_ex(view_proj, count, detail, false)
+}
+
+/// [`cull_params_with_detail`] with reverse-Z frustum planes when `reverse_z`.
+pub fn cull_params_with_detail_ex(
+    view_proj: &Mat4,
+    count: u32,
+    detail: DetailCulling,
+    reverse_z: bool,
+) -> CullParams {
+    let frustum = if reverse_z {
+        Frustum::from_view_proj_reverse_z(view_proj)
+    } else {
+        Frustum::from_view_proj(view_proj)
+    };
+    let planes: [Vec4; FRUSTUM_PLANE_COUNT] = frustum.planes();
     let detail = DetailView::of(detail, view_proj);
     CullParams {
         planes: planes.map(|plane| {

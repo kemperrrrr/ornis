@@ -52,6 +52,12 @@ impl GpuStruct for AoParams {
 }
 
 const CLEAR_DEPTH: f32 = 1.0;
+/// `camera_pos.w` below this marks reverse-Z (`0` reverse, `1` standard).
+const REVERSE_Z_W: f32 = 0.5;
+/// `CameraUniform` field of the transposed eye position.
+const CAMERA_POS: usize = 8;
+/// Lane of the homogeneous `w` / reverse-Z flag.
+const W_LANE: usize = 3;
 const EPS: f32 = 1.0e-6;
 /// `ao_interleaved_gradient` weights: `dot(pixel, (x, y))` then `fract(z * fract(.))`.
 const HASH_X: f32 = 0.06711056;
@@ -64,6 +70,22 @@ const HALF_PI: f32 = core::f32::consts::FRAC_PI_2;
 
 type CameraUniform = Uniform<Camera, 0, 2>;
 type Depth = DepthTexture2d<0, 0>;
+
+/// Whether `depth` is the cleared far plane under the uploaded convention.
+#[inline(always)]
+fn is_background(camera: CameraUniform, depth: f32) -> bool {
+    if camera.vec4_lane::<CAMERA_POS, W_LANE>() < REVERSE_Z_W {
+        depth <= 0.0
+    } else {
+        depth >= CLEAR_DEPTH
+    }
+}
+
+/// Whether `depth` belongs to a surface under the uploaded convention.
+#[inline(always)]
+fn is_surface(camera: CameraUniform, depth: f32) -> bool {
+    !is_background(camera, depth)
+}
 
 #[inline(always)]
 // qual:allow(complexity, magic_numbers) reason: "view_proj is Camera fields 0..3; the indices are the host layout"
@@ -159,7 +181,7 @@ fn horizon(
         let x = clamped_texel(uvx, dims_x);
         let y = clamped_texel(uvy, dims_y);
         let sample_depth = depth_tex.load(x, y);
-        if sample_depth < CLEAR_DEPTH {
+        if is_surface(camera, sample_depth) {
             let sx = world_lane::<0>(camera, uvx, uvy, sample_depth);
             let sy = world_lane::<1>(camera, uvx, uvy, sample_depth);
             let sz = world_lane::<2>(camera, uvx, uvy, sample_depth);
@@ -194,7 +216,7 @@ pub fn fs_main(
     let xi = (uvx * dims_x) as u32;
     let yi = (uvy * dims_y) as u32;
     let depth = depth_tex.load(xi, yi);
-    if depth >= CLEAR_DEPTH {
+    if is_background(camera, depth) {
         fragment_store(1.0, 1.0, 1.0, 1.0);
         return;
     }

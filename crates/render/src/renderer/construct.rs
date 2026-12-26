@@ -7,6 +7,8 @@ use super::*;
 const PER_OBJECT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
+/// Axes of a world-space camera eye stored as `[x, y, z]`.
+const CAMERA_EYE_AXES: usize = 3;
 
 impl Renderer3D {
     /// Host-filled `COPY_SRC` buffer (IBL and AO white staging).
@@ -42,6 +44,24 @@ impl Renderer3D {
         device: &wgpu::Device,
         surface_config: &wgpu::SurfaceConfiguration,
         sample_count: u32,
+    ) -> Self {
+        Self::new_with_large_world(
+            device,
+            surface_config,
+            sample_count,
+            crate::large_world::LargeWorldConfig::COMPATIBILITY,
+        )
+    }
+
+    /// [`Self::new`] with an explicit large-world convention. Compatibility
+    /// is the default of [`Self::new`]; [`crate::LargeWorldConfig::LARGE_WORLD`]
+    /// enables reverse-Z, infinite perspective far and camera-relative
+    /// uploads. Scene pipelines bake the matching depth compare.
+    pub fn new_with_large_world(
+        device: &wgpu::Device,
+        surface_config: &wgpu::SurfaceConfiguration,
+        sample_count: u32,
+        large_world: crate::large_world::LargeWorldConfig,
     ) -> Self {
         let sample_count = normalize_sample_count(sample_count);
         let max_objects = INITIAL_MAX_OBJECTS;
@@ -79,8 +99,13 @@ impl Renderer3D {
             &ibl,
             &clusters,
         );
-        let pipeline =
-            Self::create_pbr_pipeline(device, surface_config, sample_count, &bind_group_layout);
+        let pipeline = Self::create_pbr_pipeline(
+            device,
+            surface_config,
+            sample_count,
+            &bind_group_layout,
+            large_world.depth.depth_compare(),
+        );
         // The deferred lighting output is a fullscreen triangle: MSAA would
         // resolve four identical samples per pixel at 4x memory cost, so it
         // stays single-sample in all modes (the lighting pipeline's
@@ -108,6 +133,7 @@ impl Renderer3D {
             &buffers.per_object,
             &buffers.material,
             sample_count,
+            large_world.depth.depth_compare(),
         );
         let shadow_pipeline =
             Self::create_shadow_pipeline(device, &gbuffer_bind_group_layout, false);
@@ -126,6 +152,7 @@ impl Renderer3D {
                 &palette_buffer,
                 &previous_palette_buffer,
                 sample_count,
+                large_world.depth.depth_compare(),
             );
         let skinned_shadow_pipeline =
             Self::create_skinned_shadow_pipeline(device, &skinned_bind_group_layout, false);
@@ -149,6 +176,7 @@ impl Renderer3D {
             height,
             sample_count,
             TransparencyOptions::default(),
+            large_world.depth.depth_compare(),
         );
         let composite_pass = Self::create_composite_pass(device, format);
         let bloom_pass = Self::create_bloom_pass(device);
@@ -178,6 +206,9 @@ impl Renderer3D {
             sample_count,
             exposure: 1.0,
             material_anisotropy: AnisotropyLevel::DEFAULT,
+            large_world,
+            camera_eye: std::sync::RwLock::new([0.0; CAMERA_EYE_AXES]),
+            previous_camera_eye: std::sync::RwLock::new([0.0; CAMERA_EYE_AXES]),
             textured_draw_error: std::sync::Mutex::new(
                 crate::frame_exec::TexturedDrawFault::default(),
             ),
@@ -354,6 +385,7 @@ impl Renderer3D {
                 this.height,
                 this.sample_count,
                 transparency,
+                this.large_world.depth.depth_compare(),
             );
         }
         this
@@ -499,6 +531,7 @@ impl Renderer3D {
         surface_config: &wgpu::SurfaceConfiguration,
         sample_count: u32,
         bind_group_layout: &wgpu::BindGroupLayout,
+        depth_compare: wgpu::CompareFunction,
     ) -> wgpu::RenderPipeline {
         let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pbr vertex"),
@@ -547,7 +580,7 @@ impl Renderer3D {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                depth_compare: Some(depth_compare),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),

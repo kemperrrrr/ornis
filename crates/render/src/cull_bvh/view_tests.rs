@@ -64,6 +64,8 @@ fn csm_frame() -> CsmFrame {
             far: 150.0,
             forward: forward.to_array(),
         },
+        reverse_z: false,
+        infinite_far: false,
     }
 }
 

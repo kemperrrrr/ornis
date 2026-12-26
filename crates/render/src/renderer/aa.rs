@@ -60,15 +60,16 @@ pub(crate) struct AaUniform {
 
 impl AaUniform {
     /// Packs the temporal resolve settings. `history_valid` says whether
-    /// the history texture holds a resolved frame.
-    pub(crate) fn pack_taa(settings: TaaSettings, history_valid: bool) -> Self {
+    /// the history texture holds a resolved frame. `reverse_z` selects the
+    /// background test (`depth <= 0` instead of `depth >= 1`).
+    pub(crate) fn pack_taa_ex(settings: TaaSettings, history_valid: bool, reverse_z: bool) -> Self {
         Self {
             feedback: settings.feedback(),
             threshold: EdgeFilterSettings::default().threshold(),
             clamp_radius: settings.clamp_radius() as f32,
             history_valid: if history_valid { 1.0 } else { 0.0 },
             mode: 0,
-            _pad: [0.0; AA_UNIFORM_PADDING],
+            _pad: [if reverse_z { 1.0 } else { 0.0 }, 0.0, 0.0],
         }
     }
 
@@ -197,7 +198,11 @@ impl Renderer3D {
             return;
         };
         let (read_index, write_index) = self.aa_passes.history_slots();
-        let uniform = AaUniform::pack_taa(settings, self.aa_state.history_valid());
+        let uniform = AaUniform::pack_taa_ex(
+            settings,
+            self.aa_state.history_valid(),
+            self.large_world.depth.is_reverse(),
+        );
         queue.write_buffer(
             &self.aa_passes.params_buffer,
             0,

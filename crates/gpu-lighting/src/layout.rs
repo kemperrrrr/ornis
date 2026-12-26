@@ -109,6 +109,29 @@ pub(crate) fn clustered(
     cluster_params.field_u32::<CLUSTERED_FIELD>()
 }
 
+/// `camera_pos.w` below this marks reverse-Z (`0` reverse, `1` standard).
+const REVERSE_Z_W: f32 = 0.5;
+/// Lane of the homogeneous `w` / reverse-Z flag.
+const W_LANE: usize = 3;
+/// Reverse-Z background is depth `0`; unprojecting it is undefined at an
+/// infinite far plane, so lighting reconstructs this tiny positive stand-in.
+const REVERSE_Z_FAR_STANDIN: f32 = 1.0e-4;
+
+/// Hardware depth used for reconstruction under the uploaded convention.
+///
+/// Compatibility keeps the historical sample, including the clear of `1`.
+#[inline(always)]
+pub(crate) fn scene_depth(
+    camera: &Uniform<ornis_gpu_pbr::Camera, GROUP, CAMERA_BINDING>,
+    depth: f32,
+) -> f32 {
+    if camera.vec4_lane::<{ ornis_gpu_pbr::CAMERA_POS }, W_LANE>() < REVERSE_Z_W && depth <= 0.0 {
+        REVERSE_Z_FAR_STANDIN
+    } else {
+        depth
+    }
+}
+
 /// Rebuild the world position of a deferred texel from its depth.
 ///
 /// The g-buffer stores an octahedral normal rather than a position, so the

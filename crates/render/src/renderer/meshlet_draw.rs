@@ -259,9 +259,10 @@ impl MeshletDraw {
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         (culler, gbuffer): (Option<&Culler>, GbufferFormat<'_>),
         (camera, occlusion, screen): MeshletViews,
+        depth_compare: wgpu::CompareFunction,
     ) -> MeshletDrawStatus {
         let stream = match self.enabled {
-            true => self.stage_stream(device, gbuffer),
+            true => self.stage_stream(device, gbuffer, depth_compare),
             false => None,
         };
         let (Some(shared), Some(culler), true) = (self.shared.as_ref(), culler, self.enabled)
@@ -450,7 +451,12 @@ impl Renderer3D {
         (state.armed, state.occluded) = (false, false);
         let view = (camera, occlusion, screen);
         let gbuffer = (&self.gbuffer_bind_group_layout, self.sample_count);
-        state.status = state.stage((device, queue), (culler.as_ref(), gbuffer), view);
+        state.status = state.stage(
+            (device, queue),
+            (culler.as_ref(), gbuffer),
+            view,
+            self.large_world.depth.depth_compare(),
+        );
     }
 
     /// The target of the meshlet culling's pixel test: the g-buffer's size

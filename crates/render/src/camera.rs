@@ -382,15 +382,41 @@ impl Frustum {
         /// Homogeneous (clip-w) row of a 4×4 view-projection matrix.
         const CLIP_W_ROW: usize = 3;
         let [r0, r1, r2, r3] = [0, 1, 2, CLIP_W_ROW].map(|row| view_proj.row(row));
+        Self::from_rows(r0, r1, r2, r3, ulps, false)
+    }
+
+    /// [`Self::from_view_proj_padded`] for reverse-Z clip space: the near
+    /// plane is `w − z` (NDC `1`) and the far plane is `z` (NDC `0`).
+    /// Infinite-far reverse-Z still extracts a far plane; callers that
+    /// disabled the far clip can ignore a miss against it.
+    pub fn from_view_proj_reverse_z(view_proj: &Mat4) -> Self {
+        Self::from_view_proj_reverse_z_padded(view_proj, 0.0)
+    }
+
+    /// Reverse-Z extraction with the same ULP pad as
+    /// [`Self::from_view_proj_padded`].
+    pub fn from_view_proj_reverse_z_padded(view_proj: &Mat4, ulps: f32) -> Self {
+        const CLIP_W_ROW: usize = 3;
+        let [r0, r1, r2, r3] = [0, 1, 2, CLIP_W_ROW].map(|row| view_proj.row(row));
+        Self::from_rows(r0, r1, r2, r3, ulps, true)
+    }
+
+    fn from_rows(r0: Vec4, r1: Vec4, r2: Vec4, r3: Vec4, ulps: f32, reverse_z: bool) -> Self {
         let pad = |a: Vec4, b: Vec4| (a.w.abs() + b.w.abs()) * f32::EPSILON * ulps;
-        // Left, right, bottom, top, near (DirectX 0..1), far.
+        // Left, right, bottom, top, near, far. Reverse-Z swaps the depth
+        // planes: near is NDC 1 (`w − z`) and far is NDC 0 (`z`).
+        let (near, far) = if reverse_z {
+            ((r3 - r2, pad(r3, r2)), (r2, pad(r2, Vec4::ZERO)))
+        } else {
+            ((r2, pad(r2, Vec4::ZERO)), (r3 - r2, pad(r3, r2)))
+        };
         let planes = [
             (r3 + r0, pad(r3, r0)),
             (r3 - r0, pad(r3, r0)),
             (r3 + r1, pad(r3, r1)),
             (r3 - r1, pad(r3, r1)),
-            (r2, pad(r2, Vec4::ZERO)),
-            (r3 - r2, pad(r3, r2)),
+            near,
+            far,
         ];
         Self {
             planes: planes.map(|(plane, pad)| normalized_plane(plane, pad)),

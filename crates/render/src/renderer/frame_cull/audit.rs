@@ -232,6 +232,8 @@ impl Renderer3D {
         let csm = (*read_lock(&self.csm_camera)).map(|camera| CsmFrame {
             inv_view_proj: read_lock(&self.camera_cpu).inv_view_proj,
             camera,
+            reverse_z: self.large_world.depth.is_reverse(),
+            infinite_far: matches!(self.large_world.far, crate::large_world::FarPlane::Infinite),
         });
         ShadowRig {
             scene_bounds: (*read_lock(&self.shadow_fit)).map(cube_bounds),

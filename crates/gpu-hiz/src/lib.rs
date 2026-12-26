@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=420) reason: "one Hi-Z kernel: the shared ABI, the pyramid reduce, the sphere test and the two-phase entries"
 //! Hi-Z occlusion kernels (#233) for the stable Rust → LLVM IR path.
 //!
 //! Three entries, translated into three WGSL modules (`xtask build-shaders
@@ -31,8 +32,10 @@
 //! once against the pyramid of the instances the first phase kept, whose
 //! verdict is exact; see the renderer's `occlusion` module.
 //!
-//! Depth follows the renderer's convention: `0` at the near plane, `1` at
-//! the far plane, the g-buffer cleared to `1` and tested with `Less`.
+//! Depth follows the renderer's convention. Compatibility is standard-Z:
+//! `0` at the near plane, `1` at the far plane, the g-buffer cleared to `1`.
+//! Reverse-Z flips that (`1` near, `0` far, clear `0`); the host packs the
+//! flag in the high bit of the level count and in `PyramidParams.pad`.
 //!
 //! The sphere test itself, [`occluded`], is public for other kernels that
 //! test against the same pyramid (the meshlet culling's two phases, #235):
@@ -70,6 +73,11 @@ const TRANSLATION: u32 = 12;
 pub const ARGS_WORDS: u32 = 5;
 /// Word of the instance count inside an args record.
 pub const ARGS_COUNT: u32 = 1;
+
+/// High bit of the packed Hi-Z level count: reverse-Z pyramid.
+pub const REVERSE_Z_LEVEL_FLAG: u32 = 1 << 16;
+/// Bits of the packed level count that hold the real level total.
+pub const LEVEL_COUNT_MASK: u32 = 0xffff;
 
 /// Field index of the view-projection's first column (`x` axis) in
 /// [`OcclusionParams`].
@@ -132,6 +140,8 @@ pub trait PyramidView: Copy {
     fn pyramid_height(self) -> u32;
     /// The pyramid's level count; `0` keeps every sphere.
     fn pyramid_levels(self) -> u32;
+    /// `true` when the pyramid stores reverse-Z depths (near `1`, far `0`).
+    fn reverse_z(self) -> bool;
 }
 
 impl<T: PyramidUniform, const G: u32, const B: u32> PyramidView for Uniform<T, G, B> {
@@ -155,7 +165,12 @@ impl<T: PyramidUniform, const G: u32, const B: u32> PyramidView for Uniform<T, G
 
     #[inline(always)]
     fn pyramid_levels(self) -> u32 {
-        self.field_u32::<LEVELS_FIELD>()
+        self.field_u32::<LEVELS_FIELD>() & LEVEL_COUNT_MASK
+    }
+
+    #[inline(always)]
+    fn reverse_z(self) -> bool {
+        self.field_u32::<LEVELS_FIELD>() & REVERSE_Z_LEVEL_FLAG != 0
     }
 }
 
@@ -179,7 +194,7 @@ const MAX_LEVELS: u32 = 16;
 /// nested `if`s only: a negated or combined `bool` lowers to an `i1` `xor`
 /// WGSL cannot express.
 macro_rules! project_corner {
-    ($params:expr, ($x:expr, $y:expr, $z:expr), $min_x:ident, $max_x:ident, $min_y:ident, $max_y:ident, $near:ident) => {{
+    ($params:expr, ($x:expr, $y:expr, $z:expr), $min_x:ident, $max_x:ident, $min_y:ident, $max_y:ident, $near_min:ident, $near_max:ident) => {{
         let w = $params.clip_lane::<COLUMN_W>($x, $y, $z);
         if w > MIN_W {
             let ndc_x = $params.clip_lane::<COLUMN_X>($x, $y, $z) / w;
@@ -197,12 +212,101 @@ macro_rules! project_corner {
             if ndc_y > $max_y {
                 $max_y = ndc_y;
             }
-            if ndc_z < $near {
-                $near = ndc_z;
+            if ndc_z < $near_min {
+                $near_min = ndc_z;
+            }
+            if ndc_z > $near_max {
+                $near_max = ndc_z;
             }
         } else {
             return false;
         }
+    }};
+}
+
+/// Project the eight corners of an axis-aligned cube onto the screen.
+macro_rules! project_box {
+    ($params:expr, $lo_x:expr, $hi_x:expr, $lo_y:expr, $hi_y:expr, $lo_z:expr, $hi_z:expr, $min_x:ident, $max_x:ident, $min_y:ident, $max_y:ident, $near_min:ident, $near_max:ident) => {{
+        project_corner!(
+            $params,
+            ($lo_x, $lo_y, $lo_z),
+            $min_x,
+            $max_x,
+            $min_y,
+            $max_y,
+            $near_min,
+            $near_max
+        );
+        project_corner!(
+            $params,
+            ($hi_x, $lo_y, $lo_z),
+            $min_x,
+            $max_x,
+            $min_y,
+            $max_y,
+            $near_min,
+            $near_max
+        );
+        project_corner!(
+            $params,
+            ($lo_x, $hi_y, $lo_z),
+            $min_x,
+            $max_x,
+            $min_y,
+            $max_y,
+            $near_min,
+            $near_max
+        );
+        project_corner!(
+            $params,
+            ($hi_x, $hi_y, $lo_z),
+            $min_x,
+            $max_x,
+            $min_y,
+            $max_y,
+            $near_min,
+            $near_max
+        );
+        project_corner!(
+            $params,
+            ($lo_x, $lo_y, $hi_z),
+            $min_x,
+            $max_x,
+            $min_y,
+            $max_y,
+            $near_min,
+            $near_max
+        );
+        project_corner!(
+            $params,
+            ($hi_x, $lo_y, $hi_z),
+            $min_x,
+            $max_x,
+            $min_y,
+            $max_y,
+            $near_min,
+            $near_max
+        );
+        project_corner!(
+            $params,
+            ($lo_x, $hi_y, $hi_z),
+            $min_x,
+            $max_x,
+            $min_y,
+            $max_y,
+            $near_min,
+            $near_max
+        );
+        project_corner!(
+            $params,
+            ($hi_x, $hi_y, $hi_z),
+            $min_x,
+            $max_x,
+            $min_y,
+            $max_y,
+            $near_min,
+            $near_max
+        );
     }};
 }
 
@@ -217,6 +321,18 @@ fn pixel(position: f32, offset: f32, size: f32) -> u32 {
 #[inline(always)]
 pub(crate) fn farther(a: f32, b: f32) -> f32 {
     if b > a { b } else { a }
+}
+
+/// The nearer of two depths.
+#[inline(always)]
+pub(crate) fn nearer(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+/// Pyramid reduction of two depths: farthest on standard-Z, nearest on reverse-Z.
+#[inline(always)]
+pub(crate) fn occluder(a: f32, b: f32, reverse: bool) -> f32 {
+    if reverse { nearer(a, b) } else { farther(a, b) }
 }
 
 /// The larger of two texel spans.
@@ -261,7 +377,8 @@ fn farthest<V: PyramidView, const G: u32, const B: u32>(
         step += 1;
     }
     let texels = pyramid.len();
-    let mut far = 0.0;
+    let reverse = params.reverse_z();
+    let mut far = if reverse { UNBOUNDED } else { 0.0 };
     let mut ty = first_y;
     while ty <= last_y {
         let row = offset + ty * width;
@@ -269,10 +386,12 @@ fn farthest<V: PyramidView, const G: u32, const B: u32>(
         while tx <= last_x {
             let depth = if row + tx < texels {
                 pyramid.load(row + tx)
+            } else if reverse {
+                0.0
             } else {
                 UNBOUNDED
             };
-            far = farther(far, depth);
+            far = occluder(far, depth, reverse);
             tx += 1;
         }
         ty += 1;
@@ -316,16 +435,18 @@ fn behind_pyramid<V: PyramidView, const G: u32, const B: u32>(
     let mut max_x = -UNBOUNDED;
     let mut min_y = UNBOUNDED;
     let mut max_y = -UNBOUNDED;
-    let mut near = UNBOUNDED;
-    project_corner!(params, (lo_x, lo_y, lo_z), min_x, max_x, min_y, max_y, near);
-    project_corner!(params, (hi_x, lo_y, lo_z), min_x, max_x, min_y, max_y, near);
-    project_corner!(params, (lo_x, hi_y, lo_z), min_x, max_x, min_y, max_y, near);
-    project_corner!(params, (hi_x, hi_y, lo_z), min_x, max_x, min_y, max_y, near);
-    project_corner!(params, (lo_x, lo_y, hi_z), min_x, max_x, min_y, max_y, near);
-    project_corner!(params, (hi_x, lo_y, hi_z), min_x, max_x, min_y, max_y, near);
-    project_corner!(params, (lo_x, hi_y, hi_z), min_x, max_x, min_y, max_y, near);
-    project_corner!(params, (hi_x, hi_y, hi_z), min_x, max_x, min_y, max_y, near);
-    if near < 0.0 {
+    let mut near_min = UNBOUNDED;
+    let mut near_max = -UNBOUNDED;
+    project_box!(
+        params, lo_x, hi_x, lo_y, hi_y, lo_z, hi_z, min_x, max_x, min_y, max_y, near_min, near_max
+    );
+    let reverse = params.reverse_z();
+    let near = if reverse { near_max } else { near_min };
+    if reverse {
+        if near > 1.0 {
+            return false;
+        }
+    } else if near < 0.0 {
         return false;
     }
     if min_x > max_x {
@@ -344,7 +465,12 @@ fn behind_pyramid<V: PyramidView, const G: u32, const B: u32>(
         pixel(HALF - max_y * HALF, -GUARD_PIXELS, height),
         pixel(HALF - min_y * HALF, GUARD_PIXELS, height),
     );
-    near > farthest(params, pyramid, columns, rows)
+    let occluder_depth = farthest(params, pyramid, columns, rows);
+    if reverse {
+        near < occluder_depth
+    } else {
+        near > occluder_depth
+    }
 }
 
 /// Test one candidate against the pyramid and append its source index to

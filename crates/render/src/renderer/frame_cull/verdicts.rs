@@ -58,7 +58,11 @@ impl FrameCull {
         let limit = (camera.listed + camera.culled)
             .checked_div(camera.views)
             .unwrap_or(self.spheres.len());
-        let frustum = Frustum::from_view_proj_padded(view_proj, PLANE_ERR_ULPS);
+        let frustum = if self.reverse_z {
+            Frustum::from_view_proj_reverse_z_padded(view_proj, PLANE_ERR_ULPS)
+        } else {
+            Frustum::from_view_proj_padded(view_proj, PLANE_ERR_ULPS)
+        };
         let detail = DetailView::of(self.detail, view_proj);
         for &(center, radius) in self.spheres.iter().take(limit) {
             each(

@@ -65,6 +65,10 @@ pub struct CsmFrame {
     pub inv_view_proj: [[f32; 4]; 4],
     /// The value passed to `Renderer3D::set_csm_camera`.
     pub camera: crate::renderer::CsmCamera,
+    /// Scene camera uses reverse-Z (`Greater`, clear `0`).
+    pub reverse_z: bool,
+    /// Perspective far plane is infinite (`ndc.z = near/depth`).
+    pub infinite_far: bool,
 }
 
 /// Renderer shadow state that selects the directional shadow projection,

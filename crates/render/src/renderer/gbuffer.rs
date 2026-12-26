@@ -167,6 +167,8 @@ pub(super) struct GbufferPipeline<'a> {
     pub(super) vertex: (&'a str, &'a [Option<wgpu::VertexBufferLayout<'a>>]),
     /// The colour targets (see [`gbuffer_targets`]).
     pub(super) targets: &'a [Option<wgpu::ColorTargetState>],
+    /// Scene depth compare (`Less` standard, `Greater` reverse-Z).
+    pub(super) depth_compare: wgpu::CompareFunction,
 }
 
 /// The classic g-buffer pipeline `desc` describes over the vertex and
@@ -208,7 +210,7 @@ pub(super) fn gbuffer_render_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_compare: Some(desc.depth_compare),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -444,6 +446,7 @@ impl Renderer3D {
         per_object_buffer: &wgpu::Buffer,
         material_buffer: &wgpu::Buffer,
         sample_count: u32,
+        depth_compare: wgpu::CompareFunction,
     ) -> (
         wgpu::RenderPipeline,
         wgpu::RenderPipeline,
@@ -517,6 +520,7 @@ impl Renderer3D {
                 layout,
                 vertex: (vertex_entry, &buffers),
                 targets: &targets,
+                depth_compare,
             };
             gbuffer_render_pipeline(device, modules, &desc, sample_count)
         };
@@ -778,7 +782,7 @@ impl Renderer3D {
             encoder,
             &color_attachments,
             g.depth,
-            wgpu::LoadOp::Clear(1.0),
+            wgpu::LoadOp::Clear(self.scene_clear_depth()),
         );
 
         match (listed.as_ref(), meshlets.as_ref()) {
@@ -864,7 +868,7 @@ impl Renderer3D {
         let source = self.indirect_source_group(device, culler);
         pass.record_test(encoder, false);
         {
-            let cleared = wgpu::LoadOp::Clear(1.0);
+            let cleared = wgpu::LoadOp::Clear(self.scene_clear_depth());
             let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
             self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.early, motion);
             self.draw_gbuffer_customs(device, &mut rpass, (customs, depth), motion);
@@ -897,7 +901,7 @@ impl Renderer3D {
         let coarse = meshlets.coarse_from();
         pass.record_test(encoder, false);
         {
-            let cleared = wgpu::LoadOp::Clear(1.0);
+            let cleared = wgpu::LoadOp::Clear(self.scene_clear_depth());
             let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
             self.draw_kept_meshlets(&mut rpass, mesh, meshlets, motion);
             let early = pass.early.get(coarse..).unwrap_or_default();
@@ -1446,7 +1450,7 @@ impl Renderer3D {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                depth_compare: Some(self.large_world.depth.depth_compare()),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -1636,7 +1640,7 @@ impl Renderer3D {
                     load: if load_shared {
                         wgpu::LoadOp::Load
                     } else {
-                        wgpu::LoadOp::Clear(1.0)
+                        wgpu::LoadOp::Clear(self.scene_clear_depth())
                     },
                     store: wgpu::StoreOp::Store,
                 }),

@@ -71,8 +71,22 @@ const MSAA_SAMPLES: u32 = 4;
 /// Samples the pipeline takes, as an `f32`, for the "all covered" test.
 const MSAA_SAMPLES_F: f32 = 4.0;
 
-/// Depth a cleared sample keeps — the far plane, `1.0`.
+/// Depth a cleared sample keeps on the standard convention — the far plane, `1.0`.
 const CLEAR_DEPTH: f32 = 1.0;
+/// `camera_pos.w` below this marks reverse-Z (`0` reverse, `1` standard).
+const REVERSE_Z_W: f32 = 0.5;
+/// Lane of the homogeneous `w` / reverse-Z flag.
+const W_LANE: usize = 3;
+
+/// Whether `depth` belongs to a surface under the uploaded convention.
+#[inline(always)]
+fn is_surface(camera: &Uniform<Camera, GROUP, { layout::CAMERA_BINDING }>, depth: f32) -> bool {
+    if camera.vec4_lane::<{ ornis_gpu_pbr::CAMERA_POS }, W_LANE>() < REVERSE_Z_W {
+        depth > 0.0
+    } else {
+        depth < CLEAR_DEPTH
+    }
+}
 
 /// Depth difference above which two samples are on different surfaces.
 const DEPTH_EDGE: f32 = 0.002;
@@ -243,7 +257,7 @@ pub fn fs_main_lighting_msaa(
             normal_tex.load_sample::<0>(texel_x, texel_y, s),
             normal_tex.load_sample::<1>(texel_x, texel_y, s),
         ));
-        let covered = if depth < CLEAR_DEPTH { 1.0 } else { 0.0 };
+        let covered = if is_surface(&camera, depth) { 1.0 } else { 0.0 };
         let is_ref = if have_ref == 0.0 && covered == 1.0 {
             1.0
         } else {
@@ -258,7 +272,8 @@ pub fn fs_main_lighting_msaa(
         covered_count += covered;
         // Each sample is a fragment of its own: its own depth, so its own
         // world position, normal and cluster span.
-        let world_pos = layout::reconstruct_world_pos(&camera, u, w, depth);
+        let world_pos =
+            layout::reconstruct_world_pos(&camera, u, w, layout::scene_depth(&camera, depth));
         let v = normalize3(sub3(cam_pos, world_pos));
         let nov = {
             let d = dot3(n.x, n.y, n.z, v.x, v.y, v.z);
@@ -421,7 +436,7 @@ pub fn fs_main_lighting_textured_msaa(
             normal_tex.load_sample::<0>(texel_x, texel_y, s),
             normal_tex.load_sample::<1>(texel_x, texel_y, s),
         ));
-        let covered = if depth < CLEAR_DEPTH { 1.0 } else { 0.0 };
+        let covered = if is_surface(&camera, depth) { 1.0 } else { 0.0 };
         let is_ref = if have_ref == 0.0 && covered == 1.0 {
             1.0
         } else {
@@ -434,7 +449,8 @@ pub fn fs_main_lighting_textured_msaa(
         ref_id = if is_ref == 1.0 { id } else { ref_id };
         have_ref = max_f32(have_ref, covered);
         covered_count += covered;
-        let world_pos = layout::reconstruct_world_pos(&camera, u, w, depth);
+        let world_pos =
+            layout::reconstruct_world_pos(&camera, u, w, layout::scene_depth(&camera, depth));
         let v = normalize3(sub3(cam_pos, world_pos));
         let nov = {
             let d = dot3(n.x, n.y, n.z, v.x, v.y, v.z);

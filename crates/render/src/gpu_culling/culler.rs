@@ -11,7 +11,7 @@ use glam::Mat4;
 use super::CULL_COMPUTE_WGSL;
 use super::CULL_PARAMS_BYTE_SIZE;
 use super::DirtyRange;
-use super::cull_params_with_detail;
+use super::cull_params_with_detail_ex;
 use super::cull_workgroup_count;
 use super::lod::level_args;
 use super::merge_close_ranges;
@@ -120,6 +120,8 @@ pub struct Culler {
     /// The LOD regions and the per-instance levels (#126, see
     /// [`Culler::set_lod`]).
     lod: CullerLod,
+    /// Reverse-Z frustum planes when the scene camera uses reverse-Z.
+    reverse_z: std::sync::atomic::AtomicBool,
 }
 
 /// Double-buffered reusable staging of [`Culler`]: both vectors keep
@@ -280,6 +282,7 @@ impl Culler {
             upload_count: std::sync::atomic::AtomicU32::new(0),
             detail: std::sync::Mutex::new(DetailCulling::OFF),
             lod,
+            reverse_z: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -289,6 +292,11 @@ impl Culler {
     /// [`DetailCulling::OFF`] (the default) keeps the frustum-only pass.
     pub fn set_detail_culling(&self, detail: DetailCulling) {
         *self.detail.lock().unwrap_or_else(PoisonError::into_inner) = detail;
+    }
+
+    /// Reverse-Z frustum planes for the next staged frames.
+    pub fn set_reverse_z(&self, reverse_z: bool) {
+        self.reverse_z.store(reverse_z, Relaxed);
     }
 
     /// One write of the staged records' dirty runs into the source
@@ -375,7 +383,8 @@ impl Culler {
     /// LOD the one record draws the first `index_count` indices.
     fn prewrite_frame(&self, queue: &wgpu::Queue, view_proj: &Mat4, index_count: u32, count: u32) {
         let detail = *self.detail.lock().unwrap_or_else(PoisonError::into_inner);
-        let params = cull_params_with_detail(view_proj, count, detail);
+        let reverse_z = self.reverse_z.load(Relaxed);
+        let params = cull_params_with_detail_ex(view_proj, count, detail, reverse_z);
         let (params, ranges) = self.lod.frame(params, view_proj, index_count);
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
         let args = level_args(&ranges, params.lod_levels);

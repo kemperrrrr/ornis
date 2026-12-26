@@ -109,6 +109,7 @@ impl DebugDrawGpu {
         device: &wgpu::Device,
         key: (wgpu::TextureFormat, u32),
         camera: &wgpu::Buffer,
+        depth_compare: wgpu::CompareFunction,
     ) -> Self {
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("debug draw camera"),
@@ -136,12 +137,8 @@ impl DebugDrawGpu {
             line_pipeline(device, label, &targets, depth)
         };
         let always = pipeline("debug draw", None);
-        let depth_tested = (key.1 == 1).then(|| {
-            pipeline(
-                "debug draw depth",
-                Some(depth_state(wgpu::CompareFunction::LessEqual)),
-            )
-        });
+        let depth_tested =
+            (key.1 == 1).then(|| pipeline("debug draw depth", Some(depth_state(depth_compare))));
         let always_in_depth = (key.1 == 1).then(|| {
             pipeline(
                 "debug draw depth always",

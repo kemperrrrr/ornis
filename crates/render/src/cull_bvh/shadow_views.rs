@@ -51,11 +51,13 @@ pub fn cascades(
     to_light: UnitVec3,
     casters: Option<([f32; 3], [f32; 3])>,
 ) -> Option<[Frustum; crate::renderer::CSM_CASCADES]> {
-    let vps = crate::renderer::csm_cascade_vps(
+    let vps = crate::renderer::csm_cascade_vps_ex(
         frame.inv_view_proj,
         frame.camera,
         to_light.get(),
         casters,
+        frame.reverse_z,
+        frame.infinite_far,
     )?;
     Some(vps.map(|cols| frustum_of(&cols)))
 }

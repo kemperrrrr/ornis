@@ -121,6 +121,8 @@ const FALLBACK_EXTENT: wgpu::Extent3d = wgpu::Extent3d {
 
 /// Middle of the NDC depth range, used to unproject the camera axes.
 const HALF_NDC: f32 = 0.5;
+/// `camera_pos.w` below this marks reverse-Z (`0` reverse, `1` standard).
+const REVERSE_Z_W: f32 = 0.5;
 
 /// Compute workgroup size of the kernels (threads of the shader entries).
 const WORKGROUP: u32 = abi::WORKGROUP_SIZE;
@@ -239,6 +241,10 @@ pub(crate) struct ParticleCamera {
     pub(crate) forward: Vec3,
     pub(crate) right: Vec3,
     pub(crate) up: Vec3,
+    /// World-space eye subtracted from particle positions on the GPU.
+    pub(crate) view_origin: Vec3,
+    /// Depth the scene pass cleared to (`1` standard, `0` reverse-Z).
+    pub(crate) depth_clear: f32,
 }
 
 impl ParticleCamera {
@@ -255,8 +261,11 @@ impl ParticleCamera {
             uniform.camera_pos[1],
             uniform.camera_pos[2],
         );
-        let near = inv_view_proj.project_point3(Vec3::new(0.0, 0.0, 0.0));
-        let far = inv_view_proj.project_point3(Vec3::new(0.0, 0.0, 1.0));
+        let reverse = uniform.camera_pos[3] < REVERSE_Z_W;
+        let near_z = if reverse { 1.0 } else { 0.0 };
+        let far_z = if reverse { HALF_NDC } else { 1.0 };
+        let near = inv_view_proj.project_point3(Vec3::new(0.0, 0.0, near_z));
+        let far = inv_view_proj.project_point3(Vec3::new(0.0, 0.0, far_z));
         let left = inv_view_proj.project_point3(Vec3::new(-1.0, 0.0, HALF_NDC));
         let right = inv_view_proj.project_point3(Vec3::new(1.0, 0.0, HALF_NDC));
         let bottom = inv_view_proj.project_point3(Vec3::new(0.0, -1.0, HALF_NDC));
@@ -268,6 +277,8 @@ impl ParticleCamera {
             forward: (far - near).normalize_or_zero(),
             right: (right - left).normalize_or_zero(),
             up: (top - bottom).normalize_or_zero(),
+            view_origin: Vec3::ZERO,
+            depth_clear: if reverse { 0.0 } else { abi::DEPTH_CLEAR },
         }
     }
 }
@@ -1246,7 +1257,7 @@ fn frame_params(
     params.set_vec3(abi::COL_GRAVITY, 0, settings.gravity);
     params.set_lane(abi::COL_GRAVITY, abi::LANE_W, settings.soft_distance);
     params.set_vec3(abi::COL_WIND, 0, settings.wind);
-    params.set_lane(abi::COL_WIND, abi::LANE_W, abi::DEPTH_CLEAR);
+    params.set_lane(abi::COL_WIND, abi::LANE_W, camera.depth_clear);
     let (mode, restitution, friction) = settings.collision.lanes();
     params.set_lane(abi::COL_COLLISION, 0, mode);
     params.set_lane(abi::COL_COLLISION, 1, restitution);
@@ -1272,6 +1283,7 @@ fn frame_params(
     params.set_lane(abi::COL_RIGHT, abi::LANE_W, camera.up.z);
     params.set_mat4(abi::COL_VIEW_PROJ, camera.view_proj);
     params.set_mat4(abi::COL_INV_VIEW_PROJ, camera.inv_view_proj);
+    params.set_vec3(abi::COL_VIEW_ORIGIN, 0, camera.view_origin);
     params
 }
 
@@ -1904,7 +1916,11 @@ impl Renderer3D {
     ) {
         let camera = {
             let uniform = read_lock(&self.camera_cpu);
-            ParticleCamera::from_uniform(&uniform)
+            let mut camera = ParticleCamera::from_uniform(&uniform);
+            if self.camera_relative() {
+                camera.view_origin = self.world_camera_eye();
+            }
+            camera
         };
         let sample_count = self.sample_count();
         let mut state = write_lock(&self.particle_state);

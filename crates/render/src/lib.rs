@@ -84,6 +84,8 @@ pub mod gpu_test;
 pub mod ibl;
 /// GPU IK → FK → joint palette compute pass (issue #381).
 pub mod ik;
+/// Reverse-Z, infinite far planes, and camera-relative matrices (#156).
+pub mod large_world;
 mod legacy_tangent;
 /// Typed directional light spawned into a world light rig.
 pub mod light;
@@ -365,6 +367,11 @@ pub use ibl::{
     BrdfLut, CubeFace, EnvironmentCube, SplitSum, bake_brdf_lut, convolve_irradiance,
     convolve_specular, integrate_brdf,
 };
+pub use large_world::{
+    DepthConvention, FarPlane, LargeWorldConfig, WorldOrigin, camera_relative_model,
+    camera_relative_model_f64, camera_relative_point, camera_relative_view_proj,
+    camera_view_projection_ex, linear_view_depth_reverse_z, pack_hiz_levels,
+};
 pub use light::{DirectionalLight, StudioLights};
 pub use lod::{
     DEFAULT_LOD_HYSTERESIS, LOD_BOUNDARIES, LodSelection, LodView, MAX_LOD_LEVELS, ShadowLod,
@@ -376,7 +383,7 @@ pub use mesh::{
 pub use mesh_upload::{
     ConvertedSoup, SoupCache, SoupHash, UploadCache, UploadError, to_vertices, upload_mesh_data,
 };
-pub use msaa_edge::{DeferredSample, SampleCoverage, shade_mask};
+pub use msaa_edge::{DeferredSample, SampleCoverage, shade_mask, shade_mask_for};
 pub use ornis_core::{OPENPBR_MATERIAL_SIZE, OPENPBR_MATERIAL_VEC4_COUNT, OpenPBRMaterial};
 /// Unified explicit-ordering edge error (Phase A, audit §4.2); the same type
 /// `ornis_core` re-exports for systems.

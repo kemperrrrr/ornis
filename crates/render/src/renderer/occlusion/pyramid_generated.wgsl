@@ -38,30 +38,32 @@ fn cs_main_pyramid(@builtin(global_invocation_id) global_invocation_id: vec3<u32
     let _e25 = uniform_struct_0_0_.f2_;
     let _e27 = (_e18 | 1u);
     let _e29 = select(_e18, _e27, (_e27 < _e25));
-    let _e32 = uniform_struct_0_0_.f6_;
-    if (_e32 == 0u) {
-        let _e37 = uniform_struct_0_0_.f0_;
-        let _e39 = (_e37 + (_e14 * _e18));
+    let _e32 = uniform_struct_0_0_.f7_;
+    let _e34 = (_e32 == 0u);
+    let _e37 = uniform_struct_0_0_.f6_;
+    if (_e37 == 0u) {
         let _e42 = uniform_struct_0_0_.f0_;
-        let _e44 = (_e42 + (_e29 * _e14));
-        let _e48 = storage_0_2_[(_e39 + _e16)];
-        let _e52 = storage_0_2_[(_e39 + _e22)];
-        let _e54 = select(_e48, _e52, (_e52 > _e48));
-        let _e58 = storage_0_2_[(_e44 + _e16)];
-        let _e62 = storage_0_2_[(_e44 + _e22)];
-        let _e64 = select(_e58, _e62, (_e62 > _e58));
-        far_u002e_sroa_u002e_0_u002e_0_ = select(_e54, _e64, (_e64 > _e54));
+        let _e44 = (_e42 + (_e14 * _e18));
+        let _e47 = uniform_struct_0_0_.f0_;
+        let _e49 = (_e47 + (_e29 * _e14));
+        let _e53 = storage_0_2_[(_e44 + _e16)];
+        let _e57 = storage_0_2_[(_e44 + _e22)];
+        let _e62 = select(select(_e53, _e57, (_e57 < _e53)), select(_e53, _e57, (_e57 > _e53)), _e34);
+        let _e66 = storage_0_2_[(_e49 + _e16)];
+        let _e70 = storage_0_2_[(_e49 + _e22)];
+        let _e75 = select(select(_e66, _e70, (_e70 < _e66)), select(_e66, _e70, (_e70 > _e66)), _e34);
+        far_u002e_sroa_u002e_0_u002e_0_ = select(select(_e62, _e75, (_e75 < _e62)), select(_e62, _e75, (_e75 > _e62)), _e34);
     } else {
-        let _e73 = textureLoad(tex_0_1_, vec2<i32>(bitcast<i32>(_e16), bitcast<i32>(_e18)), 0i);
-        let _e78 = textureLoad(tex_0_1_, vec2<i32>(bitcast<i32>(_e22), bitcast<i32>(_e18)), 0i);
-        let _e80 = select(_e73, _e78, (_e78 > _e73));
-        let _e85 = textureLoad(tex_0_1_, vec2<i32>(bitcast<i32>(_e16), bitcast<i32>(_e29)), 0i);
-        let _e90 = textureLoad(tex_0_1_, vec2<i32>(bitcast<i32>(_e22), bitcast<i32>(_e29)), 0i);
-        let _e92 = select(_e85, _e90, (_e90 > _e85));
-        far_u002e_sroa_u002e_0_u002e_0_ = select(_e80, _e92, (_e92 > _e80));
+        let _e87 = textureLoad(tex_0_1_, vec2<i32>(bitcast<i32>(_e16), bitcast<i32>(_e18)), 0i);
+        let _e92 = textureLoad(tex_0_1_, vec2<i32>(bitcast<i32>(_e22), bitcast<i32>(_e18)), 0i);
+        let _e97 = select(select(_e87, _e92, (_e92 < _e87)), select(_e87, _e92, (_e92 > _e87)), _e34);
+        let _e102 = textureLoad(tex_0_1_, vec2<i32>(bitcast<i32>(_e16), bitcast<i32>(_e29)), 0i);
+        let _e107 = textureLoad(tex_0_1_, vec2<i32>(bitcast<i32>(_e22), bitcast<i32>(_e29)), 0i);
+        let _e112 = select(select(_e102, _e107, (_e107 < _e102)), select(_e102, _e107, (_e107 > _e102)), _e34);
+        far_u002e_sroa_u002e_0_u002e_0_ = select(select(_e97, _e112, (_e112 < _e97)), select(_e97, _e112, (_e112 > _e97)), _e34);
     }
-    let _e97 = far_u002e_sroa_u002e_0_u002e_0_;
-    let _e100 = uniform_struct_0_0_.f3_;
-    storage_0_2_[(((_e6 * global_invocation_id.y) + global_invocation_id.x) + _e100)] = _e97;
+    let _e120 = far_u002e_sroa_u002e_0_u002e_0_;
+    let _e123 = uniform_struct_0_0_.f3_;
+    storage_0_2_[(((_e6 * global_invocation_id.y) + global_invocation_id.x) + _e123)] = _e120;
     return;
 }
