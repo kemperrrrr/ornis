@@ -177,7 +177,6 @@ impl ClusterDag {
     /// [`None`] when the inputs fail closed: a lane count other than
     /// `positions`' (see [`DagSkin`]), a non-finite position, a
     /// referenced joint past `palette`, or a non-finite matrix lane.
-    // qual:api — public refit; the animated (posed) culling of #385 consumes it in a later step.
     #[must_use]
     pub fn posed_spheres(
         &self,

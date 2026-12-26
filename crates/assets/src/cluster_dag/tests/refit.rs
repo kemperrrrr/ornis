@@ -89,9 +89,11 @@ impl Case {
     fn refit(&self, nodes: bool) -> Vec<PosedSphere> {
         let skin = self.skin();
         let result = if nodes {
-            self.dag.posed_bvh_spheres(&self.positions, &skin, &self.palette)
+            self.dag
+                .posed_bvh_spheres(&self.positions, &skin, &self.palette)
         } else {
-            self.dag.posed_spheres(&self.positions, &skin, &self.palette)
+            self.dag
+                .posed_spheres(&self.positions, &skin, &self.palette)
         };
         result.expect("the pose inputs are valid")
     }
@@ -131,15 +133,18 @@ impl Case {
 fn skinned_case(weights: Vec<[f32; 4]>) -> Case {
     let ((positions, indices), _) = flat_grid(CELLS);
     let (joints, _) = bone_grid(CELLS);
-    let attributes = DagAttributes {
-        normals: None,
-        uvs: None,
-        skin: Some(DagSkin {
-            joints: &joints,
-            weights: &weights,
-        }),
-    };
-    let dag = ClusterDag::build_with_attributes(&positions, &indices, &attributes);
+    let dag = ClusterDag::build_with_attributes(
+        &positions,
+        &indices,
+        &DagAttributes {
+            normals: None,
+            uvs: None,
+            skin: Some(DagSkin {
+                joints: &joints,
+                weights: &weights,
+            }),
+        },
+    );
     assert!(!dag.lods().is_empty(), "the skinning lanes are valid");
     Case {
         dag,
