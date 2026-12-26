@@ -117,10 +117,11 @@ impl DagSkin<'_> {
     /// lane on a tie): the joint a collapse must not cross away from.
     pub(super) fn dominant(&self, vertex: usize) -> u16 {
         let weights = self.weights[vertex];
-        let lane = weights.iter().enumerate().fold(
-            0,
-            |best, (lane, &weight)| if weight > weights[best] { lane } else { best },
-        );
+        let lane =
+            weights.iter().enumerate().fold(
+                0,
+                |best, (lane, &weight)| if weight > weights[best] { lane } else { best },
+            );
         self.joints[vertex][lane]
     }
 }
@@ -153,9 +154,7 @@ impl DagAttributes<'_> {
         let finite = finite.chain(self.uvs.into_iter().flatten().flatten());
         let valid = fits(self.normals.map(<[_]>::len))
             && fits(self.uvs.map(<[_]>::len))
-            && self
-                .skin
-                .is_none_or(|skin| skin.valid(positions.len()));
+            && self.skin.is_none_or(|skin| skin.valid(positions.len()));
         if !(valid && finite.copied().all(f32::is_finite)) {
             return None;
         }
