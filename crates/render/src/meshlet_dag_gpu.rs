@@ -44,12 +44,20 @@ struct DagBench {
     set: MeshletSet,
 }
 
+/// The test device, or `None` (gate `name` skipped) without an adapter.
+fn bench_device(name: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
+    let Some(pair) = test_util::try_device() else {
+        eprintln!("SKIPPED ({name}): no wgpu adapter");
+        return None;
+    };
+    Some(pair)
+}
+
 impl DagBench {
     /// The bench on the test device; [`None`] (gate `name` skipped)
     /// without an adapter.
     fn new(name: &str) -> Option<Self> {
-        let Some((device, queue)) = test_util::try_device() else {
-            eprintln!("SKIPPED ({name}): no wgpu adapter");
+        let Some((device, queue)) = bench_device(name) else {
             return None;
         };
         let (mesh, set) = sphere_batch(&device);
@@ -196,8 +204,7 @@ fn meshlet_draw_keeps_the_instance_draw_of_a_dag_without_lod_scale() {
 #[test]
 fn armed_sphere_host_path_draws_meshlets() {
     let name = "armed_sphere_host_path_draws_meshlets";
-    let Some((device, queue)) = test_util::try_device() else {
-        eprintln!("SKIPPED ({name}): no wgpu adapter");
+    let Some((device, queue)) = bench_device(name) else {
         return;
     };
     let mesh = create_sphere(&device, 1.0, TESSELLATION.0, TESSELLATION.1);
@@ -236,8 +243,7 @@ fn armed_sphere_host_path_draws_meshlets() {
 #[test]
 fn armed_sphere_rebinds_after_mesh_rebuild() {
     let name = "armed_sphere_rebinds_after_mesh_rebuild";
-    let Some((device, queue)) = test_util::try_device() else {
-        eprintln!("SKIPPED ({name}): no wgpu adapter");
+    let Some((device, queue)) = bench_device(name) else {
         return;
     };
     let gpu = (&device, &queue);

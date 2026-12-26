@@ -64,6 +64,25 @@ impl Renderer3D {
         self.set_shared_cluster_dag(device, mesh, &dag)
     }
 
+    /// Whether the meshlet culling is on (the armed state, whatever
+    /// the last frame drew): the present systems rebind a rebuilt
+    /// shared mesh only while it holds.
+    pub(crate) fn meshlet_culling_enabled(&self) -> bool {
+        self.meshlet_state().enabled
+    }
+
+    /// Whether the meshlets shared for the batch are `mesh`'s
+    /// ([`SharedMeshlets::of`]): a rebuilt shared mesh (new vertex
+    /// buffer or levels) makes this false until the meshlets are
+    /// shared for it again, and its frames keep the instance draw
+    /// ([`MeshletDrawStatus::OtherMesh`]) meanwhile.
+    pub(crate) fn shared_meshlets_match(&self, mesh: &Mesh) -> bool {
+        self.meshlet_state()
+            .shared
+            .as_ref()
+            .is_some_and(|shared| shared.of(mesh))
+    }
+
     /// Whether the meshlet culling of a cluster DAG shared with
     /// [`set_shared_cluster_dag`](Self::set_shared_cluster_dag) walks the
     /// DAG's hierarchy from the root down, testing only the pairs of each

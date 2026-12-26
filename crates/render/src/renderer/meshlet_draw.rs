@@ -357,25 +357,6 @@ impl Renderer3D {
         }
     }
 
-    /// Whether the meshlet culling is on (the armed state, whatever
-    /// the last frame drew): the present systems rebind a rebuilt
-    /// shared mesh only while it holds.
-    pub(crate) fn meshlet_culling_enabled(&self) -> bool {
-        self.meshlet_state().enabled
-    }
-
-    /// Whether the meshlets shared for the batch are `mesh`'s
-    /// ([`SharedMeshlets::of`]): a rebuilt shared mesh (new vertex
-    /// buffer or levels) makes this false until the meshlets are
-    /// shared for it again, and its frames keep the instance draw
-    /// ([`MeshletDrawStatus::OtherMesh`]) meanwhile.
-    pub(crate) fn shared_meshlets_match(&self, mesh: &Mesh) -> bool {
-        self.meshlet_state()
-            .shared
-            .as_ref()
-            .is_some_and(|shared| shared.of(mesh))
-    }
-
     /// Whether the meshlet culling reads back the pairs it kept for
     /// [`meshlet_stats`](Self::meshlet_stats): a copy of the draw records
     /// on the frames no readback is in flight. Default off (no copy); a
