@@ -85,7 +85,7 @@ const FULL_IDS: [&str; 3] = ["coverage", "bench-compile", "hack-check"];
 /// Stages the `build-shaders` id reports: the id itself plus one per
 /// checked-in WGSL artifact. Kept next to [`CI_IDS`] because the denominator
 /// of the stage counter has to match the `check_shader_artifact` calls below.
-const SHADER_CHECKS: usize = 38;
+const SHADER_CHECKS: usize = 41;
 const BENCH_IDS: [&str; 1] = ["criterion"];
 const DEEP_IDS: [&str; 3] = ["mutants", "fuzz-scene", "fuzz-editor"];
 /// Depth flags for the quality gate.
@@ -2581,6 +2581,28 @@ fn ci_stages(stages: &mut StageList<'_>) {
         "crates/render/src/shaders/fog_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (fog 4x WGSL drift)",
         "0:2",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-sky"),
+        Some("all"),
+        "crates/render/src/shaders/sky_generated.wgsl",
+        "cargo xtask build-shaders --check (sky WGSL drift)",
+    );
+    check_shader_artifact_listed(
+        stages,
+        Some("ornis-gpu-sky"),
+        Some("all"),
+        "crates/render/src/shaders/sky_msaa_generated.wgsl",
+        "cargo xtask build-shaders --check (sky 4x WGSL drift)",
+        "0:2",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-sky-bake"),
+        Some("all"),
+        "crates/render/src/shaders/sky_bake_generated.wgsl",
+        "cargo xtask build-shaders --check (sky bake WGSL drift)",
     );
     check_shader_artifact(
         stages,

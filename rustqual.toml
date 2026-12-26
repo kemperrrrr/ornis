@@ -90,6 +90,8 @@ paths = [
     "crates/gpu-composite/**",
     "crates/gpu-hdr-composite/**",
     "crates/gpu-fog/**",
+    "crates/gpu-sky/**",
+    "crates/gpu-sky-bake/**",
     "crates/gpu-avbd/**",
     "crates/gpu-quad/**",
     "crates/gpu-si/**",
@@ -173,6 +175,8 @@ ornis_gpu_bloom = "foundation"
 ornis_gpu_blur = "foundation"
 ornis_gpu_composite = "foundation"
 ornis_gpu_fog = "foundation"
+ornis_gpu_sky = "foundation"
+ornis_gpu_sky_bake = "foundation"
 ornis_gpu_gbuffer = "foundation"
 ornis_gpu_hdr_composite = "foundation"
 ornis_gpu_lighting = "foundation"

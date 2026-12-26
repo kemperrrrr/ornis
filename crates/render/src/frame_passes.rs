@@ -533,6 +533,9 @@ impl FramePass for LightingPass {
         frame
             .renderer
             .render_lighting(frame.device, frame.encoder, &g, hdr, None);
+        frame
+            .renderer
+            .render_sky(frame.device, frame.encoder, hdr, depth);
     }
 }
 
@@ -590,6 +593,9 @@ impl FramePass for LightingTexturedPass {
                 .renderer
                 .render_lighting_textured(frame.device, frame.encoder, &g, hdr, Some(ao));
         frame.renderer.record_skipped_textured_draw(lighting);
+        frame
+            .renderer
+            .render_sky(frame.device, frame.encoder, hdr, depth);
     }
 }
 
@@ -654,6 +660,9 @@ impl FramePass for LightingTexturedAoPass {
             Some(screen_ao),
         );
         frame.renderer.record_skipped_textured_draw(lighting);
+        frame
+            .renderer
+            .render_sky(frame.device, frame.encoder, hdr, depth);
     }
 }
 
@@ -809,6 +818,9 @@ impl FramePass for LightingAoPass {
         frame
             .renderer
             .render_lighting(frame.device, frame.encoder, &g, hdr, Some(ao));
+        frame
+            .renderer
+            .render_sky(frame.device, frame.encoder, hdr, depth);
     }
 }
 

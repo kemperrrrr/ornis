@@ -17,6 +17,8 @@ members = [
     "crates/gpu-composite",
     "crates/gpu-hdr-composite",
     "crates/gpu-fog",
+    "crates/gpu-sky",
+    "crates/gpu-sky-bake",
     "crates/gpu-outline",
     "crates/gpu-pbr",
     "crates/gpu-lighting",

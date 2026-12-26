@@ -1377,6 +1377,7 @@ impl System for RenderSubmit {
             .reads_lane::<ornis_assets::material_images::MaterialImages>()
             .reads_lane::<crate::decal::Decal>()
             .reads_lane::<ornis_assets::scene::CameraDesc>()
+            .reads_lane::<ornis_assets::scene::SkyDesc>()
             .reads_lane::<crate::extraction::RenderLayer>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<crate::particles::ParticleEmitter>()
@@ -1438,7 +1439,7 @@ impl System for RenderSubmit {
         let Some(custom_meshes) = resources.get::<GpuCustomMeshes>() else {
             return;
         };
-        let fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
 
         // Cameras of the frame: texture cameras render first into their
         // textures, window cameras draw the presented target afterwards
@@ -1584,6 +1585,7 @@ impl System for RenderSubmit {
             fs.renderer
                 .set_explicit_environment_weight(&queue.0, weight.get());
         }
+        apply_scene_sky(&mut fs.renderer, &device.0, &queue.0, store, lights);
         fs.renderer
             .upload_materials(&device.0, &queue.0, &extracted.materials);
         // Custom geometry (loaded `.glb` / sculpted soups, incl. skinned):
@@ -2377,6 +2379,47 @@ mod tests {
             assert!(mermaid.contains(name), "schedule mentions {name}");
         }
     }
+}
+
+/// Applies the scene `Sky` component, if any. Missing or `off` leaves the
+/// renderer on the master path.
+fn apply_scene_sky(
+    renderer: &mut crate::renderer::Renderer3D,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    store: &SmartStore,
+    lights: &RenderLights,
+) {
+    let desc = first_sky_desc(store);
+    let sun = first_sun(lights);
+    renderer.set_sky_face_size(desc.face_size);
+    if renderer.sky_desc() == Some(&desc) {
+        let _ = renderer.sync_sky_sun(device, queue, sun);
+        return;
+    }
+    let Ok(source) = crate::sky::source_from_desc(&desc) else {
+        return;
+    };
+    let _ = renderer.set_sky(device, queue, source, sun);
+    renderer.remember_sky_desc(desc);
+}
+
+fn first_sky_desc(store: &SmartStore) -> ornis_assets::scene::SkyDesc {
+    store
+        .read_lane::<ornis_assets::scene::SkyDesc>()
+        .and_then(|lane| lane.iter().next().cloned())
+        .unwrap_or_default()
+}
+
+fn first_sun(lights: &RenderLights) -> ornis_core::units::UnitVec3 {
+    lights
+        .lights
+        .iter()
+        .find_map(|light| match light {
+            ornis_assets::scene::LightDesc::Directional { direction, .. } => Some(*direction),
+            _ => None,
+        })
+        .unwrap_or(ornis_core::units::UnitVec3::Y)
 }
 
 #[cfg(test)]

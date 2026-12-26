@@ -7,6 +7,10 @@ mod container;
 mod dfd;
 mod encode;
 mod encoding;
+mod hdr;
+mod hdr_encode;
+mod hdr_radiance;
+mod hdr_rle;
 mod ies;
 mod image;
 mod mipmaps;
@@ -15,6 +19,8 @@ mod normal_map;
 pub use container::Ktx2Image;
 pub use encode::{encode_rgba8_ktx2, ktx2_container};
 pub use encoding::TextureEncoding;
+pub use hdr::{EquirectHdr, HdrDecodeError, encode_radiance};
+pub use hdr_radiance::decode_environment;
 pub use ies::{
     IES_ATLAS_SIZE, IES_MAX_PROFILES, IES_NO_PROFILE_SLOT, IES_SLOT_COUNT, IES_SLOT_SIZE,
     IES_SLOTS_PER_AXIS, IesAtlasImage,

@@ -291,6 +291,8 @@ pub struct SceneEnvironment {
     pub camera: CameraDesc,
     /// Ambient light RGB multiplier.
     pub ambient: [f32; 3],
+    /// Sky / environment map. Default is off.
+    pub sky: ornis_assets::scene::SkyDesc,
 }
 
 impl Default for SceneEnvironment {
@@ -299,6 +301,7 @@ impl Default for SceneEnvironment {
             lights: Vec::new(),
             camera: CameraDesc::default(),
             ambient: DEFAULT_AMBIENT,
+            sky: ornis_assets::scene::SkyDesc::default(),
         }
     }
 }
@@ -310,6 +313,7 @@ impl SceneEnvironment {
             lights: environment.lights,
             camera: environment.camera.unwrap_or_default(),
             ambient: environment.ambient.color,
+            sky: environment.sky,
         }
     }
 }
@@ -3069,9 +3073,11 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
     let lights_lane = store.read_lane::<LightDesc>();
     let camera_lane = store.read_lane::<CameraDesc>();
     let ambient_lane = store.read_lane::<AmbientDesc>();
+    let sky_lane = store.read_lane::<ornis_assets::scene::SkyDesc>();
     let mut lights = Vec::new();
     let mut cameras: Vec<CameraDesc> = Vec::new();
     let mut ambient = None;
+    let mut sky = None;
     for entity in alive {
         if let Some(light) = lights_lane.as_ref().and_then(|lane| lane.get(*entity)) {
             lights.push(light.clone());
@@ -3084,16 +3090,23 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
                 .as_ref()
                 .and_then(|lane| lane.get(*entity).copied());
         }
+        if sky.is_none() {
+            sky = sky_lane
+                .as_ref()
+                .and_then(|lane| lane.get(*entity).cloned());
+        }
     }
     drop(lights_lane);
     drop(camera_lane);
     drop(ambient_lane);
+    drop(sky_lane);
     let ambients: Vec<AmbientDesc> = ambient.into_iter().collect();
     EnvironmentDesc {
         ambient: select_ambient(&ambients).unwrap_or_default(),
         lights,
         // The one camera rule, shared with `Scene::environment_checked`.
         camera: select_active_camera(&cameras),
+        sky: sky.unwrap_or_default(),
     }
 }
 

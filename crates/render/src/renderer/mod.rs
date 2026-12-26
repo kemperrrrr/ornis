@@ -55,6 +55,8 @@ pub(crate) mod outline;
 mod post;
 mod shadow_atlas;
 mod shadows;
+mod sky;
+mod sky_draw;
 #[cfg(test)]
 pub(crate) mod test_util;
 mod triangle_cull;
@@ -672,6 +674,10 @@ pub struct Renderer3D {
     /// Opt-in distance-fog pass (disabled by default: never runs unless a
     /// [`crate::frame_passes::FogPass`] with an enabled state records it).
     fog: FogPipeline,
+    /// Opt-in skybox pipeline. Idle until [`set_sky`](Self::set_sky).
+    sky: sky::SkyPipeline,
+    /// Authored sky source and bake cache. Default is off.
+    sky_state: sky::SkyState,
     /// Screen-space AO pipelines (raw SSAO/GTAO kernels plus the bilateral
     /// blur) and the white fallback view. Disabled by default: never runs
     /// unless the plan wires [`crate::frame_passes::AoRawPass`].
@@ -1098,6 +1104,7 @@ impl Renderer3D {
         // not belong to the new extent, so the history starts empty.
         self.aa_passes.resize_history(device, width, height);
         self.aa_state.invalidate_history();
+        self.sky.resize(device, width, height);
     }
 
     /// Recreate the single-sample HDR lighting target at the new extent.
