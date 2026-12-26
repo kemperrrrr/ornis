@@ -97,7 +97,7 @@ impl Renderer3D {
                 let levels = mesh.lods.len().max(1);
                 let set = cluster_dag_meshlets(&dag, levels)?;
                 Some((dag, meshlet_indices(&set)))
-            })
+            })?
     }
 
     /// Whether the meshlet culling is on (the armed state, whatever

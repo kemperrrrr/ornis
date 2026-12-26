@@ -18,6 +18,14 @@ use super::{MESHLET_DRAW_WORDS, MeshletGeometry, meshlet_count, meshlet_draws};
 
 /// Bytes of one index word (a `u32`).
 const WORD_BYTES: u64 = std::mem::size_of::<u32>() as u64;
+
+/// The paged indices buffer's usage: read by the culling's indirect
+/// draw, written by the host per load.
+const INDEX_USAGE_PAGED: wgpu::BufferUsages = super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST;
+/// The paged draws template's usage: copied into the indirect buffer
+/// per frame, patched per load.
+const DRAWS_USAGE_PAGED: wgpu::BufferUsages =
+    wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
 use crate::cluster_lod::lod_scale_of;
 use crate::detail_cull::perspective;
 use seeds::walk_seeds;
@@ -125,7 +133,7 @@ impl MeshletGeometry {
         geometry.indices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("meshlet indices (paged)"),
             size: pool_bytes,
-            usage: super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST,
+            usage: INDEX_USAGE_PAGED,
             mapped_at_creation: false,
         });
         let mut draws = meshlet_draws(&set);
@@ -137,7 +145,7 @@ impl MeshletGeometry {
         geometry.draws = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("meshlet draws (paged)"),
             contents: bytemuck::cast_slice(&draws),
-            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            usage: DRAWS_USAGE_PAGED,
         });
         geometry.tree = DagTree::upload(device, &dag.gpu_bvh());
         Some((geometry, set, pool_words))

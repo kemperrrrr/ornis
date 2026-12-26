@@ -111,8 +111,7 @@ impl ViewportFrame {
             .map_or(0, |pool| pool.tracker.resident_bytes());
         // Index words to bytes: the pool and the tracker account the
         // same payload in different units.
-        if u64::from(self.renderer.shared_pool_used_words())
-            * (std::mem::size_of::<u32>() as u64)
+        if u64::from(self.renderer.shared_pool_used_words()) * (std::mem::size_of::<u32>() as u64)
             != tracker_bytes
         {
             self.fallback_full_pool("the pool disagrees with the tracker");
