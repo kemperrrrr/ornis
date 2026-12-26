@@ -51,6 +51,8 @@ pub struct PerObjectGpu {
     Hash,
     PartialOrd,
     Ord,
+    serde::Serialize,
+    serde::Deserialize,
     bytemuck::Pod,
     bytemuck::Zeroable,
 )]

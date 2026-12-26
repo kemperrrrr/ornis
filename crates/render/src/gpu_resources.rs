@@ -63,6 +63,9 @@ use crate::extraction::{
 };
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
+use crate::particles::sprite_atlas::{
+    ParticleSpriteBindings, build_particle_sprite_atlas, slot_grace,
+};
 use crate::render_targets::{CameraPass, CameraTextureBindings, CameraTextures, ordered};
 use crate::renderer::{
     CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceData, InstanceFrame, MaterialIdx,
@@ -200,11 +203,11 @@ pub struct GpuCustomMeshes(pub Mutex<Vec<StagedCustomMesh>>);
 ///
 /// The cache and its handles live together for the lifetime of the GPU device.
 #[derive(Default)]
-pub struct GpuTexturedMaterials(Mutex<TexturedMaterials>);
+pub struct GpuTexturedMaterials(pub(crate) Mutex<TexturedMaterials>);
 
-struct TexturedMaterials {
-    cache: crate::material_images::MaterialImageCache,
-    table: Vec<Option<crate::textures::MaterialTextureSet>>,
+pub(crate) struct TexturedMaterials {
+    pub(crate) cache: crate::material_images::MaterialImageCache,
+    pub(crate) table: Vec<Option<crate::textures::MaterialTextureSet>>,
     /// Fingerprints of the material images last uploaded into `table`.
     image_keys: Vec<u64>,
     instance_count: u32,
@@ -980,6 +983,9 @@ pub fn install_gpu_resources(
     debug_draw.set_enabled(crate::render_backend::debug_draw_from_env());
     frame_state.renderer.set_debug_draw(debug_draw);
     let _ = engine.world_mut().insert(Mutex::new(frame_state));
+    let _ = engine
+        .world_mut()
+        .insert(Mutex::new(ParticleSpriteBindings::default()));
     let _ = engine.world_mut().insert(GpuCustomMeshes::default());
     let _ = engine.world_mut().insert(FramePresentTarget::default());
     let _ = engine.world_mut().insert(WindowFrame::default());
@@ -1357,6 +1363,60 @@ fn submit_particles(
     renderer.set_particle_colliders(&colliders);
 }
 
+/// Installs the frame-level particle sprite (from the optional
+/// [`ParticleTexture`](crate::particles::ParticleTexture) resource) and the
+/// per-emitter sprite atlas with session-wide slot bindings.
+fn submit_particle_textures(
+    resources: &Resources,
+    fs: &GpuFrameState,
+    emitters: &[crate::particles::EmitterInstance],
+    textured: Option<&GpuTexturedMaterials>,
+) {
+    let particle_texture = resources
+        .get::<crate::particles::ParticleTexture>()
+        .map(|texture| texture.0);
+    let (sprite_view, sprite_sampler) = resolve_particle_texture(particle_texture, textured);
+    fs.renderer
+        .set_particle_texture(sprite_view, sprite_sampler);
+    submit_particle_sprite_atlas(resources, fs, emitters, particle_texture, textured);
+}
+
+/// Installs the frame's particle sprite atlas with session-wide slot
+/// bindings carried across frames via [`ParticleSpriteBindings`].
+fn submit_particle_sprite_atlas(
+    resources: &Resources,
+    fs: &GpuFrameState,
+    emitters: &[crate::particles::EmitterInstance],
+    frame_texture: Option<MaterialIdx>,
+    textured: Option<&GpuTexturedMaterials>,
+) {
+    let (Some(device), Some(queue)) = (resources.get::<GpuDevice>(), resources.get::<GpuQueue>())
+    else {
+        return;
+    };
+    let bindings_state = resources.get::<Mutex<ParticleSpriteBindings>>();
+    let mut local_bindings = ParticleSpriteBindings::default();
+    let mut guard;
+    let bindings = match &bindings_state {
+        Some(state) => {
+            guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            &mut *guard
+        }
+        None => &mut local_bindings,
+    };
+    bindings.begin_frame(fs.renderer.frame_dt_seconds(), slot_grace(emitters));
+    let atlas = build_particle_sprite_atlas(
+        &device.0,
+        &queue.0,
+        emitters,
+        frame_texture,
+        textured,
+        bindings,
+        resources.get::<FrameCommandBuffers>(),
+    );
+    fs.renderer.set_particle_sprite_atlas(atlas);
+}
+
 impl System for RenderSubmit {
     fn name(&self) -> &'static str {
         "render_submit"
@@ -1394,6 +1454,8 @@ impl System for RenderSubmit {
             .reads::<crate::particles::ParticleTexture>()
             .reads::<Mutex<crate::particles::ParticleColliders>>()
             .writes::<Mutex<GpuFrameState>>()
+            .writes::<Mutex<ParticleSpriteBindings>>()
+            .writes::<FrameCommandBuffers>()
             .writes::<GpuCustomMeshes>()
             .writes::<GpuTexturedMaterials>()
             .writes::<WindowFrame>()
@@ -1544,6 +1606,7 @@ impl System for RenderSubmit {
                 f64::from(cam_pos.z),
             ],
         );
+        submit_particle_textures(resources, &fs, &extracted.emitters, textured);
         // Particle emitters extracted this frame advance their spawn
         // accounting once per submit; the forces and the bounded physics
         // collider set are optional resources (see [`submit_particles`]).
@@ -1553,16 +1616,6 @@ impl System for RenderSubmit {
             &extracted.emitters,
             extracted.particle_forces,
         );
-        // Sprite texture of this frame: the base-colour map of the material
-        // the optional `ParticleTexture` resource names, resolved like the
-        // decal maps (after this frame's eviction). Absent, the renderer
-        // binds its white fallback and the disc is unchanged.
-        let particle_texture = resources
-            .get::<crate::particles::ParticleTexture>()
-            .map(|texture| texture.0);
-        let (sprite_view, sprite_sampler) = resolve_particle_texture(particle_texture, textured);
-        fs.renderer
-            .set_particle_texture(sprite_view, sprite_sampler);
         submit_csm(&fs.renderer, &view, &extracted);
         // Typed `Color` / `Lux` stay on the resource. Raw floats exist only
         // in this upload: linear RGB here, renderer exposure inside
@@ -2276,13 +2329,16 @@ mod tests {
         assert_eq!(mesh.writes, vec![TypeId::of::<Mutex<GpuMesh>>()]);
         assert!(mesh.reads.contains(&TypeId::of::<GpuDevice>()));
 
-        // RenderSubmit writes the frame slot, the staged custom meshes and
-        // the window camera passes (X1/X3: lanes and lights in, no snapshot).
+        // RenderSubmit writes the frame slot, the sprite slot bindings, the
+        // frame command buffer handover, the staged custom meshes and the
+        // window camera passes (X1/X3: lanes and lights in, no snapshot).
         let submit = RenderSubmit.access();
         assert_eq!(
             submit.writes,
             vec![
                 TypeId::of::<Mutex<GpuFrameState>>(),
+                TypeId::of::<Mutex<ParticleSpriteBindings>>(),
+                TypeId::of::<FrameCommandBuffers>(),
                 TypeId::of::<GpuCustomMeshes>(),
                 TypeId::of::<GpuTexturedMaterials>(),
                 TypeId::of::<WindowFrame>()
@@ -2356,7 +2412,7 @@ mod tests {
 
 #[cfg(test)]
 #[path = "gpu_resources_textured_tests.rs"]
-mod textured_tests;
+pub(crate) mod textured_tests;
 
 #[cfg(test)]
 #[path = "gpu_resources_camera_tests.rs"]

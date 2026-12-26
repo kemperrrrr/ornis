@@ -74,6 +74,15 @@ pub const FLIPBOOK_MODE: u32 = 27;
 pub const ATLAS_COLUMNS: u32 = 28;
 /// Rows of the sprite atlas grid.
 pub const ATLAS_ROWS: u32 = 29;
+/// Index of the sprite atlas slot this particle samples, resolved against the
+/// current frame's tile table in [`COL_TILE_TABLE`].
+///
+/// The slot is stamped at spawn and survives every later atlas rebuild; only
+/// the UV rectangles in the frame block change between frames. Slot `0` is
+/// the frame-level `ParticleTexture` (or its white fallback), so particles
+/// from emitters without their own texture always follow the current frame
+/// texture.
+pub const TILE_SLOT: u32 = ATLAS_ROWS + 1;
 /// Owner id of the emitter that spawned the particle.
 ///
 /// The spawn kernel stamps the emitter's id; survivors copy it along. An
@@ -86,7 +95,7 @@ pub const ATLAS_ROWS: u32 = 29;
 /// child's events never re-trigger a parent (the chain cannot loop).
 /// The word holds the id as an exact `f32` integer (ids stay below `2^24`; a
 /// bitcast would make the low ids subnormals a GPU may flush to zero).
-pub const OWNER: u32 = ATLAS_ROWS + 1;
+pub const OWNER: u32 = TILE_SLOT + 1;
 /// Interior keys the look curve packs into one record.
 ///
 /// A particle's look curve is the 2-key linear pair [`SIZE_START`]/
@@ -159,7 +168,7 @@ pub const STYLE_ALL: f32 = -1.0;
 /// the shader unpacks with `vec4_lane`, so the WGSL uniform layout (16-byte
 /// aligned vectors) and the plain `[[f32; 4]; N]` host struct agree by
 /// construction.
-pub const PARAM_COLUMNS: usize = COL_VIEW_ORIGIN + 1;
+pub const PARAM_COLUMNS: usize = COL_TILE_TABLE + MAX_SPRITE_TILES;
 /// `(dt, spawn_count, first_birth, seed)`.
 pub const COL_FRAME: usize = 0;
 /// `(capacity, counter_write, sort_k_shift, sort_j_shift)`.
@@ -349,6 +358,23 @@ pub const COL_COLLIDERS: usize = COL_EVENT_CHILD + 1;
 /// world-space eye so particles stay in world space on the CPU while the
 /// GPU view is translation-free.
 pub const COL_VIEW_ORIGIN: usize = COL_COLLIDERS + 1;
+/// `(tile_slot, 0, 0, 0)`: the atlas slot stamped into spawned particles.
+///
+/// The frame block carries slot `0` (the frame-level `ParticleTexture`); an
+/// emitter block overlays its material's stable slot. The draw resolves the
+/// slot through [`COL_TILE_TABLE`] of the current frame block.
+pub const COL_TILE: usize = COL_VIEW_ORIGIN + 1;
+/// First column of the frame's tile table: `MAX_SPRITE_TILES` consecutive
+/// `(offset_u, offset_v, scale_u, scale_v)` rectangles, one per slot.
+///
+/// The table lives in the frame block so live particles always sample the
+/// current frame's UVs even when the atlas tile size or slot contents change.
+/// Without a packed atlas every entry is the identity tile `(0, 0, 1, 1)`,
+/// which samples the whole bound texture exactly as before.
+pub const COL_TILE_TABLE: usize = COL_TILE + 1;
+/// Maximum number of slots in one frame's sprite atlas (slot `0` plus
+/// per-emitter textures).
+pub const MAX_SPRITE_TILES: usize = 16;
 
 /// Field kind that adds no acceleration.
 pub const FIELD_NONE: u32 = 0;

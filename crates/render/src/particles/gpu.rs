@@ -24,6 +24,8 @@
 //! simulation again.
 
 // qual:allow(srp, max_independent_clusters=8) reason: "the ring/upload, the pipelines, the parameter packing, the sprite binding, the recording, the mesh draw and the renderer hooks are phases of one pass"
+use std::collections::HashMap;
+
 use glam::Mat4;
 use glam::Vec3;
 use ornis_gpu_abi::particles as abi;
@@ -46,6 +48,7 @@ use super::SpawnBatch;
 use crate::mesh::Mesh;
 use crate::renderer::CameraUniform;
 use crate::renderer::DEFERRED_HDR_FORMAT;
+use crate::renderer::MaterialIdx;
 use crate::renderer::Renderer3D;
 use crate::renderer::read_lock;
 use crate::renderer::write_lock;
@@ -55,7 +58,7 @@ use crate::shaders::particles_generated as shader;
 /// `min_uniform_buffer_offset_alignment` (256) rounded up to cover the
 /// parameter block (`PARAM_COLUMNS` `vec4`s; the look curve is the widest
 /// part).
-const PARAM_STRIDE: u64 = 768;
+const PARAM_STRIDE: u64 = 1024;
 const _: () = assert!(ParticleParams::BYTE_SIZE as u64 <= PARAM_STRIDE);
 
 /// Uniform offset alignment wgpu guarantees (`min_uniform_buffer_offset_alignment`
@@ -201,15 +204,42 @@ struct EmitterFrame {
 }
 
 /// One emitter frame: the instance, its reservation and owner id, parameters
-/// packed.
-fn emitter_frame(instance: EmitterInstance, batch: SpawnBatch, owner: u32) -> EmitterFrame {
-    let params = emitter_params(&instance);
+/// packed with its stable sprite atlas slot.
+fn emitter_frame(
+    instance: EmitterInstance,
+    batch: SpawnBatch,
+    owner: u32,
+    tile_slot: u32,
+) -> EmitterFrame {
+    let params = emitter_params(&instance, tile_slot);
     EmitterFrame {
         instance,
         batch,
         owner,
         params,
     }
+}
+
+/// Identity tile: sample the whole bound sprite texture.
+pub(crate) const IDENTITY_TILE: super::SpriteTile = [0.0, 0.0, 1.0, 1.0];
+
+/// One frame's packed sprite atlas for particle emitters.
+///
+/// Emitters with distinct [`ParticleEmitter::texture`](super::ParticleEmitter::texture)
+/// values share one bound view. `slots` holds the current frame's UV rectangle
+/// for each slot (`0` is the frame-level [`ParticleTexture`](super::ParticleTexture)
+/// or its white fallback), while `slot_map` pins each material to a stable slot
+/// so live particles keep sampling their own texture across atlas rebuilds.
+pub struct ParticleSpriteAtlas {
+    /// Atlas texture view the particle draw binds.
+    pub view: wgpu::TextureView,
+    /// Sampler of [`Self::view`].
+    pub sampler: wgpu::Sampler,
+    /// Current-frame UV rectangle of each atlas slot.
+    pub slots: Vec<super::SpriteTile>,
+    /// Snapshot of the session-wide material-to-slot bindings used to pack
+    /// this frame; the authoritative map lives in [`ParticleSpriteBindings`](super::sprite_atlas::ParticleSpriteBindings).
+    pub slot_map: HashMap<MaterialIdx, u32>,
 }
 
 /// One sub-emitter of the current generation: the parent's owner id, the
@@ -810,6 +840,9 @@ pub(crate) struct ParticleState {
     trail: bool,
     /// Next parameter ring slot.
     next_slot: usize,
+    /// Packed sprite atlas of the frame; `None` uses the single
+    /// [`Self::texture`] view (or its white fallback).
+    pub(crate) atlas: Option<ParticleSpriteAtlas>,
     /// Host-provided sprite base-colour view; `None` binds the white
     /// fallback.
     texture: Option<wgpu::TextureView>,
@@ -847,8 +880,9 @@ impl ParticleState {
             let runtime = self.runtimes.entry(instance.entity, instance.slot);
             let batch = runtime.advance(&instance.emitter, settings.dt);
             let owner = runtime.owner;
+            let tile_slot = self.tile_slot_for(instance.emitter.texture);
             self.emitters
-                .push(emitter_frame(instance.clone(), batch, owner));
+                .push(emitter_frame(instance.clone(), batch, owner, tile_slot));
         }
         // A sub-emitter consumes its parent's events: the parent's stable
         // owner id identifies it, and the child owner ids live in the range
@@ -870,12 +904,13 @@ impl ParticleState {
                 frame.instance.rotation,
             );
             let child_owner = SUB_EMITTER_OWNER_BASE + frame.owner;
+            let tile_slot = self.tile_slot_for(child.emitter.texture);
             self.subs.push(SubEmitterFrame {
                 parent: frame.owner,
                 kinds: sub.on.mask(),
                 count: sub.children(),
                 child_owner,
-                frame: emitter_frame(child, SpawnBatch::default(), child_owner),
+                frame: emitter_frame(child, SpawnBatch::default(), child_owner, tile_slot),
             });
         }
         if self.emitters.is_empty() {
@@ -961,6 +996,26 @@ impl ParticleState {
         self.gpu = Some(next);
     }
 
+    /// Stable atlas slot of `material`, falling back to slot `0` (the
+    /// frame-level texture) when no atlas or no slot is present.
+    fn tile_slot_for(&self, material: Option<MaterialIdx>) -> u32 {
+        material
+            .and_then(|index| self.atlas.as_ref()?.slot_map.get(&index).copied())
+            .unwrap_or(0)
+    }
+
+    /// Current-frame UV rectangles of all atlas slots; identity without
+    /// an atlas so the legacy single-texture path stays bit-identical.
+    fn tile_table(&self) -> [super::SpriteTile; abi::MAX_SPRITE_TILES] {
+        let mut table = [IDENTITY_TILE; abi::MAX_SPRITE_TILES];
+        if let Some(atlas) = &self.atlas {
+            for (slot, rect) in table.iter_mut().enumerate() {
+                *rect = atlas.slots.get(slot).copied().unwrap_or(IDENTITY_TILE);
+            }
+        }
+        table
+    }
+
     /// Sets the sprite base-colour texture and sampler; `None` unbinds them
     /// and the draw uses the white fallback.
     pub(crate) fn set_texture(
@@ -983,9 +1038,16 @@ impl ParticleState {
         self.collider_stats
     }
 
-    /// This frame's sprite view and sampler: the host texture or the lazily
-    /// created white fallback with its linear clamp sampler.
+    /// This frame's sprite view and sampler: the packed atlas when present,
+    /// otherwise the host texture or the lazily created white fallback with
+    /// its linear clamp sampler.
     fn sprite(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> SpriteBinding {
+        if let Some(atlas) = &self.atlas {
+            return SpriteBinding {
+                view: atlas.view.clone(),
+                sampler: atlas.sampler.clone(),
+            };
+        }
         let view = match &self.texture {
             Some(texture) => texture.clone(),
             None => ensure_white_view(&mut self.fallback, device, queue),
@@ -1036,8 +1098,6 @@ impl ParticleState {
         let alpha = self.blends_alpha();
         let billboard = self.draws_billboard();
         let plan = DrawPlan::new(alpha, billboard, draw_mesh, draw_trail);
-        let slot_blocks = self.emitters.len() + self.subs.len() + FIXED_BLOCKS;
-        let current = self.gpu.as_ref().map(|gpu| (gpu.capacity, gpu.slot_blocks));
         // The list ping-pong advances once per recorded generation, not per
         // `set_particles`: a frame that never records (4x plan, forward-only
         // plan, skipped submit) must not flip the parity, or the next
@@ -1048,7 +1108,10 @@ impl ParticleState {
             self.parity = 1 - self.parity;
         }
         let parity = self.parity;
-        if current != Some((capacity, slot_blocks)) {
+        let slot_blocks = self.emitters.len() + self.subs.len() + FIXED_BLOCKS;
+        if self.gpu.as_ref().map(|gpu| (gpu.capacity, gpu.slot_blocks))
+            != Some((capacity, slot_blocks))
+        {
             self.rebuild_gpu(device, queue, encoder, parity);
         }
         let Some(gpu) = self.gpu.as_ref() else {
@@ -1056,15 +1119,14 @@ impl ParticleState {
         };
         let slot = self.next_slot;
         self.next_slot = (slot + 1) % UPLOAD_SLOTS;
-        let counter_write = if parity == 0 { 1.0 } else { 0.0 };
         let mut frame = frame_params(
-            &self.settings,
+            self,
             capacity,
-            counter_write,
+            if parity == 0 { 1.0 } else { 0.0 },
             index_count,
             self.event_capacity(),
             camera,
-            &self.colliders,
+            self.tile_table(),
         );
         frame.set_lane(abi::COL_DRAW, 0, f32::from_bits(plan.windows));
         upload_blocks(queue, gpu, slot, &frame, &self.emitters, &self.subs);
@@ -1238,16 +1300,18 @@ fn ensure_linear_sampler(slot: &mut Option<wgpu::Sampler>, device: &wgpu::Device
 /// Fill the frame-wide parameter block: timing, forces, camera, the
 /// destination counter word, the event ring capacity and the analytic collider
 /// bound.
-// qual:allow(srp, max_parameters=7) reason: "one argument per uniform source: settings, list bounds, draw counts, event capacity, camera and the collider set"
+// qual:allow(srp, max_parameters=7) reason: "one argument per uniform source: state, list bounds, draw counts, event capacity, camera and the sprite tile table"
 fn frame_params(
-    settings: &ParticleSettings,
+    state: &ParticleState,
     capacity: u32,
     counter_write: f32,
     index_count: u32,
     event_capacity: f32,
     camera: &ParticleCamera,
-    colliders: &ParticleColliders,
+    tiles: [super::SpriteTile; abi::MAX_SPRITE_TILES],
 ) -> ParticleParams {
+    let settings = &state.settings;
+    let colliders = &state.colliders;
     let mut params = ParticleParams::new();
     params.set_lane(abi::COL_FRAME, 0, settings.dt);
     params.set_lane(abi::COL_LIST, 0, capacity as f32);
@@ -1264,6 +1328,10 @@ fn frame_params(
     params.set_lane(abi::COL_COLLISION, 2, friction);
     params.set_lane(abi::COL_COLLIDERS, 0, colliders.len() as f32);
     params.set_lane(abi::COL_COLLIDERS, 1, abi::MAX_COLLIDERS as f32);
+    params.set_lane(abi::COL_TILE, 0, 0.0);
+    for (slot, tile) in tiles.iter().enumerate() {
+        params.set_column(abi::COL_TILE_TABLE + slot, *tile);
+    }
     pack_field(&mut params, settings.field);
     // Draw mode of the frame block: `-1` draws every particle (the draw
     // blocks narrow it per style and blend mode); lane 1 is the index count
@@ -1300,7 +1368,7 @@ fn pack_field(params: &mut ParticleParams, field: ParticleField) {
 }
 
 /// The emitter-specific columns of one spawn block.
-fn emitter_params(instance: &EmitterInstance) -> ParticleParams {
+fn emitter_params(instance: &EmitterInstance, tile_slot: u32) -> ParticleParams {
     let mut params = ParticleParams::new();
     let emitter = &instance.emitter;
     params.set_vec3(abi::COL_ORIGIN, 0, instance.origin);
@@ -1331,6 +1399,7 @@ fn emitter_params(instance: &EmitterInstance) -> ParticleParams {
         emitter.flipbook.mode.kernel_id() as f32,
     );
     params.set_lane(abi::COL_TRAIL, 0, emitter.trail_length as f32);
+    params.set_lane(abi::COL_TILE, 0, tile_slot as f32);
     params.set_column(abi::COL_COLOR_START, emitter.color_start.to_array());
     params.set_column(abi::COL_COLOR_END, emitter.color_end.to_array());
     let curve = LookCurve::from_keys(&emitter.curve);
@@ -1374,6 +1443,7 @@ fn merge_emitter(frame: &ParticleParams, emitter: &EmitterFrame) -> ParticlePara
         overlay.column(abi::COL_FLIPBOOK_MODE),
     );
     params.set_column(abi::COL_TRAIL, overlay.column(abi::COL_TRAIL));
+    params.set_column(abi::COL_TILE, overlay.column(abi::COL_TILE));
     params.set_column(abi::COL_COLOR_START, overlay.column(abi::COL_COLOR_START));
     params.set_column(abi::COL_COLOR_END, overlay.column(abi::COL_COLOR_END));
     for offset in 0..abi::CURVE_COLUMNS {
@@ -1814,6 +1884,16 @@ impl Renderer3D {
         sampler: Option<wgpu::Sampler>,
     ) {
         write_lock(&self.particle_state).set_texture(texture, sampler);
+    }
+
+    /// Sets the frame's packed sprite atlas for emitters with distinct
+    /// [`ParticleEmitter::texture`](super::ParticleEmitter::texture) values.
+    ///
+    /// `None` restores the single [`Self::set_particle_texture`] path. The
+    /// ECS submit builds the atlas from the frame's material table and calls
+    /// this once per frame; hosts without a material table leave it unset.
+    pub fn set_particle_sprite_atlas(&self, atlas: Option<ParticleSpriteAtlas>) {
+        write_lock(&self.particle_state).atlas = atlas;
     }
 
     /// Records one frame of the particle pass into `encoder` for the

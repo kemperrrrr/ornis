@@ -1,5 +1,5 @@
-// qual:allow(srp, file_length=470) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/trail/mesh vertex stages plus the fragment stage"
-// qual:allow(srp, max_independent_clusters=3) reason: "the atlas UV window is one small mapping beside the view helpers; all vertex stages share it"
+// qual:allow(srp, file_length=510) reason: "one kernel module: the args kernel, the shared view helpers, the per-frame atlas tile table and the billboard/trail/mesh vertex stages plus the fragment stage"
+// qual:allow(srp, max_independent_clusters=4) reason: "the args kernel, the per-frame atlas tile table and the shared view/UV helpers are four cohesive groups in one draw kernel module"
 //! Particle draw: the indirect args kernel plus the vertex/fragment stages.
 //!
 //! The args kernel publishes the indirect records of the live count: one set
@@ -307,21 +307,72 @@ fn view_rotate(offset: Vec3, right: Vec3, up: Vec3, forward: Vec3, angle: f32) -
     )
 }
 
-/// UV window of `particle`'s flipbook frame, applied to the sprite UV
-/// `(u, v)`.
+/// Adds one entry of the frame's tile table when `slot` selects it.
 ///
-/// The atlas indexes frames row-major (`frame % columns` is the cell column,
-/// `frame / columns` its row). Texture rows run top-down like the quad's v, so
-/// the window is `(u + column) / columns, (v + row) / rows`. A 1x1 atlas is
-/// the identity: the default path samples the whole texture exactly as before.
+/// Branchless `select` so the LLVM-to-WGSL translator can lower it without a
+/// phi/switch node, which its supported subset does not accept.
+macro_rules! accumulate_tile {
+    ($params:expr, $slot:expr, $index:expr, $offset_u:ident, $offset_v:ident, $scale_u:ident, $scale_v:ident) => {{
+        use ornis_gpu_abi::particles::COL_TILE_TABLE;
+        let (ou, ov, su, sv) = column::<{ COL_TILE_TABLE + $index }>($params);
+        let weight = if $slot == $index as u32 { 1.0 } else { 0.0 };
+        $offset_u += ou * weight;
+        $offset_v += ov * weight;
+        $scale_u += su * weight;
+        $scale_v += sv * weight;
+    }};
+}
+
+/// UV rectangle `(offset_u, offset_v, scale_u, scale_v)` of atlas `slot` in
+/// the current frame's uniform block.
 #[inline(always)]
-fn atlas_uv(particle: Particle, u: f32, v: f32) -> (f32, f32) {
+fn tile_rect(params: Params, slot: u32) -> (f32, f32, f32, f32) {
+    let mut offset_u = 0.0;
+    let mut offset_v = 0.0;
+    let mut scale_u = 0.0;
+    let mut scale_v = 0.0;
+    accumulate_tile!(params, slot, 0, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 1, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 2, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 3, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 4, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 5, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 6, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 7, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 8, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 9, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 10, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 11, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 12, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 13, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 14, offset_u, offset_v, scale_u, scale_v);
+    accumulate_tile!(params, slot, 15, offset_u, offset_v, scale_u, scale_v);
+    (offset_u, offset_v, scale_u, scale_v)
+}
+
+/// UV window of `particle`'s flipbook frame inside its sprite tile, applied to
+/// the sprite UV `(u, v)`.
+///
+/// The particle carries a stable atlas slot, resolved against the *current*
+/// frame's tile table, so rebuilding the atlas between frames never leaves a
+/// live particle with a stale UV rectangle. The flipbook indexes cells
+/// row-major within that tile (`frame % columns` is the cell column,
+/// `frame / columns` its row). Texture rows run top-down like the quad's v,
+/// so the cell window `(u + column) / columns, (v + row) / rows` is mapped
+/// into the tile by `tile_offset + cell * tile_scale`. Without a packed atlas
+/// every table entry is the identity tile `(0, 0, 1, 1)`, sampling the whole
+/// bound texture exactly as before.
+#[inline(always)]
+fn atlas_uv(particle: Particle, params: Params, u: f32, v: f32) -> (f32, f32) {
     let frame = particle.flipbook.frame;
     let columns = particle.flipbook.columns;
     let rows = particle.flipbook.rows;
     let row = floor(frame / columns);
     let column = frame - row * columns;
-    ((u + column) / columns, (v + row) / rows)
+    let cell_u = (u + column) / columns;
+    let cell_v = (v + row) / rows;
+    let (offset_u, offset_v, scale_u, scale_v) = tile_rect(params, particle.flipbook.tile_slot);
+    (offset_u + cell_u * scale_u, offset_v + cell_v * scale_v)
 }
 
 /// Size of a particle the draw gates accept, `0` (a zero-area quad) for the
@@ -385,7 +436,12 @@ pub fn vs_main(
         clip_lane::<2>(params, world_x, world_y, world_z, 1.0),
         clip_lane::<{ W_COLUMN }>(params, world_x, world_y, world_z, 1.0),
     );
-    let (u, v) = atlas_uv(particle, sx * UV_HALF + UV_HALF, UV_HALF - sy * UV_HALF);
+    let (u, v) = atlas_uv(
+        particle,
+        params,
+        sx * UV_HALF + UV_HALF,
+        UV_HALF - sy * UV_HALF,
+    );
     vertex_store_2::<{ UV_LOCATION }>(u, v);
     vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
     // Third and fourth lanes: the quad's linear corner coordinates, so the
@@ -429,7 +485,7 @@ pub fn vs_main_mesh(
     );
     let input_u = vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 0>();
     let input_v = vertex_input_lane::<{ UV_IN_LOCATION }, { VEC2_LANES }, 1>();
-    let (u, v) = atlas_uv(particle, input_u, input_v);
+    let (u, v) = atlas_uv(particle, params, input_u, input_v);
     vertex_store_2::<{ UV_LOCATION }>(u, v);
     vertex_store_4::<{ COLOR_LOCATION }>(red, green, blue, alpha);
     vertex_store_4::<{ DEPTH_LOCATION }>(-particle.key, particle.blend, 0.0, 0.0);
@@ -531,6 +587,7 @@ pub fn vs_main_trail(
     );
     let (u, v) = atlas_uv(
         particle,
+        params,
         sign * UV_HALF + UV_HALF,
         entry as f32 / live as f32,
     );
