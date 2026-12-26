@@ -32,17 +32,19 @@ fn skinned(
 ) -> [f32; 3] {
     let sum: f32 = weights.iter().sum();
     let mut point = [0.0; 3];
-    for lane in 0..4 {
-        if weights[lane] > 0.0 {
-            let matrix = &palette[joints[lane] as usize];
-            let weight = weights[lane] / sum;
-            for axis in 0..3 {
-                point[axis] += weight
-                    * (matrix[0][axis] * position[0]
-                        + matrix[1][axis] * position[1]
-                        + matrix[2][axis] * position[2]
-                        + matrix[3][axis]);
-            }
+    for (&weight, &joint) in weights.iter().zip(&joints) {
+        if weight > 0.0 {
+            let matrix = &palette[joint as usize];
+            let scale = weight / sum;
+            let turned = |lane: usize| {
+                matrix[0][lane] * position[0]
+                    + matrix[1][lane] * position[1]
+                    + matrix[2][lane] * position[2]
+                    + matrix[3][lane]
+            };
+            point[0] += scale * turned(0);
+            point[1] += scale * turned(1);
+            point[2] += scale * turned(2);
         }
     }
     point
@@ -50,11 +52,12 @@ fn skinned(
 
 /// Whether `sphere` holds `point` (with a rounding slack).
 fn holds(sphere: &PosedSphere, point: [f32; 3]) -> bool {
-    let distance = std::array::from_fn(|lane| point[lane] - sphere.center[lane])
-        .iter()
-        .map(|lane| lane * lane)
-        .sum::<f32>()
-        .sqrt();
+    let offset = [
+        point[0] - sphere.center[0],
+        point[1] - sphere.center[1],
+        point[2] - sphere.center[2],
+    ];
+    let distance = offset.iter().map(|lane| lane * lane).sum::<f32>().sqrt();
     distance <= sphere.radius + SLACK
 }
 
@@ -81,18 +84,16 @@ impl Case {
         }
     }
 
-    /// The clusters' posed spheres (the pose inputs are valid).
-    fn spheres(&self) -> Vec<PosedSphere> {
-        self.dag
-            .posed_spheres(&self.positions, &self.skin(), &self.palette)
-            .expect("the pose inputs are valid")
-    }
-
-    /// The hierarchy's posed spheres (the pose inputs are valid).
-    fn bvh_spheres(&self) -> Vec<PosedSphere> {
-        self.dag
-            .posed_bvh_spheres(&self.positions, &self.skin(), &self.palette)
-            .expect("the pose inputs are valid")
+    /// The posed spheres: of the clusters (`nodes` false) or the
+    /// hierarchy (the pose inputs are valid).
+    fn refit(&self, nodes: bool) -> Vec<PosedSphere> {
+        let skin = self.skin();
+        let result = if nodes {
+            self.dag.posed_bvh_spheres(&self.positions, &skin, &self.palette)
+        } else {
+            self.dag.posed_spheres(&self.positions, &skin, &self.palette)
+        };
+        result.expect("the pose inputs are valid")
     }
 
     /// The posed vertex `vertex` under the case's pose.
@@ -151,7 +152,8 @@ fn skinned_case(weights: Vec<[f32; 4]>) -> Case {
 
 /// The `bone_grid` case: the flat grid under its two-bone skinning.
 fn skinned_grid() -> Case {
-    skinned_case(bone_grid(CELLS).1)
+    let (_, weights) = bone_grid(CELLS);
+    skinned_case(weights)
 }
 
 /// Asserts a refit call failed closed.
@@ -162,7 +164,7 @@ fn assert_none(result: Option<Vec<PosedSphere>>) {
 #[test]
 fn posed_spheres_hold_the_posed_geometry_the_static_spheres_miss() {
     let case = skinned_grid();
-    let spheres = case.spheres();
+    let spheres = case.refit(false);
     assert_eq!(spheres.len(), case.dag.lods().len());
     case.assert_all_inside(&spheres);
     let mut static_misses = 0;
@@ -185,7 +187,7 @@ fn posed_spheres_hold_the_posed_geometry_the_static_spheres_miss() {
 #[test]
 fn posed_bvh_spheres_hold_their_clusters() {
     let case = skinned_grid();
-    let nodes = case.bvh_spheres();
+    let nodes = case.refit(true);
     assert_eq!(nodes.len(), case.dag.bvh().nodes.len());
     // The clusters below each node, by the hierarchy's own ranges.
     fn below(bvh: &DagBvh, node: u32, found: &mut BTreeSet<u32>) {
@@ -214,7 +216,7 @@ fn unnormalized_blends_stay_inside_the_refit() {
     let (_, weights) = bone_grid(CELLS);
     let weights: Vec<[f32; 4]> = weights.iter().map(|lane| lane.map(|w| w * 2.0)).collect();
     let case = skinned_case(weights);
-    case.assert_all_inside(&case.spheres());
+    case.assert_all_inside(&case.refit(false));
 }
 
 #[test]
@@ -222,8 +224,14 @@ fn invalid_pose_inputs_fail_closed() {
     let case = skinned_grid();
     let skin = case.skin();
     // A palette missing joint 1.
-    assert_none(case.dag.posed_spheres(&case.positions, &skin, &case.palette[..1]));
-    assert_none(case.dag.posed_bvh_spheres(&case.positions, &skin, &case.palette[..1]));
+    assert_none(
+        case.dag
+            .posed_spheres(&case.positions, &skin, &case.palette[..1]),
+    );
+    assert_none(
+        case.dag
+            .posed_bvh_spheres(&case.positions, &skin, &case.palette[..1]),
+    );
     // A non-finite matrix lane.
     let mut broken = case.palette;
     broken[1][0][0] = f32::NAN;
@@ -233,7 +241,10 @@ fn invalid_pose_inputs_fail_closed() {
         joints: &case.joints[1..],
         weights: &case.weights,
     };
-    assert_none(case.dag.posed_spheres(&case.positions, &short, &case.palette));
+    assert_none(
+        case.dag
+            .posed_spheres(&case.positions, &short, &case.palette),
+    );
     // A non-finite position.
     let mut holed = case.positions.clone();
     holed[1] = [f32::INFINITY, 0.0, 0.0];

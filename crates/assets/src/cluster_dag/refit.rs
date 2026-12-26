@@ -64,9 +64,9 @@ impl Bounds {
 
     /// Grows the box to hold `point`.
     fn include(&mut self, point: [f32; 3]) {
-        for lane in 0..3 {
-            self.min[lane] = self.min[lane].min(point[lane]);
-            self.max[lane] = self.max[lane].max(point[lane]);
+        for ((min, max), value) in self.min.iter_mut().zip(&mut self.max).zip(&point) {
+            *min = min.min(*value);
+            *max = max.max(*value);
         }
     }
 
@@ -92,6 +92,12 @@ fn transform(matrix: &JointMatrix, point: [f32; 3]) -> [f32; 3] {
             + matrix[2][lane] * point[2]
             + matrix[3][lane]
     })
+}
+
+/// Half the extent of `bounds` along `lane`, squared.
+fn half_sq(bounds: &Bounds, lane: usize) -> f32 {
+    let half = (bounds.max[lane] - bounds.min[lane]) / 2.0;
+    half * half
 }
 
 /// Whether every lane of `matrix` is finite.
@@ -140,8 +146,7 @@ fn cluster_sphere(
     }
     let bounds = posed?;
     let center = std::array::from_fn(|lane| (bounds.min[lane] + bounds.max[lane]) / 2.0);
-    let half: [f32; 3] = std::array::from_fn(|lane| (bounds.max[lane] - bounds.min[lane]) / 2.0);
-    let radius = half.iter().map(|lane| lane * lane).sum::<f32>().sqrt();
+    let radius = (half_sq(&bounds, 0) + half_sq(&bounds, 1) + half_sq(&bounds, 2)).sqrt();
     Some(PosedSphere {
         center,
         radius: radius * (1.0 + PAD) + f32::EPSILON,
