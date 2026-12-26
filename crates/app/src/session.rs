@@ -61,7 +61,14 @@
 //! * `load_scene` — `{"path"?: string}`; replaces the world with the scene
 //!   read back from `path` (same sandbox), emitting `scene_loaded {path,
 //!   version, entity_count}` plus fresh `status`/`scene` snapshots. A
-//!   missing or malformed file emits `error` and leaves the world untouched.
+//!   missing or malformed file emits `error` and leaves the world untouched;
+//!   a successful load resets the Undo / Redo history;
+//! * `undo` / `redo` — no payload; step the bounded scene-mutation history
+//!   (Edit only, see [`history`](self::history)). Recorded mutations are
+//!   `create_entity`, `destroy_entity`, `set_component` (including inspector
+//!   field writes and component additions) and `set_field`; one completed
+//!   gizmo drag arrives as one `set_component` and is one history step.
+//!   `can_undo` / `can_redo` are published in `/api/scene`.
 //!
 //! Path validation lives in two places, deliberately: the HTTP backend drops
 //! escaping paths fail-fast in `build_command` (never queued), and this
@@ -132,6 +139,7 @@ pub use ornis_core::Name;
 
 use crate::components::{REGISTRY, build_scene_body, component_from_json};
 
+mod history;
 mod references;
 
 use self::references::expand_scene_references;
@@ -423,6 +431,8 @@ pub struct EditorSession {
     /// Stop restores it in place so simulation mutations never leak back
     /// into Edit. `None` while in Edit; never written to disk.
     play_snapshot: Option<PlaySnapshot>,
+    /// Bounded Undo / Redo stacks of recorded scene mutations (Edit only).
+    history: history::SceneHistory,
 }
 
 /// Earth-surface gravity magnitude along −Y (m/s²).
@@ -502,6 +512,7 @@ impl Default for EditorSession {
             loaded_assets: Vec::new(),
             reference_paths: Vec::new(),
             play_snapshot: None,
+            history: history::SceneHistory::new(),
         }
     }
 }
@@ -563,6 +574,18 @@ impl EditorSession {
     /// plain JSON number.
     pub fn version(&self) -> SceneVersion {
         self.version
+    }
+
+    /// Whether the session has a recorded scene mutation that can be undone.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    /// Whether the session has an undone scene mutation that can be redone.
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
     }
 
     /// Current play/edit mode (PLAN §i, E4). The session starts in Edit:
@@ -2281,7 +2304,18 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> (Scene, Vec<String>) {
 /// past every handle Play issued, so a recycled id can never name a
 /// different entity than it did during Play. The engine
 /// and its schedule are untouched; no file is read or written.
-fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
+/// Swaps `store` over the live store of `world` and resets the domain state
+/// derived from it: the physics runtime is rebuilt from the restored
+/// `RigidBody` lane (keeping the current gravity), and the pending
+/// mutation/structural queues are cleared so writes from the discarded state
+/// never land on the restored world. Freed slots of the replaced store are
+/// advanced past the live allocator, so a recycled id can never name a
+/// different entity than the restored state describes.
+fn install_store_state(
+    world: &mut EditorSession,
+    store: SmartStore,
+    environment: SceneEnvironment,
+) {
     let gravity = world
         .world()
         .resources()
@@ -2291,33 +2325,52 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     if let Some(bus) = world.world().resources().get::<MutationBus>() {
         let _ = bus.drain();
     }
-    let restored = snapshot.store;
     if let Some(live) = world.store() {
-        restored.advance_generations_past(live);
+        store.advance_generations_past(live);
     }
     let resources = world.world_mut().resources_mut();
-    let _ = resources.insert(restored);
-    let _ = resources.insert(snapshot.environment);
+    let _ = resources.insert(store);
+    let _ = resources.insert(environment);
     let _ = resources.insert(Mutex::new(PhysicsRuntime::new(gravity)));
     let _ = resources.insert(ornis_core::Gravity(gravity));
-    // Play-era colliders must not leak into the restored world: the next
+    // State-era colliders must not leak into the restored world: the next
     // fixed step republishes them from the re-bound bodies.
     let _ = resources.insert(Mutex::new(ParticleColliders::new()));
     let _ = resources.insert(FixedStructuralQueue::new());
     let _ = resources.insert(FrameStructuralQueue::new());
-    let _ = resources.insert(snapshot.time);
-    let _ = resources.insert(snapshot.fixed_time);
-    world.alive = snapshot.alive;
-    world.scene_name = snapshot.scene_name;
-    world.scene_ids = snapshot.scene_ids;
-    world.id_entities = snapshot.id_entities;
+}
+
+fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
+    let PlaySnapshot {
+        store,
+        alive,
+        scene_name,
+        environment,
+        scene_resources,
+        instance_members,
+        instance_descs,
+        environment_entities,
+        reference_paths,
+        scene_ids,
+        id_entities,
+        time,
+        fixed_time,
+    } = snapshot;
+    install_store_state(world, store, environment);
+    let resources = world.world_mut().resources_mut();
+    let _ = resources.insert(time);
+    let _ = resources.insert(fixed_time);
+    world.alive = alive;
+    world.scene_name = scene_name;
+    world.scene_ids = scene_ids;
+    world.id_entities = id_entities;
     world.id_allocator =
         ornis_assets::IdAllocator::with_existing(world.id_entities.keys().cloned());
-    world.scene_resources = snapshot.scene_resources;
-    world.instance_members = snapshot.instance_members;
-    world.instance_descs = snapshot.instance_descs;
-    world.environment_entities = snapshot.environment_entities;
-    world.reference_paths = snapshot.reference_paths;
+    world.scene_resources = scene_resources;
+    world.instance_members = instance_members;
+    world.instance_descs = instance_descs;
+    world.environment_entities = environment_entities;
+    world.reference_paths = reference_paths;
 }
 
 /// JSON snapshot for `GET /api/scene` (see the module docs for the contract).
@@ -2358,6 +2411,8 @@ fn scene_json(world: &EditorSession) -> String {
         "lights": lights,
         "camera": camera,
         "ambient": environment.ambient,
+        "can_undo": world.can_undo(),
+        "can_redo": world.can_redo(),
     })
     .to_string()
 }
@@ -2555,12 +2610,48 @@ fn apply_browser_input(world: &mut EditorSession, input: &editor_backend::ipc::B
     );
 }
 
+/// Whether `cmd` is a scene mutation that belongs to the Undo / Redo history.
+///
+/// Typed mutating commands are recorded; service commands (`select`, `input`,
+/// `play`/`pause`/`stop`, `save_scene`, `bake_scene`, `list_entities`,
+/// `load_scene`, `undo`/`redo`) are not. Unknown custom commands default to
+/// recorded so future mutating commands join the history without a second
+/// switch — they fail validation without bumping the version and leave no
+/// history step.
+fn records_history(cmd: &UiCommand) -> bool {
+    match cmd {
+        UiCommand::CreateEntity
+        | UiCommand::DestroyEntity { .. }
+        | UiCommand::SetComponent { .. }
+        | UiCommand::SetField { .. } => true,
+        UiCommand::Select { .. } | UiCommand::Input { .. } | UiCommand::WithRequestId { .. } => {
+            false
+        }
+        UiCommand::Custom { cmd_type, .. } => !matches!(
+            cmd_type.as_str(),
+            "list_entities"
+                | "save_scene"
+                | "bake_scene"
+                | "load_scene"
+                | "play"
+                | "pause"
+                | "stop"
+                | "undo"
+                | "redo"
+        ),
+    }
+}
+
 fn execute_command(
     world: &mut EditorSession,
     cmd: &UiCommand,
     ev_tx: &Sender<GameEvent>,
 ) -> CommandOutcome {
-    match cmd {
+    // Record the pre-mutation snapshot before the handler runs so the state
+    // it publishes already carries the updated `can_undo` / `can_redo`.
+    let pending = history::begin_mutation(world, records_history(cmd));
+    let version_before = world.version();
+    let outcome = match cmd {
         UiCommand::CreateEntity => {
             world.spawn(None);
             publish_state(world, ev_tx);
@@ -2623,7 +2714,15 @@ fn execute_command(
             // Already handled in handle_command; direct calls are no-ops.
             CommandOutcome::success()
         }
+    };
+    if let Some(pending) = pending {
+        if outcome.success && world.version() != version_before {
+            world.history.commit(pending);
+        } else {
+            world.history.cancel(pending);
+        }
     }
+    outcome
 }
 
 fn command_name(cmd: &UiCommand) -> EditorCommand {
@@ -3295,6 +3394,14 @@ fn handle_custom(
         "stop" => {
             world.stop();
             publish_mode(world, ev_tx);
+            CommandOutcome::success()
+        }
+        "undo" => {
+            let _ = history::undo(world, ev_tx);
+            CommandOutcome::success()
+        }
+        "redo" => {
+            let _ = history::redo(world, ev_tx);
             CommandOutcome::success()
         }
         other => {
@@ -8866,5 +8973,180 @@ mod tests {
             .expect("joint pose");
         assert_eq!(before.len(), after.len());
         assert!(before != after, "30 frames ran but no joint moved");
+    }
+
+    // ── Undo / Redo history (#513) ─────────────────────────────────────────
+
+    /// Undo walks back through create, field edit and component write; redo
+    /// replays them in order and restores the same entity id/generation.
+    #[test]
+    fn undo_redo_steps_across_create_field_and_component_mutations() {
+        let (mut world, ev_tx, _ev_rx) = world_and_events();
+        assert!(!world.can_undo());
+        assert!(!world.can_redo());
+        world.handle_command(&custom("create_entity", r#"{"name":"Hero"}"#), &ev_tx);
+        world.handle_command(
+            &set_field(
+                0,
+                Some(0),
+                "Transform",
+                "translation",
+                serde_json::json!([1.0, 2.0, 3.0]),
+            ),
+            &ev_tx,
+        );
+        world.handle_command(&set_component(0, Some(0), "Name", r#""Renamed""#), &ev_tx);
+        let scene = scene_of(&world);
+        assert_eq!(scene["can_undo"], true);
+        assert_eq!(scene["can_redo"], false);
+
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.name_of(world.alive[0]).as_deref(), Some("Hero"));
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_transform(&world, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.entity_count(), 0);
+        let scene = scene_of(&world);
+        assert_eq!(scene["can_undo"], false);
+        assert_eq!(scene["can_redo"], true);
+
+        world.handle_command(&custom("redo", ""), &ev_tx);
+        assert_eq!(world.entity_count(), 1);
+        let scene = scene_of(&world);
+        assert_eq!(scene["entities"][0]["id"], 0);
+        assert_eq!(scene["entities"][0]["generation"], 0);
+        assert_eq!(scene["entities"][0]["components"]["Name"], "Hero");
+        world.handle_command(&custom("redo", ""), &ev_tx);
+        assert_transform(&world, [1.0, 2.0, 3.0], [1.0, 1.0, 1.0]);
+        world.handle_command(&custom("redo", ""), &ev_tx);
+        assert_eq!(world.name_of(world.alive[0]).as_deref(), Some("Renamed"));
+        assert!(!world.can_redo());
+    }
+
+    /// Adding a component (set_component on an absent lane) is undone by
+    /// removing it and redone by restoring it.
+    #[test]
+    fn undo_removes_an_added_component_and_redo_restores_it() {
+        let (mut world, ev_tx, _ev_rx) = world_with_entity();
+        let default = REGISTRY
+            .by_name("Light")
+            .and_then(|meta| meta.default_json())
+            .expect("Light default");
+        world.handle_command(
+            &set_component(0, Some(0), "Light", &default.to_string()),
+            &ev_tx,
+        );
+        assert!(
+            scene_of(&world)["entities"][0]["components"]
+                .get("Light")
+                .is_some()
+        );
+
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert!(
+            scene_of(&world)["entities"][0]["components"]
+                .get("Light")
+                .is_none()
+        );
+        world.handle_command(&custom("redo", ""), &ev_tx);
+        assert!(
+            scene_of(&world)["entities"][0]["components"]
+                .get("Light")
+                .is_some()
+        );
+    }
+
+    /// A new mutation after Undo clears the redo branch; a failed mutation
+    /// leaves both branches untouched.
+    #[test]
+    fn new_mutation_clears_redo_and_failure_keeps_history() {
+        let (mut world, ev_tx, _ev_rx) = world_with_entity();
+        world.handle_command(&set_component(0, Some(0), "Name", r#""A""#), &ev_tx);
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert!(world.can_redo());
+        // Failed write: no history step, redo survives.
+        world.handle_command(&set_component(0, Some(0), "Nope", "{}"), &ev_tx);
+        assert!(world.can_redo());
+        world.handle_command(&custom("redo", ""), &ev_tx);
+        assert_eq!(world.name_of(world.alive[0]).as_deref(), Some("A"));
+        // Undo, then a real mutation clears the redo branch.
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        world.handle_command(&set_component(0, Some(0), "Name", r#""B""#), &ev_tx);
+        assert!(!world.can_redo());
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.name_of(world.alive[0]).as_deref(), Some("Entity 0"));
+        // Redo replays B; an extra redo on the empty stack is a silent no-op.
+        world.handle_command(&custom("redo", ""), &ev_tx);
+        assert_eq!(world.name_of(world.alive[0]).as_deref(), Some("B"));
+        world.handle_command(&custom("redo", ""), &ev_tx);
+        assert_eq!(world.name_of(world.alive[0]).as_deref(), Some("B"));
+    }
+
+    /// Service commands (select, play/pause/stop) never add history steps.
+    #[test]
+    fn service_commands_do_not_record_history() {
+        let (mut world, ev_tx, _ev_rx) = world_with_entity();
+        world.handle_command(&select(Some(0), Some(0)), &ev_tx);
+        world.handle_command(&custom("play", ""), &ev_tx);
+        world.handle_command(&custom("pause", ""), &ev_tx);
+        world.handle_command(&custom("stop", ""), &ev_tx);
+        assert!(world.can_undo());
+        // Undo in Play is ignored; Edit still undoes the create.
+        let before_play = world.entity_count();
+        world.handle_command(&custom("play", ""), &ev_tx);
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.entity_count(), before_play);
+        world.handle_command(&custom("stop", ""), &ev_tx);
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.entity_count(), 0);
+        assert!(!world.can_undo());
+    }
+
+    /// Loading a scene replaces the session (and its history): neither undo
+    /// nor redo can reach the previous scene.
+    #[test]
+    fn load_scene_clears_history() {
+        let (ev_tx, _ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("undo-load");
+        let arg = r#"{"path":"editor/scene.ron"}"#;
+        world.handle_command(&custom("create_entity", r#"{"name":"Hero"}"#), &ev_tx);
+        world.handle_command(&custom("save_scene", arg), &ev_tx);
+        world.handle_command(&custom("create_entity", r#"{"name":"Temp"}"#), &ev_tx);
+        assert!(world.can_undo());
+        world.handle_command(&custom("load_scene", arg), &ev_tx);
+        assert_eq!(world.entity_count(), 1);
+        assert!(!world.can_undo());
+        assert!(!world.can_redo());
+        let scene = scene_of(&world);
+        assert_eq!(scene["can_undo"], false);
+        assert_eq!(scene["can_redo"], false);
+        world.handle_command(&custom("undo", ""), &ev_tx);
+        assert_eq!(world.entity_count(), 1);
+        assert_eq!(world.name_of(world.alive[0]).as_deref(), Some("Hero"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The undo stack is bounded: the oldest steps fall off past the limit.
+    #[test]
+    fn history_depth_is_bounded() {
+        let (mut world, ev_tx, _ev_rx) = world_with_entity();
+        let depth = super::history::HISTORY_DEPTH;
+        for step in 0..depth + 5 {
+            world.handle_command(
+                &set_field(
+                    0,
+                    Some(0),
+                    "Transform",
+                    "translation",
+                    serde_json::json!([step as f32, 0.0, 0.0]),
+                ),
+                &ev_tx,
+            );
+        }
+        for _ in 0..depth {
+            world.handle_command(&custom("undo", ""), &ev_tx);
+        }
+        assert!(!world.can_undo());
+        assert_transform(&world, [4.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
     }
 }

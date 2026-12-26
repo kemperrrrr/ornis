@@ -15,7 +15,8 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{KeyboardEvent, MessageEvent, WebSocket};
 
 use crate::editor::actions::{
-    new_empty_project, open_scene, prompt_open_scene, save_scene_spawn, toggle_pause, toggle_play,
+    new_empty_project, open_scene, prompt_open_scene, redo, save_scene_spawn, toggle_pause,
+    toggle_play, undo,
 };
 use crate::editor::bake::BakeDialog;
 use crate::editor::browser::BrowserPanel;
@@ -27,7 +28,7 @@ use crate::state::{
     EditorState, POLL_MS, RECONNECT_MS, Store, refresh_all, refresh_scene, refresh_schema,
     refresh_status,
 };
-use crate::{transport, viewport};
+use crate::transport;
 
 mod actions;
 mod bake;
@@ -250,6 +251,14 @@ fn install_shortcuts(mut store: Store) {
         if !(event.meta_key() || event.ctrl_key()) {
             return;
         }
+        if let Some(action) = history_shortcut(&key, event.shift_key(), is_editing_target(&event)) {
+            event.prevent_default();
+            match action {
+                HistoryShortcut::Undo => undo(store),
+                HistoryShortcut::Redo => redo(store),
+            }
+            return;
+        }
         match key.to_lowercase().as_str() {
             "k" => {
                 event.prevent_default();
@@ -258,14 +267,6 @@ fn install_shortcuts(mut store: Store) {
             "s" => {
                 event.prevent_default();
                 save_scene_spawn(store);
-            }
-            "z" if !event.shift_key() => {
-                // Gizmo undo must not hijack text-field undo (Shift+Z redo).
-                if is_editing_target(&event) {
-                    return;
-                }
-                event.prevent_default();
-                viewport::undo_gizmo();
             }
             "o" => {
                 event.prevent_default();
@@ -290,6 +291,31 @@ fn focus_palette() {
     };
     let _ = input.focus();
     input.select();
+}
+
+/// Scene-history action of a `Ctrl/⌘` shortcut key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryShortcut {
+    /// `Ctrl/⌘+Z`.
+    Undo,
+    /// `Ctrl/⌘+Shift+Z` or `Ctrl+Y`.
+    Redo,
+}
+
+/// Maps a `Ctrl/⌘`-modified key to Undo / Redo.
+///
+/// Text-editing controls keep their native undo/redo, so an editing target
+/// maps to `None` and the browser handles the key.
+fn history_shortcut(key: &str, shift: bool, editing: bool) -> Option<HistoryShortcut> {
+    if editing {
+        return None;
+    }
+    match key.to_lowercase().as_str() {
+        "z" if shift => Some(HistoryShortcut::Redo),
+        "z" => Some(HistoryShortcut::Undo),
+        "y" => Some(HistoryShortcut::Redo),
+        _ => None,
+    }
 }
 
 /// Whether the shortcut target is a text-editing control.
@@ -336,7 +362,28 @@ fn url_param(search: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::url_param;
+    use super::{HistoryShortcut, history_shortcut, url_param};
+
+    #[test]
+    fn history_shortcuts_map_undo_redo_and_skip_text_fields() {
+        assert_eq!(
+            history_shortcut("z", false, false),
+            Some(HistoryShortcut::Undo)
+        );
+        assert_eq!(
+            history_shortcut("Z", true, false),
+            Some(HistoryShortcut::Redo)
+        );
+        assert_eq!(
+            history_shortcut("y", false, false),
+            Some(HistoryShortcut::Redo)
+        );
+        // Text-editing controls keep their native undo/redo.
+        assert_eq!(history_shortcut("z", false, true), None);
+        assert_eq!(history_shortcut("z", true, true), None);
+        assert_eq!(history_shortcut("y", false, true), None);
+        assert_eq!(history_shortcut("k", false, false), None);
+    }
 
     #[test]
     fn params_decode_and_missing_keys_are_none() {

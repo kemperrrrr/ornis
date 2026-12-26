@@ -10,7 +10,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::editor::actions::{
-    delete_selected, open_scene, save_scene_spawn, toggle_pause, toggle_play,
+    delete_selected, open_scene, redo, save_scene_spawn, toggle_pause, toggle_play, undo,
 };
 use crate::editor::icon::Icon;
 use crate::state::{EditorMode, Store, send_command};
@@ -24,7 +24,6 @@ pub fn TopRow() -> Element {
     let mode = state.mode;
     let project_name = state.project_name.clone();
     let hide_left = state.hide_left;
-    let hide_right = state.hide_right;
     drop(state);
 
     let playing = mode != EditorMode::Edit;
@@ -92,22 +91,53 @@ pub fn TopRow() -> Element {
                 }
                 CommandPalette {}
             }
-            div { class: "top-right-actions",
+            TopRowActions {}
+        }
+    }
+}
+
+/// Right-side top-row actions: scene history, bake and the right-panel dock.
+#[component]
+fn TopRowActions() -> Element {
+    let mut store = use_context::<Store>();
+    let state = store.read();
+    let hide_right = state.hide_right;
+    let can_undo = state.can_undo();
+    let can_redo = state.can_redo();
+    drop(state);
+
+    rsx! {
+        div { class: "top-right-actions",
+            button {
+                class: "history-button",
+                id: "btn-undo",
+                title: "Undo (Ctrl/⌘+Z)",
+                disabled: !can_undo,
+                onclick: move |_| undo(store),
+                "Undo"
+            }
+            button {
+                class: "history-button",
+                id: "btn-redo",
+                title: "Redo (Ctrl/⌘+Shift+Z or Ctrl+Y)",
+                disabled: !can_redo,
+                onclick: move |_| redo(store),
+                "Redo"
+            }
+            button {
+                class: "bake-button",
+                id: "btn-bake-scene",
+                title: "Bake scene to a standalone .ron (bake_scene)",
+                onclick: move |_| store.write().open_bake(),
+                "Bake"
+            }
+            if hide_right {
                 button {
-                    class: "bake-button",
-                    id: "btn-bake-scene",
-                    title: "Bake scene to a standalone .ron (bake_scene)",
-                    onclick: move |_| store.write().open_bake(),
-                    "Bake"
-                }
-                if hide_right {
-                    button {
-                        class: "ghost docked",
-                        id: "toggle-right",
-                        title: "Expand panel",
-                        onclick: move |_| store.write().hide_right = false,
-                        Icon { name: "dock-right" }
-                    }
+                    class: "ghost docked",
+                    id: "toggle-right",
+                    title: "Expand panel",
+                    onclick: move |_| store.write().hide_right = false,
+                    Icon { name: "dock-right" }
                 }
             }
         }
@@ -155,6 +185,8 @@ fn CommandPalette() -> Element {
                             send_command(store, EditorCommand::CreateEntity, json!({"name": "Entity"}), true);
                         }
                         "delete" => delete_selected(store),
+                        "undo" => undo(store),
+                        "redo" => redo(store),
                         "bake" | "bake_scene" => store.write().open_bake(),
                         _ => store.write().log(format!("unknown command: {command}"), true),
                     }

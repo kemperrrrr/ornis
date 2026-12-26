@@ -142,6 +142,16 @@ pub fn delete_selected(mut store: Store) {
     });
 }
 
+/// Undoes the last recorded scene mutation (`Ctrl/⌘+Z`).
+pub fn undo(store: Store) {
+    crate::state::send_command(store, EditorCommand::Undo, json!({}), true);
+}
+
+/// Redoes the last undone scene mutation (`Ctrl/⌘+Shift+Z` / `Ctrl+Y`).
+pub fn redo(store: Store) {
+    crate::state::send_command(store, EditorCommand::Redo, json!({}), true);
+}
+
 /// F5: play from edit, stop otherwise.
 pub fn toggle_play(store: Store) {
     let playing = store.read().mode != crate::state::EditorMode::Edit;

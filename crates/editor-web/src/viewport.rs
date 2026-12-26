@@ -102,8 +102,3 @@ pub fn on_ready(callback: &Closure<dyn FnMut()>) {
     args.push(callback.as_ref());
     call("onReady", &args);
 }
-
-/// Undoes the last gizmo drag (viewport-side undo, ⌘Z).
-pub fn undo_gizmo() {
-    call("undoGizmo", &js_sys::Array::new());
-}

@@ -410,6 +410,8 @@ mod tests {
             camera: None,
             ambient: serde_json::Value::Null,
             sequence: 1,
+            can_undo: false,
+            can_redo: false,
         });
         let body = inventory_body(&state);
         match &body[0] {

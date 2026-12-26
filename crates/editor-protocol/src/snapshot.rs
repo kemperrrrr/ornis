@@ -99,6 +99,12 @@ pub struct SceneSnapshot {
     /// Transport sequence assigned by the backend cache.
     #[serde(default)]
     pub sequence: u64,
+    /// Whether the session has a scene mutation that can be undone.
+    #[serde(default)]
+    pub can_undo: bool,
+    /// Whether the session has an undone mutation that can be redone.
+    #[serde(default)]
+    pub can_redo: bool,
 }
 
 impl SceneSnapshot {
@@ -155,6 +161,21 @@ mod tests {
         assert!(scene.entities.is_empty());
         assert_eq!(scene.camera, None);
         assert_eq!(scene.selected_key(), None);
+        // Old servers omit the history flags: they read as "nothing to undo".
+        assert!(!scene.can_undo);
+        assert!(!scene.can_redo);
+    }
+
+    #[test]
+    fn scene_snapshot_carries_history_availability() {
+        let scene: SceneSnapshot = serde_json::from_value(serde_json::json!({
+            "version": 3, "entities": [], "sequence": 1,
+            "can_undo": true, "can_redo": true
+        }))
+        .expect("history flags parse");
+        assert_eq!(scene.selected_key(), None);
+        assert!(scene.can_undo);
+        assert!(scene.can_redo);
     }
 
     #[test]

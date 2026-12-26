@@ -28,6 +28,10 @@ pub enum EditorCommand {
     SaveScene,
     /// Load the scene from disk.
     LoadScene,
+    /// Undo the last recorded scene mutation.
+    Undo,
+    /// Redo the last undone scene mutation.
+    Redo,
     /// Browser input snapshot (WS / `POST /api/input`).
     Input,
     /// Connectivity probe.
@@ -48,6 +52,8 @@ impl EditorCommand {
             EditorCommand::Select => "select",
             EditorCommand::SaveScene => "save_scene",
             EditorCommand::LoadScene => "load_scene",
+            EditorCommand::Undo => "undo",
+            EditorCommand::Redo => "redo",
             EditorCommand::Input => "input",
             EditorCommand::Ping => "ping",
             EditorCommand::Custom(name) => name.as_str(),
@@ -74,6 +80,8 @@ impl From<&str> for EditorCommand {
             "select" => EditorCommand::Select,
             "save_scene" => EditorCommand::SaveScene,
             "load_scene" => EditorCommand::LoadScene,
+            "undo" => EditorCommand::Undo,
+            "redo" => EditorCommand::Redo,
             "input" => EditorCommand::Input,
             "ping" => EditorCommand::Ping,
             other => EditorCommand::Custom(CommandName::from(other)),
@@ -254,6 +262,8 @@ mod tests {
         for (tag, command) in [
             ("create_entity", EditorCommand::CreateEntity),
             ("set_component", EditorCommand::SetComponent),
+            ("undo", EditorCommand::Undo),
+            ("redo", EditorCommand::Redo),
             ("ping", EditorCommand::Ping),
         ] {
             assert_eq!(EditorCommand::from(tag), command);

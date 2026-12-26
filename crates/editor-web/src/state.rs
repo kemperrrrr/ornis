@@ -260,6 +260,16 @@ impl EditorState {
         }
     }
 
+    /// Whether the last accepted scene snapshot reports an undoable step.
+    pub fn can_undo(&self) -> bool {
+        self.scene.as_ref().is_some_and(|scene| scene.can_undo)
+    }
+
+    /// Whether the last accepted scene snapshot reports a redoable step.
+    pub fn can_redo(&self) -> bool {
+        self.scene.as_ref().is_some_and(|scene| scene.can_redo)
+    }
+
     /// Allocates the next client request id.
     pub fn next_request_id(&mut self) -> RequestId {
         let id = RequestId::new(self.next_request_id);
@@ -743,6 +753,31 @@ mod tests {
             serde_json::from_value(json!({"version": 2, "sequence": 6, "entities": []})).unwrap();
         state.apply_scene(clear);
         assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn scene_snapshot_history_flags_drive_undo_redo_state() {
+        let mut state = EditorState::default();
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+        state.apply_scene(
+            serde_json::from_value(json!({
+                "version": 2, "sequence": 1, "entities": [],
+                "can_undo": true, "can_redo": false
+            }))
+            .unwrap(),
+        );
+        assert!(state.can_undo());
+        assert!(!state.can_redo());
+        state.apply_scene(
+            serde_json::from_value(json!({
+                "version": 3, "sequence": 2, "entities": [],
+                "can_undo": false, "can_redo": true
+            }))
+            .unwrap(),
+        );
+        assert!(!state.can_undo());
+        assert!(state.can_redo());
     }
 
     #[test]
