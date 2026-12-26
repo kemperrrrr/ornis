@@ -1826,6 +1826,7 @@ struct WeightedPair {
 /// Same exact-anchor displacement as the CPU `SoftContact::residuals` rigid
 /// branch (`db = now − start`), not the rigid pair's first-order spin Taylor.
 #[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the device weighted-rigid parity tests run it through cs_main_multi and cs_main_scene_dual"
 fn rigid_anchor_axis_delta<A: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
@@ -1857,6 +1858,7 @@ fn rigid_anchor_axis_delta<A: StorageAccess>(
 /// when `b_count == 0`, the rigid endpoint's material-anchor delta (#629).
 #[inline(always)]
 // qual:allow(srp, max_parameters=7) reason: "three shader resources, side range, pair context, rigid anchor and axis"
+// qual:allow(test_quality, untested) reason: "shader helper; the device weighted-rigid parity tests run it through cs_main_multi and cs_main_scene_dual"
 fn weighted_side_b_delta<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
@@ -1884,6 +1886,7 @@ fn weighted_side_b_delta<A: StorageAccess, S: StorageAccess>(
 /// Axis residual `(A − B)` along `u` of a weighted pair (#629).
 #[inline(always)]
 // qual:allow(srp, max_parameters=7) reason: "three shader resources, side range, pair context, rigid anchor and axis"
+// qual:allow(test_quality, untested) reason: "shader helper; the device weighted-rigid parity tests run it through cs_main_multi and cs_main_scene_dual"
 fn weighted_axis_sum<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
@@ -1930,6 +1933,7 @@ fn rigid_point_velocity<A: StorageAccess>(
 #[inline(always)]
 // qual:allow(srp, max_parameters=9) reason: "row axis, force/penalty, participant weight/sign and the rigid lever triple"
 #[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader row stamper; the device weighted-rigid dual and sweep parity tests exercise it end-to-end"
 fn stamp_weighted_axis(
     h: &mut [f32; MATRIX_ELEMS],
     b: &mut [f32; DOF],
@@ -1952,6 +1956,7 @@ fn stamp_weighted_axis(
 #[inline(always)]
 // qual:allow(srp, max_parameters=15) reason: "three shader resources, block/residual, pair/side context, normal residual, participant form and timestep"
 #[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader separated-row stamper; the device weighted-rigid parity tests exercise it end-to-end"
 fn stamp_weighted_separated<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
@@ -2511,6 +2516,7 @@ struct PairSweep {
 
 /// Load a weighted pair context from one packed pair record (#629).
 #[inline(always)]
+// qual:allow(test_quality, untested) reason: "generic Storage reader; the device weighted-rigid parity tests load pair records through it on the GPU"
 fn load_weighted_pair<S: StorageAccess>(
     scene: &Storage<f32, 0, 7, S>,
     pair_base: u32,
