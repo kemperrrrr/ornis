@@ -3072,6 +3072,38 @@ start:
     assert_eq!(outputs, vec![1.0, 0.0, 3.0, 2.0], "{}", translated.wgsl);
 }
 
+/// LLVM narrows a bit reverse of a small index to `i24`. The translator
+/// carries that width as a masked word and shifts `reverseBits` back.
+const I24_BITREVERSE_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %narrow = trunc i32 %id to i24
+  %rev = call i24 @llvm.bitreverse.i24(i24 %narrow)
+  %wide = zext i24 %rev to i32
+  %shifted = shl i32 %wide, 8
+  %as_float = uitofp i32 %shifted to float
+  ret float %as_float
+}
+declare i24 @llvm.bitreverse.i24(i24)
+"#;
+
+#[test]
+fn i24_bitreverse_matches_a_32_bit_reverse_of_a_small_index() {
+    let translated = translate(I24_BITREVERSE_IR).expect("i24 bitreverse lowers");
+    assert!(
+        translated.wgsl.contains("reverseBits"),
+        "the reverse is the WGSL builtin: {}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let expect = (id as u32).reverse_bits() as f32;
+        assert_eq!(*got, expect, "id {id}");
+    }
+}
+
 /// An `i8` is carried as the low byte of a zero-extended word.
 ///
 /// `trunc` drops the upper bytes, `zext` masks to the byte and `sext` copies

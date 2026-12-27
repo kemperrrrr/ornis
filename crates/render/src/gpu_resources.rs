@@ -69,6 +69,7 @@ use crate::renderer::{
     CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceData, InstanceFrame, MaterialIdx,
     Renderer3D, StagedCustomMesh, TexturedGbufferDraw, custom_draw_items,
 };
+use crate::sky::SkySceneDir;
 use ornis_animation::{JointPose, Skeleton, SkinnedMesh};
 use ornis_assets::scene::{
     CameraDesc, CameraTextureDesc, MaterialDesc, MeshDesc, RenderTextureId, TransformDesc,
@@ -1435,6 +1436,7 @@ impl System for RenderSubmit {
             .reads_lane::<ornis_assets::material_images::MaterialImages>()
             .reads_lane::<crate::decal::Decal>()
             .reads_lane::<ornis_assets::scene::CameraDesc>()
+            .reads_lane::<ornis_assets::scene::SkyDesc>()
             .reads_lane::<crate::extraction::RenderLayer>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<crate::particles::ParticleEmitter>()
@@ -1451,6 +1453,7 @@ impl System for RenderSubmit {
             .reads::<ornis_core::Gravity>()
             .reads::<crate::particles::ParticleTexture>()
             .reads::<Mutex<crate::particles::ParticleColliders>>()
+            .reads::<SkySceneDir>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<Mutex<ParticleSpriteBindings>>()
             .writes::<FrameCommandBuffers>()
@@ -1498,7 +1501,7 @@ impl System for RenderSubmit {
         let Some(custom_meshes) = resources.get::<GpuCustomMeshes>() else {
             return;
         };
-        let fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
 
         // Cameras of the frame: texture cameras render first into their
         // textures, window cameras draw the presented target afterwards
@@ -1635,6 +1638,7 @@ impl System for RenderSubmit {
             fs.renderer
                 .set_explicit_environment_weight(&queue.0, weight.get());
         }
+        apply_scene_sky(&mut fs.renderer, &device.0, &queue.0, resources);
         fs.renderer
             .upload_materials(&device.0, &queue.0, &extracted.materials);
         // Custom geometry (loaded `.glb` / sculpted soups, incl. skinned):
@@ -2431,6 +2435,74 @@ mod tests {
             assert!(mermaid.contains(name), "schedule mentions {name}");
         }
     }
+}
+
+/// Applies the scene `Sky` component, if any. Missing or `off` leaves the
+/// renderer on the master path.
+fn apply_scene_sky(
+    renderer: &mut crate::renderer::Renderer3D,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    resources: &Resources,
+) {
+    let Some(store) = resources.get::<SmartStore>() else {
+        return;
+    };
+    let Some(lights) = resources.get::<RenderLights>() else {
+        return;
+    };
+    let scene_dir = resources
+        .get::<SkySceneDir>()
+        .and_then(|dir| dir.0.as_deref());
+    let desc = first_sky_desc(store);
+    let sun = first_sun(lights);
+    renderer.set_sky_face_size(desc.face_size);
+    // The host names the loaded scene. A missing directory stays missing:
+    // guessing `editor/scene.ron` would resolve a relative HDRI beside the
+    // wrong file after `load_scene` of another path.
+    if renderer.sky_scene_dir() != scene_dir {
+        renderer.set_sky_scene_dir(scene_dir.map(std::path::Path::to_path_buf));
+    }
+    if renderer.sky_desc() == Some(&desc) {
+        if let Err(error) = renderer.sync_sky_sun(device, queue, sun) {
+            eprintln!("ornis: sky sun update failed: {error}");
+        }
+        return;
+    }
+    let source = match crate::sky::source_from_desc_in(
+        &desc,
+        renderer.sky_scene_dir(),
+        renderer.sky_hdri_bytes(&desc.hdri),
+    ) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("ornis: sky load failed: {error}");
+            return;
+        }
+    };
+    if let Err(error) = renderer.set_sky(device, queue, source, sun) {
+        eprintln!("ornis: sky bake failed: {error}");
+        return;
+    }
+    renderer.remember_sky_desc(desc);
+}
+
+fn first_sky_desc(store: &SmartStore) -> ornis_assets::scene::SkyDesc {
+    store
+        .read_lane::<ornis_assets::scene::SkyDesc>()
+        .and_then(|lane| lane.iter().next().cloned())
+        .unwrap_or_default()
+}
+
+fn first_sun(lights: &RenderLights) -> ornis_core::units::UnitVec3 {
+    lights
+        .lights
+        .iter()
+        .find_map(|light| match light {
+            ornis_assets::scene::LightDesc::Directional { direction, .. } => Some(*direction),
+            _ => None,
+        })
+        .unwrap_or(ornis_core::units::UnitVec3::Y)
 }
 
 #[cfg(test)]

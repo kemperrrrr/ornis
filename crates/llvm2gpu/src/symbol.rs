@@ -465,6 +465,14 @@ mod tests {
             imported("_RNvNtCshEXr42qLEY2_16ornis_gpu_shader3abi19import_vertex_index"),
             "vertex_index"
         );
+        assert_eq!(
+            imported("_RNvNtCsLJi3jawBlv_16ornis_gpu_shader3abi12gpu_dot3_xyz"),
+            "gpu_dot3_xyz"
+        );
+        assert_eq!(
+            imported("_RNvNtCshEXr42qLEY2_16ornis_gpu_shader3abi15gpu_length3_xyz"),
+            "gpu_length3_xyz"
+        );
     }
 
     /// A generated artifact must not depend on rustc's environment hash.

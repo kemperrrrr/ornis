@@ -19,7 +19,7 @@ use crate::parse::{BasicBlock, Instr, Operand, Ty};
 pub(super) fn zero_of(ty: Ty) -> Result<naga::Expression, TranslateError> {
     let literal = match ty {
         Ty::Float => naga::Literal::F32(0.0),
-        Ty::I32 => naga::Literal::U32(0),
+        Ty::I32 | Ty::I24 => naga::Literal::U32(0),
         Ty::I1 => naga::Literal::Bool(false),
         _ => return Err(TranslateError::unsupported()),
     };

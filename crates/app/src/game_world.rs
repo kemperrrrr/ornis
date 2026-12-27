@@ -480,6 +480,20 @@ impl<Role: SceneRole> GameWorld<Role> {
         self.ensure_render_lights().environment_weight = Some(weight);
     }
 
+    /// Records the directory of the scene file this world was loaded from.
+    ///
+    /// Relative HDRI paths resolve beside that file. `None` clears the
+    /// directory, so a text load does not keep the previous file's folder.
+    pub fn set_loaded_scene_file(&mut self, path: Option<&std::path::Path>) {
+        let dir = path
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf);
+        self.engine
+            .world_mut()
+            .resources_mut()
+            .insert(ornis_render::SkySceneDir(dir));
+    }
+
     /// Places `value` into the world.
     ///
     /// [`DirectionalLight`] is appended as that one light. A world with no

@@ -65,7 +65,9 @@
 //! infinity (WGSL has no literal for either), a `bool` that is one byte wide
 //! in the IR, `i8` values (a byte is carried as a zero-extended word, which is
 //! what lets `switch i8` dispatch on one and make a `switch` whose every arm
-//! returns terminal), a `freeze` (its operand: the translator never invents
+//! returns terminal), `i24` values LLVM emits for a narrowed
+//! `llvm.bitreverse` (carried as a zero-extended word; the reverse is WGSL
+//! `reverseBits` shifted back into those 24 bits), a `freeze` (its operand: the translator never invents
 //! poison), the `llvm.scmp`/`llvm.ucmp` three-way compare (two `select`s
 //! yielding `-1`, `0`, or `1`), and instruction flags such as `nneg`, which
 //! are hints rather than types. Everything else is rejected with the

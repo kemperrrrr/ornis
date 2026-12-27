@@ -64,7 +64,7 @@ impl Renderer3D {
         )
     }
 
-    fn store_ibl_params(&self, queue: &wgpu::Queue) {
+    pub(crate) fn store_ibl_params(&self, queue: &wgpu::Queue) {
         let weight = Self::resolve_ibl_weight(
             self.ibl_weight_explicit
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -100,7 +100,7 @@ impl Renderer3D {
         }
     }
 
-    fn rebind_ibl_groups(&mut self, device: &wgpu::Device) {
+    pub(crate) fn rebind_ibl_groups(&mut self, device: &wgpu::Device) {
         self.rebind_forward_ibl(device);
         self.rebind_legacy_pbr_ibl(device);
     }

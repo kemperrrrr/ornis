@@ -17,6 +17,9 @@ basisu = { version = "0.1", default-features = false, features = ["std"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 texture2ddecoder = "0.1.2"
 thiserror = "2.0"
+# Radiance HDR / OpenEXR environment maps (#157). PNG/JPEG stay out: this
+# crate already owns those paths through the material image types.
+image = { version = "0.25", default-features = false, features = ["hdr", "exr"] }
 
 [lints]
 workspace = true
