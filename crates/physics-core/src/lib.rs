@@ -20,6 +20,8 @@ pub mod invariants;
 pub mod joint;
 /// Geometric primitives (AABB, Ray, RaycastHit).
 pub mod math;
+/// Shared solver-migration validation, event state, and joint-remap helpers.
+pub mod migration;
 /// Trigger overlap and fracture event types.
 pub mod trigger;
 

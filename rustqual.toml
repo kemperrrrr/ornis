@@ -137,6 +137,7 @@ paths = [
     "crates/assets/**",
     "crates/animation/**",
     "crates/physics-core/**",   # Physics core types, shapes, collision & broadphase
+    "crates/physics-articulated/**", # Featherstone ABA articulated-body engine
     "crates/physics-gpu-avbd/**",
     "crates/physics/**",
     "crates/render/**",
@@ -214,6 +215,7 @@ ornis_gameplay = "domain"
 ornis_assets = "domain"
 ornis_animation = "domain"
 ornis_physics_core = "domain"
+ornis_physics_articulated = "domain"
 ornis_physics_gpu_avbd = "domain"
 ornis_physics = "domain"
 ornis_render = "domain"

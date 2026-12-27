@@ -19,3 +19,6 @@ pub mod gjk;
 pub mod hull_tool;
 /// Collision shapes with AABB projection and inertia tensors.
 pub mod shape;
+
+/// Analytic raycasts against shapes and rigid bodies.
+pub mod raycast;

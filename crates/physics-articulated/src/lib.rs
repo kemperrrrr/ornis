@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 //! Featherstone articulated-body solver (R6): reduced-coordinate forward
 //! dynamics for jointed mechanisms via the Articulated Body Algorithm (ABA).
 //!
@@ -6,7 +7,7 @@
 //! linkages. This engine integrates the mechanism in generalized coordinates
 //! instead: joint constraints hold by construction (zero drift), and one
 //! O(n) ABA pass yields the exact tree forward dynamics. It is opt-in next
-//! to the maximal-coordinate default described in [`crate::joint`] (the P6
+//! to the maximal-coordinate default described in [`ornis_physics_core::joint`] (the P6
 //! "do not build" verdict is overturned; maximal coordinates remain the
 //! path for contact-coupled scenes): v1 solves free/loaded mechanisms
 //! exactly and leaves contacts to the maximal-coordinate engines.
@@ -40,16 +41,16 @@
 //! # Scope v1 (deliberate, documented)
 //!
 //! - Joints: revolute (1-DOF), fixed/weld (0-DOF), floating base (6-DOF
-//!   root). Every other [`JointKind`](crate::joint::JointKind) —
+//!   root). Every other [`JointKind`](ornis_physics_core::joint::JointKind) —
 //!   ball/spherical, prismatic, distance, rope, spring, wheel, gear,
 //!   six-DOF, free motor — is rejected by [`PhysicsEngine::add_joint`] with
-//!   [`JointError::Unsupported`](crate::errors::JointError::Unsupported),
+//!   [`JointError::Unsupported`](ornis_physics_core::errors::JointError::Unsupported),
 //!   never silently mis-solved.
 //! - Gravity, per-joint viscous damping plus a smooth Coulomb term, and
-//!   actuation through the shared [`JointMotor`](crate::joint::JointMotor)
+//!   actuation through the shared [`JointMotor`](ornis_physics_core::joint::JointMotor)
 //!   drive (velocity/position/servo torque forms; legacy
-//!   [`RevoluteMotor`](crate::joint::RevoluteMotor) converts via
-//!   [`RevoluteMotor::as_general`](crate::joint::RevoluteMotor::as_general)).
+//!   [`RevoluteMotor`](ornis_physics_core::joint::RevoluteMotor) converts via
+//!   [`RevoluteMotor::as_general`](ornis_physics_core::joint::RevoluteMotor::as_general)).
 //!   A position/servo motor on the floating root tethers the base to the
 //!   pose captured when the motor was set (the fixed-vs-floating path).
 //! - Joint frames are translation-only: the joint frame inherits the parent
@@ -82,16 +83,17 @@
 
 use glam::{Mat3, Quat, Vec3};
 
-use crate::body::{BodyHandle, BodyType, RigidBody};
-use crate::engine::joints::quat_twist;
-use crate::engine::{PhysicsEngine, raycast_shape_hit};
-use crate::errors::{JointError, QueryError};
-use crate::joint::{
+use ornis_physics_core::body::{BodyHandle, BodyType, RigidBody};
+use ornis_physics_core::collision::raycast::raycast_shape_hit;
+use ornis_physics_core::engine::PhysicsEngine;
+use ornis_physics_core::errors::{JointError, QueryError};
+use ornis_physics_core::joint::quat_twist;
+use ornis_physics_core::joint::{
     JointHandle, JointKind, JointMotor, MotorKind, MotorModel, ResolvedJoint, RevoluteLimit,
     RevoluteMotor, resolve_joint,
 };
-use crate::math::{Ray, RaycastHit};
-use crate::migration::{JointReference, validate_joint, validate_motor};
+use ornis_physics_core::math::{Ray, RaycastHit};
+use ornis_physics_core::migration::{JointReference, validate_joint, validate_motor};
 
 /// Spatial vector length: angular block then linear block.
 ///
@@ -100,6 +102,7 @@ use crate::migration::{JointReference, validate_joint, validate_motor};
 /// linear-first [`crate::avbd::SPATIAL_DOF`]; the count is the same six
 /// rigid-body degrees of freedom, kept local so this solver does not
 /// import the other.
+const HALF: f32 = 0.5;
 const SPATIAL_DOF: usize = 6;
 /// Columns of [`solve6`]'s augmented matrix: one spatial row plus the RHS.
 const AUGMENTED_COLS: usize = SPATIAL_DOF + 1;
@@ -333,7 +336,7 @@ pub enum BaseJoint {
 /// orientation (translation-only frames, see the module docs); `q_off` is
 /// the constant parent-to-child rotation at assembly.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum LinkJoint {
+pub enum LinkJoint {
     /// Welded: no generalized coordinate. With a parent, the constant
     /// assembly offset; without one, the link parks at its pose.
     Fixed {
@@ -365,7 +368,7 @@ pub(crate) enum LinkJoint {
         /// Travel window (rad, relative to assembly).
         limit: Option<RevoluteLimit>,
         /// Spec velocity motor, generalized (from
-        /// [`RevoluteMotor::as_general`](crate::joint::RevoluteMotor::as_general)).
+        /// [`RevoluteMotor::as_general`](ornis_physics_core::joint::RevoluteMotor::as_general)).
         spec_motor: Option<JointMotor>,
     },
     /// Free base (roots only): no parent, 6-DOF state lives in the body.
@@ -376,35 +379,35 @@ pub(crate) enum LinkJoint {
 /// the [`PhysicsEngine`] registry) plus the constant joint frames and the
 /// generalized coordinates when jointed.
 #[derive(Debug, Clone)]
-pub(crate) struct Link {
+pub struct Link {
     /// Pose/velocity/mass state (position is the COM, orientation the link
     /// frame — the ABA link frame by construction).
-    pub(crate) body: RigidBody,
+    pub body: RigidBody,
     /// Parent link, or `None` for a world-attached root.
-    pub(crate) parent: Option<usize>,
+    pub parent: Option<usize>,
     /// Attachment model.
-    pub(crate) joint: LinkJoint,
+    pub joint: LinkJoint,
     /// Original joint spec (migration payload, unused by the solve).
     spec: Option<JointKind>,
     /// Assembly reference (migration payload, unused by the solve).
     reference: JointReference,
     /// Generalized position (revolute: rad from assembly; else unused).
-    pub(crate) q: f32,
+    pub q: f32,
     /// Generalized velocity (revolute: rad/s; else unused).
-    pub(crate) qd: f32,
+    pub qd: f32,
     /// Motor override from `set_joint_motor` (`None` = spec motor applies).
     /// On a floating root this must hold a position/servo tether.
-    pub(crate) servo: Option<JointMotor>,
+    pub servo: Option<JointMotor>,
     /// Tether target position (world) for a floating root, captured when
     /// the tether motor was set.
-    pub(crate) tether_pos: Vec3,
+    pub tether_pos: Vec3,
     /// Tether target orientation for a floating root, captured when the
     /// tether motor was set.
-    pub(crate) tether_quat: Quat,
+    pub tether_quat: Quat,
     /// Viscous damping torque per rad/s (`>= 0`).
-    pub(crate) damping: f32,
+    pub damping: f32,
     /// Smooth Coulomb friction torque budget (`>= 0`).
-    pub(crate) friction: f32,
+    pub friction: f32,
 }
 
 /// Coulomb smoothing scale (rad/s): `tanh(qd / SMOOTH)` blends static into
@@ -453,6 +456,38 @@ pub struct FeatherstoneEngine {
     ext_impulses: Vec<(usize, Vec3, Vec3)>,
 }
 
+struct AbaWorkspace {
+    xup: Vec<SpatialTransform>,
+    s_sub: Vec<S6>,
+    vel: Vec<S6>,
+    c_j: Vec<S6>,
+    ia: Vec<M6>,
+    pa: Vec<S6>,
+    u_mat: Vec<S6>,
+    den: Vec<f32>,
+    uu: Vec<f32>,
+}
+
+impl AbaWorkspace {
+    fn new(n: usize) -> Self {
+        let identity_x = SpatialTransform {
+            e: Mat3::IDENTITY,
+            r: Vec3::ZERO,
+        };
+        Self {
+            xup: vec![identity_x; n],
+            s_sub: vec![[0.0; SPATIAL_DOF]; n],
+            vel: vec![[0.0; SPATIAL_DOF]; n],
+            c_j: vec![[0.0; SPATIAL_DOF]; n],
+            ia: vec![[[0.0; SPATIAL_DOF]; SPATIAL_DOF]; n],
+            pa: vec![[0.0; SPATIAL_DOF]; n],
+            u_mat: vec![[0.0; SPATIAL_DOF]; n],
+            den: vec![0.0; n],
+            uu: vec![0.0; n],
+        }
+    }
+}
+
 impl FeatherstoneEngine {
     /// Empty engine with the given world-space gravity acceleration.
     /// Non-finite gravity folds to zero (never a NaN source downstream).
@@ -496,21 +531,21 @@ impl FeatherstoneEngine {
     /// constants and the live state.
     #[cfg(feature = "gpu")]
     // qual:allow(dry, boilerplate) reason: "crate-internal view of the chain state for GPU staging; exposing the field would widen the invariant surface"
-    pub(crate) fn links_view(&self) -> &[Link] {
+    pub fn links_view(&self) -> &[Link] {
         &self.links
     }
 
     /// Mutable links for the GPU chain state write-back.
     #[cfg(feature = "gpu")]
     // qual:allow(dry, boilerplate) reason: "crate-internal view of the chain state for GPU staging; exposing the field would widen the invariant surface"
-    pub(crate) fn links_view_mut(&mut self) -> &mut [Link] {
+    pub fn links_view_mut(&mut self) -> &mut [Link] {
         &mut self.links
     }
 
     /// Outward traversal order of the chain (parents first).
     #[cfg(feature = "gpu")]
     // qual:allow(dry, boilerplate) reason: "crate-internal view of the chain state for GPU staging; exposing the field would widen the invariant surface"
-    pub(crate) fn order_view(&self) -> &[usize] {
+    pub fn order_view(&self) -> &[usize] {
         &self.order
     }
 
@@ -765,8 +800,11 @@ impl FeatherstoneEngine {
 
     /// Forward kinematics of link `i` from its parent pose and `q`.
     fn fk_pose(&self, i: usize) -> (Vec3, Quat) {
-        let link = &self.links[i];
         let (pp, qp) = self.parent_pose(i);
+        Self::fk_pose_from_parent(&self.links[i], pp, qp)
+    }
+
+    fn fk_pose_from_parent(link: &Link, pp: Vec3, qp: Quat) -> (Vec3, Quat) {
         match link.joint {
             LinkJoint::Fixed { rel_pos, rel_quat } => {
                 if link.parent.is_none() {
@@ -786,7 +824,8 @@ impl FeatherstoneEngine {
                 if link.parent.is_none() {
                     (link.body.position, link.body.orientation)
                 } else {
-                    let r = Quat::from_axis_angle(axis, link.q);
+                    let (s, c) = (HALF * link.q).sin_cos();
+                    let r = Quat::from_xyzw(axis.x * s, axis.y * s, axis.z * s, c);
                     (pp + qp * (r_pj + r * s0), qp * r * q_off)
                 }
             }
@@ -804,8 +843,10 @@ impl FeatherstoneEngine {
                 s0,
                 ..
             } => {
-                let r = Quat::from_axis_angle(axis, link.q);
-                let e = Mat3::from_quat(q_off.conjugate() * Quat::from_axis_angle(axis, -link.q));
+                let (s, c) = (HALF * link.q).sin_cos();
+                let r = Quat::from_xyzw(axis.x * s, axis.y * s, axis.z * s, c);
+                let r_inv = Quat::from_xyzw(-axis.x * s, -axis.y * s, -axis.z * s, c);
+                let e = Mat3::from_quat(q_off.conjugate() * r_inv);
                 SpatialTransform {
                     e,
                     r: r_pj + r * s0,
@@ -833,6 +874,16 @@ impl FeatherstoneEngine {
     /// Re-sync revolute `q` from the live poses (host teleports through
     /// `get_body_mut` take effect here): raw assembly-relative twist,
     /// unwrapped against the previous `q` so continuous spinning survives.
+    fn can_step(&self, dt: f32) -> bool {
+        dt.is_finite() && dt > 0.0 && !self.links.is_empty()
+    }
+
+    fn step_unchecked(&mut self, dt: f32) {
+        self.resync_coordinates();
+        let acc = self.aba(dt);
+        self.integrate(&acc, dt);
+    }
+
     fn resync_coordinates(&mut self) {
         for i in 0..self.links.len() {
             let (axis, reference) = match self.links[i].joint {
@@ -852,163 +903,172 @@ impl FeatherstoneEngine {
         }
     }
 
+    fn aba_outward_link(&self, i: usize, ws: &mut AbaWorkspace, h: f32) {
+        ws.xup[i] = self.xup(i);
+        ws.s_sub[i] = self.joint_subspace(i);
+        let link = &self.links[i];
+        let v_parent = self.parent_spatial_vel(i, &ws.vel);
+        let v = Self::link_spatial_velocity(link, &ws.xup[i], &v_parent, &ws.s_sub[i]);
+        let rot = Mat3::from_quat(link.body.orientation);
+        let bias = self.ext_bias(i, &rot, h);
+        Self::aba_outward_store((link, self.gravity, i), v, &bias, ws);
+    }
+
+    fn aba_outward_store(ctx: (&Link, Vec3, usize), v: S6, bias: &S6, ws: &mut AbaWorkspace) {
+        let (link, gravity, i) = ctx;
+        let rot = Mat3::from_quat(link.body.orientation);
+        ws.vel[i] = v;
+        let mut vj = [0.0; SPATIAL_DOF];
+        if matches!(link.joint, LinkJoint::Revolute { .. }) {
+            for k in 0..SPATIAL_DOF {
+                vj[k] = ws.s_sub[i][k] * link.qd;
+            }
+        }
+        ws.c_j[i] = cross_motion(&v, &vj);
+        let inertia = link_inertia(link.body.inertia, link.body.mass);
+        let iv = mat_vec(&inertia, &v);
+        let mut p = cross_force(&v, &iv);
+        let f_ext = pack(
+            rot.transpose() * link.body.torque,
+            rot.transpose() * (link.body.mass * gravity),
+        );
+        for k in 0..SPATIAL_DOF {
+            p[k] -= f_ext[k] + bias[k];
+        }
+        ws.ia[i] = inertia;
+        ws.pa[i] = p;
+    }
+
+    fn aba_inward_revolute(&self, i: usize, ws: &mut AbaWorkspace, h: f32) {
+        let (u_vec, d) = Self::aba_revolute_inertia(&ws.ia[i], &ws.s_sub[i]);
+        let tau = self.joint_torque(i, d, h);
+        Self::aba_apply_revolute_update(i, u_vec, d, tau, ws);
+    }
+
+    fn aba_revolute_inertia(ia: &M6, s_sub: &S6) -> (S6, f32) {
+        let u_vec = mat_vec(ia, s_sub);
+        let d = dot6(s_sub, &u_vec).max(MIN_JOINT_INERTIA);
+        (u_vec, d)
+    }
+
+    fn aba_apply_revolute_update(i: usize, u_vec: S6, d: f32, tau: f32, ws: &mut AbaWorkspace) {
+        let u = tau - dot6(&ws.s_sub[i], &ws.pa[i]);
+        for r in 0..SPATIAL_DOF {
+            for c in 0..SPATIAL_DOF {
+                ws.ia[i][r][c] -= u_vec[r] * u_vec[c] / d;
+            }
+        }
+        let iac = mat_vec(&ws.ia[i], &ws.c_j[i]);
+        for k in 0..SPATIAL_DOF {
+            ws.pa[i][k] += iac[k] + u_vec[k] * (u / d);
+        }
+        ws.u_mat[i] = u_vec;
+        ws.den[i] = d;
+        ws.uu[i] = u;
+    }
+
+    fn aba_propagate_to_parent(parent: Option<usize>, i: usize, ws: &mut AbaWorkspace) {
+        let Some(p) = parent else {
+            return;
+        };
+        let x = mat_of_transform(&ws.xup[i]);
+        let acc = mat_t_mul(&x, &mat_mul(&ws.ia[i], &x));
+        for r in 0..SPATIAL_DOF {
+            for c in 0..SPATIAL_DOF {
+                ws.ia[p][r][c] += acc[r][c];
+            }
+        }
+        let pf = apply_force_t(&ws.xup[i], &ws.pa[i]);
+        for k in 0..SPATIAL_DOF {
+            ws.pa[p][k] += pf[k];
+        }
+    }
+
+    fn aba_inward_link(&self, i: usize, ws: &mut AbaWorkspace, h: f32) {
+        matches!(self.links[i].joint, LinkJoint::Revolute { .. })
+            .then(|| self.aba_inward_revolute(i, ws, h));
+        Self::aba_propagate_to_parent(self.links[i].parent, i, ws);
+    }
+
+    fn zero_s6() -> S6 {
+        [0.0; SPATIAL_DOF]
+    }
+
+    fn aba_acc_link(&self, i: usize, ws: &AbaWorkspace, acc: &mut [S6], a_link: &mut [S6]) {
+        let tether = match self.links[i].joint {
+            LinkJoint::Floating => self.base_tether(i, &ws.ia[i]),
+            _ => Self::zero_s6(),
+        };
+        Self::aba_acc_store((&self.links[i], i), &tether, ws, acc, a_link);
+    }
+
+    fn aba_acc_store(
+        ctx: (&Link, usize),
+        tether: &S6,
+        ws: &AbaWorkspace,
+        acc: &mut [S6],
+        a_link: &mut [S6],
+    ) {
+        let (link, i) = ctx;
+        let a_in = match link.parent {
+            Some(p) => apply_motion(&ws.xup[i], &a_link[p]),
+            None => [0.0; SPATIAL_DOF],
+        };
+        match link.joint {
+            LinkJoint::Revolute { .. } => {
+                let mut ac = [0.0; SPATIAL_DOF];
+                for k in 0..SPATIAL_DOF {
+                    ac[k] = a_in[k] + ws.c_j[i][k];
+                }
+                let qdd = (ws.uu[i] - dot6(&ws.u_mat[i], &ac)) / ws.den[i];
+                acc[i][0] = qdd;
+                let mut a = ac;
+                for k in 0..SPATIAL_DOF {
+                    a[k] += ws.s_sub[i][k] * qdd;
+                }
+                a_link[i] = a;
+            }
+            LinkJoint::Fixed { .. } => {
+                a_link[i] = a_in;
+            }
+            LinkJoint::Floating => {
+                let ia_in = mat_vec(&ws.ia[i], &a_in);
+                let mut u = [0.0; SPATIAL_DOF];
+                for k in 0..SPATIAL_DOF {
+                    u[k] = tether[k] - ws.pa[i][k] - ia_in[k];
+                }
+                let qdd = solve6(&ws.ia[i], &u);
+                acc[i] = qdd;
+                let mut a = a_in;
+                for k in 0..SPATIAL_DOF {
+                    a[k] += qdd[k];
+                }
+                a_link[i] = a;
+            }
+        }
+    }
+
     /// One ABA solve at `(q, qd)`: returns generalized accelerations in
     /// link order (revolute scalar in `[0]`; floating root full 6D).
     fn aba(&self, h: f32) -> Vec<S6> {
-        let n = self.links.len();
-        let identity_x = SpatialTransform {
-            e: Mat3::IDENTITY,
-            r: Vec3::ZERO,
-        };
-        let mut xup = vec![identity_x; n];
-        let mut s_sub = vec![[0.0; SPATIAL_DOF]; n];
-        let mut vel = vec![[0.0; SPATIAL_DOF]; n];
-        let mut c_j = vec![[0.0; SPATIAL_DOF]; n];
-        let mut ia = vec![[[0.0; SPATIAL_DOF]; SPATIAL_DOF]; n];
-        let mut pa = vec![[0.0; SPATIAL_DOF]; n];
-        let mut u_mat = vec![[0.0; SPATIAL_DOF]; n];
-        let mut den = vec![0.0; n];
-        let mut uu = vec![0.0; n];
-        let zero = [0.0; SPATIAL_DOF];
-
-        // Pass 1 — outward kinematics + bias forces.
-        for &i in &self.order {
-            xup[i] = self.xup(i);
-            s_sub[i] = self.joint_subspace(i);
-            let link = &self.links[i];
-            let v_parent = match link.parent {
-                Some(p) => vel[p],
-                None => zero,
-            };
-            let rot = Mat3::from_quat(link.body.orientation);
-            let v = match link.joint {
-                // Body velocities are world-frame; the root subspace is the
-                // body frame.
-                LinkJoint::Floating => pack(
-                    rot.transpose() * link.body.angular_velocity,
-                    rot.transpose() * link.body.velocity,
-                ),
-                _ => {
-                    let xp = apply_motion(&xup[i], &v_parent);
-                    let mut s = [0.0; SPATIAL_DOF];
-                    for k in 0..SPATIAL_DOF {
-                        s[k] = xp[k] + s_sub[i][k] * link.qd;
-                    }
-                    s
-                }
-            };
-            vel[i] = v;
-            // Joint velocity across the joint (zero for welds/roots).
-            let mut vj = [0.0; SPATIAL_DOF];
-            if matches!(link.joint, LinkJoint::Revolute { .. }) {
-                for k in 0..SPATIAL_DOF {
-                    vj[k] = s_sub[i][k] * link.qd;
-                }
-            }
-            c_j[i] = cross_motion(&v, &vj);
-            let inertia = link_inertia(link.body.inertia, link.body.mass);
-            let iv = mat_vec(&inertia, &v);
-            let mut p = cross_force(&v, &iv);
-            // External force: gravity at the COM plus the consumed torque
-            // and the pending external impulses (§10.4), which ride the
-            // bias force as `impulse / dt` for exactly one step.
-            let f_ext = pack(
-                rot.transpose() * link.body.torque,
-                rot.transpose() * (link.body.mass * self.gravity),
-            );
-            let bias = self.ext_bias(i, &rot, h);
-            for k in 0..SPATIAL_DOF {
-                p[k] -= f_ext[k] + bias[k];
-            }
-            ia[i] = inertia;
-            pa[i] = p;
-        }
-
-        // Pass 2 — inward articulated inertia.
-        for &i in self.order.iter().rev() {
-            if matches!(self.links[i].joint, LinkJoint::Revolute { .. }) {
-                let u_vec = mat_vec(&ia[i], &s_sub[i]);
-                let d = dot6(&s_sub[i], &u_vec).max(MIN_JOINT_INERTIA);
-                let tau = self.joint_torque(i, d, h);
-                let u = tau - dot6(&s_sub[i], &pa[i]);
-                // Articulated update: IA -= U U'/D.
-                for r in 0..SPATIAL_DOF {
-                    for c in 0..SPATIAL_DOF {
-                        ia[i][r][c] -= u_vec[r] * u_vec[c] / d;
-                    }
-                }
-                // pA += IA_a c_J + U u/D.
-                let iac = mat_vec(&ia[i], &c_j[i]);
-                for k in 0..SPATIAL_DOF {
-                    pa[i][k] += iac[k] + u_vec[k] * (u / d);
-                }
-                u_mat[i] = u_vec;
-                den[i] = d;
-                uu[i] = u;
-            }
-            let Some(p) = self.links[i].parent else {
-                continue;
-            };
-            let x = mat_of_transform(&xup[i]);
-            let acc = mat_t_mul(&x, &mat_mul(&ia[i], &x));
-            for r in 0..SPATIAL_DOF {
-                for c in 0..SPATIAL_DOF {
-                    ia[p][r][c] += acc[r][c];
-                }
-            }
-            let pf = apply_force_t(&xup[i], &pa[i]);
-            for k in 0..SPATIAL_DOF {
-                pa[p][k] += pf[k];
-            }
-        }
-
-        // Pass 3 — outward accelerations.
-        let mut acc = vec![[0.0; SPATIAL_DOF]; n];
-        let mut a_link = vec![[0.0; SPATIAL_DOF]; n];
-        for &i in &self.order {
-            let a_in = match self.links[i].parent {
-                Some(p) => apply_motion(&xup[i], &a_link[p]),
-                None => zero,
-            };
-            match self.links[i].joint {
-                LinkJoint::Revolute { .. } => {
-                    let mut ac = [0.0; SPATIAL_DOF];
-                    for k in 0..SPATIAL_DOF {
-                        ac[k] = a_in[k] + c_j[i][k];
-                    }
-                    let qdd = (uu[i] - dot6(&u_mat[i], &ac)) / den[i];
-                    acc[i][0] = qdd;
-                    let mut a = ac;
-                    for k in 0..SPATIAL_DOF {
-                        a[k] += s_sub[i][k] * qdd;
-                    }
-                    a_link[i] = a;
-                }
-                LinkJoint::Fixed { .. } => {
-                    a_link[i] = a_in;
-                }
-                LinkJoint::Floating => {
-                    let tether = self.base_tether(i, &ia[i]);
-                    let ia_in = mat_vec(&ia[i], &a_in);
-                    let mut u = [0.0; SPATIAL_DOF];
-                    for k in 0..SPATIAL_DOF {
-                        u[k] = tether[k] - pa[i][k] - ia_in[k];
-                    }
-                    let qdd = solve6(&ia[i], &u);
-                    acc[i] = qdd;
-                    let mut a = a_in;
-                    for k in 0..SPATIAL_DOF {
-                        a[k] += qdd[k];
-                    }
-                    a_link[i] = a;
-                }
-            }
-        }
+        let mut ws = AbaWorkspace::new(self.links.len());
+        self.order
+            .iter()
+            .for_each(|&i| self.aba_outward_link(i, &mut ws, h));
+        self.order
+            .iter()
+            .rev()
+            .for_each(|&i| self.aba_inward_link(i, &mut ws, h));
+        let mut acc = vec![[0.0; SPATIAL_DOF]; self.links.len()];
+        let mut a_link = vec![[0.0; SPATIAL_DOF]; self.links.len()];
+        self.order
+            .iter()
+            .for_each(|&i| self.aba_acc_link(i, &ws, &mut acc, &mut a_link));
         acc
     }
 
     /// Joint torque for a revolute link: damping + smooth friction + the
-    /// effective (override-or-spec) [`JointMotor`](crate::joint::JointMotor)
+    /// effective (override-or-spec) [`JointMotor`](ornis_physics_core::joint::JointMotor)
     /// drive in torque form (`D` is the articulated inertia about the
     /// joint, so `1/D` is the drive's inverse effective mass).
     fn joint_torque(&self, i: usize, d: f32, h: f32) -> f32 {
@@ -1092,91 +1152,127 @@ impl FeatherstoneEngine {
         pack(rot.transpose() * n_world, rot.transpose() * f_world)
     }
 
-    /// Integrate `(q, qd)` semi-implicitly and write poses/velocities back.
-    fn integrate(&mut self, acc: &[S6], h: f32) {
-        for (i, a) in acc.iter().enumerate() {
-            match self.links[i].joint {
-                LinkJoint::Revolute { limit, .. } => {
-                    self.links[i].qd += h * a[0];
-                    self.links[i].q += h * self.links[i].qd;
-                    if let Some(lim) = limit {
-                        if self.links[i].q < lim.min {
-                            self.links[i].q = lim.min;
-                            if self.links[i].qd < 0.0 {
-                                self.links[i].qd = 0.0;
-                            }
-                        } else if self.links[i].q > lim.max {
-                            self.links[i].q = lim.max;
-                            if self.links[i].qd > 0.0 {
-                                self.links[i].qd = 0.0;
-                            }
+    fn integrate_one_link(link: &mut Link, a: &S6, h: f32) {
+        match link.joint {
+            LinkJoint::Revolute { limit, .. } => {
+                link.qd += h * a[0];
+                link.q += h * link.qd;
+                if let Some(lim) = limit {
+                    if link.q < lim.min {
+                        link.q = lim.min;
+                        if link.qd < 0.0 {
+                            link.qd = 0.0;
+                        }
+                    } else if link.q > lim.max {
+                        link.q = lim.max;
+                        if link.qd > 0.0 {
+                            link.qd = 0.0;
                         }
                     }
                 }
-                LinkJoint::Fixed { .. } => {}
-                LinkJoint::Floating => {
-                    let rot = Mat3::from_quat(self.links[i].body.orientation);
-                    let w = self.links[i].body.angular_velocity + h * (rot * ang(a));
-                    let v = self.links[i].body.velocity + h * (rot * lin(a));
-                    self.links[i].body.angular_velocity = w;
-                    self.links[i].body.velocity = v;
-                    self.links[i].body.position += h * v;
-                    self.links[i].body.orientation =
-                        integrate_quat(self.links[i].body.orientation, w, h);
+            }
+            LinkJoint::Fixed { .. } => {}
+            LinkJoint::Floating => {
+                let rot = Mat3::from_quat(link.body.orientation);
+                let w = link.body.angular_velocity + h * (rot * Vec3::new(a[0], a[1], a[2]));
+                let v = link.body.velocity + h * (rot * Vec3::new(a[3], a[4], a[5]));
+                link.body.angular_velocity = w;
+                link.body.velocity = v;
+                link.body.position += h * v;
+                let omega = w.length();
+                if omega >= ANGULAR_SPEED_FLOOR {
+                    let ax = w / omega;
+                    let (s, c) = (HALF * omega * h).sin_cos();
+                    link.body.orientation = (Quat::from_xyzw(ax.x * s, ax.y * s, ax.z * s, c)
+                        * link.body.orientation)
+                        .normalize();
                 }
             }
         }
-        // Forward kinematics into poses.
-        let order = self.order.clone();
-        for &i in &order {
-            if matches!(
-                self.links[i].joint,
-                LinkJoint::Fixed { .. } | LinkJoint::Revolute { .. }
-            ) && self.links[i].parent.is_some()
-            {
-                let (p, q) = self.fk_pose(i);
-                self.links[i].body.position = p;
-                self.links[i].body.orientation = q;
+    }
+
+    fn needs_fk_pose(&self, i: usize) -> bool {
+        matches!(
+            self.links[i].joint,
+            LinkJoint::Fixed { .. } | LinkJoint::Revolute { .. }
+        ) && self.links[i].parent.is_some()
+    }
+
+    fn write_fk_pose(&mut self, i: usize) {
+        let (p, q) = self.fk_pose(i);
+        self.links[i].body.position = p;
+        self.links[i].body.orientation = q;
+    }
+
+    fn apply_fk_pose_if_child(&mut self, i: usize) {
+        self.needs_fk_pose(i).then(|| self.write_fk_pose(i));
+    }
+
+    fn link_spatial_velocity(link: &Link, x: &SpatialTransform, v_parent: &S6, s: &S6) -> S6 {
+        let rot = Mat3::from_quat(link.body.orientation);
+        match link.joint {
+            LinkJoint::Floating => {
+                let w = rot.transpose() * link.body.angular_velocity;
+                let v = rot.transpose() * link.body.velocity;
+                [w.x, w.y, w.z, v.x, v.y, v.z]
+            }
+            _ => {
+                let v_ang = Vec3::new(v_parent[0], v_parent[1], v_parent[2]);
+                let v_lin = Vec3::new(v_parent[3], v_parent[4], v_parent[5]);
+                let w = x.e * v_ang;
+                let v = x.e * (v_lin - x.r.cross(v_ang));
+                let xp = [w.x, w.y, w.z, v.x, v.y, v.z];
+                let mut out = [0.0; SPATIAL_DOF];
+                for k in 0..SPATIAL_DOF {
+                    out[k] = xp[k] + s[k] * link.qd;
+                }
+                out
             }
         }
-        // Velocity propagation at the new state.
-        let mut vel = vec![[0.0; SPATIAL_DOF]; self.links.len()];
-        for &i in &order {
-            let x = self.xup(i);
-            let v_parent = match self.links[i].parent {
-                Some(p) => vel[p],
-                None => [0.0; SPATIAL_DOF],
-            };
-            let link = &self.links[i];
-            let rot = Mat3::from_quat(link.body.orientation);
-            let v = match link.joint {
-                // Spatial velocities are link-frame (children propagate
-                // through `xup`); the root's world velocities rotate in.
-                LinkJoint::Floating => pack(
-                    rot.transpose() * link.body.angular_velocity,
-                    rot.transpose() * link.body.velocity,
-                ),
-                _ => {
-                    let xp = apply_motion(&x, &v_parent);
-                    let s = self.joint_subspace(i);
-                    let mut out = [0.0; SPATIAL_DOF];
-                    for k in 0..SPATIAL_DOF {
-                        out[k] = xp[k] + s[k] * link.qd;
-                    }
-                    out
-                }
-            };
-            vel[i] = v;
-            // Body velocities are world-frame (like every other engine).
-            self.links[i].body.angular_velocity = rot * ang(&v);
-            self.links[i].body.velocity = rot * lin(&v);
+    }
+
+    fn write_world_velocity(link: &mut Link, v: &S6) {
+        let rot = Mat3::from_quat(link.body.orientation);
+        link.body.angular_velocity = rot * Vec3::new(v[0], v[1], v[2]);
+        link.body.velocity = rot * Vec3::new(v[3], v[4], v[5]);
+    }
+
+    fn parent_spatial_vel(&self, i: usize, vel: &[S6]) -> S6 {
+        match self.links[i].parent {
+            Some(p) => vel[p],
+            None => [0.0; SPATIAL_DOF],
         }
-        // Consumed torques clear (body-torque parity with the other engines);
-        // the external impulse channel (§10.4) is one-shot the same way.
+    }
+
+    fn propagate_one_velocity(&mut self, i: usize, vel: &mut [S6]) {
+        let x = self.xup(i);
+        let v_parent = self.parent_spatial_vel(i, vel);
+        let s = self.joint_subspace(i);
+        let v = Self::link_spatial_velocity(&self.links[i], &x, &v_parent, &s);
+        vel[i] = v;
+        Self::write_world_velocity(&mut self.links[i], &v);
+    }
+
+    fn clear_step_inputs(&mut self) {
         for link in &mut self.links {
             link.body.torque = Vec3::ZERO;
         }
         self.ext_impulses.clear();
+    }
+
+    /// Integrate `(q, qd)` semi-implicitly and write poses/velocities back.
+    fn integrate(&mut self, acc: &[S6], h: f32) {
+        self.links
+            .iter_mut()
+            .zip(acc.iter())
+            .for_each(|(link, a)| Self::integrate_one_link(link, a, h));
+        let order = self.order.clone();
+        order.iter().for_each(|&i| self.apply_fk_pose_if_child(i));
+        let mut vel = vec![[0.0; SPATIAL_DOF]; self.links.len()];
+        order
+            .iter()
+            .for_each(|&i| self.propagate_one_velocity(i, &mut vel));
+        self.clear_step_inputs();
     }
 
     /// Admit a revolute or fixed joint between two links: resolve frames,
@@ -1288,16 +1384,6 @@ fn clamp_vec(v: Vec3, max: f32) -> Vec3 {
     }
 }
 
-/// Exact exponential-map quaternion integration for world-frame angular
-/// velocity `w` over `h`.
-fn integrate_quat(q: Quat, w: Vec3, h: f32) -> Quat {
-    let omega = w.length();
-    if omega < ANGULAR_SPEED_FLOOR {
-        return q;
-    }
-    (Quat::from_axis_angle(w / omega, omega * h) * q).normalize()
-}
-
 /// Short kind name for `Unsupported` details.
 fn joint_kind_name(kind: &JointKind) -> &'static str {
     match kind {
@@ -1317,12 +1403,7 @@ fn joint_kind_name(kind: &JointKind) -> &'static str {
 
 impl PhysicsEngine for FeatherstoneEngine {
     fn step(&mut self, dt: f32) {
-        if !dt.is_finite() || dt <= 0.0 || self.links.is_empty() {
-            return;
-        }
-        self.resync_coordinates();
-        let acc = self.aba(dt);
-        self.integrate(&acc, dt);
+        self.can_step(dt).then(|| self.step_unchecked(dt));
     }
 
     fn add_body(&mut self, body: RigidBody) -> BodyHandle {
@@ -1432,7 +1513,7 @@ impl PhysicsEngine for FeatherstoneEngine {
     }
 
     fn raycast(&self, ray: Ray, max_dist: f32) -> Result<Option<RaycastHit>, QueryError> {
-        crate::errors::check_ray_input(ray.origin, ray.direction, max_dist)?;
+        ornis_physics_core::errors::check_ray_input(ray.origin, ray.direction, max_dist)?;
         let mut closest: Option<RaycastHit> = None;
         for (i, link) in self.links.iter().enumerate() {
             let inverse = link.body.orientation.conjugate();
@@ -1458,7 +1539,7 @@ impl PhysicsEngine for FeatherstoneEngine {
 
     fn shapecast(
         &self,
-        _shape: &crate::shape::Shape,
+        _shape: &ornis_physics_core::shape::Shape,
         _from: Vec3,
         _to: Vec3,
     ) -> Option<RaycastHit> {
@@ -1471,7 +1552,7 @@ impl PhysicsEngine for FeatherstoneEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::PhysicsEngine;
+    use ornis_physics_core::engine::PhysicsEngine;
 
     /// Test gravity (m/s^2).
     const G: f32 = 9.81;

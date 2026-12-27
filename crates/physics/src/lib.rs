@@ -58,7 +58,7 @@ mod engine_policy_tests;
 
 /// Featherstone articulated-body engine: reduced-coordinate ABA forward
 /// dynamics for jointed mechanisms (R6, opt-in; overturns the P6 verdict).
-pub mod articulated;
+pub use ornis_physics_articulated as articulated;
 /// AVBD rigid-body engine: second [`engine::PhysicsEngine`] implementation
 /// (M1, Genesis-style engine-level modularity).
 pub mod avbd;

@@ -4596,6 +4596,7 @@ dependencies = [
  "ornis-gpu-avbd",
  "ornis-gpu-si",
  "ornis-macros",
+ "ornis-physics-articulated",
  "ornis-physics-core",
  "ornis-physics-gpu-avbd",
  "ornis-schedule",
@@ -4607,6 +4608,15 @@ dependencies = [
  "serde",
  "thiserror 2.0.24",
  "wgpu",
+]
+
+[[package]]
+name = "ornis-physics-articulated"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-core",
+ "ornis-physics-core",
 ]
 
 [[package]]
