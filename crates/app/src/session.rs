@@ -760,6 +760,8 @@ impl EditorSession {
         }
         if changed {
             self.loaded_path = loaded_path;
+            self.world
+                .set_loaded_scene_file(self.loaded_path.as_deref());
         }
         changed
     }
@@ -1118,6 +1120,16 @@ impl EditorSession {
         self.apply_scene(scene, prepared, None)
     }
 
+    /// Records `path` as the file this session loaded.
+    ///
+    /// Relative HDRI paths then resolve beside that file. Startup uses this
+    /// after reading the scene text, because that read does not go through
+    /// [`Self::load_scene_file`].
+    pub fn remember_loaded_scene(&mut self, path: &Path) {
+        self.loaded_path = Some(path.to_path_buf());
+        self.world.set_loaded_scene_file(Some(path));
+    }
+
     /// Writes an already prepared scene into a fresh world and swaps it in
     /// (atomic: the live world is only replaced at the end). `source` is the
     /// file the scene came from, when the load was a file load: a failed
@@ -1213,6 +1225,7 @@ fn apply_scene_into(
     }
     fresh.loaded_format = scene.format;
     fresh.loaded_path = None;
+    fresh.world.set_loaded_scene_file(None);
     fresh.scene_resources = scene.resources.clone();
     fresh.scene_name = scene.name;
     fresh.version = fresh.version.max(version);
@@ -1430,6 +1443,8 @@ impl EditorSession {
         if source.as_deref().is_none_or(|source| source == resolved) {
             self.loaded_format = ornis_assets::SCENE_FORMAT_CURRENT;
             self.loaded_path = Some(resolved.to_path_buf());
+            self.world
+                .set_loaded_scene_file(self.loaded_path.as_deref());
         }
         self.last_saved = Some(SavedFingerprint::capture(resolved));
         Ok(())
@@ -1566,6 +1581,8 @@ impl EditorSession {
         // The swap at the end of `apply_scene` is what keeps the old world
         // intact on failure; this path only runs after it succeeded.
         self.loaded_path = Some(resolved.to_path_buf());
+        self.world
+            .set_loaded_scene_file(self.loaded_path.as_deref());
         // Register only after the world accepted the scene: a failed apply
         // never leaves a stale asset-server entry behind.
         self.world.assets_mut().load_scene(scene, Some(ron));
@@ -4173,6 +4190,10 @@ fn editor_world_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<GameEvent>) {
         Some(ron) => {
             if let Err(e) = world.load_scene_ron(&ron) {
                 eprintln!("ornis: failed to load startup scene: {e}");
+            } else if let Some(path) = watched_scene_path() {
+                // The startup read used this file. Record it so a relative
+                // HDRI resolves beside the scene that is actually loaded.
+                world.remember_loaded_scene(&path);
             }
         }
         None => eprintln!("ornis: no startup scene found, starting with an empty world"),
@@ -5751,6 +5772,25 @@ mod tests {
             !dir.join("editor/scene.ron.tmp").exists(),
             "no temp file left"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_scene_file_publishes_that_file_directory() {
+        let (mut world, dir) = sandboxed_session("sky-dir");
+        let nested = dir.join("editor").join("levels");
+        fs::create_dir_all(&nested).expect("levels");
+        let path = world.scene_path("editor/levels/a.ron").expect("sandboxed");
+        world.spawn(Some("Hero".into()));
+        world.save_scene_file(&path).expect("save");
+        let mut restored = EditorSession::with_roots(SceneRoots::new(&dir));
+        restored.load_scene_file(&path).expect("load");
+        let published = restored
+            .world()
+            .resources()
+            .get::<ornis_render::SkySceneDir>()
+            .and_then(|dir| dir.0.clone());
+        assert_eq!(published.as_deref(), Some(nested.as_path()));
         let _ = fs::remove_dir_all(&dir);
     }
 

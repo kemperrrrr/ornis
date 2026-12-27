@@ -13,6 +13,13 @@ use ornis_texture::EquirectHdr;
 use crate::ibl::{CubeFace, EnvironmentCube, texel_direction};
 use crate::sky_preetham::preetham_rgb;
 
+/// Directory of the scene file the host loaded.
+///
+/// Relative HDRI paths resolve beside that file. Absent means the host has
+/// not named a scene file, and a relative path is read as written.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkySceneDir(pub Option<PathBuf>);
+
 /// Default cube edge used when a scene does not name one.
 pub const DEFAULT_SKY_FACE: u32 = 32;
 /// Sun-direction change (radians) that forces a procedural IBL rebake.

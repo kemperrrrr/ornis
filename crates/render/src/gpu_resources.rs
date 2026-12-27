@@ -69,6 +69,7 @@ use crate::renderer::{
     CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceData, InstanceFrame, MaterialIdx,
     Renderer3D, StagedCustomMesh, TexturedGbufferDraw, custom_draw_items,
 };
+use crate::sky::SkySceneDir;
 use ornis_animation::{JointPose, Skeleton, SkinnedMesh};
 use ornis_assets::scene::{
     CameraDesc, CameraTextureDesc, MaterialDesc, MeshDesc, RenderTextureId, TransformDesc,
@@ -1452,6 +1453,7 @@ impl System for RenderSubmit {
             .reads::<ornis_core::Gravity>()
             .reads::<crate::particles::ParticleTexture>()
             .reads::<Mutex<crate::particles::ParticleColliders>>()
+            .reads::<SkySceneDir>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<Mutex<ParticleSpriteBindings>>()
             .writes::<FrameCommandBuffers>()
@@ -1636,7 +1638,7 @@ impl System for RenderSubmit {
             fs.renderer
                 .set_explicit_environment_weight(&queue.0, weight.get());
         }
-        apply_scene_sky(&mut fs.renderer, &device.0, &queue.0, store, lights);
+        apply_scene_sky(&mut fs.renderer, &device.0, &queue.0, resources);
         fs.renderer
             .upload_materials(&device.0, &queue.0, &extracted.materials);
         // Custom geometry (loaded `.glb` / sculpted soups, incl. skinned):
@@ -2441,16 +2443,25 @@ fn apply_scene_sky(
     renderer: &mut crate::renderer::Renderer3D,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    store: &SmartStore,
-    lights: &RenderLights,
+    resources: &Resources,
 ) {
+    let Some(store) = resources.get::<SmartStore>() else {
+        return;
+    };
+    let Some(lights) = resources.get::<RenderLights>() else {
+        return;
+    };
+    let scene_dir = resources
+        .get::<SkySceneDir>()
+        .and_then(|dir| dir.0.as_deref());
     let desc = first_sky_desc(store);
     let sun = first_sun(lights);
     renderer.set_sky_face_size(desc.face_size);
-    if renderer.sky_scene_dir().is_none()
-        && let Some(dir) = default_sky_scene_dir()
-    {
-        renderer.set_sky_scene_dir(Some(dir));
+    // The host names the loaded scene. A missing directory stays missing:
+    // guessing `editor/scene.ron` would resolve a relative HDRI beside the
+    // wrong file after `load_scene` of another path.
+    if renderer.sky_scene_dir() != scene_dir {
+        renderer.set_sky_scene_dir(scene_dir.map(std::path::Path::to_path_buf));
     }
     if renderer.sky_desc() == Some(&desc) {
         if let Err(error) = renderer.sync_sky_sun(device, queue, sun) {
@@ -2474,16 +2485,6 @@ fn apply_scene_sky(
         return;
     }
     renderer.remember_sky_desc(desc);
-}
-
-/// Scene directory used when the host has not set one: the parent of
-/// `editor/scene.ron` or `assets/scene.ron` when that file exists.
-fn default_sky_scene_dir() -> Option<std::path::PathBuf> {
-    ["editor/scene.ron", "assets/scene.ron"]
-        .into_iter()
-        .map(std::path::Path::new)
-        .find(|path| path.is_file())
-        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
 }
 
 fn first_sky_desc(store: &SmartStore) -> ornis_assets::scene::SkyDesc {

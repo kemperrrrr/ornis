@@ -1808,11 +1808,17 @@ struct LoopHandles {
     sky: WasmSky,
 }
 
+/// Bytes of one HDRI fetch, kept with the path that was requested.
+struct PendingHdri {
+    path: String,
+    bytes: Vec<u8>,
+}
+
 /// Browser sky state: the authored description, the sun, and the HDRI fetch.
 struct WasmSky {
     desc: ornis_assets::scene::SkyDesc,
     sun: ornis_core::units::UnitVec3,
-    pending: Rc<RefCell<Option<Vec<u8>>>>,
+    pending: Rc<RefCell<Option<PendingHdri>>>,
     fetch: Rc<Cell<bool>>,
 }
 
@@ -2145,6 +2151,7 @@ fn bind_current_sky(
     queue: &wgpu::Queue,
     sky: &mut WasmSky,
 ) {
+    renderer.set_sky_face_size(sky.desc.face_size);
     match sky.desc.mode.as_str() {
         "procedural" => {
             let source = SkySource::Procedural {
@@ -2187,6 +2194,11 @@ fn bind_hdri_sky(
     if sky.fetch.get() {
         return;
     }
+    // Host tests compile this crate for the native target, where
+    // `spawn_local` panics. The browser build starts the fetch below.
+    if !cfg!(target_arch = "wasm32") {
+        return;
+    }
     sky.fetch.set(true);
     let path = sky.desc.hdri.clone();
     let pending = sky.pending.clone();
@@ -2194,7 +2206,7 @@ fn bind_hdri_sky(
     wasm_bindgen_futures::spawn_local(async move {
         let url = format!("/api/asset?path={}", js_sys::encode_uri_component(&path));
         match fetch_api_bytes(&url).await {
-            Some(bytes) => *pending.borrow_mut() = Some(bytes),
+            Some(bytes) => *pending.borrow_mut() = Some(PendingHdri { path, bytes }),
             None => console::warn_1(&format!("[ornis-wasm] HDRI fetch failed: {path}").into()),
         }
         in_flight.set(false);
@@ -2208,11 +2220,17 @@ fn apply_pending_hdri(
     queue: &wgpu::Queue,
     sky: &mut WasmSky,
 ) {
-    let Some(bytes) = sky.pending.borrow_mut().take() else {
+    let Some(fetched) = sky.pending.borrow_mut().take() else {
         return;
     };
-    renderer.set_sky_hdri_bytes(sky.desc.hdri.clone(), bytes);
-    bind_hdri_sky(renderer, device, queue, sky);
+    // A fetch that finished after the scene changed must not become the
+    // current sky. Drop it, then bind whatever the scene asks for now.
+    if sky.desc.mode != "hdri" || fetched.path != sky.desc.hdri {
+        bind_current_sky(renderer, device, queue, sky);
+        return;
+    }
+    renderer.set_sky_hdri_bytes(fetched.path, fetched.bytes);
+    bind_current_sky(renderer, device, queue, sky);
 }
 
 fn sky_sun(scene: &Scene) -> ornis_core::units::UnitVec3 {
@@ -3412,15 +3430,37 @@ mod integration_tests {
         sky.desc.face_size = 8;
         let image = ornis_texture::EquirectHdr::from_rgb(4, 2, vec![0.4; 4 * 2 * 3]).expect("hdri");
         let bytes = ornis_texture::encode_radiance(&image);
-        *sky.pending.borrow_mut() = Some(bytes.clone());
+        *sky.pending.borrow_mut() = Some(PendingHdri {
+            path: "studio.hdr".to_owned(),
+            bytes: bytes.clone(),
+        });
         apply_pending_hdri(&mut renderer, &device, &queue, &mut sky);
         assert_eq!(
             renderer.sky_hdri_bytes("studio.hdr"),
             Some(bytes.as_slice())
         );
         assert!(renderer.sky_environment().is_some());
+        assert_eq!(
+            renderer.sky_environment().map(|sky| sky.cube.face_size()),
+            Some(8)
+        );
         sky.desc.mode = "off".to_owned();
         bind_current_sky(&mut renderer, &device, &queue, &mut sky);
+        *sky.pending.borrow_mut() = Some(PendingHdri {
+            path: "studio.hdr".to_owned(),
+            bytes: bytes.clone(),
+        });
+        apply_pending_hdri(&mut renderer, &device, &queue, &mut sky);
+        assert!(renderer.sky_environment().is_none());
+        sky.desc.mode = "hdri".to_owned();
+        sky.desc.hdri = "other.hdr".to_owned();
+        *sky.pending.borrow_mut() = Some(PendingHdri {
+            path: "studio.hdr".to_owned(),
+            bytes,
+        });
+        apply_pending_hdri(&mut renderer, &device, &queue, &mut sky);
+        assert!(renderer.sky_hdri_bytes("other.hdr").is_none());
+        assert!(renderer.sky_environment().is_none());
     }
 
     fn wasm_sky_renderer() -> Option<(wgpu::Device, wgpu::Queue, Renderer3D)> {
