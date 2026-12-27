@@ -206,7 +206,7 @@ fn push_quad(vertices: &mut Vec<SpriteVertex>, sprite: &Sprite) {
 mod tests {
     use super::*;
     use crate::sprite2d::atlas::UvRect;
-    use crate::textures::TextureHandle;
+    use ornis_render_core::TextureHandle;
 
     fn sheet() -> SpriteSheet {
         SpriteSheet::new(TextureHandle::from_raw(0), [16, 16], [8, 8]).expect("sheet")

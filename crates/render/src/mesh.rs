@@ -44,83 +44,6 @@ const C_RDF: usize = 5; // +x −y +z
 const C_RUF: usize = 6; // +x +y +z
 const C_LUF: usize = 7; // −x +y +z
 
-/// Vertex + index buffers uploaded to the device, ready to draw.
-pub struct Mesh {
-    /// Interleaved [`Vertex`] data.
-    pub vertex_buffer: wgpu::Buffer,
-    /// Triangle index list (`u32`).
-    pub index_buffer: wgpu::Buffer,
-    /// Number of indices to draw.
-    pub num_indices: u32,
-    /// Number of vertices in `vertex_buffer`.
-    pub vertex_count: u32,
-    /// Largest distance of a vertex from the object origin: CPU frame
-    /// culling (#337) lists only shared batches of unit-bounded meshes.
-    pub bounding_radius: f32,
-    /// Detail levels of a shared-batch mesh (#126), finest first: level 0
-    /// is `0..num_indices` at base vertex 0, so every draw that ignores
-    /// the levels draws the full mesh. Empty for a mesh without coarser
-    /// levels; [`create_sphere_lods`] builds a chain.
-    pub lods: Vec<LodLevel>,
-}
-
-/// Indices of one triangle of a triangle-list index buffer.
-const INDICES_PER_TRIANGLE: u32 = 3;
-
-/// One detail level of a [`Mesh`] (#126): a range of its index buffer and
-/// the vertex its indices count from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LodLevel {
-    /// First index of the level in the index buffer.
-    pub first_index: u32,
-    /// Indices of the level.
-    pub index_count: u32,
-    /// Added to every index of the level (`draw_indexed`'s `base_vertex`).
-    pub base_vertex: i32,
-}
-
-impl LodLevel {
-    /// The level's index range, as `draw_indexed` takes it.
-    #[must_use]
-    pub const fn indices(&self) -> std::ops::Range<u32> {
-        self.first_index..self.first_index + self.index_count
-    }
-
-    /// Triangles of the level.
-    #[must_use]
-    pub const fn triangles(&self) -> u32 {
-        self.index_count / INDICES_PER_TRIANGLE
-    }
-}
-
-impl Mesh {
-    /// Borrowed GPU buffer slice for instanced passes (such as mesh particles).
-    #[must_use]
-    pub fn as_slice(&self) -> MeshSlice<'_> {
-        MeshSlice {
-            vertex_buffer: &self.vertex_buffer,
-            index_buffer: &self.index_buffer,
-            num_indices: self.num_indices,
-        }
-    }
-
-    /// Detail level `level` (#126): the level itself, the coarsest one past
-    /// the end of [`Self::lods`], and the full mesh when there are none.
-    #[must_use]
-    pub fn lod(&self, level: usize) -> LodLevel {
-        let full = LodLevel {
-            first_index: 0,
-            index_count: self.num_indices,
-            base_vertex: 0,
-        };
-        self.lods
-            .get(level)
-            .or(self.lods.last())
-            .copied()
-            .unwrap_or(full)
-    }
-}
-
 /// Largest distance of any vertex from the object origin (`0` when empty).
 pub fn vertex_radius(vertices: &[Vertex]) -> f32 {
     vertices
@@ -129,7 +52,7 @@ pub fn vertex_radius(vertices: &[Vertex]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-pub use ornis_render_core::{MeshSlice, Vertex};
+pub use ornis_render_core::{LodLevel, Mesh, MeshSlice, Vertex};
 
 /// GPU skinned-vertex layout: bind-pose [`Vertex`] attributes (locations
 /// 0–3 and the location-6 handedness, same offsets) plus joint influences —

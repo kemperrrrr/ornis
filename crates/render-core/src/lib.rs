@@ -15,16 +15,18 @@ pub mod material_idx;
 pub mod mesh_slice;
 pub mod pass_profiler;
 pub mod shader_resource;
+pub mod texture_types;
 pub mod tonemap;
 
 pub use frame_buffers::FrameCommandBuffers;
 pub use material_idx::MaterialIdx;
-pub use mesh_slice::{MeshSlice, Vertex};
+pub use mesh_slice::{LodLevel, Mesh, MeshSlice, Vertex};
 pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use shader_resource::{
     Resource, ResourceKind, bgl_entry, bgl_entry_for_samples, bind_group_entries, compute_pipeline,
     resource_stays_multisampled,
 };
+pub use texture_types::{GpuTexture, TextureHandle};
 pub use tonemap::aces_tonemap;
 
 /// Sample count used when MSAA is enabled.

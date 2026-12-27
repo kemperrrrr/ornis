@@ -4,7 +4,7 @@
 //! normalized [`TileUv`] rectangle. Texture space is the renderer's: `u`
 //! grows right, `v` grows down, so `min` is the tile's top-left corner.
 
-use crate::textures::TextureHandle;
+use ornis_render_core::TextureHandle;
 
 /// Rejected tile-set geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

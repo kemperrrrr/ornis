@@ -11,7 +11,7 @@ const HALF: f32 = 0.5;
 /// With `keep_flip`, an axis whose `min` is greater than its `max`
 /// (a flipped sprite frame) keeps that orientation and shrinks inward;
 /// without it, `min` and `max` are shrunk as given.
-pub(crate) fn inset_rect(
+pub fn inset_rect(
     min: [f32; 2],
     max: [f32; 2],
     inset: [f32; 2],

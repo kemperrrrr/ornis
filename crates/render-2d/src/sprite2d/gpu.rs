@@ -21,7 +21,7 @@ use super::pipeline::{
     SamplerKey, SpriteTargets, VERTEX_STRIDE, blend_index, shader_module, sprite_pipeline,
 };
 use super::sprite::SpriteBlend;
-use crate::textures::GpuTexture;
+use ornis_render_core::GpuTexture;
 
 /// Vertex stage generated from `crates/gpu-sprite2d` (`vs_main`).
 const VERTEX_WGSL: &str = include_str!("vertex_generated.wgsl");

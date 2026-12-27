@@ -208,7 +208,7 @@ mod tests {
     use crate::sprite2d::atlas::{SpriteSheet, UvRect};
     use crate::sprite2d::batch::SpriteBatch;
     use crate::sprite2d::sprite::Sprite;
-    use crate::textures::TextureHandle;
+    use ornis_render_core::TextureHandle;
 
     #[test]
     fn blend_table_is_total_and_distinct() {

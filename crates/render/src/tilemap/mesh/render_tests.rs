@@ -11,8 +11,8 @@
 use glam::Mat4;
 use ornis_core::units::LinearRgb;
 
-use super::super::map::{Cell, TileMap, View2d};
-use super::super::tileset::{TileId, TileSet};
+use super::tileset::{TileId, TileSet};
+use super::{Cell, TileMap, View2d};
 use super::{TilemapMesh, TilemapSync};
 use crate::extraction::unlit_material;
 use crate::flags::Bloom;

@@ -13,7 +13,7 @@ use wgpu::util::DeviceExt as _;
 
 use super::map::{CHUNK_SIZE, Cell, CellRange, Chunk, TileMap, View2d};
 use super::tileset::{TileId, TileSet};
-use crate::mesh::{Mesh, Vertex};
+use ornis_render_core::{Mesh, Vertex};
 
 /// Vertices per tile quad.
 const QUAD_VERTICES: u32 = 4;
@@ -379,9 +379,6 @@ fn indices_for(quads: u32) -> Vec<u32> {
 }
 
 #[cfg(test)]
-mod render_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -449,7 +446,7 @@ mod tests {
         map.set_tile(1, Cell::new(1, 1), Some(TileId::from_raw(1)))
             .expect("set");
         let tileset = TileSet::new(
-            crate::textures::TextureHandle::from_raw(0),
+            ornis_render_core::TextureHandle::from_raw(0),
             [16, 16],
             [8, 8],
         )

@@ -144,7 +144,6 @@ pub mod textures;
 /// streaming visible-window geometry.
 pub mod tilemap;
 /// Shared inset math of sprite-frame and tile UV rectangles.
-mod uv_inset;
 /// Shared CPU texture representations used by import and rendering.
 pub use ornis_texture::{Ktx2Image, TextureEncoding, TextureImage};
 /// Transient pool — the dynamic half of the dissolved frame-plan shell

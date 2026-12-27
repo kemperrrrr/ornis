@@ -4637,6 +4637,7 @@ dependencies = [
  "ornis-macros",
  "ornis-mesh-editor",
  "ornis-render",
+ "ornis-render-2d",
  "ornis-render-core",
  "ornis-render-particles",
  "ornis-render-postfx",
@@ -4658,12 +4659,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-render-2d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "ornis-core",
+ "ornis-render-core",
+ "thiserror 2.0.24",
+ "wgpu",
+]
+
+[[package]]
 name = "ornis-render-core"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
  "ornis-gpu-abi",
+ "ornis-texture",
  "ornis-wgpu-backend",
  "serde",
  "wgpu",
