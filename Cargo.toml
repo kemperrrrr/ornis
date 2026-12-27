@@ -53,6 +53,7 @@ members = [
     "crates/gpu-blit",
     "crates/wasm2gpu-shader",
     "crates/wasm2gpu-testkit",
+    "crates/physics-core",
     "crates/physics-gpu-avbd",
     "crates/physics",
     "crates/wgpu_backend",

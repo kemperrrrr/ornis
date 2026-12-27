@@ -38,13 +38,13 @@ const HALF: f32 = 0.5;
 /// Mesh/collider recipes → solver bodies (the single projection point).
 pub mod colliders;
 /// Collision detection: broadphase backends, shapes and distance queries.
-pub mod collision;
+pub use ornis_physics_core::collision;
 /// Shared solver thresholds (effective-mass floor, degenerate length, …).
-pub(crate) mod constants;
+pub(crate) use ornis_physics_core::constants;
 /// Typed physics failures (point 5: thiserror hierarchies).
-pub mod errors;
+pub use ornis_physics_core::errors;
 /// Typed replacements for legacy `bool` flags (point 3: bool -> enum).
-pub mod flags;
+pub use ornis_physics_core::flags;
 /// Scene snapshots and joint-remap helpers for solver migration.
 pub mod migration;
 /// Versioned serde world snapshots (P8): deterministic capture plus RON
@@ -62,10 +62,10 @@ pub mod articulated;
 /// AVBD rigid-body engine: second [`engine::PhysicsEngine`] implementation
 /// (M1, Genesis-style engine-level modularity).
 pub mod avbd;
-/// Rigid bodies: [`RigidBody`], mass model and body handles/types.
-pub mod body;
 /// Analytic closest-point and distance queries between convex shapes.
 pub use collision::distance;
+/// Rigid bodies: [`RigidBody`], mass model and body handles/types.
+pub use ornis_physics_core::body;
 /// The physics step pipeline and the [`crate::engine::PhysicsEngine`] trait.
 pub mod engine;
 /// GJK/EPA fallback narrow phase for cylinder, cone and convex hull pairs.
@@ -78,9 +78,9 @@ pub(crate) use collision::gjk;
 #[allow(missing_docs)]
 pub mod gpu;
 /// Invariant-preserving newtypes (mass, unit directions, capped manifolds).
-pub mod invariants;
-pub mod joint;
-pub mod math;
+pub use ornis_physics_core::invariants;
+pub use ornis_physics_core::joint;
+pub use ornis_physics_core::math;
 /// Bounded analytic collider snapshot of the world for the particle
 /// simulation ([`particle_colliders::collect_particle_colliders`]).
 pub mod particle_colliders;
@@ -100,7 +100,7 @@ pub mod soft_render;
 /// Particle self-collision for soft bodies (PLAN B2/D1 leftover #1).
 pub(crate) mod soft_self;
 /// Trigger overlap event types emitted by the sequential-impulse physics engine.
-pub mod trigger;
+pub use ornis_physics_core::trigger;
 /// SIMD-wide solver for single-point contact batches.
 pub mod wide;
 /// XPBD rigid-body engine: standalone [`engine::PhysicsEngine`]

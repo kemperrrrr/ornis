@@ -219,42 +219,6 @@ impl DispatchReport {
     }
 }
 
-/// Typed GPU dispatch failure: the device refused a buffer mapping the host
-/// waits on. Returned by the `try_download_*` paths; the legacy infallible
-/// wrappers keep the old panic-on-driver-failure behavior.
-impl AvbdBodyRef for RigidBody {
-    fn is_dynamic(&self) -> bool {
-        self.body_type == crate::body::BodyType::Dynamic
-    }
-    fn inertia_diag(&self) -> glam::Vec3 {
-        self.inertia
-    }
-    fn inv_mass(&self) -> f32 {
-        self.inv_mass
-    }
-    fn linear_velocity(&self) -> glam::Vec3 {
-        self.velocity
-    }
-    fn angular_velocity(&self) -> glam::Vec3 {
-        self.angular_velocity
-    }
-}
-
-impl AvbdBodyMut for RigidBody {
-    fn set_position(&mut self, position: glam::Vec3) {
-        self.position = position;
-    }
-    fn set_orientation(&mut self, orientation: glam::Quat) {
-        self.orientation = orientation;
-    }
-    fn set_linear_velocity(&mut self, velocity: glam::Vec3) {
-        self.velocity = velocity;
-    }
-    fn set_angular_velocity(&mut self, angular_velocity: glam::Vec3) {
-        self.angular_velocity = angular_velocity;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GPU sequential-impulse solver
 // ---------------------------------------------------------------------------

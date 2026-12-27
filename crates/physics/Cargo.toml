@@ -14,6 +14,7 @@ ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
 # Shared AVBD row math: the CPU deform sweep and the device kernel call the
 # same functions, so this is not gated behind `gpu`.
 ornis-gpu-avbd = { path = "../gpu-avbd", version = "0.1.0" }
+ornis-physics-core = { path = "../physics-core", version = "0.1.0" }
 ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false }
 # The wide/scalar solvers call the same isotropic contact row the GPU kernel
 # (`cs_main_contact`) is translated from, so the row cannot live on the CPU

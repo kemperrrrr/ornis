@@ -154,32 +154,43 @@ impl ConvexHull {
     /// on non-finite input (from `from_vertices`),
     /// [`MeshError::DegenerateHull`](crate::errors::MeshError) on fewer
     /// than 4 unique points or zero enclosed volume.
-    pub fn from_points(points: Vec<Vec3>, max_vertices: usize) -> Result<Self, MeshError> {
-        if points.len() > max_vertices {
+    fn check_input_point_count(count: usize, max_vertices: usize) -> Result<(), MeshError> {
+        if count > max_vertices {
             return Err(MeshError::TooManyVertices {
-                count: points.len(),
+                count,
                 max: max_vertices,
             });
         }
-        if points.len() > Self::MAX_VERTICES {
+        if count > Self::MAX_VERTICES {
             return Err(MeshError::TooManyVertices {
-                count: points.len(),
+                count,
                 max: Self::MAX_VERTICES,
             });
         }
+        Ok(())
+    }
+
+    fn validate_hull_vertices(vertices: &[Vec3]) -> Result<(), MeshError> {
+        if vertices.len() < MIN_HULL_POINTS {
+            return Err(MeshError::DegenerateHull);
+        }
+        if vertices.len() > Self::MAX_VERTICES {
+            return Err(MeshError::TooManyVertices {
+                count: vertices.len(),
+                max: Self::MAX_VERTICES,
+            });
+        }
+        if !has_volume(vertices) {
+            return Err(MeshError::DegenerateHull);
+        }
+        Ok(())
+    }
+
+    /// Build a convex hull from a point cloud, decimating to `max_vertices`.
+    pub fn from_points(points: Vec<Vec3>, max_vertices: usize) -> Result<Self, MeshError> {
+        Self::check_input_point_count(points.len(), max_vertices)?;
         let hull = Self::from_vertices(points)?;
-        if hull.vertices.len() < MIN_HULL_POINTS {
-            return Err(MeshError::DegenerateHull);
-        }
-        if hull.vertices.len() > Self::MAX_VERTICES {
-            return Err(MeshError::TooManyVertices {
-                count: hull.vertices.len(),
-                max: Self::MAX_VERTICES,
-            });
-        }
-        if !has_volume(&hull.vertices) {
-            return Err(MeshError::DegenerateHull);
-        }
+        Self::validate_hull_vertices(&hull.vertices)?;
         Ok(hull)
     }
 
@@ -322,7 +333,7 @@ impl ConvexHull {
     /// non-finite/non-positive `radius`; the [`ConvexHull::from_points`]
     /// errors on pathological weld merges (practically unreachable: samples
     /// spread over the full ball).
-    pub fn rock(radius: f32, seed: u64) -> Result<Self, MeshError> {
+    fn sample_rock_points(radius: f32, seed: u64) -> Result<Vec<Vec3>, MeshError> {
         if !radius.is_finite() || radius <= 0.0 {
             return Err(MeshError::BadHullParams {
                 detail: "rock radius must be finite and > 0",
@@ -355,6 +366,12 @@ impl ConvexHull {
             }
             points.push(dir.normalize() * (radius * (0.7 + 0.3 * rng.next_unit())));
         }
+        Ok(points)
+    }
+
+    /// Procedurally generate a deterministic rock-like convex hull.
+    pub fn rock(radius: f32, seed: u64) -> Result<Self, MeshError> {
+        let points = Self::sample_rock_points(radius, seed)?;
         Self::from_points(points, Self::MAX_VERTICES)
     }
 

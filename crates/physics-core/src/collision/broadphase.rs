@@ -13,7 +13,8 @@ use crate::body::{BodyType, RigidBody};
 use crate::broadphase_tree::DynamicAabbTree;
 use crate::math::AABB;
 
-pub(crate) const HALF_SPEC_MARGIN: f32 = 0.025;
+/// Half speculative margin used for swept AABB padding.
+pub const HALF_SPEC_MARGIN: f32 = 0.025;
 /// Midpoint / half-extent scale.
 const HALF: f32 = 0.5;
 const DEFAULT_GRID_CELL_SIZE: f32 = 2.0;
@@ -192,7 +193,7 @@ pub enum BroadPhaseKind {
 
 /// Internal broadphase contract: update world AABBs and expose deterministic
 /// candidate pairs for the narrowphase. Backends do not solve contacts.
-pub(crate) trait BroadPhase {
+pub trait BroadPhase {
     /// Rebuild candidate pairs for the current body poses and substep motion.
     /// `prev` carries each body's pose at the previous step start so the
     /// swept volumes cover driver teleports of kinematic bodies; `None`
@@ -209,7 +210,7 @@ pub(crate) trait BroadPhase {
 /// kinematic bodies by setting positions directly, so the velocity field
 /// alone does not describe their motion between steps.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PrevPose {
+pub struct PrevPose {
     /// World-space center of mass at the previous step start.
     pub pos: Vec3,
     /// Orientation at the previous step start.
@@ -217,7 +218,7 @@ pub(crate) struct PrevPose {
 }
 
 /// Runtime-selected broadphase backend.
-pub(crate) enum BroadPhaseBackend {
+pub enum BroadPhaseBackend {
     /// Compatibility Sweep-and-Prune implementation.
     SweepAndPrune(SweepAndPrune),
     /// Experimental uniform grid implementation.
@@ -230,7 +231,7 @@ pub(crate) enum BroadPhaseBackend {
 
 impl BroadPhaseBackend {
     /// Creates the selected backend with its default tuning.
-    pub(crate) fn new(kind: BroadPhaseKind) -> Self {
+    pub fn new(kind: BroadPhaseKind) -> Self {
         match kind {
             BroadPhaseKind::SweepAndPrune => Self::SweepAndPrune(SweepAndPrune::new()),
             BroadPhaseKind::UniformGrid => Self::UniformGrid(UniformGrid::new()),
@@ -243,7 +244,7 @@ impl BroadPhaseBackend {
     /// `None` when the active backend is not tree-backed. The reference
     /// borrows the live trees (no copy, no rebuild): query passes traverse
     /// the same nodes the pair pipeline maintains.
-    pub(crate) fn as_query_tree(&self) -> Option<&DynamicAabbTree> {
+    pub fn as_query_tree(&self) -> Option<&DynamicAabbTree> {
         match self {
             Self::DynamicAabbTree(tree) => Some(tree),
             Self::Auto(adaptive) => adaptive.query_tree(),
@@ -252,7 +253,7 @@ impl BroadPhaseBackend {
     }
     /// Returns the backend that served the latest update when `Auto` is
     /// selected, or `None` for explicit backend selections.
-    pub(crate) fn auto_active_kind(&self) -> Option<BroadPhaseKind> {
+    pub fn auto_active_kind(&self) -> Option<BroadPhaseKind> {
         match self {
             Self::Auto(adaptive) => Some(adaptive.active_kind()),
             _ => None,
@@ -260,12 +261,12 @@ impl BroadPhaseBackend {
     }
 
     /// Creates a uniform grid with an explicit cell size.
-    pub(crate) fn uniform_grid(cell_size: f32) -> Self {
+    pub fn uniform_grid(cell_size: f32) -> Self {
         Self::UniformGrid(UniformGrid::with_cell_size(cell_size))
     }
 
     /// Returns the selected backend kind.
-    pub(crate) fn kind(&self) -> BroadPhaseKind {
+    pub fn kind(&self) -> BroadPhaseKind {
         match self {
             Self::SweepAndPrune(_) => BroadPhaseKind::SweepAndPrune,
             Self::UniformGrid(_) => BroadPhaseKind::UniformGrid,
@@ -304,11 +305,8 @@ impl BroadPhase for BroadPhaseBackend {
     }
 }
 
-pub(crate) fn swept_aabbs(
-    bodies: &[RigidBody],
-    sub_dt: f32,
-    prev: Option<&[PrevPose]>,
-) -> Vec<AABB> {
+/// Compute swept AABBs for all bodies over `sub_dt`.
+pub fn swept_aabbs(bodies: &[RigidBody], sub_dt: f32, prev: Option<&[PrevPose]>) -> Vec<AABB> {
     bodies
         .iter()
         .enumerate()
@@ -388,7 +386,7 @@ fn add_pair(
 }
 
 /// Baseline axis sweep-and-prune broadphase.
-pub(crate) struct SweepAndPrune {
+pub struct SweepAndPrune {
     aabbs: Vec<AABB>,
     active: Vec<(usize, usize)>,
     sort_axis: usize,
@@ -494,7 +492,7 @@ impl CellKey {
 /// Uniform grid broadphase. Bodies spanning too many cells use `large` and
 /// are compared against all bodies once, avoiding an enormous cell expansion
 /// while retaining correctness for large floors and environment pieces.
-pub(crate) struct UniformGrid {
+pub struct UniformGrid {
     aabbs: Vec<AABB>,
     active: Vec<(usize, usize)>,
     cells: FxHashMap<CellKey, Vec<usize>>,
@@ -840,7 +838,7 @@ impl BroadPhase for UniformGrid {
 /// are excluded from the density estimate so a giant floor cannot inflate
 /// the world volume. Re-evaluation runs at most every
 /// `AUTO_CELL_REEVAL_INTERVAL` updates or when the body count moves >25%.
-pub(crate) struct AdaptiveBroadphase {
+pub struct AdaptiveBroadphase {
     sweep: SweepAndPrune,
     grid: UniformGrid,
     tree: DynamicAabbTree,
@@ -893,49 +891,76 @@ fn body_max_extent(body: &RigidBody) -> f32 {
 /// (empty unions span nothing); rounded shapes grow by the skin diameter;
 /// half-spaces are unbounded — coarse by definition, so the grid takes the
 /// large-body escape path and the density estimate skips them.
+fn hull_max_extent(hull: &crate::shape::ConvexHull) -> f32 {
+    let mut m = 0.0f32;
+    for v in hull.vertices() {
+        m = m.max(v.abs().max_element());
+    }
+    m * 2.0
+}
+
+fn heightfield_max_extent(hf: &crate::shape::Heightfield) -> f32 {
+    let e = hf.local_extents();
+    e.x.max(e.z).max(1.0) * 2.0
+}
+
+fn trimesh_max_extent(mesh: &crate::shape::TriMesh) -> f32 {
+    let (lo, hi) = mesh.local_bounds();
+    let e = (hi - lo) * HALF;
+    e.x.max(e.y).max(e.z).max(HALF) * 2.0
+}
+
+fn compound_max_extent(shapes: &[(crate::shape::Shape, crate::shape::Pose)]) -> f32 {
+    shapes
+        .iter()
+        .map(|(child, pose)| shape_max_extent(child) + pose.position.length() * 2.0)
+        .fold(0.0f32, f32::max)
+}
+
+fn add_border_diameter(base: f32, border_radius: f32) -> f32 {
+    base + border_radius.max(0.0) * 2.0
+}
+
+fn sphere_extent(radius: f32) -> f32 {
+    radius * 2.0
+}
+
+fn box_extent(half_extents: Vec3) -> f32 {
+    half_extents.max_element() * 2.0
+}
+
+fn axial_extent(radius: f32, half_height: f32) -> f32 {
+    (half_height + radius) * 2.0
+}
+
+fn round_max_extent(inner: &crate::shape::Shape, border_radius: f32) -> f32 {
+    add_border_diameter(shape_max_extent(inner), border_radius)
+}
+
 fn shape_max_extent(shape: &crate::shape::Shape) -> f32 {
     match shape {
-        crate::shape::Shape::Sphere { radius } => radius * 2.0,
-        crate::shape::Shape::Box { half_extents } => half_extents.max_element() * 2.0,
+        crate::shape::Shape::Sphere { radius } => sphere_extent(*radius),
+        crate::shape::Shape::Box { half_extents } => box_extent(*half_extents),
         crate::shape::Shape::Capsule {
             radius,
             half_height,
-        } => (half_height + radius) * 2.0,
-        crate::shape::Shape::Cylinder {
+        }
+        | crate::shape::Shape::Cylinder {
             radius,
             half_height,
-        } => (half_height + radius) * 2.0,
-        crate::shape::Shape::Cone {
+        }
+        | crate::shape::Shape::Cone {
             radius,
             half_height,
-        } => (half_height + radius) * 2.0,
-        crate::shape::Shape::ConvexHull(hull) => {
-            let mut m = 0.0f32;
-            for v in hull.vertices() {
-                m = m.max(v.abs().max_element());
-            }
-            m * 2.0
-        }
-        crate::shape::Shape::Heightfield(hf) => {
-            let e = hf.local_extents();
-            e.x.max(e.z).max(1.0) * 2.0
-        }
-        crate::shape::Shape::TriMesh(mesh) => {
-            let (lo, hi) = mesh.local_bounds();
-            let e = (hi - lo) * HALF;
-            e.x.max(e.y).max(e.z).max(HALF) * 2.0
-        }
-        crate::shape::Shape::Compound { shapes } => {
-            let mut extent = 0.0f32;
-            for (child, pose) in shapes {
-                extent = extent.max(shape_max_extent(child) + pose.position.length() * 2.0);
-            }
-            extent
-        }
+        } => axial_extent(*radius, *half_height),
+        crate::shape::Shape::ConvexHull(hull) => hull_max_extent(hull),
+        crate::shape::Shape::Heightfield(hf) => heightfield_max_extent(hf),
+        crate::shape::Shape::TriMesh(mesh) => trimesh_max_extent(mesh),
+        crate::shape::Shape::Compound { shapes } => compound_max_extent(shapes),
         crate::shape::Shape::Round {
             inner,
             border_radius,
-        } => shape_max_extent(inner) + border_radius.max(0.0) * 2.0,
+        } => round_max_extent(inner, *border_radius),
         crate::shape::Shape::HalfSpace { .. } => f32::INFINITY,
     }
 }
@@ -955,28 +980,30 @@ impl AdaptiveBroadphase {
         }
     }
 
-    fn vote(bodies: &[RigidBody]) -> BroadPhaseKind {
-        let n = bodies.len();
+    fn classify_vote(n: usize, density: Option<f32>, coarse: bool) -> BroadPhaseKind {
         if n <= AUTO_SAP_MAX_N {
             return BroadPhaseKind::SweepAndPrune;
         }
-        // Sparse large scenes favor the tree (matrix: ties-or-better vs the
-        // grid on sparse/heterogeneous, no hash bookkeeping). Checked before
-        // the count band so sparse worlds route here at any size above SAP.
-        if Self::density_raw(bodies).is_some_and(|raw| raw > AUTO_TREE_MIN_RAW) {
+        if density.is_some_and(|raw| raw > AUTO_TREE_MIN_RAW) {
             return BroadPhaseKind::DynamicAabbTree;
         }
-        if n >= AUTO_GRID_MIN_N {
-            return BroadPhaseKind::UniformGrid;
-        }
-        let coarse = bodies
-            .iter()
-            .any(|body| body_max_extent(body) > AUTO_LARGE_EXTENT);
-        if coarse {
+        if n >= AUTO_GRID_MIN_N || coarse {
             BroadPhaseKind::UniformGrid
         } else {
             BroadPhaseKind::SweepAndPrune
         }
+    }
+
+    fn has_coarse_body(bodies: &[RigidBody]) -> bool {
+        bodies
+            .iter()
+            .any(|body| body_max_extent(body) > AUTO_LARGE_EXTENT)
+    }
+
+    fn vote(bodies: &[RigidBody]) -> BroadPhaseKind {
+        let density = Self::density_raw(bodies);
+        let coarse = Self::has_coarse_body(bodies);
+        Self::classify_vote(bodies.len(), density, coarse)
     }
 
     /// Backend that served the latest update (any of the three backends,
@@ -1001,42 +1028,49 @@ impl AdaptiveBroadphase {
     /// Desired grid cell from scene density: `8.0` is sticky (the only
     /// settled-validated cell); only a strong signal moves it. Falls back
     /// to `AUTO_GRID_CELL_SIZE` with no measurable bodies.
-    fn desired_cell_size(bodies: &[RigidBody]) -> f32 {
-        match Self::density_raw(bodies) {
+    fn select_cell_size(density: Option<f32>) -> f32 {
+        match density {
             Some(raw) if raw < AUTO_CELL_SMALL_RAW => AUTO_CELL_SMALL,
             Some(raw) if raw > AUTO_CELL_LARGE_RAW => AUTO_CELL_LARGE,
             _ => AUTO_GRID_CELL_SIZE,
         }
     }
 
+    fn desired_cell_size(bodies: &[RigidBody]) -> f32 {
+        Self::select_cell_size(Self::density_raw(bodies))
+    }
+
     /// Raw density estimate `2 · ∛(volume / n)` over non-coarse bodies
     /// (`None` when there is nothing measurable). Shared by the grid-cell
     /// policy and the backend vote: sparse worlds (high raw) favor the
     /// tree, dense packings the grid.
-    fn density_raw(bodies: &[RigidBody]) -> Option<f32> {
-        let mut minimum = Vec3::splat(f32::INFINITY);
-        let mut maximum = Vec3::splat(f32::NEG_INFINITY);
-        let mut count = 0usize;
-        for body in bodies {
-            if body_max_extent(body) > AUTO_LARGE_EXTENT {
-                continue;
-            }
-            count += 1;
-            minimum = minimum.min(body.position);
-            maximum = maximum.max(body.position);
-        }
+    fn density_from_bounds(minimum: Vec3, maximum: Vec3, count: usize) -> Option<f32> {
         if count == 0 {
             return None;
         }
-        let span = (maximum - minimum).max(Vec3::splat(1.0));
+        let span = (maximum - minimum).max(Vec3::new(1.0, 1.0, 1.0));
         let volume = span.x * span.y * span.z;
         Some(2.0 * (volume / count as f32).cbrt())
     }
+
+    fn density_raw(bodies: &[RigidBody]) -> Option<f32> {
+        let (minimum, maximum, count) = bodies
+            .iter()
+            .filter(|body| body_max_extent(body) <= AUTO_LARGE_EXTENT)
+            .fold(
+                (
+                    Vec3::splat(f32::INFINITY),
+                    Vec3::splat(f32::NEG_INFINITY),
+                    0usize,
+                ),
+                |(lo, hi, c), body| (lo.min(body.position), hi.max(body.position), c + 1),
+            );
+        Self::density_from_bounds(minimum, maximum, count)
+    }
 }
 
-impl BroadPhase for AdaptiveBroadphase {
-    fn update(&mut self, bodies: &[RigidBody], sub_dt: f32, prev: Option<&[PrevPose]>) {
-        let want = Self::vote(bodies);
+impl AdaptiveBroadphase {
+    fn record_vote(&mut self, want: BroadPhaseKind) {
         self.updates += 1;
         self.steps_since_switch += 1;
         if self.updates == 1 {
@@ -1053,27 +1087,37 @@ impl BroadPhase for AdaptiveBroadphase {
                 self.steps_since_switch = 0;
             }
         }
+    }
+
+    fn needs_cell_reeval(&self, count: usize) -> bool {
+        let count_moved =
+            count.abs_diff(self.last_cell_n) * CELL_REEVAL_COUNT_DENOM > self.last_cell_n;
+        self.updates == 1
+            || self.updates - self.last_cell_eval >= AUTO_CELL_REEVAL_INTERVAL
+            || count_moved
+    }
+
+    fn apply_cell_reeval(&mut self, bodies: &[RigidBody]) {
+        let want_cell = Self::desired_cell_size(bodies);
+        self.grid.set_cell_size(want_cell);
+        self.last_cell_eval = self.updates;
+        self.last_cell_n = bodies.len();
+    }
+
+    fn update_grid(&mut self, bodies: &[RigidBody], sub_dt: f32, prev: Option<&[PrevPose]>) {
+        self.needs_cell_reeval(bodies.len())
+            .then(|| self.apply_cell_reeval(bodies));
+        self.grid.update(bodies, sub_dt, prev);
+    }
+}
+
+impl BroadPhase for AdaptiveBroadphase {
+    fn update(&mut self, bodies: &[RigidBody], sub_dt: f32, prev: Option<&[PrevPose]>) {
+        let want = Self::vote(bodies);
+        self.record_vote(want);
         match self.active {
             BroadPhaseKind::SweepAndPrune => self.sweep.update(bodies, sub_dt, prev),
-            BroadPhaseKind::UniformGrid => {
-                // Re-evaluate the grid cell from scene density on the first
-                // update, at most every interval, or when the body count
-                // moves >25%. `set_cell_size` forces a full rebuild, so the
-                // incremental state always matches the active cell size.
-                let count = bodies.len();
-                let count_moved =
-                    count.abs_diff(self.last_cell_n) * CELL_REEVAL_COUNT_DENOM > self.last_cell_n;
-                if self.updates == 1
-                    || self.updates - self.last_cell_eval >= AUTO_CELL_REEVAL_INTERVAL
-                    || count_moved
-                {
-                    let want_cell = Self::desired_cell_size(bodies);
-                    self.grid.set_cell_size(want_cell);
-                    self.last_cell_eval = self.updates;
-                    self.last_cell_n = count;
-                }
-                self.grid.update(bodies, sub_dt, prev);
-            }
+            BroadPhaseKind::UniformGrid => self.update_grid(bodies, sub_dt, prev),
             _ => self.tree.update(bodies, sub_dt, prev),
         }
     }

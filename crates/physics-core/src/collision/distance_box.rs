@@ -51,7 +51,8 @@ fn separating_axis(a: ShapeRef, ha: Vec3, b: ShapeRef, hb: Vec3) -> (f32, Vec3) 
     result
 }
 
-pub(crate) fn box_box_signed_gap(
+/// Signed gap between two oriented boxes.
+pub fn box_box_signed_gap(
     a_pos: Vec3,
     a_rot: Quat,
     ha: Vec3,

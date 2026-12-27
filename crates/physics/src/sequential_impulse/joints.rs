@@ -32,20 +32,7 @@ const MIN_SEGMENT_LENGTH: f32 = NEAR_ZERO;
 /// no tangent to build).
 const DEGENERATE_EPS: f32 = DEGENERATE_LEN2;
 
-/// Twist of B relative to A about A's hinge axis (rad, wrapped to
-/// [-PI, PI]). Decomposes `qa^-1 * qb` into twist about the axis plus
-/// swing; limits, motors and their tests measure travel with this.
-pub fn hinge_twist(qa: Quat, qb: Quat, axis_a: Vec3) -> f32 {
-    quat_twist(qa.conjugate() * qb, axis_a)
-}
-
-/// Twist component of a relative rotation about a local axis (rad, wrapped
-/// to [-PI, PI]): the shared core of [`hinge_twist`], also used to read the
-/// assembly twist out of a stored reference orientation.
-pub(crate) fn quat_twist(q: Quat, axis: Vec3) -> f32 {
-    let t = 2.0 * q.xyz().dot(axis).atan2(q.w);
-    (t + PI).rem_euclid(TAU) - PI
-}
+pub use ornis_physics_core::joint::{hinge_twist, quat_twist};
 
 /// World hinge frame for a revolute joint: normalized world axis plus its
 /// fixed tangent pair (the plane the angular correction lives in).

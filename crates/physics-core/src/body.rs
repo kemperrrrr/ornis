@@ -400,7 +400,7 @@ impl RigidBody {
     }
 
     /// Freeze for sleep: zero inverse mass/inertia without touching `mass`.
-    pub(crate) fn sleep_staticify(&mut self) {
+    pub fn sleep_staticify(&mut self) {
         self.velocity = Vec3::ZERO;
         self.angular_velocity = Vec3::ZERO;
         self.inv_mass = 0.0;
@@ -409,7 +409,7 @@ impl RigidBody {
 
     /// Undo [`RigidBody::sleep_staticify`]: restore `inv_mass`/`inertia`
     /// from `mass` + `shape`.
-    pub(crate) fn wake_restore(&mut self) {
+    pub fn wake_restore(&mut self) {
         if self.body_type == BodyType::Dynamic {
             let props = Mass::from_kind(MassKind::from_f32(self.mass), &self.shape);
             self.inv_mass = props.inv_mass();
@@ -418,7 +418,7 @@ impl RigidBody {
     }
 
     /// Restore a possibly zeroed sleep triple (migration path).
-    pub(crate) fn restore_sleep_triple(&mut self) {
+    pub fn restore_sleep_triple(&mut self) {
         if self.body_type == BodyType::Dynamic && self.inv_mass <= 0.0 {
             self.wake_restore();
         }
@@ -481,15 +481,33 @@ impl RigidBody {
     /// mass as [`ornis_core::units::Kilograms`]. Returns `None` unless the
     /// radius is finite and `> 0` and the mass is a valid model input
     /// (finite, `>= 0`).
+    fn valid_sphere_units(
+        radius: ornis_core::units::Meters,
+        mass: ornis_core::units::Kilograms,
+    ) -> bool {
+        radius.get().is_finite() && radius.get() > 0.0 && mass.is_valid()
+    }
+
+    fn valid_capsule_units(
+        radius: ornis_core::units::Meters,
+        half_height: ornis_core::units::Meters,
+        mass: ornis_core::units::Kilograms,
+    ) -> bool {
+        radius.get().is_finite()
+            && radius.get() > 0.0
+            && half_height.get().is_finite()
+            && half_height.get() > 0.0
+            && mass.is_valid()
+    }
+
+    /// Checked sphere constructor using strongly typed `Meters` and `Kilograms`.
     pub fn try_sphere_units(
         position: Vec3,
         radius: ornis_core::units::Meters,
         mass: ornis_core::units::Kilograms,
     ) -> Option<Self> {
-        if !(radius.get().is_finite() && radius.get() > 0.0) || !mass.is_valid() {
-            return None;
-        }
-        Some(Self::new_sphere(position, radius.get(), mass.get()))
+        Self::valid_sphere_units(radius, mass)
+            .then(|| Self::new_sphere(position, radius.get(), mass.get()))
     }
 
     /// Typed capsule entry point (`None` unless both extents are finite and
@@ -500,18 +518,8 @@ impl RigidBody {
         half_height: ornis_core::units::Meters,
         mass: ornis_core::units::Kilograms,
     ) -> Option<Self> {
-        if !(radius.get().is_finite() && radius.get() > 0.0)
-            || !(half_height.get().is_finite() && half_height.get() > 0.0)
-            || !mass.is_valid()
-        {
-            return None;
-        }
-        Some(Self::new_capsule(
-            position,
-            radius.get(),
-            half_height.get(),
-            mass.get(),
-        ))
+        Self::valid_capsule_units(radius, half_height, mass)
+            .then(|| Self::new_capsule(position, radius.get(), half_height.get(), mass.get()))
     }
 
     /// Total mass in kilograms (`0` = static).
@@ -870,14 +878,21 @@ impl RigidBody {
     ///
     /// [`crate::errors::ShapeError::BadNormal`] on zero/non-finite input,
     /// [`crate::errors::ShapeError::DynamicHalfSpace`] on dynamic mass.
+    fn ensure_fixed_mass(mass: f32) -> Result<(), crate::errors::ShapeError> {
+        if MassKind::from_f32(mass).is_fixed() {
+            Ok(())
+        } else {
+            Err(crate::errors::ShapeError::DynamicHalfSpace { mass })
+        }
+    }
+
+    /// Checked static half-space body constructor.
     pub fn try_new_halfspace(
         position: Vec3,
         normal: Vec3,
         mass: f32,
     ) -> Result<Self, crate::errors::ShapeError> {
-        if !MassKind::from_f32(mass).is_fixed() {
-            return Err(crate::errors::ShapeError::DynamicHalfSpace { mass });
-        }
+        Self::ensure_fixed_mass(mass)?;
         let shape = Shape::try_halfspace(normal).ok_or(crate::errors::ShapeError::BadNormal)?;
         Ok(Self::build(
             position,
@@ -1026,6 +1041,39 @@ impl RigidBody {
     /// per component, pinned in the name.
     pub fn apply_torque_n_m(&mut self, torque_n_m: Vec3) {
         self.apply_torque(torque_n_m);
+    }
+}
+
+impl ornis_physics_gpu_avbd::types::AvbdBodyRef for RigidBody {
+    fn is_dynamic(&self) -> bool {
+        self.body_type == BodyType::Dynamic
+    }
+    fn inertia_diag(&self) -> Vec3 {
+        self.inertia
+    }
+    fn inv_mass(&self) -> f32 {
+        self.inv_mass
+    }
+    fn linear_velocity(&self) -> Vec3 {
+        self.velocity
+    }
+    fn angular_velocity(&self) -> Vec3 {
+        self.angular_velocity
+    }
+}
+
+impl ornis_physics_gpu_avbd::types::AvbdBodyMut for RigidBody {
+    fn set_position(&mut self, position: Vec3) {
+        self.position = position;
+    }
+    fn set_orientation(&mut self, orientation: Quat) {
+        self.orientation = orientation;
+    }
+    fn set_linear_velocity(&mut self, velocity: Vec3) {
+        self.velocity = velocity;
+    }
+    fn set_angular_velocity(&mut self, angular_velocity: Vec3) {
+        self.angular_velocity = angular_velocity;
     }
 }
 

@@ -73,7 +73,7 @@ impl UnitVec3 {
     /// The caller guarantees `v` is finite and of unit length; a
     /// non-unit input silently propagates the invariant break into every
     /// downstream query.
-    pub(crate) unsafe fn from_unit_unchecked(v: Vec3) -> Self {
+    pub unsafe fn from_unit_unchecked(v: Vec3) -> Self {
         Self(v)
     }
 }
@@ -296,12 +296,14 @@ impl<T: Copy> Capped4<T> {
         if v.len() > CAP4 {
             return None;
         }
-        let mut out = Self::new();
-        for x in v {
-            // Length checked above, so the push cannot fail.
-            let _ = out.try_push(*x);
+        let mut buf = [None; CAP4];
+        for (slot, x) in buf.iter_mut().zip(v.iter()) {
+            *slot = Some(*x);
         }
-        Some(out)
+        Some(Self {
+            buf,
+            len: v.len() as u8,
+        })
     }
 
     /// Iterate live points.
@@ -345,14 +347,9 @@ impl<T: Copy> NonEmpty4<T> {
 
     /// Checked construction from a slice: `None` when empty or longer than 4.
     pub fn try_from_slice(v: &[T]) -> Option<Self> {
-        if v.is_empty() || v.len() > CAP4 {
-            return None;
-        }
-        let mut inner = Capped4::new();
-        for x in v {
-            let _ = inner.try_push(*x);
-        }
-        Some(Self { inner })
+        Capped4::try_from_slice(v)
+            .filter(|inner| !inner.is_empty())
+            .map(|inner| Self { inner })
     }
 
     /// Push an additional point; `Err(point)` when already full.

@@ -381,10 +381,10 @@ pub struct TriMesh {
     /// Triangle centroids in mesh-local space (placement origins).
     pub centroids: Vec<Vec3>,
     /// Median-split AABB tree over `tris` in mesh-local space.
-    pub(crate) nodes: Vec<BvhNode>,
+    pub nodes: Vec<BvhNode>,
     /// Median-split permutation: leaves own `order[start..start+count]`
     /// ranges into `tris`/`centroids`.
-    pub(crate) order: Vec<u32>,
+    pub order: Vec<u32>,
     /// Mesh-local bounding box (precomputed; transformed per query).
     pub local_min: Vec3,
     /// Mesh-local bounding box max (precomputed).
@@ -414,7 +414,7 @@ pub enum PairSupport {
 /// Replaces the legacy `left == u32::MAX` sentinel so leaf/internal
 /// confusion is a type error, not a silent wrong traversal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BvhLink {
+pub enum BvhLink {
     /// Leaf owning `order[start..start+count]`.
     Leaf {
         /// First triangle in [`TriMesh::order`].
@@ -433,12 +433,12 @@ pub(crate) enum BvhLink {
 
 impl BvhLink {
     /// Empty leaf owning no triangles.
-    pub(crate) const fn empty_leaf() -> Self {
+    pub const fn empty_leaf() -> Self {
         Self::Leaf { start: 0, count: 0 }
     }
 
     /// Leaf range as `(start, count)`, or `None` for internal nodes.
-    pub(crate) const fn leaf_range(self) -> Option<(u32, u32)> {
+    pub const fn leaf_range(self) -> Option<(u32, u32)> {
         match self {
             Self::Leaf { start, count } => Some((start, count)),
             Self::Node { .. } => None,
@@ -446,7 +446,7 @@ impl BvhLink {
     }
 
     /// Child indices, or `None` for leaves.
-    pub(crate) const fn children(self) -> Option<(u32, u32)> {
+    pub const fn children(self) -> Option<(u32, u32)> {
         match self {
             Self::Node { left, right } => Some((left, right)),
             Self::Leaf { .. } => None,
@@ -458,7 +458,7 @@ impl BvhLink {
 /// branch via [`BvhLink::Node`]; leaves own their triangle range via
 /// [`BvhLink::Leaf`].
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BvhNode {
+pub struct BvhNode {
     /// Node bounding-box min.
     pub min: Vec3,
     /// Node bounding-box max.
@@ -618,59 +618,20 @@ impl Shape {
     /// World-space AABB of the shape at `position` with `orientation`.
     pub fn aabb(&self, position: Vec3, orientation: Quat) -> AABB {
         match self {
-            Shape::Sphere { radius } => {
-                let r = Vec3::splat(*radius);
-                AABB::new(position - r, position + r)
-            }
-            Shape::Box { half_extents } => {
-                // OBB -> AABB: the world-axis half-extent along axis i is
-                // sum_j |R_ij| * half_extents_j (Ericson, RTCD §4.2.6),
-                // i.e. |R| @ half_extents with an ELEMENT-WISE absolute
-                // value of the rotation matrix — NOT |R @ half_extents|.
-                // The two only coincide at 0/90/180/270° rotations; at
-                // e.g. 45° the naive `orientation.mul_vec3(..).abs()`
-                // under-reports the AABB (measured: a unit-cube box
-                // rotated 45° about Z needs a sqrt(2) half-extent on x
-                // AND y, but the naive formula zeroes the x component).
-                // An under-sized AABB can miss broadphase pairs entirely.
-                let basis_x = (orientation * Vec3::X).abs() * half_extents.x;
-                let basis_y = (orientation * Vec3::Y).abs() * half_extents.y;
-                let basis_z = (orientation * Vec3::Z).abs() * half_extents.z;
-                let r = basis_x + basis_y + basis_z;
-                AABB::new(position - r, position + r)
-            }
+            Shape::Sphere { radius } => sphere_aabb(position, *radius),
+            Shape::Box { half_extents } => box_aabb(position, orientation, *half_extents),
             Shape::Capsule {
                 radius,
                 half_height,
-            } => {
-                // Local +Y axis, rotated by orientation; plus an isotropic radius shell.
-                let axis = orientation * Vec3::Y;
-                let e = axis.abs() * *half_height + Vec3::splat(*radius);
-                AABB::new(position - e, position + e)
             }
-            Shape::Cylinder {
+            | Shape::Cylinder {
                 radius,
                 half_height,
-            } => {
-                // Same axis shell as the capsule (flat caps change nothing
-                // about the extents: the rim reaches radius in the plane).
-                let axis = orientation * Vec3::Y;
-                let e = axis.abs() * *half_height + Vec3::splat(*radius);
-                AABB::new(position - e, position + e)
             }
-            Shape::Cone {
+            | Shape::Cone {
                 radius,
                 half_height,
-            } => {
-                // Apex at +half_height, base rim at -half_height: the rim
-                // needs the full radius shell only on the base side. The
-                // axis-symmetric shell below is exact along the axis and
-                // conservative radially (apex side over-covers by `radius`
-                // in the plane — thin, and always sound for broadphase).
-                let axis = orientation * Vec3::Y;
-                let e = axis.abs() * *half_height + Vec3::splat(*radius);
-                AABB::new(position - e, position + e)
-            }
+            } => axial_aabb(position, orientation, *radius, *half_height),
             Shape::ConvexHull(hull) => hull.aabb(position, orientation),
             Shape::Heightfield(hf) => hf.aabb(position, orientation),
             Shape::TriMesh(mesh) => mesh.aabb(position, orientation),
@@ -678,11 +639,7 @@ impl Shape {
             Shape::Round {
                 inner,
                 border_radius,
-            } => {
-                let aabb = inner.aabb(position, orientation);
-                let r = Vec3::splat(*border_radius);
-                AABB::new(aabb.min - r, aabb.max + r)
-            }
+            } => round_aabb(inner, *border_radius, position, orientation),
             Shape::HalfSpace { normal } => halfspace_aabb(position, orientation, normal.get()),
         }
     }
@@ -712,33 +669,12 @@ impl Shape {
     /// [`Shape::inertia`] does).
     pub fn try_inertia(&self, mass: f32) -> Result<Vec3, MeshError> {
         match self {
-            Self::Sphere { radius } => {
-                if !radius.is_finite() || *radius <= 0.0 || !mass.is_finite() || mass <= 0.0 {
-                    return Err(MeshError::DegenerateMesh);
-                }
-                Ok(Vec3::splat(SPHERE_INERTIA_FACTOR * mass * radius * radius))
-            }
+            Self::Sphere { radius } => sphere_try_inertia(*radius, mass),
             Self::Compound { shapes } => compound_try_inertia(shapes, mass),
             Self::Round {
                 inner,
                 border_radius,
-            } => {
-                if !border_radius.is_finite() || *border_radius < 0.0 {
-                    return Err(MeshError::DegenerateMesh);
-                }
-                inner
-                    .try_inertia(mass)
-                    .map(|i| {
-                        i + Vec3::splat(mass * border_radius * border_radius * ROUND_SKIN_FACTOR)
-                    })
-                    .and_then(|i| {
-                        if i.is_finite() {
-                            Ok(i)
-                        } else {
-                            Err(MeshError::DegenerateMesh)
-                        }
-                    })
-            }
+            } => round_try_inertia(inner, *border_radius, mass),
             Self::HalfSpace { .. } => Err(MeshError::DegenerateMesh),
             _ => self
                 .convex_try_inertia(mass)
@@ -838,9 +774,13 @@ impl Shape {
     /// fallback inertia should match on `try_inertia` directly.
     /// Deprecated as an exactness claim — kept as the total solver query.
     pub fn inertia(&self, mass: f32) -> Vec3 {
-        if let Ok(exact) = self.try_inertia(mass) {
-            return exact;
+        match self.try_inertia(mass) {
+            Ok(exact) => exact,
+            Err(_) => self.fallback_inertia(mass),
         }
+    }
+
+    fn fallback_inertia(&self, mass: f32) -> Vec3 {
         // Fallback site (single): bounding-box inertia for degenerate
         // soup and terrain. Terrain is static in practice; a dynamic
         // heightfield at least tumbles like its bounds. Non-soup shapes
@@ -861,14 +801,7 @@ impl Shape {
             Shape::Round {
                 inner,
                 border_radius,
-            } => {
-                let skin = if border_radius.is_finite() && *border_radius >= 0.0 {
-                    mass * border_radius * border_radius * ROUND_SKIN_FACTOR
-                } else {
-                    0.0
-                };
-                inner.inertia(mass) + Vec3::splat(skin)
-            }
+            } => round_fallback_inertia(inner, *border_radius, mass),
             // Static-only infinite plane: the solver never reads a dynamic
             // inertia for it (construction refuses dynamic mass).
             Shape::HalfSpace { .. } => Vec3::ZERO,
@@ -889,13 +822,19 @@ impl Shape {
     /// — physics never substitutes a sphere placeholder.
     pub fn has_gjk_support(&self) -> bool {
         match self {
-            Shape::Heightfield(_)
-            | Shape::TriMesh(_)
-            | Shape::Compound { .. }
-            | Shape::HalfSpace { .. } => false,
             Shape::Round { inner, .. } => inner.has_gjk_support(),
-            _ => true,
+            other => other.is_gjk_primitive(),
         }
+    }
+
+    fn is_gjk_primitive(&self) -> bool {
+        !matches!(
+            self,
+            Shape::Heightfield(_)
+                | Shape::TriMesh(_)
+                | Shape::Compound { .. }
+                | Shape::HalfSpace { .. }
+        )
     }
 
     /// Closed supported-pair list for discrete contacts: every pair EXCEPT
@@ -952,22 +891,32 @@ impl Shape {
     /// blend collapses onto box corners when the other side's supports
     /// slide (rim circle), offsetting the contact meters sideways with a
     /// correct normal — a phantom-torque sink.
-    pub(crate) fn closest_point(&self, pos: Vec3, rot: Quat, p: Vec3) -> Vec3 {
-        if let Shape::Compound { shapes } = self {
-            return closest_compound_point(shapes, pos, rot, p);
+    pub fn closest_point(&self, pos: Vec3, rot: Quat, p: Vec3) -> Vec3 {
+        match self {
+            Shape::Compound { shapes } => closest_compound_point(shapes, pos, rot, p),
+            Shape::Round {
+                inner,
+                border_radius,
+            } => local_to_world(
+                pos,
+                rot,
+                closest_round_point(inner, *border_radius, pos, rot, p),
+            ),
+            other => {
+                let local = world_to_local(pos, rot, p);
+                local_to_world(pos, rot, other.closest_local_surface(local))
+            }
         }
-        let local = rot.conjugate() * (p - pos);
-        let q = match self {
-            Shape::Sphere { radius } => local.normalize_or(Vec3::X) * *radius,
+    }
+
+    fn closest_local_surface(&self, local: Vec3) -> Vec3 {
+        match self {
+            Shape::Sphere { radius } => closest_sphere_point(*radius, local),
             Shape::Box { half_extents } => closest_box_point(*half_extents, local),
             Shape::Capsule {
                 radius,
                 half_height,
-            } => {
-                let core = local.y.clamp(-*half_height, *half_height);
-                let axis = Vec3::new(0.0, core, 0.0);
-                axis + (local - axis).normalize_or(Vec3::X) * *radius
-            }
+            } => closest_capsule_point(*radius, *half_height, local),
             Shape::Cylinder {
                 radius,
                 half_height,
@@ -979,17 +928,9 @@ impl Shape {
             Shape::ConvexHull(hull) => closest_hull_point(hull, local),
             Shape::Heightfield(hf) => closest_heightfield_point(hf, local),
             Shape::TriMesh(mesh) => mesh.closest_point_local(local),
-            Shape::Compound { .. } => local,
-            Shape::Round {
-                inner,
-                border_radius,
-            } => closest_round_point(inner, *border_radius, pos, rot, p),
-            Shape::HalfSpace { normal } => {
-                let n = normal.get();
-                local - n * local.dot(n)
-            }
-        };
-        pos + rot * q
+            Shape::HalfSpace { normal } => closest_halfspace_point(normal.get(), local),
+            Shape::Compound { .. } | Shape::Round { .. } => local,
+        }
     }
 }
 
@@ -1006,6 +947,108 @@ fn compound_aabb(shapes: &[(Shape, Pose)], position: Vec3, orientation: Quat) ->
         aabb.expand(child_aabb.max);
     }
     aabb
+}
+
+fn sphere_aabb(position: Vec3, radius: f32) -> AABB {
+    let r = Vec3::new(radius, radius, radius);
+    AABB {
+        min: position - r,
+        max: position + r,
+    }
+}
+
+fn box_aabb(position: Vec3, orientation: Quat, half_extents: Vec3) -> AABB {
+    let basis_x = (orientation * Vec3::X).abs() * half_extents.x;
+    let basis_y = (orientation * Vec3::Y).abs() * half_extents.y;
+    let basis_z = (orientation * Vec3::Z).abs() * half_extents.z;
+    let r = basis_x + basis_y + basis_z;
+    AABB {
+        min: position - r,
+        max: position + r,
+    }
+}
+
+fn axial_aabb(position: Vec3, orientation: Quat, radius: f32, half_height: f32) -> AABB {
+    let axis = orientation * Vec3::Y;
+    let e = axis.abs() * half_height + Vec3::new(radius, radius, radius);
+    AABB {
+        min: position - e,
+        max: position + e,
+    }
+}
+
+fn expand_aabb(aabb: AABB, border_radius: f32) -> AABB {
+    let r = Vec3::new(border_radius, border_radius, border_radius);
+    AABB {
+        min: aabb.min - r,
+        max: aabb.max + r,
+    }
+}
+
+fn round_aabb(inner: &Shape, border_radius: f32, position: Vec3, orientation: Quat) -> AABB {
+    expand_aabb(inner.aabb(position, orientation), border_radius)
+}
+
+fn sphere_try_inertia(radius: f32, mass: f32) -> Result<Vec3, MeshError> {
+    if !radius.is_finite() || radius <= 0.0 || !mass.is_finite() || mass <= 0.0 {
+        return Err(MeshError::DegenerateMesh);
+    }
+    let v = SPHERE_INERTIA_FACTOR * mass * radius * radius;
+    Ok(Vec3::new(v, v, v))
+}
+
+fn add_round_skin_inertia(inner: Vec3, mass: f32, border_radius: f32) -> Result<Vec3, MeshError> {
+    if !border_radius.is_finite() || border_radius < 0.0 {
+        return Err(MeshError::DegenerateMesh);
+    }
+    let s = mass * border_radius * border_radius * ROUND_SKIN_FACTOR;
+    let out = inner + Vec3::new(s, s, s);
+    if out.is_finite() {
+        Ok(out)
+    } else {
+        Err(MeshError::DegenerateMesh)
+    }
+}
+
+fn round_try_inertia(inner: &Shape, border_radius: f32, mass: f32) -> Result<Vec3, MeshError> {
+    inner
+        .try_inertia(mass)
+        .and_then(|i| add_round_skin_inertia(i, mass, border_radius))
+}
+
+fn add_fallback_skin_inertia(inner: Vec3, mass: f32, border_radius: f32) -> Vec3 {
+    let skin = if border_radius.is_finite() && border_radius >= 0.0 {
+        mass * border_radius * border_radius * ROUND_SKIN_FACTOR
+    } else {
+        0.0
+    };
+    inner + Vec3::new(skin, skin, skin)
+}
+
+fn round_fallback_inertia(inner: &Shape, border_radius: f32, mass: f32) -> Vec3 {
+    add_fallback_skin_inertia(inner.inertia(mass), mass, border_radius)
+}
+
+fn world_to_local(pos: Vec3, rot: Quat, p: Vec3) -> Vec3 {
+    rot.conjugate() * (p - pos)
+}
+
+fn local_to_world(pos: Vec3, rot: Quat, q: Vec3) -> Vec3 {
+    pos + rot * q
+}
+
+fn closest_sphere_point(radius: f32, local: Vec3) -> Vec3 {
+    local.normalize_or(Vec3::X) * radius
+}
+
+fn closest_capsule_point(radius: f32, half_height: f32, local: Vec3) -> Vec3 {
+    let core = local.y.clamp(-half_height, half_height);
+    let axis = Vec3::new(0.0, core, 0.0);
+    axis + (local - axis).normalize_or(Vec3::X) * radius
+}
+
+fn closest_halfspace_point(normal: Vec3, local: Vec3) -> Vec3 {
+    local - normal * local.dot(normal)
 }
 
 /// Half-space AABB: infinite into the solid side along the world normal
@@ -1026,8 +1069,15 @@ fn halfspace_aabb(position: Vec3, orientation: Quat, local_normal: Vec3) -> AABB
     // it (component-wise `1 − n²`: exact for axis-aligned planes, a mild
     // under-cover on diagonal ones — still infinite along the normal, so
     // normal-direction contacts are never missed).
-    let fat = Vec3::splat(HALFSPACE_TANGENT_FAT) * (Vec3::ONE - n * n);
-    AABB::new(position - fat - solid_side, position + fat + free_side)
+    let fat = Vec3::new(
+        HALFSPACE_TANGENT_FAT,
+        HALFSPACE_TANGENT_FAT,
+        HALFSPACE_TANGENT_FAT,
+    ) * (Vec3::ONE - n * n);
+    AABB {
+        min: position - fat - solid_side,
+        max: position + fat + free_side,
+    }
 }
 
 /// Compound inertia: `mass` split evenly across children, each child
@@ -1068,18 +1118,24 @@ fn compound_try_inertia(shapes: &[(Shape, Pose)], mass: f32) -> Result<Vec3, Mes
 
 /// Nearest child surface point (world) to `p`. Empty unions return the
 /// query itself (no surface exists — separation downstream, never a panic).
+fn pick_closer_point(p: Vec3, acc: (Vec3, f32), q: Vec3) -> (Vec3, f32) {
+    let d2 = (p - q).length_squared();
+    if d2 < acc.1 { (q, d2) } else { acc }
+}
+
 fn closest_compound_point(shapes: &[(Shape, Pose)], pos: Vec3, rot: Quat, p: Vec3) -> Vec3 {
-    let mut best = p;
-    let mut best_d2 = f32::INFINITY;
-    for (child, pose) in shapes {
-        let q = child.closest_point(pose.world_pos(pos, rot), pose.world_rot(rot), p);
-        let d2 = (p - q).length_squared();
-        if d2 < best_d2 {
-            best = q;
-            best_d2 = d2;
-        }
-    }
-    best
+    shapes
+        .iter()
+        .fold((p, f32::INFINITY), |acc, (child, pose)| {
+            let q = child.closest_point(pose.world_pos(pos, rot), pose.world_rot(rot), p);
+            pick_closer_point(p, acc, q)
+        })
+        .0
+}
+
+fn push_round_local(world_q: Vec3, border_radius: f32, pos: Vec3, rot: Quat, p: Vec3) -> Vec3 {
+    let dir = (world_q - p).normalize_or((world_q - pos).normalize_or(Vec3::X));
+    rot.conjugate() * (world_q + dir * border_radius - pos)
 }
 
 /// Closest point on a rounded shape (compound-local frame): the inner
@@ -1089,8 +1145,7 @@ fn closest_compound_point(shapes: &[(Shape, Pose)], pos: Vec3, rot: Quat, p: Vec
 /// the nearest inner face (same outward convention as the dilation).
 fn closest_round_point(inner: &Shape, border_radius: f32, pos: Vec3, rot: Quat, p: Vec3) -> Vec3 {
     let world_q = inner.closest_point(pos, rot, p);
-    let dir = (world_q - p).normalize_or((world_q - pos).normalize_or(Vec3::X));
-    rot.conjugate() * (world_q + dir * border_radius - pos)
+    push_round_local(world_q, border_radius, pos, rot, p)
 }
 
 /// Closest boundary point on a box (local frame): clamp for exterior
@@ -1282,6 +1337,15 @@ fn right2(v: f32) -> f32 {
     v * v
 }
 
+fn validate_finite_points(points: &[Vec3]) -> Result<(), MeshError> {
+    for (index, p) in points.iter().enumerate() {
+        if !p.is_finite() {
+            return Err(MeshError::NonFiniteVertex { index });
+        }
+    }
+    Ok(())
+}
+
 impl ConvexHull {
     /// Face-triangulation cap: the naive triple test is O(n^4), fast for
     /// game-size hulls, hopeless for scanned meshes. Above the cap the hull
@@ -1302,11 +1366,13 @@ impl ConvexHull {
     ///
     /// [`MeshError::NonFiniteVertex`] when any input vertex is non-finite.
     pub fn from_vertices(points: Vec<Vec3>) -> Result<Self, MeshError> {
-        for (index, p) in points.iter().enumerate() {
-            if !p.is_finite() {
-                return Err(MeshError::NonFiniteVertex { index });
-            }
-        }
+        validate_finite_points(&points)?;
+        let vertices = Self::weld_vertices(points);
+        let faces = Self::build_hull_faces(&vertices);
+        Ok(Self { vertices, faces })
+    }
+
+    fn weld_vertices(points: Vec<Vec3>) -> Vec<Vec3> {
         let mut vertices: Vec<Vec3> = Vec::with_capacity(points.len());
         for p in points {
             if !vertices
@@ -1316,12 +1382,18 @@ impl ConvexHull {
                 vertices.push(p);
             }
         }
-        let faces = if vertices.len() >= MIN_HULL_VERTS && vertices.len() <= Self::FACE_CAP {
-            Self::triangulate(&vertices)
-        } else {
-            Vec::new()
-        };
-        Ok(Self { vertices, faces })
+        vertices
+    }
+
+    fn can_triangulate(count: usize) -> bool {
+        (MIN_HULL_VERTS..=Self::FACE_CAP).contains(&count)
+    }
+
+    fn build_hull_faces(vertices: &[Vec3]) -> Vec<Triangle> {
+        match Self::can_triangulate(vertices.len()) {
+            true => Self::triangulate(vertices),
+            false => Vec::new(),
+        }
     }
 
     /// Outward triangles: every ordered triple whose plane keeps all other
@@ -1378,8 +1450,8 @@ impl ConvexHull {
 
     /// World-space AABB over the rotated vertices.
     pub fn aabb(&self, position: Vec3, orientation: Quat) -> AABB {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for v in &self.vertices {
             let w = position + orientation * *v;
             min = min.min(w);
@@ -1389,7 +1461,7 @@ impl ConvexHull {
             min = position;
             max = position;
         }
-        AABB::new(min, max)
+        AABB { min, max }
     }
 
     /// Diagonal inertia from the face triangulation (tetrahedral fan about
@@ -1465,12 +1537,12 @@ impl ConvexHull {
 
     /// Smallest local bounding extent (for the CCD travel gate): thin hulls
     /// arm continuous collision at small motion, like thin boxes.
-    pub(crate) fn min_extent(&self) -> f32 {
+    pub fn min_extent(&self) -> f32 {
         if self.vertices.is_empty() {
             return 0.0;
         }
-        let mut lo = Vec3::splat(f32::INFINITY);
-        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut lo = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut hi = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for v in &self.vertices {
             lo = lo.min(*v);
             hi = hi.max(*v);
@@ -1628,6 +1700,9 @@ impl Heightfield {
     }
 }
 
+type MeshBounds = (Vec3, Vec3, f32, f32);
+type ExtractedTriangles = (Vec<[Vec3; 3]>, Vec<Vec3>, MeshBounds);
+
 impl TriMesh {
     /// Leaf capacity of the median-split BVH (tuned for narrow-phase
     /// walks: few leaves visited, little per-leaf GJK fan-out).
@@ -1644,15 +1719,32 @@ impl TriMesh {
     /// [`MeshError::NonFiniteVertex`] for non-finite vertices. An
     /// all-degenerate soup is `Ok` with zero triangles (empty mesh).
     pub fn from_triangles(vertices: &[Vec3], triangles: &[Triangle]) -> Result<Self, MeshError> {
-        for (index, v) in vertices.iter().enumerate() {
-            if !v.is_finite() {
-                return Err(MeshError::NonFiniteVertex { index });
-            }
-        }
-        let mut tris = Vec::with_capacity(triangles.len());
+        validate_finite_points(vertices)?;
+        let (raw_tris, centroids, bounds) = Self::extract_valid_triangles(vertices, triangles)?;
+        let tris = Self::build_triangle_hulls(raw_tris);
+        let (local_min, local_max, bound_radius, min_feature) =
+            Self::finalize_mesh_bounds(tris.is_empty(), bounds);
+        let (nodes, order) = Self::build_bvh(&tris, &centroids);
+        Ok(Self {
+            tris,
+            centroids,
+            nodes,
+            order,
+            local_min,
+            local_max,
+            bound_radius,
+            min_feature,
+        })
+    }
+
+    fn extract_valid_triangles(
+        vertices: &[Vec3],
+        triangles: &[Triangle],
+    ) -> Result<ExtractedTriangles, MeshError> {
+        let mut raw_tris = Vec::with_capacity(triangles.len());
         let mut centroids = Vec::with_capacity(triangles.len());
-        let mut local_min = Vec3::splat(f32::INFINITY);
-        let mut local_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut local_min = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut local_max = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut bound_radius = 0.0f32;
         let mut min_feature = f32::INFINITY;
         for (t, tri) in triangles.iter().enumerate() {
@@ -1681,7 +1773,7 @@ impl TriMesh {
                     })?,
             ];
             if (v[1] - v[0]).cross(v[2] - v[0]).length_squared() < DEGENERATE_LEN2 {
-                continue; // Degenerate: zero-area sliver, no collision value.
+                continue;
             }
             for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
                 min_feature = min_feature.min((b - a).length());
@@ -1693,34 +1785,34 @@ impl TriMesh {
             }
             let c = (v[0] + v[1] + v[2]) / TRI_VERTS as f32;
             centroids.push(c);
-            // `from_vertices` only triangulates 4+ vertices, so a lone
-            // triangle would get no faces (dead raycast, centroid-fallback
-            // closest point). Set both windings explicitly: raycasts flip
-            // the normal toward the ray and closest-point is winding-free.
-            // Vertices are validated finite above; skip if hull construction
-            // still rejects the triple (defensive — should not happen).
-            let Ok(mut hull) = ConvexHull::from_vertices(vec![v[0] - c, v[1] - c, v[2] - c]) else {
-                continue;
-            };
-            hull.faces = vec![Triangle::from_raw([0, 1, 2]), Triangle::from_raw([0, 2, 1])];
-            tris.push(Shape::ConvexHull(hull));
+            raw_tris.push([v[0] - c, v[1] - c, v[2] - c]);
         }
-        if tris.is_empty() {
-            local_min = Vec3::ZERO;
-            local_max = Vec3::ZERO;
-            min_feature = 0.0;
-        }
-        let (nodes, order) = Self::build_bvh(&tris, &centroids);
-        Ok(Self {
-            tris,
+        Ok((
+            raw_tris,
             centroids,
-            nodes,
-            order,
-            local_min,
-            local_max,
-            bound_radius,
-            min_feature,
-        })
+            (local_min, local_max, bound_radius, min_feature),
+        ))
+    }
+
+    fn triangle_hull_from_local(local_verts: [Vec3; 3]) -> Option<Shape> {
+        let mut hull = ConvexHull::from_vertices(local_verts.to_vec()).ok()?;
+        hull.faces = vec![Triangle::from_raw([0, 1, 2]), Triangle::from_raw([0, 2, 1])];
+        Some(Shape::ConvexHull(hull))
+    }
+
+    fn build_triangle_hulls(raw_tris: Vec<[Vec3; 3]>) -> Vec<Shape> {
+        raw_tris
+            .into_iter()
+            .filter_map(Self::triangle_hull_from_local)
+            .collect()
+    }
+
+    fn finalize_mesh_bounds(empty: bool, bounds: (Vec3, Vec3, f32, f32)) -> (Vec3, Vec3, f32, f32) {
+        if empty {
+            (Vec3::ZERO, Vec3::ZERO, bounds.2, 0.0)
+        } else {
+            bounds
+        }
     }
 
     /// Build a mesh collider from a vertex soup and a flat index list.
@@ -1735,14 +1827,18 @@ impl TriMesh {
     /// plus the [`TriMesh::from_triangles`] errors for dangling or
     /// non-finite input.
     pub fn from_indexed(vertices: &[Vec3], indices: &[u32]) -> Result<Self, MeshError> {
+        let triangles = Self::chunk_indexed_triangles(indices)?;
+        Self::from_triangles(vertices, &triangles)
+    }
+
+    fn chunk_indexed_triangles(indices: &[u32]) -> Result<Vec<Triangle>, MeshError> {
         if !indices.len().is_multiple_of(TRI_VERTS) {
             return Err(MeshError::BadIndexCount { len: indices.len() });
         }
-        let triangles: Vec<Triangle> = indices
+        Ok(indices
             .chunks_exact(TRI_VERTS)
             .map(|c| Triangle::from_raw([c[0], c[1], c[2]]))
-            .collect();
-        Self::from_triangles(vertices, &triangles)
+            .collect())
     }
 
     /// One convex primitive per surviving triangle (accessor over the
@@ -1778,7 +1874,7 @@ impl TriMesh {
     /// Triangle ordinal at BVH permutation position `pos`, or `None` when
     /// out of range. Centralizes the `order[o] as usize` walk so narrow
     /// phase never indexes blindly.
-    pub(crate) fn ordered_triangle(&self, pos: usize) -> Option<usize> {
+    pub fn ordered_triangle(&self, pos: usize) -> Option<usize> {
         self.order
             .get(pos)
             .map(|id| *id as usize)
@@ -1788,17 +1884,25 @@ impl TriMesh {
     /// Median-split AABB BVH over the triangle bounds (mesh-local space).
     /// Splits the longest axis at the centroid median; all-equal centroids
     /// become a leaf (no empty children, no infinite recursion).
-    /// `pub(crate)` for the world-snapshot restore path, which rebuilds the
+    /// `pub` for the world-snapshot restore path, which rebuilds the
     /// derived BVH from the snapshotted triangles bit-identically.
-    pub(crate) fn build_bvh(tris: &[Shape], centroids: &[Vec3]) -> (Vec<BvhNode>, Vec<u32>) {
-        // Per-triangle local bounds from the centroid-relative verts.
+    pub fn build_bvh(tris: &[Shape], centroids: &[Vec3]) -> (Vec<BvhNode>, Vec<u32>) {
+        let bounds = Self::collect_tri_bounds(tris, centroids);
+        let mut nodes = Vec::new();
+        let mut order = Self::initial_bvh_order(bounds.len());
+        Self::split_root_if_nonempty(&bounds, centroids, &mut order, &mut nodes);
+        Self::ensure_bvh_root_leaf(&mut nodes);
+        (nodes, order)
+    }
+
+    fn collect_tri_bounds(tris: &[Shape], centroids: &[Vec3]) -> Vec<(Vec3, Vec3)> {
         let mut bounds = Vec::with_capacity(tris.len());
         for (tri, c) in tris.iter().zip(centroids.iter()) {
             let Shape::ConvexHull(hull) = tri else {
-                continue; // Unreachable: built above as hulls.
+                continue;
             };
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut lo = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+            let mut hi = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
             for v in &hull.vertices {
                 let w = *v + *c;
                 lo = lo.min(w);
@@ -1806,36 +1910,44 @@ impl TriMesh {
             }
             bounds.push((lo, hi));
         }
-        let mut nodes = Vec::new();
-        let mut order: Vec<u32> = (0..bounds.len() as u32).collect();
-        if !order.is_empty() {
-            Self::split(&bounds, centroids, &mut order, 0, &mut nodes);
+        bounds
+    }
+
+    fn initial_bvh_order(len: usize) -> Vec<u32> {
+        (0..len as u32).collect()
+    }
+
+    fn split_root_if_nonempty(
+        bounds: &[(Vec3, Vec3)],
+        centroids: &[Vec3],
+        order: &mut [u32],
+        nodes: &mut Vec<BvhNode>,
+    ) {
+        match order.is_empty() {
+            true => {}
+            false => {
+                let _ = Self::split(bounds, centroids, order, 0, nodes);
+            }
         }
+    }
+
+    fn ensure_bvh_root_leaf(nodes: &mut Vec<BvhNode>) {
         if nodes.is_empty() {
-            // Degenerate mesh (no surviving triangles): one empty leaf so
-            // traversals visit nothing instead of indexing nothing.
             nodes.push(BvhNode {
                 min: Vec3::ZERO,
                 max: Vec3::ZERO,
                 link: BvhLink::empty_leaf(),
             });
         }
-        (nodes, order)
     }
 
-    /// Recursive median split over `order` (`base` = its offset in the root
-    /// permutation); appends nodes depth-first and returns the node index.
-    /// Partitioned in place with a stable centroid sort — deterministic for
-    /// fixed input. Leaves own `order[start..start+count]` ranges.
-    fn split(
+    fn push_bvh_node(
         bounds: &[(Vec3, Vec3)],
-        centroids: &[Vec3],
-        order: &mut [u32],
-        base: usize,
+        order: &[u32],
         nodes: &mut Vec<BvhNode>,
-    ) -> u32 {
-        let mut lo = Vec3::splat(f32::INFINITY);
-        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    ) -> (u32, Vec3, Vec3) {
+        let mut lo = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut hi = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for &t in order.iter() {
             let (a, b) = bounds[t as usize];
             lo = lo.min(a);
@@ -1847,12 +1959,18 @@ impl TriMesh {
             max: hi,
             link: BvhLink::empty_leaf(),
         });
+        (here, lo, hi)
+    }
+
+    fn partition_bvh_order(
+        lo: Vec3,
+        hi: Vec3,
+        centroids: &[Vec3],
+        order: &mut [u32],
+        base: usize,
+    ) -> Option<(usize, usize)> {
         if order.len() <= Self::LEAF_TRIS {
-            nodes[here as usize].link = BvhLink::Leaf {
-                start: base as u32,
-                count: order.len() as u32,
-            };
-            return here;
+            return None;
         }
         let e = hi - lo;
         let axis = if e.x >= e.y && e.x >= e.z {
@@ -1867,30 +1985,70 @@ impl TriMesh {
                 .partial_cmp(&centroids[b as usize][axis])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let mid = order.len() / 2;
-        // All-equal centroids: any split is empty on one side — leaf out.
-        let (first, last) = (
-            centroids[order[0] as usize][axis],
-            centroids[order[order.len() - 1] as usize][axis],
-        );
+        let first = centroids[order[0] as usize][axis];
+        let last = centroids[order[order.len() - 1] as usize][axis];
         if first == last {
-            nodes[here as usize].link = BvhLink::Leaf {
-                start: base as u32,
-                count: order.len() as u32,
-            };
-            return here;
+            None
+        } else {
+            let mid = order.len() / 2;
+            Some((mid, base + mid))
         }
+    }
+
+    fn set_bvh_leaf(nodes: &mut [BvhNode], here: u32, base: usize, count: usize) {
+        nodes[here as usize].link = BvhLink::Leaf {
+            start: base as u32,
+            count: count as u32,
+        };
+    }
+
+    fn set_bvh_branch(nodes: &mut [BvhNode], here: u32, left: u32, right: u32) {
+        nodes[here as usize].link = BvhLink::Node { left, right };
+    }
+
+    fn split_bvh_children(
+        bounds: &[(Vec3, Vec3)],
+        centroids: &[Vec3],
+        order: &mut [u32],
+        span: (usize, usize, usize, u32),
+        nodes: &mut Vec<BvhNode>,
+    ) {
+        let (base, mid, right_base, here) = span;
         let (left_order, right_order) = order.split_at_mut(mid);
         let left = Self::split(bounds, centroids, left_order, base, nodes);
-        let right = Self::split(bounds, centroids, right_order, base + mid, nodes);
-        nodes[here as usize].link = BvhLink::Node { left, right };
+        let right = Self::split(bounds, centroids, right_order, right_base, nodes);
+        Self::set_bvh_branch(nodes, here, left, right);
+    }
+
+    /// Recursive median split over `order` (`base` = its offset in the root
+    /// permutation); appends nodes depth-first and returns the node index.
+    /// Partitioned in place with a stable centroid sort — deterministic for
+    /// fixed input. Leaves own `order[start..start+count]` ranges.
+    fn split(
+        bounds: &[(Vec3, Vec3)],
+        centroids: &[Vec3],
+        order: &mut [u32],
+        base: usize,
+        nodes: &mut Vec<BvhNode>,
+    ) -> u32 {
+        let (here, lo, hi) = Self::push_bvh_node(bounds, order, nodes);
+        match Self::partition_bvh_order(lo, hi, centroids, order, base) {
+            None => Self::set_bvh_leaf(nodes, here, base, order.len()),
+            Some((mid, right_base)) => Self::split_bvh_children(
+                bounds,
+                centroids,
+                order,
+                (base, mid, right_base, here),
+                nodes,
+            ),
+        }
         here
     }
 
     /// World-space AABB from the precomputed local box (8 corners).
     pub fn aabb(&self, position: Vec3, orientation: Quat) -> AABB {
-        let mut lo = Vec3::splat(f32::INFINITY);
-        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut lo = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+        let mut hi = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for i in 0..BOX_CORNERS {
             let corner = Vec3::new(
                 if i & AABB_BIT_X == 0 {
@@ -1913,7 +2071,7 @@ impl TriMesh {
             lo = lo.min(w);
             hi = hi.max(w);
         }
-        AABB::new(lo, hi)
+        AABB { min: lo, max: hi }
     }
 
     /// Diagonal inertia from the triangle soup (Mirtich-style signed
@@ -1990,7 +2148,7 @@ impl TriMesh {
     /// Closest surface point (mesh-local): brute force over triangles.
     /// O(T) — the hot narrow path refines per winning triangle instead
     /// (see `distance::trimesh_convex`); this serves cold callers.
-    pub(crate) fn closest_point_local(&self, p: Vec3) -> Vec3 {
+    pub fn closest_point_local(&self, p: Vec3) -> Vec3 {
         let mut best = p;
         let mut bd = f32::INFINITY;
         for (tri, c) in self.tris.iter().zip(self.centroids.iter()) {

@@ -16,7 +16,7 @@ use crate::shape::Shape;
 
 #[path = "distance_box.rs"]
 mod boxes;
-pub(crate) use boxes::box_box_signed_gap;
+pub use boxes::box_box_signed_gap;
 
 /// Numerical zero for segment-distance guards: denominators, lengths and
 /// discriminants at or below this magnitude are treated as exactly zero
@@ -53,9 +53,12 @@ pub struct ShapeRef<'a> {
 /// Result of a pairwise distance query: surface distance and witness points
 /// on each shape (`point_a` lies on the first shape's surface).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Distance {
+pub struct Distance {
+    /// Signed separation (negative on penetration).
     pub dist: f32,
+    /// Closest witness on A.
     pub point_a: Vec3,
+    /// Closest witness on B.
     pub point_b: Vec3,
 }
 
@@ -250,28 +253,55 @@ fn capsule_capsule(a: ShapeRef, ra: f32, ha: f32, b: ShapeRef, rb: f32, hb: f32)
 /// range (no stride sampling — a skipped column could ghost a contact).
 /// Each column reuses the analytic `shape_distance` oracles through its
 /// box placement; `order` selects which side owns `point_a`.
-fn heightfield_convex(
-    hf_pos: Vec3,
-    hf_rot: Quat,
-    hf: &crate::shape::Heightfield,
-    convex: ShapeRef,
+fn no_contact_distance(first_pos: Vec3, second_pos: Vec3, order: Order) -> Distance {
+    Distance {
+        dist: f32::INFINITY,
+        point_a: if order.is_first() {
+            first_pos
+        } else {
+            second_pos
+        },
+        point_b: if order.is_first() {
+            second_pos
+        } else {
+            first_pos
+        },
+    }
+}
+
+fn swap_distance(d: Distance) -> Distance {
+    Distance {
+        dist: d.dist,
+        point_a: d.point_b,
+        point_b: d.point_a,
+    }
+}
+
+fn pick_closer_distance(best: Option<Distance>, candidate: Distance) -> Option<Distance> {
+    if best.is_none_or(|b| candidate.dist < b.dist) {
+        Some(candidate)
+    } else {
+        best
+    }
+}
+
+fn orient_distance(
+    best: Option<Distance>,
+    first_pos: Vec3,
+    second_pos: Vec3,
     order: Order,
 ) -> Distance {
-    let no_contact = || Distance {
-        dist: f32::INFINITY,
-        point_a: if order.is_first() { hf_pos } else { convex.pos },
-        point_b: if order.is_first() { convex.pos } else { hf_pos },
-    };
-    // Canonical validity gate: legacy-constructed grids degrade to
-    // separation instead of walking garbage (see `Heightfield::is_valid`).
-    if !hf.is_valid() {
-        return no_contact();
+    match best {
+        None => no_contact_distance(first_pos, second_pos, order),
+        Some(d) if order.is_first() => d,
+        Some(d) => swap_distance(d),
     }
-    // Convex AABB into heightfield-local space for the column window.
-    let inv = hf_rot.conjugate();
-    let aabb = convex.shape.aabb(convex.pos, convex.rot);
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+}
+
+fn aabb_to_local(aabb: crate::math::AABB, frame_pos: Vec3, frame_rot: Quat) -> (Vec3, Vec3) {
+    let inv = frame_rot.conjugate();
+    let mut lo = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let mut hi = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
     for i in 0..BOX_CORNERS {
         let corner = Vec3::new(
             if i & AABB_BIT_X == 0 {
@@ -290,77 +320,156 @@ fn heightfield_convex(
                 aabb.max.z
             },
         );
-        let local = inv * (corner - hf_pos);
+        let local = inv * (corner - frame_pos);
         lo = lo.min(local);
         hi = hi.max(local);
     }
+    (lo, hi)
+}
+
+fn hf_column_window(
+    hf: &crate::shape::Heightfield,
+    lo: Vec3,
+    hi: Vec3,
+) -> (isize, isize, isize, isize) {
     let col_at = |x: f32| (x / hf.cell + (hf.cols - 1) as f32 * HALF).floor() as isize;
     let c0 = col_at(lo.x).clamp(0, hf.cols as isize - 1);
     let c1 = col_at(hi.x).clamp(0, hf.cols as isize - 1);
     let r0 = col_at(lo.z).clamp(0, hf.rows as isize - 1);
     let r1 = col_at(hi.z).clamp(0, hf.rows as isize - 1);
-    let (y_min, _) = hf.height_range();
+    (r0, r1, c0, c1)
+}
+
+fn hf_column_box(
+    hf: &crate::shape::Heightfield,
+    hf_pos: Vec3,
+    hf_rot: Quat,
+    y_min: f32,
+    row: isize,
+    col: isize,
+) -> (Shape, Vec3) {
     let x_origin = -((hf.cols - 1) as f32) * HALF * hf.cell;
     let z_origin = -((hf.rows - 1) as f32) * HALF * hf.cell;
-    let mut best: Option<Distance> = None;
-    for row in r0..=r1 {
-        for col in c0..=c1 {
-            let h = hf.heights[row as usize * hf.cols + col as usize];
-            // Solid column from the global minimum up to the sample. Flat
-            // plains (h == y_min) would be zero-height boxes, which the
-            // box oracles read as a plane with ambiguous side: give them a
-            // one-cell skirt instead (same skirt as `closest_point`, so
-            // distance and projection agree on the volume).
-            let y_low = if h - y_min >= HEIGHTFIELD_FLAT_EPS {
-                y_min
-            } else {
-                h - hf.cell.max(HEIGHTFIELD_MIN_CELL)
-            };
-            let local_min = Vec3::new(
-                x_origin + col as f32 * hf.cell,
-                y_low,
-                z_origin + row as f32 * hf.cell,
-            );
-            let local_max = Vec3::new(local_min.x + hf.cell, h.max(y_low), local_min.z + hf.cell);
-            let center = (local_min + local_max) * HALF;
-            let half = ((local_max - local_min) * HALF).max(Vec3::ZERO);
-            let column = Shape::Box { half_extents: half };
+    let h = hf.heights[row as usize * hf.cols + col as usize];
+    let y_low = if h - y_min >= HEIGHTFIELD_FLAT_EPS {
+        y_min
+    } else {
+        h - hf.cell.max(HEIGHTFIELD_MIN_CELL)
+    };
+    let local_min = Vec3::new(
+        x_origin + col as f32 * hf.cell,
+        y_low,
+        z_origin + row as f32 * hf.cell,
+    );
+    let local_max = Vec3::new(local_min.x + hf.cell, h.max(y_low), local_min.z + hf.cell);
+    let center = (local_min + local_max) * HALF;
+    let half = ((local_max - local_min) * HALF).max(Vec3::ZERO);
+    (Shape::Box { half_extents: half }, hf_pos + hf_rot * center)
+}
+
+fn query_heightfield_columns(
+    hf_pos: Vec3,
+    hf_rot: Quat,
+    hf: &crate::shape::Heightfield,
+    convex: ShapeRef,
+) -> Option<Distance> {
+    let aabb = convex.shape.aabb(convex.pos, convex.rot);
+    let (lo, hi) = aabb_to_local(aabb, hf_pos, hf_rot);
+    let (r0, r1, c0, c1) = hf_column_window(hf, lo, hi);
+    let (y_min, _) = hf.height_range();
+    (r0..=r1)
+        .flat_map(|row| (c0..=c1).map(move |col| (row, col)))
+        .fold(None, |best, (row, col)| {
+            let (column, pos) = hf_column_box(hf, hf_pos, hf_rot, y_min, row, col);
             let d = shape_distance(
                 ShapeRef {
                     shape: &column,
-                    pos: hf_pos + hf_rot * center,
+                    pos,
                     rot: hf_rot,
                 },
                 convex,
             );
-            let better = best.is_none_or(|b: Distance| d.dist < b.dist);
-            if better {
-                best = Some(d);
-            }
+            pick_closer_distance(best, d)
+        })
+}
+
+fn heightfield_convex(
+    hf_pos: Vec3,
+    hf_rot: Quat,
+    hf: &crate::shape::Heightfield,
+    convex: ShapeRef,
+    order: Order,
+) -> Distance {
+    let best = hf
+        .is_valid()
+        .then(|| query_heightfield_columns(hf_pos, hf_rot, hf, convex))
+        .flatten();
+    orient_distance(best, hf_pos, convex.pos, order)
+}
+
+struct WitnessRefineState {
+    n: Vec3,
+    depth: f32,
+    pa: Vec3,
+    pb: Vec3,
+}
+
+impl WitnessRefineState {
+    fn new(a_pos: Vec3, b_pos: Vec3, dist: f32, normal: Vec3, pa: Vec3, pb: Vec3) -> Option<Self> {
+        if !dist.is_finite() {
+            return None;
         }
+        let n = if normal.length_squared() > COINCIDENT_LEN2 {
+            normal.normalize()
+        } else {
+            (b_pos - a_pos).normalize_or(Vec3::Y)
+        };
+        let (pa, pb) = if dist < SHAPE_TOUCH {
+            (a_pos, b_pos)
+        } else {
+            (pa, pb)
+        };
+        Some(Self {
+            n,
+            depth: -dist,
+            pa,
+            pb,
+        })
     }
-    match best {
-        None => no_contact(),
-        // Column winners already carry repaired witnesses (the column
-        // query routes through `shape_distance`, including its GJK
-        // refine arm); only the side order flips here.
-        Some(d) if order.is_first() => d,
-        Some(d) => Distance {
-            dist: d.dist,
-            point_a: d.point_b,
-            point_b: d.point_a,
-        },
+
+    fn probe_b(&self) -> Vec3 {
+        self.pa - self.n * self.depth
+    }
+
+    fn probe_a(&self, pb: Vec3) -> Vec3 {
+        pb - self.n * self.depth
+    }
+
+    fn update(mut self, pa: Vec3, pb: Vec3) -> Self {
+        self.pa = pa;
+        self.pb = pb;
+        let axis = pb - pa;
+        if axis.length_squared() > COINCIDENT_LEN2 {
+            self.n = axis.normalize();
+        }
+        self
+    }
+
+    fn into_distance(self, dist: f32) -> Distance {
+        Distance {
+            dist,
+            point_a: self.pa,
+            point_b: self.pb,
+        }
     }
 }
 
-/// Witness repair for fallback queries (GJK/EPA + heightfield columns):
-/// the reported plane (`normal`, `dist`) is trusted, the witnesses are
-/// re-seated by alternating closest-point projections. Needed because EPA
-/// reports the right plane but its preimage blend collapses onto box
-/// corners when the other side's supports slide (rim circle): the contact
-/// is then meters off sideways with a tilted normal — a phantom-torque
-/// sink. Two fixed sweeps (deterministic); idempotent at the fixpoint, so
-/// exact analytic witnesses pass through unchanged.
+fn refine_witnesses_step(st: WitnessRefineState, a: ShapeRef, b: ShapeRef) -> WitnessRefineState {
+    let pb = b.shape.closest_point(b.pos, b.rot, st.probe_b());
+    let pa = a.shape.closest_point(a.pos, a.rot, st.probe_a(pb));
+    st.update(pa, pb)
+}
+
 fn refine_witnesses(
     a: ShapeRef,
     b: ShapeRef,
@@ -369,110 +478,20 @@ fn refine_witnesses(
     pa: Vec3,
     pb: Vec3,
 ) -> Distance {
-    if !dist.is_finite() {
-        return Distance {
+    match WitnessRefineState::new(a.pos, b.pos, dist, normal, pa, pb) {
+        None => Distance {
             dist,
             point_a: pa,
             point_b: pb,
-        };
-    }
-    let mut n = if normal.length_squared() > COINCIDENT_LEN2 {
-        normal.normalize()
-    } else {
-        (b.pos - a.pos).normalize_or(Vec3::Y)
-    };
-    let depth = -dist;
-    // Start points depend on the regime: separated GJK witnesses are exact
-    // convex features (vertices, rim points) worth keeping — refine them in
-    // place. Penetrating or sub-millimeter EPA blends are not features
-    // (box-corner collapse against sliding supports can strand them
-    // off-axis, and any off-center start on overlapping face pairs sticks,
-    // spinning the body from a centered bite): restart from the centers,
-    // which projects to the centered face pair in one sweep. Sub-mm
-    // features are below solver slop anyway, so nothing is lost.
-    let (mut pa, mut pb) = if dist < SHAPE_TOUCH {
-        (a.pos, b.pos)
-    } else {
-        (pa, pb)
-    };
-    for _ in 0..2 {
-        pb = b.shape.closest_point(b.pos, b.rot, pa - n * depth);
-        pa = a.shape.closest_point(a.pos, a.rot, pb - n * depth);
-        // Re-derive the axis from the re-seated witnesses so a tilted
-        // first guess cannot freeze the iteration sideways.
-        let axis = pb - pa;
-        if axis.length_squared() > COINCIDENT_LEN2 {
-            n = axis.normalize();
-        }
-    }
-    Distance {
-        dist,
-        point_a: pa,
-        point_b: pb,
+        },
+        Some(init) => (0..2)
+            .fold(init, |st, _| refine_witnesses_step(st, a, b))
+            .into_distance(dist),
     }
 }
 
-/// Triangle mesh vs a convex shape: the minimum over the BVH-overlapped
-/// triangles, each resolved through the exact GJK/EPA path (per-triangle
-/// witnesses included — the shared refine pass runs inside each triangle
-/// query against its own centroid placement). Deterministic leaf order;
-/// the full overlapped set is visited (no sampling — a skipped triangle
-/// could ghost a contact). `order` selects which side owns
-/// `point_a`. The `convex` side must not be a mesh or heightfield (the
-/// dispatcher guarantees it).
-fn trimesh_convex(
-    mesh_pos: Vec3,
-    mesh_rot: Quat,
-    mesh: &crate::shape::TriMesh,
-    convex: ShapeRef,
-    order: Order,
-) -> Distance {
-    let no_contact = || Distance {
-        dist: f32::INFINITY,
-        point_a: if order.is_first() {
-            mesh_pos
-        } else {
-            convex.pos
-        },
-        point_b: if order.is_first() {
-            convex.pos
-        } else {
-            mesh_pos
-        },
-    };
-    if mesh.tris.is_empty() {
-        return no_contact();
-    }
-    // Convex AABB into mesh-local space for the BVH window.
-    let inv = mesh_rot.conjugate();
-    let aabb = convex.shape.aabb(convex.pos, convex.rot);
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    for i in 0..BOX_CORNERS {
-        let corner = Vec3::new(
-            if i & AABB_BIT_X == 0 {
-                aabb.min.x
-            } else {
-                aabb.max.x
-            },
-            if i & AABB_BIT_Y == 0 {
-                aabb.min.y
-            } else {
-                aabb.max.y
-            },
-            if i & AABB_BIT_Z == 0 {
-                aabb.min.z
-            } else {
-                aabb.max.z
-            },
-        );
-        let local = inv * (corner - mesh_pos);
-        lo = lo.min(local);
-        hi = hi.max(local);
-    }
-    let mut best: Option<Distance> = None;
-    // Explicit stack (depth `BVH_STACK_CAP` covers any buildable mesh);
-    // popped last-in-first-out in index order for determinism.
+fn collect_bvh_triangles(mesh: &crate::shape::TriMesh, lo: Vec3, hi: Vec3) -> Vec<usize> {
+    let mut out = Vec::new();
     let mut stack = [0u32; BVH_STACK_CAP];
     let mut len = 1usize;
     while len > 0 {
@@ -494,43 +513,69 @@ fn trimesh_convex(
         if let Some((start, count)) = node.link.leaf_range() {
             let end = (start + count) as usize;
             for o in start as usize..end.min(mesh.order.len()) {
-                let Some(t) = mesh.ordered_triangle(o) else {
-                    continue;
-                };
-                let d = shape_distance(
-                    ShapeRef {
-                        shape: &mesh.tris[t],
-                        pos: mesh_pos + mesh_rot * mesh.centroids[t],
-                        rot: mesh_rot,
-                    },
-                    convex,
-                );
-                let better = best.is_none_or(|b: Distance| d.dist < b.dist);
-                if better {
-                    best = Some(d);
+                if let Some(t) = mesh.ordered_triangle(o) {
+                    out.push(t);
                 }
             }
         } else if let Some((left, right)) = node.link.children() {
             if len + 2 > BVH_STACK_CAP {
-                break; // Depth guard: keep the best so far (deterministic).
+                break;
             }
             stack[len] = left;
             stack[len + 1] = right;
             len += 2;
         }
     }
+    out
+}
+
+fn orient_trimesh_distance(
+    best: Option<Distance>,
+    mesh_pos: Vec3,
+    convex_pos: Vec3,
+    order: Order,
+) -> Distance {
     match best {
-        None => no_contact(),
-        // Triangle winners already carry repaired witnesses (the per-tri
-        // query routes through `shape_distance`, including its GJK refine
-        // arm); only the side order flips here.
-        Some(d) if order.is_first() => Distance {
-            dist: d.dist,
-            point_a: d.point_b,
-            point_b: d.point_a,
-        },
+        None => no_contact_distance(mesh_pos, convex_pos, order),
+        Some(d) if order.is_first() => swap_distance(d),
         Some(d) => d,
     }
+}
+
+fn query_trimesh_triangles(
+    mesh_pos: Vec3,
+    mesh_rot: Quat,
+    mesh: &crate::shape::TriMesh,
+    convex: ShapeRef,
+) -> Option<Distance> {
+    let aabb = convex.shape.aabb(convex.pos, convex.rot);
+    let (lo, hi) = aabb_to_local(aabb, mesh_pos, mesh_rot);
+    collect_bvh_triangles(mesh, lo, hi)
+        .into_iter()
+        .fold(None, |best, t| {
+            let d = shape_distance(
+                ShapeRef {
+                    shape: &mesh.tris[t],
+                    pos: mesh_pos + mesh_rot * mesh.centroids[t],
+                    rot: mesh_rot,
+                },
+                convex,
+            );
+            pick_closer_distance(best, d)
+        })
+}
+
+fn trimesh_convex(
+    mesh_pos: Vec3,
+    mesh_rot: Quat,
+    mesh: &crate::shape::TriMesh,
+    convex: ShapeRef,
+    order: Order,
+) -> Distance {
+    let best = (!mesh.tris.is_empty())
+        .then(|| query_trimesh_triangles(mesh_pos, mesh_rot, mesh, convex))
+        .flatten();
+    orient_trimesh_distance(best, mesh_pos, convex.pos, order)
 }
 
 /// Rounded-shape distance offset: `d` is the inner-pair distance with
@@ -561,9 +606,6 @@ fn round_offset(d: Distance, radius: f32, side: Order, pos_a: Vec3, pos_b: Vec3)
     }
 }
 
-/// Compound-vs-other minimum over children in deterministic child order
-/// (deepest penetration wins). `side` selects which end owns `point_a`.
-/// Empty unions report separation.
 fn compound_distance(
     children: &[(crate::shape::Shape, crate::shape::Pose)],
     pos: Vec3,
@@ -571,8 +613,7 @@ fn compound_distance(
     other: ShapeRef,
     side: Order,
 ) -> Distance {
-    let mut best: Option<Distance> = None;
-    for (child, pose) in children {
+    let best = children.iter().fold(None, |best, (child, pose)| {
         let d = shape_distance(
             ShapeRef {
                 shape: child,
@@ -581,23 +622,9 @@ fn compound_distance(
             },
             other,
         );
-        if best.is_none_or(|b: Distance| d.dist < b.dist) {
-            best = Some(d);
-        }
-    }
-    match best {
-        None => Distance {
-            dist: f32::INFINITY,
-            point_a: if side.is_first() { pos } else { other.pos },
-            point_b: if side.is_first() { other.pos } else { pos },
-        },
-        Some(d) if side.is_first() => d,
-        Some(d) => Distance {
-            dist: d.dist,
-            point_a: d.point_b,
-            point_b: d.point_a,
-        },
-    }
+        pick_closer_distance(best, d)
+    });
+    orient_distance(best, pos, other.pos, side)
 }
 
 /// Half-space vs a non-compound, non-rounded shape: analytic point-plane
@@ -641,118 +668,84 @@ fn halfspace_distance(
     }
 }
 
+fn round_first_distance(a: ShapeRef, inner: &Shape, border_radius: f32, b: ShapeRef) -> Distance {
+    let d = shape_distance(
+        ShapeRef {
+            shape: inner,
+            pos: a.pos,
+            rot: a.rot,
+        },
+        b,
+    );
+    round_offset(d, border_radius, Order::First, a.pos, b.pos)
+}
+
+fn round_second_distance(a: ShapeRef, b: ShapeRef, inner: &Shape, border_radius: f32) -> Distance {
+    let d = shape_distance(
+        a,
+        ShapeRef {
+            shape: inner,
+            pos: b.pos,
+            rot: b.rot,
+        },
+    );
+    round_offset(d, border_radius, Order::Second, a.pos, b.pos)
+}
+
+fn undefined_pair(a: ShapeRef, b: ShapeRef) -> Distance {
+    Distance {
+        dist: f32::INFINITY,
+        point_a: a.pos,
+        point_b: b.pos,
+    }
+}
+
+fn gjk_refined_distance(a: ShapeRef, b: ShapeRef) -> Distance {
+    let g = crate::gjk::convex_distance(a, b);
+    refine_witnesses(a, b, g.dist, g.normal, g.point_a, g.point_b)
+}
+
 /// Exact surface-to-surface distance between two placed shapes. Negative
 /// distance means penetration (witnesses then are best-effort).
-///
-/// P5 dispatch order (outermost wrappers first, each step recursing into
-/// strictly smaller subtrees, so termination is structural): rounded shapes
-/// peel to their inner (`dist − radius`, witnesses shifted along the
-/// witness axis); compounds expand to the deepest child (minimum distance
-/// wins, deterministic child order) except compound-vs-compound, which is
-/// undefined (separation, like mesh-vs-mesh); half-spaces resolve
-/// analytically against the other side's support point.
-pub(crate) fn shape_distance(a: ShapeRef, b: ShapeRef) -> Distance {
-    // Rounded wrappers peel first: the offset applies to whatever the
-    // inner pair reports (including compound inners and half-space pairs).
-    if let Shape::Round {
-        inner,
-        border_radius,
-    } = a.shape
-    {
-        let d = shape_distance(
-            ShapeRef {
-                shape: inner,
-                pos: a.pos,
-                rot: a.rot,
-            },
-            b,
-        );
-        return round_offset(d, *border_radius, Order::First, a.pos, b.pos);
-    }
-    if let Shape::Round {
-        inner,
-        border_radius,
-    } = b.shape
-    {
-        let d = shape_distance(
-            a,
-            ShapeRef {
-                shape: inner,
-                pos: b.pos,
-                rot: b.rot,
-            },
-        );
-        return round_offset(d, *border_radius, Order::Second, a.pos, b.pos);
-    }
-    // Compounds expand per child; compound-vs-compound is concave-concave
-    // and undefined (separation — the loud marker is `pair_support`).
-    if let Shape::Compound { shapes } = a.shape {
-        if matches!(b.shape, Shape::Compound { .. }) {
-            return Distance {
-                dist: f32::INFINITY,
-                point_a: a.pos,
-                point_b: b.pos,
-            };
-        }
-        return compound_distance(shapes, a.pos, a.rot, b, Order::First);
-    }
-    if let Shape::Compound { shapes } = b.shape {
-        return compound_distance(shapes, b.pos, b.rot, a, Order::Second);
-    }
-    // Half-spaces resolve analytically (point-plane against the other
-    // side's support). Heightfield/mesh dispatch below recurses per
-    // column/triangle back into this arm, so those pairs need no special
-    // case here; half-space-vs-half-space has no bounded manifold.
-    if let Shape::HalfSpace { normal } = a.shape {
-        return halfspace_distance(a.pos, a.rot, normal.get(), b, Order::First);
-    }
-    if let Shape::HalfSpace { normal } = b.shape {
-        return halfspace_distance(b.pos, b.rot, normal.get(), a, Order::Second);
-    }
-    // Heightfields dispatch first (they are not convex and never enter
-    // GJK); cylinder/cone/hull pairs fall through to the GJK/EPA query;
-    // the classic sphere/box/capsule pairs keep their analytic oracles.
-    if let (Shape::Heightfield(_), Shape::Heightfield(_)) = (a.shape, b.shape) {
-        // Terrain-vs-terrain is undefined: report separation so no contact
-        // (and no cast hit) ever forms.
-        return Distance {
-            dist: f32::INFINITY,
-            point_a: a.pos,
-            point_b: b.pos,
-        };
-    }
-    if let Shape::Heightfield(hf) = a.shape {
-        return heightfield_convex(a.pos, a.rot, hf, b, Order::First);
-    }
-    if let Shape::Heightfield(hf) = b.shape {
-        return heightfield_convex(b.pos, b.rot, hf, a, Order::Second);
-    }
-    // Mesh-vs-mesh is undefined (concave-concave): report separation.
-    if let (Shape::TriMesh(_), Shape::TriMesh(_)) = (a.shape, b.shape) {
-        return Distance {
-            dist: f32::INFINITY,
-            point_a: a.pos,
-            point_b: b.pos,
-        };
-    }
-    if let Shape::TriMesh(mesh) = a.shape {
-        return trimesh_convex(a.pos, a.rot, mesh, b, Order::First);
-    }
-    if let Shape::TriMesh(mesh) = b.shape {
-        return trimesh_convex(b.pos, b.rot, mesh, a, Order::Second);
-    }
+pub fn shape_distance(a: ShapeRef, b: ShapeRef) -> Distance {
     match (a.shape, b.shape) {
+        (
+            Shape::Round {
+                inner,
+                border_radius,
+            },
+            _,
+        ) => round_first_distance(a, inner, *border_radius, b),
+        (
+            _,
+            Shape::Round {
+                inner,
+                border_radius,
+            },
+        ) => round_second_distance(a, b, inner, *border_radius),
+        (Shape::Compound { .. }, Shape::Compound { .. }) => undefined_pair(a, b),
+        (Shape::Compound { shapes }, _) => compound_distance(shapes, a.pos, a.rot, b, Order::First),
+        (_, Shape::Compound { shapes }) => {
+            compound_distance(shapes, b.pos, b.rot, a, Order::Second)
+        }
+        (Shape::HalfSpace { normal }, _) => {
+            halfspace_distance(a.pos, a.rot, normal.get(), b, Order::First)
+        }
+        (_, Shape::HalfSpace { normal }) => {
+            halfspace_distance(b.pos, b.rot, normal.get(), a, Order::Second)
+        }
+        (Shape::Heightfield(_), Shape::Heightfield(_)) => undefined_pair(a, b),
+        (Shape::Heightfield(hf), _) => heightfield_convex(a.pos, a.rot, hf, b, Order::First),
+        (_, Shape::Heightfield(hf)) => heightfield_convex(b.pos, b.rot, hf, a, Order::Second),
+        (Shape::TriMesh(_), Shape::TriMesh(_)) => undefined_pair(a, b),
+        (Shape::TriMesh(mesh), _) => trimesh_convex(a.pos, a.rot, mesh, b, Order::First),
+        (_, Shape::TriMesh(mesh)) => trimesh_convex(b.pos, b.rot, mesh, a, Order::Second),
         (Shape::Sphere { radius: ra }, Shape::Sphere { radius: rb }) => {
             sphere_sphere(a, *ra, b, *rb)
         }
         (Shape::Sphere { radius: r }, Shape::Box { half_extents: h }) => sphere_obb(a, *r, b, *h),
         (Shape::Box { half_extents: h }, Shape::Sphere { radius: r }) => {
-            let d = sphere_obb(b, *r, a, *h);
-            Distance {
-                dist: d.dist,
-                point_a: d.point_b,
-                point_b: d.point_a,
-            }
+            swap_distance(sphere_obb(b, *r, a, *h))
         }
         (
             Shape::Sphere { radius: r },
@@ -767,14 +760,7 @@ pub(crate) fn shape_distance(a: ShapeRef, b: ShapeRef) -> Distance {
                 half_height: hh,
             },
             Shape::Sphere { radius: r },
-        ) => {
-            let d = sphere_capsule(b, *r, a, *cr, *hh);
-            Distance {
-                dist: d.dist,
-                point_a: d.point_b,
-                point_b: d.point_a,
-            }
-        }
+        ) => swap_distance(sphere_capsule(b, *r, a, *cr, *hh)),
         (Shape::Box { half_extents: ha }, Shape::Box { half_extents: hb }) => {
             boxes::box_box(a, *ha, b, *hb)
         }
@@ -791,14 +777,7 @@ pub(crate) fn shape_distance(a: ShapeRef, b: ShapeRef) -> Distance {
                 half_height: hh,
             },
             Shape::Box { half_extents: h },
-        ) => {
-            let d = boxes::box_capsule(b, *h, a, *r, *hh);
-            Distance {
-                dist: d.dist,
-                point_a: d.point_b,
-                point_b: d.point_a,
-            }
-        }
+        ) => swap_distance(boxes::box_capsule(b, *h, a, *r, *hh)),
         (
             Shape::Capsule {
                 radius: ra,
@@ -809,14 +788,7 @@ pub(crate) fn shape_distance(a: ShapeRef, b: ShapeRef) -> Distance {
                 half_height: hb,
             },
         ) => capsule_capsule(a, *ra, *ha, b, *rb, *hb),
-        // Cylinder/cone/hull pairs (any side): GJK separation with EPA
-        // penetration. The analytic arms above keep their oracles; this
-        // catch-all also covers future convex variants without touching
-        // the match.
-        _ => {
-            let g = crate::gjk::convex_distance(a, b);
-            refine_witnesses(a, b, g.dist, g.normal, g.point_a, g.point_b)
-        }
+        _ => gjk_refined_distance(a, b),
     }
 }
 
@@ -824,10 +796,14 @@ pub(crate) fn shape_distance(a: ShapeRef, b: ShapeRef) -> Distance {
 /// hit point on the target surface, outward normal (pointing back toward the
 /// mover), and the target's handle.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CastHit {
+pub struct CastHit {
+    /// Parametric hit time in `[0, 1]`.
     pub t: f32,
+    /// World-space contact point.
     pub point: Vec3,
+    /// Unit contact normal.
     pub normal: Vec3,
+    /// Hit target body handle.
     pub handle: crate::body::BodyHandle,
 }
 
@@ -836,60 +812,81 @@ pub(crate) struct CastHit {
 /// distance, so no geometry can be crossed mid-step. Rotation is treated as
 /// fixed during the sweep (linear cast, Jolt's LinearCast motion quality).
 ///
-/// A mover already touching a target at t=0 does NOT report a hit for it —
-/// resting/sliding contact is the discrete solver's job, not the sweep's.
-pub(crate) fn cast_shape<'t>(
-    mover: ShapeRef,
+fn cast_sweep_dir(delta: Vec3) -> Option<(Vec3, f32)> {
+    let len = delta.length();
+    if len < NEAR_ZERO {
+        None
+    } else {
+        Some((delta / len, len))
+    }
+}
+
+fn advance_cast_step(
+    t: f32,
+    len: f32,
+    dir: Vec3,
+    handle: crate::body::BodyHandle,
+    d: Distance,
+) -> std::ops::ControlFlow<Option<CastHit>, f32> {
+    if d.dist <= SHAPE_TOUCH {
+        let hit = (t > 0.0).then(|| CastHit {
+            t,
+            point: d.point_b,
+            normal: (d.point_a - d.point_b).normalize_or(-dir),
+            handle,
+        });
+        return std::ops::ControlFlow::Break(hit);
+    }
+    let next_t = t + d.dist - SHAPE_TOUCH * HALF;
+    if next_t >= len {
+        std::ops::ControlFlow::Break(None)
+    } else {
+        std::ops::ControlFlow::Continue(next_t)
+    }
+}
+
+fn cast_against_target(
+    mover: ShapeRef<'_>,
+    dir: Vec3,
+    len: f32,
+    handle: crate::body::BodyHandle,
+    target: ShapeRef<'_>,
+) -> Option<CastHit> {
+    const MAX_ITERS: usize = 24;
+    match (0..MAX_ITERS).try_fold(0.0f32, |t, _| {
+        let d = shape_distance(
+            ShapeRef {
+                shape: mover.shape,
+                pos: mover.pos + dir * t,
+                rot: mover.rot,
+            },
+            target,
+        );
+        advance_cast_step(t, len, dir, handle, d)
+    }) {
+        std::ops::ControlFlow::Break(hit) => hit,
+        std::ops::ControlFlow::Continue(_) => None,
+    }
+}
+
+fn pick_earlier_hit(best: Option<CastHit>, candidate: Option<CastHit>) -> Option<CastHit> {
+    match (best, candidate) {
+        (None, h) => h,
+        (Some(b), Some(h)) if h.t < b.t => Some(h),
+        (b, _) => b,
+    }
+}
+
+/// Conservative advancement shape cast against target shapes.
+pub fn cast_shape<'t>(
+    mover: ShapeRef<'_>,
     delta: Vec3,
     targets: impl Iterator<Item = (crate::body::BodyHandle, ShapeRef<'t>)>,
 ) -> Option<CastHit> {
-    let len = delta.length();
-    if len < NEAR_ZERO {
-        return None;
-    }
-    let dir = delta / len;
-    const MAX_ITERS: usize = 24;
-
-    let mut best: Option<CastHit> = None;
-    for (handle, target) in targets {
-        let mut t = 0.0f32;
-        let mut hit: Option<CastHit> = None;
-        for _ in 0..MAX_ITERS {
-            let pos = mover.pos + dir * t;
-            let d = shape_distance(
-                ShapeRef {
-                    shape: mover.shape,
-                    pos,
-                    rot: mover.rot,
-                },
-                target,
-            );
-            if d.dist <= SHAPE_TOUCH {
-                if t > 0.0 {
-                    let n = (d.point_a - d.point_b).normalize_or(-dir);
-                    hit = Some(CastHit {
-                        t,
-                        point: d.point_b,
-                        normal: n,
-                        handle,
-                    });
-                }
-                break;
-            }
-            // Advance by slightly less than the exact gap: no shape can be
-            // reached in less than `dist` along ANY direction.
-            t += d.dist - SHAPE_TOUCH * HALF;
-            if t >= len {
-                break;
-            }
-        }
-        if let Some(h) = hit
-            && best.is_none_or(|b| h.t < b.t)
-        {
-            best = Some(h);
-        }
-    }
-    best
+    let (dir, len) = cast_sweep_dir(delta)?;
+    targets.fold(None, |best, (handle, target)| {
+        pick_earlier_hit(best, cast_against_target(mover, dir, len, handle, target))
+    })
 }
 
 #[cfg(test)]

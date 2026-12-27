@@ -13,7 +13,7 @@ pub mod broadphase_tree;
 /// Analytic closest-point and distance queries between convex shapes.
 pub mod distance;
 /// GJK/EPA fallback narrow phase for cylinder, cone and convex hull pairs.
-pub(crate) mod gjk;
+pub mod gjk;
 /// Procedural convex-hull builders (R4): cylinder/cone/rock tooling plus the
 /// strict `from_points` wrapper and `clone_and_transform` over `shape`.
 pub mod hull_tool;

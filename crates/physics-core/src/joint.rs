@@ -25,7 +25,22 @@
 use glam::{Quat, Vec3};
 
 use crate::body::BodyHandle;
-use crate::engine::joints::hinge_twist;
+
+/// Twist of B relative to A about A's hinge axis (rad, wrapped to
+/// [-PI, PI]). Decomposes `qa^-1 * qb` into twist about the axis plus
+/// swing; limits, motors and their tests measure travel with this.
+pub fn hinge_twist(qa: Quat, qb: Quat, axis_a: Vec3) -> f32 {
+    quat_twist(qa.conjugate() * qb, axis_a)
+}
+
+/// Twist component of a relative rotation about a local axis (rad, wrapped
+/// to [-PI, PI]): the shared core of [`hinge_twist`], also used to read the
+/// assembly twist out of a stored reference orientation.
+pub fn quat_twist(q: Quat, axis: Vec3) -> f32 {
+    let t = 2.0 * q.xyz().dot(axis).atan2(q.w);
+    (t + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
 use crate::math::orthogonalize_axle;
 
 /// Stable index of a joint inside its owning engine.
@@ -679,7 +694,7 @@ pub use ornis_physics_gpu_avbd::AxisConfig;
 /// when exactly one axis is not [`AxisConfig::Locked`] (the free or limited
 /// axis whose alignment the position pass must hold), `None` otherwise
 /// (all locked — the fixed-joint path, or more than one open axis).
-pub(crate) fn sixdof_swing_axis(angular: &[AxisConfig; 3]) -> Option<usize> {
+pub fn sixdof_swing_axis(angular: &[AxisConfig; 3]) -> Option<usize> {
     let mut free = None;
     for (i, c) in angular.iter().enumerate() {
         if *c != AxisConfig::Locked {
@@ -976,24 +991,28 @@ impl JointMotor {
     /// (a spring with no stiffness is not a spring — use
     /// [`JointMotor::velocity`] for a pure damper... which still needs
     /// `damping > 0` to do anything) and damping/max `>= 0`.
+    fn valid_spring_stiffness(stiffness: f32) -> bool {
+        stiffness.is_finite() && stiffness > 0.0
+    }
+
+    /// Build a position-servo motor with checked finite positive gains.
     pub fn position(
         target_position: f32,
         stiffness: f32,
         damping: f32,
         max_force: f32,
     ) -> Option<Self> {
-        if !(stiffness.is_finite() && stiffness > 0.0) {
-            return None;
-        }
-        Self::try_new(
-            MotorKind::Position,
-            target_position,
-            0.0,
-            stiffness,
-            damping,
-            max_force,
-            MotorModel::default(),
-        )
+        Self::valid_spring_stiffness(stiffness).then(|| {
+            Self::try_new(
+                MotorKind::Position,
+                target_position,
+                0.0,
+                stiffness,
+                damping,
+                max_force,
+                MotorModel::default(),
+            )
+        })?
     }
 
     /// Servo: position spring plus velocity tracking. Same admission as
@@ -1006,18 +1025,17 @@ impl JointMotor {
         damping: f32,
         max_force: f32,
     ) -> Option<Self> {
-        if !(stiffness.is_finite() && stiffness > 0.0) {
-            return None;
-        }
-        Self::try_new(
-            MotorKind::Servo,
-            target_position,
-            target_velocity,
-            stiffness,
-            damping,
-            max_force,
-            MotorModel::default(),
-        )
+        Self::valid_spring_stiffness(stiffness).then(|| {
+            Self::try_new(
+                MotorKind::Servo,
+                target_position,
+                target_velocity,
+                stiffness,
+                damping,
+                max_force,
+                MotorModel::default(),
+            )
+        })?
     }
 
     /// Builder-style model override (force vs acceleration targets).
@@ -1381,9 +1399,12 @@ pub fn cross_row_kind(kind: &JointKind) -> Option<CrossRowKind> {
 }
 
 /// A joint plus its persistent solver state (warm-start accumulators).
-pub(crate) struct Joint {
+pub struct Joint {
+    /// First connected body handle.
     pub body_a: BodyHandle,
+    /// Second connected body handle.
     pub body_b: BodyHandle,
+    /// Joint kind and parameters.
     pub kind: JointKind,
     /// Accumulated linear impulses per world axis (X/Y/Z), reused as the
     /// warm start of the next substep — same pattern as the contact cache.
@@ -1442,6 +1463,7 @@ pub(crate) struct Joint {
 }
 
 impl Joint {
+    /// Create a joint with zeroed warm-start accumulators.
     pub fn new(body_a: BodyHandle, body_b: BodyHandle, kind: JointKind) -> Self {
         Self {
             body_a,
@@ -1465,7 +1487,7 @@ impl Joint {
     }
 
     /// (limit, motor) drive of a revolute joint; (None, None) for the rest.
-    pub(crate) fn drive(&self) -> (Option<RevoluteLimit>, Option<RevoluteMotor>) {
+    pub fn drive(&self) -> (Option<RevoluteLimit>, Option<RevoluteMotor>) {
         match &self.kind {
             JointKind::Revolute { limit, motor, .. } => (*limit, *motor),
             JointKind::Ball { .. }
@@ -1482,7 +1504,7 @@ impl Joint {
     }
 
     /// (limit, motor) drive of a prismatic joint; (None, None) otherwise.
-    pub(crate) fn prismatic_drive(&self) -> (Option<PrismaticLimit>, Option<PrismaticMotor>) {
+    pub fn prismatic_drive(&self) -> (Option<PrismaticLimit>, Option<PrismaticMotor>) {
         match &self.kind {
             JointKind::Prismatic { limit, motor, .. } => (*limit, *motor),
             JointKind::Ball { .. }
@@ -1499,7 +1521,7 @@ impl Joint {
     }
 
     /// Slide axis of a prismatic joint in each local frame; None otherwise.
-    pub(crate) fn prismatic_axes(&self) -> Option<(Vec3, Vec3)> {
+    pub fn prismatic_axes(&self) -> Option<(Vec3, Vec3)> {
         match &self.kind {
             JointKind::Prismatic {
                 local_axis_a,
@@ -1521,9 +1543,7 @@ impl Joint {
 
     /// Suspension + axle axes of a wheel joint in body A's local frame plus
     /// its spring and motor; None otherwise.
-    pub(crate) fn wheel_drive(
-        &self,
-    ) -> Option<(Vec3, Vec3, WheelSuspension, Option<RevoluteMotor>)> {
+    pub fn wheel_drive(&self) -> Option<(Vec3, Vec3, WheelSuspension, Option<RevoluteMotor>)> {
         match &self.kind {
             JointKind::Wheel {
                 local_suspension_a,
@@ -1537,7 +1557,7 @@ impl Joint {
     }
 
     /// (linear, angular) axis configs of a six-DOF joint; None otherwise.
-    pub(crate) fn sixdof_config(&self) -> Option<([AxisConfig; 3], [AxisConfig; 3])> {
+    pub fn sixdof_config(&self) -> Option<([AxisConfig; 3], [AxisConfig; 3])> {
         match &self.kind {
             JointKind::SixDof {
                 linear, angular, ..

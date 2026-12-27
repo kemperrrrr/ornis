@@ -49,7 +49,7 @@ const FACE_VERTS: usize = 3;
 /// overlapping) — never rebuilt from the witnesses downstream, because
 /// degenerate blends point sideways while the plane is right.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct GjkDistance {
+pub struct GjkDistance {
     /// Surface-to-surface distance (negative when overlapping).
     pub dist: f32,
     /// Contact normal: from the first shape toward the second.
@@ -65,123 +65,135 @@ pub(crate) struct GjkDistance {
 /// index order (first maximum wins — deterministic). Compounds take the
 /// farthest child support (deterministic child order); rounded shapes
 /// offset the inner support along `dir`.
-pub(crate) fn support(shape: &Shape, pos: Vec3, rot: Quat, dir: Vec3) -> Vec3 {
-    match shape {
-        Shape::Sphere { radius } => pos + dir.normalize_or(Vec3::X) * *radius,
-        Shape::Box { half_extents } => {
-            let local = rot.conjugate() * dir;
-            let s = Vec3::new(
-                if local.x >= 0.0 { 1.0 } else { -1.0 },
-                if local.y >= 0.0 { 1.0 } else { -1.0 },
-                if local.z >= 0.0 { 1.0 } else { -1.0 },
-            );
-            pos + rot * (*half_extents * s)
+fn support_sphere(pos: Vec3, radius: f32, dir: Vec3) -> Vec3 {
+    pos + dir.normalize_or(Vec3::X) * radius
+}
+
+fn support_box(pos: Vec3, rot: Quat, half_extents: Vec3, dir: Vec3) -> Vec3 {
+    let local = rot.conjugate() * dir;
+    let s = Vec3::new(
+        if local.x >= 0.0 { 1.0 } else { -1.0 },
+        if local.y >= 0.0 { 1.0 } else { -1.0 },
+        if local.z >= 0.0 { 1.0 } else { -1.0 },
+    );
+    pos + rot * (half_extents * s)
+}
+
+fn support_capsule(pos: Vec3, rot: Quat, radius: f32, half_height: f32, dir: Vec3) -> Vec3 {
+    let axis = rot * Vec3::Y;
+    let tip = if dir.dot(axis) >= 0.0 { axis } else { -axis } * half_height;
+    pos + tip + dir.normalize_or(Vec3::X) * radius
+}
+
+fn support_cylinder(pos: Vec3, rot: Quat, radius: f32, half_height: f32, dir: Vec3) -> Vec3 {
+    let axis = rot * Vec3::Y;
+    let along = dir.dot(axis);
+    let cap = axis
+        * if along >= 0.0 {
+            half_height
+        } else {
+            -half_height
+        };
+    let radial = dir - axis * along;
+    let rim = if radial.length_squared() > DEGENERATE_EPS {
+        radial.normalize() * radius
+    } else {
+        Vec3::ZERO
+    };
+    pos + cap + rim
+}
+
+fn support_cone(pos: Vec3, rot: Quat, radius: f32, half_height: f32, dir: Vec3) -> Vec3 {
+    let axis = rot * Vec3::Y;
+    let apex = pos + axis * half_height;
+    let base = pos - axis * half_height;
+    let along = dir.dot(axis);
+    let radial = dir - axis * along;
+    let rim = if radial.length_squared() > DEGENERATE_EPS {
+        base + radial.normalize() * radius
+    } else {
+        base
+    };
+    if dir.dot(apex) >= dir.dot(rim) {
+        apex
+    } else {
+        rim
+    }
+}
+
+fn support_hull(pos: Vec3, rot: Quat, vertices: &[Vec3], dir: Vec3) -> Vec3 {
+    let mut best = pos;
+    let mut best_d = f32::MIN;
+    for v in vertices {
+        let w = pos + rot * *v;
+        let d = w.dot(dir);
+        if d > best_d {
+            best_d = d;
+            best = w;
         }
+    }
+    best
+}
+
+fn pick_farthest(best: (Vec3, f32), candidate: Vec3, dir: Vec3) -> (Vec3, f32) {
+    let d = candidate.dot(dir);
+    if d > best.1 { (candidate, d) } else { best }
+}
+
+fn support_compound(
+    pos: Vec3,
+    rot: Quat,
+    shapes: &[(Shape, crate::shape::Pose)],
+    dir: Vec3,
+) -> Vec3 {
+    shapes
+        .iter()
+        .fold((pos, f32::MIN), |best, (child, pose)| {
+            let s = support(child, pos + rot * pose.position, pose.world_rot(rot), dir);
+            pick_farthest(best, s, dir)
+        })
+        .0
+}
+
+fn offset_along(point: Vec3, dir: Vec3, border_radius: f32) -> Vec3 {
+    point + dir.normalize_or(Vec3::X) * border_radius
+}
+
+fn support_round(pos: Vec3, rot: Quat, inner: &Shape, border_radius: f32, dir: Vec3) -> Vec3 {
+    offset_along(support(inner, pos, rot, dir), dir, border_radius)
+}
+
+fn support_unsupported(pos: Vec3, msg: &str) -> Vec3 {
+    debug_assert!(false, "{msg}");
+    pos
+}
+
+/// Convex support point of `shape` in world direction `dir`.
+pub fn support(shape: &Shape, pos: Vec3, rot: Quat, dir: Vec3) -> Vec3 {
+    match shape {
+        Shape::Sphere { radius } => support_sphere(pos, *radius, dir),
+        Shape::Box { half_extents } => support_box(pos, rot, *half_extents, dir),
         Shape::Capsule {
             radius,
             half_height,
-        } => {
-            let axis = rot * Vec3::Y;
-            let tip = if dir.dot(axis) >= 0.0 { axis } else { -axis } * *half_height;
-            pos + tip + dir.normalize_or(Vec3::X) * *radius
-        }
+        } => support_capsule(pos, rot, *radius, *half_height, dir),
         Shape::Cylinder {
             radius,
             half_height,
-        } => {
-            let axis = rot * Vec3::Y;
-            let along = dir.dot(axis);
-            let cap = axis
-                * (if along >= 0.0 {
-                    *half_height
-                } else {
-                    -*half_height
-                });
-            let radial = dir - axis * along;
-            let rim = if radial.length_squared() > DEGENERATE_EPS {
-                radial.normalize() * *radius
-            } else {
-                Vec3::ZERO
-            };
-            pos + cap + rim
-        }
+        } => support_cylinder(pos, rot, *radius, *half_height, dir),
         Shape::Cone {
             radius,
             half_height,
-        } => {
-            let axis = rot * Vec3::Y;
-            let apex = pos + axis * *half_height;
-            let base = pos - axis * *half_height;
-            let along = dir.dot(axis);
-            let radial = dir - axis * along;
-            let rim = if radial.length_squared() > DEGENERATE_EPS {
-                base + radial.normalize() * *radius
-            } else {
-                base
-            };
-            if dir.dot(apex) >= dir.dot(rim) {
-                apex
-            } else {
-                rim
-            }
-        }
-        Shape::ConvexHull(hull) => {
-            let mut best = pos;
-            let mut best_d = f32::MIN;
-            for v in &hull.vertices {
-                let w = pos + rot * *v;
-                let d = w.dot(dir);
-                if d > best_d {
-                    best_d = d;
-                    best = w;
-                }
-            }
-            best
-        }
-        Shape::Heightfield(_) => {
-            // Unreachable by construction: heightfield pairs dispatch to
-            // the column loop before GJK (`distance::shape_distance`;
-            // `Shape::has_gjk_support` is false for this variant). A wrong
-            // dispatch must fail loudly in tests, never silently collide.
-            debug_assert!(false, "heightfield has no support function");
-            pos
-        }
-        Shape::TriMesh(_) => {
-            // Unreachable by construction: mesh pairs dispatch to the
-            // per-triangle loop (`distance::trimesh_convex`) before GJK —
-            // triangles enter as prebuilt hull primitives, never the mesh
-            // (`Shape::has_gjk_support` is false for this variant).
-            debug_assert!(false, "mesh has no support function");
-            pos
-        }
-        Shape::Compound { shapes } => {
-            // Unreachable by construction: compounds expand per child in
-            // `distance::shape_distance` before GJK (`has_gjk_support` is
-            // false). The max-child fallback keeps direct callers total.
-            let mut best = pos;
-            let mut best_d = f32::MIN;
-            for (child, pose) in shapes {
-                let s = support(child, pos + rot * pose.position, pose.world_rot(rot), dir);
-                let d = s.dot(dir);
-                if d > best_d {
-                    best_d = d;
-                    best = s;
-                }
-            }
-            best
-        }
+        } => support_cone(pos, rot, *radius, *half_height, dir),
+        Shape::ConvexHull(hull) => support_hull(pos, rot, &hull.vertices, dir),
+        Shape::Heightfield(_) => support_unsupported(pos, "heightfield has no support function"),
+        Shape::TriMesh(_) => support_unsupported(pos, "mesh has no support function"),
+        Shape::Compound { shapes } => support_compound(pos, rot, shapes, dir),
         Shape::Round {
             inner,
             border_radius,
-        } => support(inner, pos, rot, dir) + dir.normalize_or(Vec3::X) * *border_radius,
-        Shape::HalfSpace { .. } => {
-            // Unreachable by construction: half-space pairs dispatch to the
-            // analytic point-plane arm (`distance::halfspace_distance`)
-            // before GJK — an unbounded plane has no finite support point
-            // (`Shape::has_gjk_support` is false for this variant).
-            debug_assert!(false, "half-space has no support function");
-            pos
-        }
+        } => support_round(pos, rot, inner, *border_radius, dir),
+        Shape::HalfSpace { .. } => support_unsupported(pos, "half-space has no support function"),
     }
 }
 
@@ -196,11 +208,17 @@ struct SVertex {
     sb: Vec3,
 }
 
+impl SVertex {
+    fn from_pair(sa: Vec3, sb: Vec3) -> Self {
+        Self { v: sa - sb, sa, sb }
+    }
+}
+
 /// Minkowski support along `dir` with witnesses.
 fn minkowski(a: ShapeRef, b: ShapeRef, dir: Vec3) -> SVertex {
     let sa = support(a.shape, a.pos, a.rot, dir);
     let sb = support(b.shape, b.pos, b.rot, -dir);
-    SVertex { v: sa - sb, sa, sb }
+    SVertex::from_pair(sa, sb)
 }
 
 /// Closest point on segment [p, q] to the origin with barycentric weights
@@ -217,7 +235,7 @@ fn closest_segment(p: Vec3, q: Vec3) -> (Vec3, f32, f32) {
 
 /// Closest point on triangle (a, b, c) to the origin with barycentric
 /// weights (Ericson, RTCD §5.1.5 — Voronoi regions, exact predicates).
-pub(crate) fn closest_triangle(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32, f32, f32) {
+pub fn closest_triangle(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32, f32, f32) {
     let ab = b - a;
     let ac = c - a;
     let ap = -a;
@@ -264,91 +282,155 @@ pub(crate) fn closest_triangle(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32, f32, f3
 /// Returns `None` when the origin is enclosed (penetration — hand over to
 /// EPA) or on a degenerate simplex. Fixed 64-iteration cap: curved
 /// closest features (rim circles) zigzag before settling.
-fn gjk_separated(a: ShapeRef, b: ShapeRef) -> Option<GjkDistance> {
-    const MAX_ITERS: usize = 64;
-    // Initial direction: center delta, exact fallback.
-    let mut dir = a.pos - b.pos;
+struct GjkState {
+    simplex: [SVertex; SIMPLEX_CAPACITY],
+    count: usize,
+    weights: [f32; SIMPLEX_CAPACITY],
+    closest: Vec3,
+}
+
+fn initial_gjk_dir(a_pos: Vec3, b_pos: Vec3) -> Vec3 {
+    let dir = a_pos - b_pos;
     if dir.length_squared() < COINCIDENT_LEN2 {
-        dir = Vec3::X;
+        Vec3::X
+    } else {
+        dir
     }
-    let mut simplex = [minkowski(a, b, dir); SIMPLEX_CAPACITY];
-    let mut count = 1usize;
-    // Barycentric weights aligned with `simplex[..count]`; the witnesses
-    // are always the weight blend of the stored preimages.
-    let mut weights = [1.0f32, 0.0, 0.0, 0.0];
-    let mut closest = simplex[0].v;
-    if closest.length_squared() < COINCIDENT_LEN2 {
-        // Centroid difference already spans the origin: touching.
-        return Some(GjkDistance {
-            dist: 0.0,
-            normal: (b.pos - a.pos).normalize_or(Vec3::Y),
-            point_a: simplex[0].sa,
-            point_b: simplex[0].sb,
-        });
-    }
-    for _ in 0..MAX_ITERS {
-        dir = -closest;
-        let w = minkowski(a, b, dir);
-        // No progress past the current closest point: separated.
-        if w.v.dot(dir) - closest.dot(dir) <= GJK_PROGRESS_EPS * closest.length_squared().max(1.0) {
-            let (mut pa, mut pb) = (Vec3::ZERO, Vec3::ZERO);
-            for i in 0..count {
-                pa += simplex[i].sa * weights[i];
-                pb += simplex[i].sb * weights[i];
-            }
-            let delta = pa - pb;
-            // Stall at ~zero distance is the same straddling-segment trap
-            // as above (interior weight blend, not a contact): route to
-            // EPA instead of reporting a zero-depth contact that sinks.
-            if delta.length() <= GJK_STALL_DIST {
-                return None;
-            }
-            return Some(GjkDistance {
-                dist: delta.length(),
-                normal: delta.normalize_or((b.pos - a.pos).normalize_or(Vec3::Y)),
-                point_a: pa,
-                point_b: pb,
-            });
+}
+
+impl GjkState {
+    fn new(first: SVertex) -> Self {
+        Self {
+            simplex: [first; SIMPLEX_CAPACITY],
+            count: 1,
+            weights: [1.0, 0.0, 0.0, 0.0],
+            closest: first.v,
         }
-        // Insert and reduce.
-        simplex[count] = w;
-        count += 1;
-        let (next, reduced, wts) = reduce_simplex(&simplex[..count]);
-        // Compress the simplex + weights in place, preserving order.
+    }
+
+    fn initial_touch(&self, a_pos: Vec3, b_pos: Vec3) -> Option<GjkDistance> {
+        if self.closest.length_squared() < COINCIDENT_LEN2 {
+            Some(GjkDistance {
+                dist: 0.0,
+                normal: (b_pos - a_pos).normalize_or(Vec3::Y),
+                point_a: self.simplex[0].sa,
+                point_b: self.simplex[0].sb,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn search_dir(&self) -> Vec3 {
+        -self.closest
+    }
+
+    fn blend_witnesses(&self) -> (Vec3, Vec3) {
+        let (mut pa, mut pb) = (Vec3::ZERO, Vec3::ZERO);
+        for i in 0..self.count {
+            pa += self.simplex[i].sa * self.weights[i];
+            pb += self.simplex[i].sb * self.weights[i];
+        }
+        (pa, pb)
+    }
+
+    fn check_stalled(
+        &self,
+        w: SVertex,
+        dir: Vec3,
+        a_pos: Vec3,
+        b_pos: Vec3,
+    ) -> Option<Option<GjkDistance>> {
+        if w.v.dot(dir) - self.closest.dot(dir)
+            <= GJK_PROGRESS_EPS * self.closest.length_squared().max(1.0)
+        {
+            let (pa, pb) = self.blend_witnesses();
+            let delta = pa - pb;
+            if delta.length() <= GJK_STALL_DIST {
+                Some(None)
+            } else {
+                Some(Some(GjkDistance {
+                    dist: delta.length(),
+                    normal: delta.normalize_or((b_pos - a_pos).normalize_or(Vec3::Y)),
+                    point_a: pa,
+                    point_b: pb,
+                }))
+            }
+        } else {
+            None
+        }
+    }
+
+    fn push(&mut self, w: SVertex) {
+        self.simplex[self.count] = w;
+        self.count += 1;
+    }
+
+    fn apply_reduction(
+        &mut self,
+        next: Vec3,
+        reduced: [bool; SIMPLEX_CAPACITY],
+        wts: [f32; SIMPLEX_CAPACITY],
+    ) -> bool {
         let mut next_count = 0;
         for (i, &keep) in reduced.iter().enumerate() {
             if keep {
-                simplex[next_count] = simplex[i];
-                weights[next_count] = wts[i];
+                self.simplex[next_count] = self.simplex[i];
+                self.weights[next_count] = wts[i];
                 next_count += 1;
             }
         }
-        count = next_count;
-        // Origin within 1e-6 of the simplex: either touching (gap < 1e-6)
-        // or penetrating with the simplex straddling the interior (a
-        // segment through the origin is interior to the Minkowski
-        // difference, not a contact — the classic false-touching trap).
-        // Both route to EPA, which resolves touching as dist ~ 0 and
-        // penetration as negative. Never report dist ~ 0 from here: a
-        // zero-depth contact disables positional correction and sinks.
-        if count == 0 || next.length_squared() <= DEGENERATE_EPS {
-            return None; // Enclosed (or touching): EPA owns it.
+        self.count = next_count;
+        if self.count == 0 || next.length_squared() <= DEGENERATE_EPS {
+            return false;
         }
-        closest = next;
+        self.closest = next;
+        true
     }
-    // Budget exhausted: best-effort from the current weights.
-    let (mut pa, mut pb) = (Vec3::ZERO, Vec3::ZERO);
-    for i in 0..count {
-        pa += simplex[i].sa * weights[i];
-        pb += simplex[i].sb * weights[i];
+
+    fn finish_exhausted(&self, a_pos: Vec3, b_pos: Vec3) -> GjkDistance {
+        let (pa, pb) = self.blend_witnesses();
+        let delta = pa - pb;
+        GjkDistance {
+            dist: delta.length(),
+            normal: delta.normalize_or((b_pos - a_pos).normalize_or(Vec3::Y)),
+            point_a: pa,
+            point_b: pb,
+        }
     }
-    let delta = pa - pb;
-    Some(GjkDistance {
-        dist: delta.length(),
-        normal: delta.normalize_or((b.pos - a.pos).normalize_or(Vec3::Y)),
-        point_a: pa,
-        point_b: pb,
-    })
+}
+
+fn gjk_step(
+    mut state: GjkState,
+    a: ShapeRef,
+    b: ShapeRef,
+) -> std::ops::ControlFlow<Option<GjkDistance>, GjkState> {
+    let dir = state.search_dir();
+    let w = minkowski(a, b, dir);
+    match state.check_stalled(w, dir, a.pos, b.pos) {
+        Some(done) => std::ops::ControlFlow::Break(done),
+        None => {
+            state.push(w);
+            let (next, reduced, wts) = reduce_simplex(&state.simplex[..state.count]);
+            match state.apply_reduction(next, reduced, wts) {
+                true => std::ops::ControlFlow::Continue(state),
+                false => std::ops::ControlFlow::Break(None),
+            }
+        }
+    }
+}
+
+fn gjk_separated(a: ShapeRef, b: ShapeRef) -> Option<GjkDistance> {
+    const MAX_ITERS: usize = 64;
+    let first = minkowski(a, b, initial_gjk_dir(a.pos, b.pos));
+    let state = GjkState::new(first);
+    match state.initial_touch(a.pos, b.pos) {
+        Some(hit) => Some(hit),
+        None => match (0..MAX_ITERS).try_fold(state, |st, _| gjk_step(st, a, b)) {
+            std::ops::ControlFlow::Break(done) => done,
+            std::ops::ControlFlow::Continue(st) => Some(st.finish_exhausted(a.pos, b.pos)),
+        },
+    }
 }
 
 /// Reduce a 2–4 point simplex to the sub-simplex closest to the origin.
@@ -457,77 +539,106 @@ fn reduce_tetra(s: &[SVertex]) -> (Vec3, [bool; SIMPLEX_CAPACITY], [f32; SIMPLEX
 /// polytope toward the closest face until the support converges. Returns
 /// (depth, normal toward B, witness_a, witness_b). Fixed 32-iteration cap;
 /// degenerates return a zero-depth contact instead of panicking.
-fn epa(a: ShapeRef, b: ShapeRef, tet: [SVertex; SIMPLEX_CAPACITY]) -> (f32, Vec3, Vec3, Vec3) {
-    const MAX_ITERS: usize = 32;
-    const EPS: f32 = 1e-6;
-    // Polytope vertices (Minkowski) with witness preimages.
-    let mut verts: Vec<SVertex> = tet.into_iter().collect();
-    // Faces as index triples, outward-oriented.
-    let mut faces: Vec<[usize; FACE_VERTS]> = vec![[0, 2, 1], [0, 3, 2], [0, 1, 3], [1, 2, 3]];
-    // Orient outward: apex check per face via the fourth vertex.
-    for f in faces.iter_mut() {
-        let n = (verts[f[1]].v - verts[f[0]].v).cross(verts[f[2]].v - verts[f[0]].v);
-        // Any vertex not on the face works as the interior reference.
-        let apex = (0..verts.len()).find(|i| *i != f[0] && *i != f[1] && *i != f[2]);
-        if let Some(ai) = apex
-            && n.dot(verts[ai].v - verts[f[0]].v) > 0.0
-        {
-            f.swap(1, 2);
+struct EpaPolytope {
+    verts: Vec<SVertex>,
+    faces: Vec<[usize; FACE_VERTS]>,
+    best: (f32, Vec3, Vec3, Vec3),
+}
+
+struct ClosestFace {
+    index: usize,
+    dist: f32,
+    normal: Vec3,
+}
+
+impl EpaPolytope {
+    fn new(tet: [SVertex; SIMPLEX_CAPACITY], a_pos: Vec3, b_pos: Vec3) -> Self {
+        let verts: Vec<SVertex> = tet.into_iter().collect();
+        let mut faces: Vec<[usize; FACE_VERTS]> = vec![[0, 2, 1], [0, 3, 2], [0, 1, 3], [1, 2, 3]];
+        for f in faces.iter_mut() {
+            let n = (verts[f[1]].v - verts[f[0]].v).cross(verts[f[2]].v - verts[f[0]].v);
+            let apex = (0..verts.len()).find(|i| *i != f[0] && *i != f[1] && *i != f[2]);
+            if let Some(ai) = apex
+                && n.dot(verts[ai].v - verts[f[0]].v) > 0.0
+            {
+                f.swap(1, 2);
+            }
+        }
+        Self {
+            verts,
+            faces,
+            best: (0.0, Vec3::X, a_pos, b_pos),
         }
     }
-    let mut best = (0.0f32, Vec3::X, a.pos, b.pos);
-    for _ in 0..MAX_ITERS {
-        if faces.is_empty() || faces.len() > EPA_MAX_FACES {
-            break;
+
+    fn closest_face(&self) -> Option<ClosestFace> {
+        if self.faces.is_empty() || self.faces.len() > EPA_MAX_FACES {
+            return None;
         }
-        // Closest face to the origin.
         let mut bi = 0usize;
         let mut bdist = f32::MAX;
         let mut bnormal = Vec3::X;
-        for (i, f) in faces.iter().enumerate() {
-            let n = (verts[f[1]].v - verts[f[0]].v).cross(verts[f[2]].v - verts[f[0]].v);
+        for (i, f) in self.faces.iter().enumerate() {
+            let n = (self.verts[f[1]].v - self.verts[f[0]].v)
+                .cross(self.verts[f[2]].v - self.verts[f[0]].v);
             let len = n.length();
             if len < COINCIDENT_LEN2 {
                 continue;
             }
             let n = n / len;
-            let d = n.dot(verts[f[0]].v);
+            let d = n.dot(self.verts[f[0]].v);
             if d < bdist {
                 bdist = d;
                 bnormal = n;
                 bi = i;
             }
         }
-        let w = minkowski(a, b, bnormal);
-        // Converged: support cannot push past the face.
-        if w.v.dot(bnormal) - bdist <= EPS * bdist.max(1.0) {
-            // Witnesses from the face barycentrics.
-            let f = faces[bi];
-            let (closest, wa, wb, wc) =
-                closest_triangle(verts[f[0]].v, verts[f[1]].v, verts[f[2]].v);
-            let _ = closest;
-            let pa = verts[f[0]].sa * wa + verts[f[1]].sa * wb + verts[f[2]].sa * wc;
-            let pb = verts[f[0]].sb * wa + verts[f[1]].sb * wb + verts[f[2]].sb * wc;
-            // Normal toward B in world: separating direction of the face.
-            return (bdist.max(0.0), bnormal, pa, pb);
-        }
-        // Visible set: faces whose outward plane puts the new vertex
-        // strictly outside.
-        let mut visible = vec![false; faces.len()];
-        for (i, f) in faces.iter().enumerate() {
-            let n = (verts[f[1]].v - verts[f[0]].v).cross(verts[f[2]].v - verts[f[0]].v);
+        Some(ClosestFace {
+            index: bi,
+            dist: bdist,
+            normal: bnormal,
+        })
+    }
+
+    fn is_converged(face: &ClosestFace, w: SVertex) -> bool {
+        const EPS: f32 = 1e-6;
+        w.v.dot(face.normal) - face.dist <= EPS * face.dist.max(1.0)
+    }
+
+    fn face_vertices(&self, face_idx: usize) -> (SVertex, SVertex, SVertex) {
+        let f = self.faces[face_idx];
+        (self.verts[f[0]], self.verts[f[1]], self.verts[f[2]])
+    }
+
+    fn blend_face(
+        v0: SVertex,
+        v1: SVertex,
+        v2: SVertex,
+        dist: f32,
+        normal: Vec3,
+        weights: (Vec3, f32, f32, f32),
+    ) -> (f32, Vec3, Vec3, Vec3) {
+        let (_, wa, wb, wc) = weights;
+        let pa = v0.sa * wa + v1.sa * wb + v2.sa * wc;
+        let pb = v0.sb * wa + v1.sb * wb + v2.sb * wc;
+        (dist.max(0.0), normal, pa, pb)
+    }
+
+    fn expand(&mut self, face: &ClosestFace, w: SVertex, a_pos: Vec3, b_pos: Vec3) -> bool {
+        let mut visible = vec![false; self.faces.len()];
+        for (i, f) in self.faces.iter().enumerate() {
+            let n = (self.verts[f[1]].v - self.verts[f[0]].v)
+                .cross(self.verts[f[2]].v - self.verts[f[0]].v);
             let len = n.length();
             if len < COINCIDENT_LEN2 {
                 continue;
             }
-            if (n / len).dot(w.v - verts[f[0]].v) > EPA_VISIBLE_EPS {
+            if (n / len).dot(w.v - self.verts[f[0]].v) > EPA_VISIBLE_EPS {
                 visible[i] = true;
             }
         }
-        // Horizon: directed edges of visible faces with no visible neighbor
-        // across them (edge counting over the visible set, winding kept).
         let mut edges: Vec<(usize, usize)> = Vec::new();
-        for (i, f) in faces.iter().enumerate() {
+        for (i, f) in self.faces.iter().enumerate() {
             if !visible[i] {
                 continue;
             }
@@ -542,57 +653,87 @@ fn epa(a: ShapeRef, b: ShapeRef, tet: [SVertex; SIMPLEX_CAPACITY]) -> (f32, Vec3
                 horizon.push(e);
             }
         }
-        // Closest face so far, including the bailout below. The converged
-        // return above already handed back barycentric witnesses; this
-        // fallback keeps the plane the dispatcher re-seats under.
-        if bdist < f32::MAX {
-            best = (bdist.max(0.0), bnormal, a.pos, b.pos);
+        if face.dist < f32::MAX {
+            self.best = (face.dist.max(0.0), face.normal, a_pos, b_pos);
         }
-        // A closed visible patch has a horizon no larger than its own
-        // boundary. More horizon edges than faces means twins were missed
-        // (degenerate overlap) and sealing them would triple the polytope
-        // every iteration. Keep the face found above.
-        if horizon.len() > faces.len() {
-            break;
+        if horizon.len() > self.faces.len() {
+            return false;
         }
-        // Remove the visible set, add the vertex, reseal the fan.
-        let mut kept: Vec<[usize; FACE_VERTS]> = Vec::with_capacity(faces.len() + horizon.len());
-        for (i, f) in faces.drain(..).enumerate() {
+        let mut kept: Vec<[usize; FACE_VERTS]> =
+            Vec::with_capacity(self.faces.len() + horizon.len());
+        for (i, f) in self.faces.drain(..).enumerate() {
             if !visible[i] {
                 kept.push(f);
             }
         }
-        faces = kept;
-        let wi = verts.len();
-        verts.push(w);
+        self.faces = kept;
+        let wi = self.verts.len();
+        self.verts.push(w);
         for (e0, e1) in horizon {
-            faces.push([e0, e1, wi]);
+            self.faces.push([e0, e1, wi]);
         }
-        // Re-orient every face away from the polytope interior (centroid
-        // side) — cheap safety net for winding mistakes above.
-        let centroid = verts.iter().fold(Vec3::ZERO, |s, v| s + v.v) / verts.len() as f32;
-        for f in faces.iter_mut() {
-            let n = (verts[f[1]].v - verts[f[0]].v).cross(verts[f[2]].v - verts[f[0]].v);
-            if n.dot(centroid - verts[f[0]].v) > 0.0 {
+        let centroid = self.verts.iter().fold(Vec3::ZERO, |s, v| s + v.v) / self.verts.len() as f32;
+        for f in self.faces.iter_mut() {
+            let n = (self.verts[f[1]].v - self.verts[f[0]].v)
+                .cross(self.verts[f[2]].v - self.verts[f[0]].v);
+            if n.dot(centroid - self.verts[f[0]].v) > 0.0 {
                 f.swap(1, 2);
             }
         }
-        if verts.len() > EPA_MAX_VERTS {
-            break; // Degenerate growth guard: report the best face so far.
-        }
+        self.verts.len() <= EPA_MAX_VERTS
     }
-    best
 }
 
-/// Full convex query: GJK separation, EPA penetration. Both shapes must be
-/// convex (never a heightfield — the dispatcher guarantees it).
-pub(crate) fn convex_distance(a: ShapeRef, b: ShapeRef) -> GjkDistance {
-    if let Some(sep) = gjk_separated(a, b) {
-        return sep;
+fn epa_converged_result(poly: &EpaPolytope, face: &ClosestFace) -> (f32, Vec3, Vec3, Vec3) {
+    let (v0, v1, v2) = poly.face_vertices(face.index);
+    let weights = closest_triangle(v0.v, v1.v, v2.v);
+    EpaPolytope::blend_face(v0, v1, v2, face.dist, face.normal, weights)
+}
+
+fn epa_step(
+    mut poly: EpaPolytope,
+    a: ShapeRef,
+    b: ShapeRef,
+) -> std::ops::ControlFlow<(f32, Vec3, Vec3, Vec3), EpaPolytope> {
+    match poly.closest_face() {
+        None => std::ops::ControlFlow::Break(poly.best),
+        Some(face) => {
+            let w = minkowski(a, b, face.normal);
+            match EpaPolytope::is_converged(&face, w) {
+                true => std::ops::ControlFlow::Break(epa_converged_result(&poly, &face)),
+                false => match poly.expand(&face, w, a.pos, b.pos) {
+                    true => std::ops::ControlFlow::Continue(poly),
+                    false => std::ops::ControlFlow::Break(poly.best),
+                },
+            }
+        }
     }
-    // Penetration: rebuild an enclosing tetrahedron for EPA by sampling
-    // support vertices around the axes (deterministic, index-free).
-    let dirs = [
+}
+
+fn epa(a: ShapeRef, b: ShapeRef, tet: [SVertex; SIMPLEX_CAPACITY]) -> (f32, Vec3, Vec3, Vec3) {
+    const MAX_ITERS: usize = 32;
+    let poly = EpaPolytope::new(tet, a.pos, b.pos);
+    match (0..MAX_ITERS).try_fold(poly, |p, _| epa_step(p, a, b)) {
+        std::ops::ControlFlow::Break(result) => result,
+        std::ops::ControlFlow::Continue(p) => p.best,
+    }
+}
+
+fn push_unique_tet_vertex(
+    (mut tet, mut found): ([SVertex; SIMPLEX_CAPACITY], usize),
+    w: SVertex,
+) -> ([SVertex; SIMPLEX_CAPACITY], usize) {
+    if found < SIMPLEX_CAPACITY
+        && (0..found).all(|i| (tet[i].v - w.v).length_squared() > DEGENERATE_EPS)
+    {
+        tet[found] = w;
+        found += 1;
+    }
+    (tet, found)
+}
+
+fn sample_epa_tet(a: ShapeRef, b: ShapeRef) -> Option<[SVertex; SIMPLEX_CAPACITY]> {
+    const DIRS: [Vec3; 6] = [
         Vec3::X,
         Vec3::NEG_X,
         Vec3::Y,
@@ -600,41 +741,42 @@ pub(crate) fn convex_distance(a: ShapeRef, b: ShapeRef) -> GjkDistance {
         Vec3::Z,
         Vec3::NEG_Z,
     ];
-    let mut tet = [minkowski(a, b, Vec3::X); SIMPLEX_CAPACITY];
-    let mut found = 0;
-    for d in dirs {
-        let w = minkowski(a, b, d);
-        // Keep the extreme vertex per direction (dedupe by value).
-        if (0..found).all(|i| (tet[i].v - w.v).length_squared() > DEGENERATE_EPS)
-            && found < SIMPLEX_CAPACITY
-        {
-            tet[found] = w;
-            found += 1;
-        }
-        if found == SIMPLEX_CAPACITY {
-            break;
-        }
+    let init = [minkowski(a, b, Vec3::X); SIMPLEX_CAPACITY];
+    let (tet, found) = DIRS.into_iter().fold((init, 0usize), |acc, d| {
+        push_unique_tet_vertex(acc, minkowski(a, b, d))
+    });
+    (found == SIMPLEX_CAPACITY).then_some(tet)
+}
+
+fn degenerate_penetration(a_pos: Vec3, b_pos: Vec3) -> GjkDistance {
+    GjkDistance {
+        dist: 0.0,
+        normal: (b_pos - a_pos).normalize_or(Vec3::Y),
+        point_a: a_pos,
+        point_b: b_pos,
     }
-    if found < SIMPLEX_CAPACITY {
-        // Degenerate (coincident shapes): zero-depth contact at the centers.
-        return GjkDistance {
-            dist: 0.0,
-            normal: (b.pos - a.pos).normalize_or(Vec3::Y),
-            point_a: a.pos,
-            point_b: b.pos,
-        };
-    }
-    let (depth, normal, raw_a, raw_b) = epa(a, b, tet);
-    // EPA reports the right plane; its preimage blend is best-effort
-    // (collapses onto box corners against sliding supports). Keep the raw
-    // witnesses — the distance dispatcher re-seats them by closest-point
-    // projection under this normal.
+}
+
+fn penetration_from_epa((depth, normal, point_a, point_b): (f32, Vec3, Vec3, Vec3)) -> GjkDistance {
     GjkDistance {
         dist: -depth,
         normal,
-        point_a: raw_a,
-        point_b: raw_b,
+        point_a,
+        point_b,
     }
+}
+
+fn resolve_penetration(a: ShapeRef, b: ShapeRef) -> GjkDistance {
+    match sample_epa_tet(a, b) {
+        Some(tet) => penetration_from_epa(epa(a, b, tet)),
+        None => degenerate_penetration(a.pos, b.pos),
+    }
+}
+
+/// Full convex query: GJK separation, EPA penetration. Both shapes must be
+/// convex (never a heightfield — the dispatcher guarantees it).
+pub fn convex_distance(a: ShapeRef, b: ShapeRef) -> GjkDistance {
+    gjk_separated(a, b).unwrap_or_else(|| resolve_penetration(a, b))
 }
 
 #[cfg(test)]

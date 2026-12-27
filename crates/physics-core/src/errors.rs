@@ -355,7 +355,7 @@ pub enum SnapshotError {
     },
 }
 /// Validate a raycast query without touching any body.
-pub(crate) fn check_ray_input(
+pub fn check_ray_input(
     origin: glam::Vec3,
     direction: glam::Vec3,
     max_dist: f32,

@@ -31,6 +31,14 @@ use crate::body::{BodyType, RigidBody};
 use crate::broadphase::{BroadPhase, BroadPhaseStats, HALF_SPEC_MARGIN};
 use crate::math::AABB;
 
+#[derive(Clone, Copy)]
+enum ProxyRefreshAction {
+    Insert,
+    Flip,
+    Refit,
+    Keep,
+}
+
 /// Which tree a proxy belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TreeKind {
@@ -108,19 +116,13 @@ impl Tree {
         self.free.push(i);
     }
 
-    /// Insert a leaf node, growing the tree with a greedy SAH-like sibling
-    /// choice (Box3D `b3DynamicTree` insert) and single rotations on the
-    /// climb back up, so grid-order insertion cannot degenerate the tree.
-    fn insert_leaf(&mut self, leaf: usize) {
-        if self.root.is_none() {
-            self.root = Some(leaf);
-            self.nodes[leaf].parent = None;
-            return;
-        }
-        let leaf_aabb = self.nodes[leaf].aabb;
-        let Some(mut node) = self.root else {
-            return;
-        };
+    fn insert_as_root(&mut self, leaf: usize) {
+        self.root = Some(leaf);
+        self.nodes[leaf].parent = None;
+    }
+
+    fn find_best_sibling(&self, root: usize, leaf_aabb: AABB) -> usize {
+        let mut node = root;
         while let (Some(c1), Some(c2)) = (self.nodes[node].child1, self.nodes[node].child2) {
             let area = self.nodes[node].aabb.union_area();
             let combined_area = self.nodes[node].aabb.union(&leaf_aabb).union_area();
@@ -133,13 +135,16 @@ impl Tree {
             }
             node = if cost1 < cost2 { c1 } else { c2 };
         }
+        node
+    }
 
-        let old_parent = self.nodes[node].parent;
-        let new_parent = self.alloc_node(
-            self.nodes[node].aabb.union(&leaf_aabb),
-            None,
-            1 + self.nodes[node].height,
-        );
+    fn wire_new_parent(
+        &mut self,
+        old_parent: Option<usize>,
+        new_parent: usize,
+        node: usize,
+        leaf: usize,
+    ) {
         self.nodes[new_parent].parent = old_parent;
         self.nodes[new_parent].child1 = Some(node);
         self.nodes[new_parent].child2 = Some(leaf);
@@ -154,28 +159,55 @@ impl Tree {
         } else {
             self.root = Some(new_parent);
         }
-        let mut current = self.nodes[leaf].parent;
-        while let Some(c) = current {
-            Self::refit_node(&mut self.nodes, c);
-            let balanced = self.rotate(c);
-            current = self.nodes[balanced].parent;
+    }
+
+    fn rebalance_step(&mut self, c: usize) -> Option<usize> {
+        Self::refit_node(&mut self.nodes, c);
+        let balanced = self.rotate(c);
+        self.nodes[balanced].parent
+    }
+
+    fn rebalance_from(&mut self, start: Option<usize>) {
+        let mut current = start;
+        let _ = std::iter::repeat(()).try_for_each(|()| match current {
+            Some(c) => {
+                current = self.rebalance_step(c);
+                std::ops::ControlFlow::Continue(())
+            }
+            None => std::ops::ControlFlow::Break(()),
+        });
+    }
+
+    fn attach_leaf_under(&mut self, root: usize, leaf: usize) {
+        let leaf_aabb = self.nodes[leaf].aabb;
+        let sibling = self.find_best_sibling(root, leaf_aabb);
+        let old_parent = self.nodes[sibling].parent;
+        let combined = self.nodes[sibling].aabb.union(&leaf_aabb);
+        let height = 1 + self.nodes[sibling].height;
+        let new_parent = self.alloc_node(combined, None, height);
+        self.wire_new_parent(old_parent, new_parent, sibling, leaf);
+        self.rebalance_from(self.nodes[leaf].parent);
+    }
+
+    fn insert_leaf(&mut self, leaf: usize) {
+        match self.root {
+            None => self.insert_as_root(leaf),
+            Some(root) => self.attach_leaf_under(root, leaf),
         }
     }
 
-    fn remove_leaf(&mut self, leaf: usize) {
+    fn detach_leaf(&mut self, leaf: usize) -> Option<(usize, Option<usize>)> {
         let parent = self.nodes[leaf].parent;
         self.nodes[leaf].parent = None;
         let Some(parent) = parent else {
             self.root = None;
-            return;
+            return None;
         };
         let grandparent = self.nodes[parent].parent;
-        let Some(sibling) = (if self.nodes[parent].child1 == Some(leaf) {
-            self.nodes[parent].child2
+        let sibling = if self.nodes[parent].child1 == Some(leaf) {
+            self.nodes[parent].child2?
         } else {
-            self.nodes[parent].child1
-        }) else {
-            return;
+            self.nodes[parent].child1?
         };
         if let Some(gp) = grandparent {
             if self.nodes[gp].child1 == Some(parent) {
@@ -184,16 +216,29 @@ impl Tree {
                 self.nodes[gp].child2 = Some(sibling);
             }
             self.nodes[sibling].parent = Some(gp);
-            self.free_node(parent);
-            let mut current = Some(gp);
-            while let Some(c) = current {
-                Self::refit_node(&mut self.nodes, c);
-                current = self.nodes[c].parent;
-            }
         } else {
             self.root = Some(sibling);
             self.nodes[sibling].parent = None;
+        }
+        Some((parent, grandparent))
+    }
+
+    fn refit_ancestors(&mut self, start: Option<usize>) {
+        let mut current = start;
+        let _ = std::iter::repeat(()).try_for_each(|()| match current {
+            Some(c) => {
+                Self::refit_node(&mut self.nodes, c);
+                current = self.nodes[c].parent;
+                std::ops::ControlFlow::Continue(())
+            }
+            None => std::ops::ControlFlow::Break(()),
+        });
+    }
+
+    fn remove_leaf(&mut self, leaf: usize) {
+        if let Some((parent, grandparent)) = self.detach_leaf(leaf) {
             self.free_node(parent);
+            self.refit_ancestors(grandparent);
         }
     }
 
@@ -233,76 +278,65 @@ impl Tree {
         }
     }
 
-    /// Single AVL-style rotation when one child outweighs the other by more
-    /// than one level. The shorter grandchild joins the lighter side, so the
-    /// subtree height drops by one in every branch except exact ties (which
-    /// stay put in height but keep a canonical shape). Returns the node now
-    /// at this position. All choices are strict/deterministic, and boxes are
-    /// refit bottom-up, so queries stay exact and runs stay reproducible.
-    fn rotate(&mut self, a: usize) -> usize {
-        let (Some(b), Some(c)) = (self.nodes[a].child1, self.nodes[a].child2) else {
-            return a;
-        };
+    fn plan_rotation(&self, a: usize) -> Option<(Option<usize>, [usize; 4])> {
+        let (b, c) = (self.nodes[a].child1?, self.nodes[a].child2?);
         let (bh, ch) = (self.nodes[b].height, self.nodes[c].height);
         let parent = self.nodes[a].parent;
         if ch > bh + 1 {
-            let (Some(f), Some(g)) = (self.nodes[c].child1, self.nodes[c].child2) else {
-                return a;
-            };
+            let (f, g) = (self.nodes[c].child1?, self.nodes[c].child2?);
             if self.nodes[f].height >= self.nodes[g].height {
-                // C' = (A'(B, G), F).
-                self.link(a, b, g);
-                self.link(c, a, f);
+                Some((parent, [c, b, g, f]))
             } else {
-                // C' = (A'(B, F), G).
-                self.link(a, b, f);
-                self.link(c, a, g);
+                Some((parent, [c, b, f, g]))
             }
-            self.relink_above(parent, a, c);
-            Self::refit_node(&mut self.nodes, a);
-            Self::refit_node(&mut self.nodes, c);
-            c
         } else if bh > ch + 1 {
-            let (Some(f), Some(g)) = (self.nodes[b].child1, self.nodes[b].child2) else {
-                return a;
-            };
+            let (f, g) = (self.nodes[b].child1?, self.nodes[b].child2?);
             if self.nodes[g].height >= self.nodes[f].height {
-                // B' = (A'(F, C), G).
-                self.link(a, f, c);
-                self.link(b, a, g);
+                Some((parent, [b, f, c, g]))
             } else {
-                // B' = (A'(G, C), F).
-                self.link(a, g, c);
-                self.link(b, a, f);
+                Some((parent, [b, g, c, f]))
             }
-            self.relink_above(parent, a, b);
-            Self::refit_node(&mut self.nodes, a);
-            Self::refit_node(&mut self.nodes, b);
-            b
         } else {
-            a
+            None
+        }
+    }
+
+    fn apply_rotation(&mut self, a: usize, parent: Option<usize>, plan: [usize; 4]) -> usize {
+        let [promoted, a_c1, a_c2, promoted_other] = plan;
+        self.link(a, a_c1, a_c2);
+        self.link(promoted, a, promoted_other);
+        self.relink_above(parent, a, promoted);
+        Self::refit_node(&mut self.nodes, a);
+        Self::refit_node(&mut self.nodes, promoted);
+        promoted
+    }
+
+    fn rotate(&mut self, a: usize) -> usize {
+        match self.plan_rotation(a) {
+            Some((parent, plan)) => self.apply_rotation(a, parent, plan),
+            None => a,
         }
     }
 
     /// Collect every leaf body whose AABB overlaps `target`.
     fn query(&self, target: &AABB, out: &mut Vec<usize>) {
-        if let Some(root) = self.root {
-            Self::query_recursive(self, root, target, out);
-        }
-    }
-
-    fn query_recursive(tree: &Tree, node: usize, target: &AABB, out: &mut Vec<usize>) {
-        if !tree.nodes[node].aabb.overlaps(target) {
-            return;
-        }
-        let (Some(c1), Some(c2)) = (tree.nodes[node].child1, tree.nodes[node].child2) else {
-            if let Some(body) = tree.nodes[node].body {
-                out.push(body);
-            }
+        let Some(root) = self.root else {
             return;
         };
-        Self::query_recursive(tree, c1, target, out);
-        Self::query_recursive(tree, c2, target, out);
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if !self.nodes[node].aabb.overlaps(target) {
+                continue;
+            }
+            let (Some(c1), Some(c2)) = (self.nodes[node].child1, self.nodes[node].child2) else {
+                if let Some(body) = self.nodes[node].body {
+                    out.push(body);
+                }
+                continue;
+            };
+            stack.push(c2);
+            stack.push(c1);
+        }
     }
 }
 
@@ -320,7 +354,7 @@ impl Tree {
 /// current base AABB still sits inside its proxy fat); anything stale takes
 /// the explicit brute-force fallback in the query pipeline, never a silent
 /// miss.
-pub(crate) struct DynamicAabbTree {
+pub struct DynamicAabbTree {
     proxies: Vec<Option<Proxy>>,
     static_tree: Tree,
     dynamic_tree: Tree,
@@ -349,9 +383,15 @@ pub(crate) struct DynamicAabbTree {
     prev_filter: Vec<(bool, u32, u32)>,
 }
 
+impl Default for DynamicAabbTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DynamicAabbTree {
     /// Creates an empty tree backend.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             proxies: Vec::new(),
             static_tree: Tree::default(),
@@ -367,17 +407,19 @@ impl DynamicAabbTree {
     }
 
     fn fat_aabb(swept: AABB) -> AABB {
-        // The fat box must cover the swept box: queries run against fats but
-        // pairs are filtered by swept overlap, so a fat narrower than the
-        // swept motion path would silently drop fast-body pairs that the
-        // other backends emit. The extra margin absorbs small velocity
-        // changes between updates without forcing a re-insert.
-        /// Multiplier on half-spec margin for the fat AABB envelope.
         const FAT_MARGIN_MUL: f32 = 4.0;
-        let margin = Vec3::splat(HALF_SPEC_MARGIN * FAT_MARGIN_MUL);
+        const FAT_MARGIN: f32 = HALF_SPEC_MARGIN * FAT_MARGIN_MUL;
         AABB {
-            min: swept.min - margin,
-            max: swept.max + margin,
+            min: Vec3::new(
+                swept.min.x - FAT_MARGIN,
+                swept.min.y - FAT_MARGIN,
+                swept.min.z - FAT_MARGIN,
+            ),
+            max: Vec3::new(
+                swept.max.x + FAT_MARGIN,
+                swept.max.y + FAT_MARGIN,
+                swept.max.z + FAT_MARGIN,
+            ),
         }
     }
 
@@ -389,41 +431,42 @@ impl DynamicAabbTree {
     }
 }
 
-impl BroadPhase for DynamicAabbTree {
-    fn update(
-        &mut self,
-        bodies: &[RigidBody],
-        sub_dt: f32,
-        prev: Option<&[crate::broadphase::PrevPose]>,
-    ) {
-        // `pair_tests` counts checks executed by THIS update (0 on a fully
-        // clean one); `candidate_pairs` always reflects the full buffered
-        // set, retained or freshly queried.
+impl DynamicAabbTree {
+    fn begin_update(&mut self, body_count: usize) -> bool {
         self.stats = BroadPhaseStats {
-            body_count: bodies.len(),
+            body_count,
             ..BroadPhaseStats::default()
         };
         self.generation = self.generation.wrapping_add(1);
-        let swept = crate::broadphase::swept_aabbs(bodies, sub_dt, prev);
-        // Any count change can remap body indices (`swap_remove`), which
-        // would alias buffered pair identities: drop the buffer and re-query
-        // everything, exactly like the grid's length-mismatch full rebuild.
-        let full = bodies.len() != self.proxies.len();
-        self.sync_proxies(bodies.len());
-        let (dynamic, dirty, static_changed) = self.refresh_proxies(bodies, &swept);
-        if full || static_changed {
-            self.active_set.clear();
-            self.query_dynamic(bodies, &swept, &dynamic);
-        } else if !dirty.is_empty() {
-            let dirty_set: FxHashSet<usize> = dirty.iter().copied().collect();
-            self.active_set
-                .retain(|(a, b)| !dirty_set.contains(a) && !dirty_set.contains(b));
-            self.query_dynamic(bodies, &swept, &dirty);
+        body_count != self.proxies.len()
+    }
+
+    fn apply_dirty_pairs(&mut self, bodies: &[RigidBody], swept: &[AABB], dirty: &[usize]) {
+        let dirty_set: FxHashSet<usize> = dirty.iter().copied().collect();
+        self.active_set
+            .retain(|(a, b)| !dirty_set.contains(a) && !dirty_set.contains(b));
+        self.query_dynamic(bodies, swept, dirty);
+    }
+
+    fn update_active_pairs(
+        &mut self,
+        bodies: &[RigidBody],
+        swept: &[AABB],
+        dynamic: &[usize],
+        dirty: &[usize],
+        full_rebuild: bool,
+    ) {
+        match (full_rebuild, dirty.is_empty()) {
+            (true, _) => {
+                self.active_set.clear();
+                self.query_dynamic(bodies, swept, dynamic);
+            }
+            (false, false) => self.apply_dirty_pairs(bodies, swept, dirty),
+            (false, true) => {}
         }
-        // Else: nothing moved — the buffer already holds the exact set.
-        // Drop duplicate pairs (a body may appear in several leaves) and
-        // sort for deterministic output matching the other backends. (The
-        // set already dedups; the sorted vec is the contract order.)
+    }
+
+    fn finalize_update(&mut self) {
         self.active.clear();
         self.active.extend(self.active_set.iter().copied());
         self.active.sort_unstable();
@@ -431,6 +474,22 @@ impl BroadPhase for DynamicAabbTree {
         for proxy in self.proxies.iter_mut().flatten() {
             proxy.moved = false;
         }
+    }
+}
+
+impl BroadPhase for DynamicAabbTree {
+    fn update(
+        &mut self,
+        bodies: &[RigidBody],
+        sub_dt: f32,
+        prev: Option<&[crate::broadphase::PrevPose]>,
+    ) {
+        let full = self.begin_update(bodies.len());
+        let swept = crate::broadphase::swept_aabbs(bodies, sub_dt, prev);
+        self.sync_proxies(bodies.len());
+        let (dynamic, dirty, static_changed) = self.refresh_proxies(bodies, &swept);
+        self.update_active_pairs(bodies, &swept, &dynamic, &dirty, full || static_changed);
+        self.finalize_update();
     }
 
     fn active(&self) -> &[(usize, usize)] {
@@ -456,21 +515,21 @@ impl BroadPhase for DynamicAabbTree {
 /// identical and only the visit order differs.
 impl DynamicAabbTree {
     /// Monotonic update counter recorded by a query view at bind time.
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Bodies tracked by the proxy table (must equal the scene length for
     /// a query view to bind; anything else is the explicit stale-topology
     /// fallback).
-    pub(crate) fn topology_len(&self) -> usize {
+    pub fn topology_len(&self) -> usize {
         self.proxies.len()
     }
 
     /// Whether `aabb` is usable as a query region or a prunable bound:
     /// no NaN components and `min <= max` per axis. Infinities (half-space
     /// planes) are queryable — plain comparisons handle them.
-    pub(crate) fn aabb_is_queryable(aabb: &AABB) -> bool {
+    pub fn aabb_is_queryable(aabb: &AABB) -> bool {
         !aabb.min.x.is_nan()
             && !aabb.min.y.is_nan()
             && !aabb.min.z.is_nan()
@@ -482,61 +541,76 @@ impl DynamicAabbTree {
             && aabb.min.z <= aabb.max.z
     }
 
-    /// Freshness probe for a query pass: true when every current base AABB
-    /// still sits inside its proxy fat and proxy kinds still match body
-    /// types. This is an O(n) AABB check per query — cheap next to the
-    /// narrowphase kernels it saves — and it is exact: a body that moved
-    /// past its fat (or was added/removed/flipped without an update)
-    /// reports stale, and the caller falls back to brute force explicitly.
-    pub(crate) fn is_fresh_for(&self, bodies: &[RigidBody]) -> bool {
-        if self.proxies.len() != bodies.len() {
+    fn proxy_matches_body(&self, index: usize, body: &RigidBody) -> Option<AABB> {
+        let proxy = self.proxies[index].as_ref()?;
+        let want_static = body.body_type == BodyType::Static;
+        if (proxy.kind == TreeKind::Static) != want_static {
+            return None;
+        }
+        Some(proxy.fat)
+    }
+
+    fn fat_covers_base(fat: &AABB, base: &AABB) -> bool {
+        !base.min.x.is_nan()
+            && !base.min.y.is_nan()
+            && !base.min.z.is_nan()
+            && !base.max.x.is_nan()
+            && !base.max.y.is_nan()
+            && !base.max.z.is_nan()
+            && base.min.x <= base.max.x
+            && base.min.y <= base.max.y
+            && base.min.z <= base.max.z
+            && !fat.min.x.is_nan()
+            && !fat.min.y.is_nan()
+            && !fat.min.z.is_nan()
+            && !fat.max.x.is_nan()
+            && !fat.max.y.is_nan()
+            && !fat.max.z.is_nan()
+            && fat.min.x <= fat.max.x
+            && fat.min.y <= fat.max.y
+            && fat.min.z <= fat.max.z
+            && fat.contains_aabb(base)
+    }
+
+    fn proxy_is_fresh(&self, index: usize, body: &RigidBody) -> bool {
+        let Some(fat) = self.proxy_matches_body(index, body) else {
             return false;
-        }
-        for (index, body) in bodies.iter().enumerate() {
-            let Some(proxy) = self.proxies[index].as_ref() else {
-                return false;
-            };
-            let want_static = body.body_type == BodyType::Static;
-            if (proxy.kind == TreeKind::Static) != want_static {
-                return false;
-            }
-            let base = body.shape.aabb(body.position, body.orientation);
-            if !Self::aabb_is_queryable(&base) || !Self::aabb_is_queryable(&proxy.fat) {
-                return false;
-            }
-            if !proxy.fat.contains_aabb(&base) {
-                return false;
-            }
-        }
-        true
+        };
+        let base = body.shape.aabb(body.position, body.orientation);
+        Self::fat_covers_base(&fat, &base)
+    }
+
+    /// Whether all proxies match the current body slice.
+    pub fn is_fresh_for(&self, bodies: &[RigidBody]) -> bool {
+        (self.proxies.len() == bodies.len())
+            && bodies
+                .iter()
+                .enumerate()
+                .all(|(i, body)| self.proxy_is_fresh(i, body))
     }
 
     /// Collect every body whose fat AABB overlaps `target`, over both
     /// trees. Fat overlap is a superset of base overlap, so no true hit is
     /// ever pruned; the caller re-tests candidates exactly.
-    pub(crate) fn query_aabb_into(&self, target: &AABB, out: &mut Vec<usize>) {
+    pub fn query_aabb_into(&self, target: &AABB, out: &mut Vec<usize>) {
         self.static_tree.query(target, out);
         self.dynamic_tree.query(target, out);
     }
 
-    /// Candidate collection for a ray cast, in the spirit of Box3D
-    /// `b3DynamicTree_RayCast`: each node must overlap the ray segment box
-    /// *and* pass the slab test against its fat AABB, otherwise the whole
-    /// subtree is skipped. Leaves are collected unsorted; the caller
-    /// sorts by handle and runs the exact kernels, so visit order never
-    /// affects results. Shrinking `max_dist` on a hit (Box3D's callback
-    /// feedback) is deliberately skipped here — the superset is pruned
-    /// exactly afterwards, which keeps the pass deterministic by
-    /// construction.
-    pub(crate) fn query_ray_into(
+    fn ray_segment_aabb(origin: Vec3, direction: Vec3, max_dist: f32) -> AABB {
+        let end = origin + direction * max_dist;
+        AABB::new(origin.min(end), origin.max(end))
+    }
+
+    /// Collect candidate body indices overlapping a ray segment.
+    pub fn query_ray_into(
         &self,
         origin: Vec3,
         direction: Vec3,
         max_dist: f32,
         out: &mut Vec<usize>,
     ) {
-        let end = origin + direction * max_dist;
-        let segment = AABB::new(origin.min(end), origin.max(end));
+        let segment = Self::ray_segment_aabb(origin, direction, max_dist);
         Self::ray_in_tree(
             &self.static_tree,
             origin,
@@ -605,7 +679,7 @@ impl DynamicAabbTree {
     /// tie-break stays exact). `exact` maps a body index plus the current
     /// best to the new best; the traversal only prunes, all hit decisions
     /// stay with the caller.
-    pub(crate) fn query_closest(
+    pub fn query_closest(
         &self,
         point: Vec3,
         best: &mut f32,
@@ -732,88 +806,116 @@ impl DynamicAabbTree {
     /// whether the static set changed (new / flipped / moved statics force
     /// a full re-query, since unmoved dynamics would otherwise never be
     /// tested against them). Fats are built from swept boxes so every query
-    /// covers the full motion path (see `fat_aabb`).
-    ///
-    /// Dirty is exact, not tolerant: a body is dirty when its swept box or
-    /// its filter/type meta differs from the previous update. Clean pairs
-    /// are therefore exactly reusable — the pair filter is a pure function
-    /// of current swept boxes and meta.
-    fn refresh_proxies(
-        &mut self,
-        bodies: &[RigidBody],
-        swept: &[AABB],
-    ) -> (Vec<usize>, Vec<usize>, bool) {
-        let mut dynamic = Vec::new();
-        let mut dirty = Vec::new();
-        let mut static_changed = false;
-        for (i, body) in bodies.iter().enumerate() {
-            let filter = (body.is_trigger, body.collision_layer, body.collision_mask);
-            let want_static = body.body_type == BodyType::Static;
-            if self.proxies.get(i).and_then(|p| p.as_ref()).is_none() {
-                self.insert_new(i, body.body_type, Self::fat_aabb(swept[i]));
-                if want_static {
-                    static_changed = true;
-                } else {
-                    dynamic.push(i);
-                    dirty.push(i);
-                }
-                continue;
-            }
-            let known = i < self.prev_swept.len() && i < self.prev_filter.len();
-            let swept_same = known
-                && self.prev_swept[i].min == swept[i].min
-                && self.prev_swept[i].max == swept[i].max;
-            let filter_same = known && self.prev_filter[i] == filter;
-            // Copy out before any tree call so the proxy borrow ends first.
-            let Some(proxy) = self.proxies[i].as_ref() else {
-                continue;
-            };
-            let (kind, node) = (proxy.kind, proxy.node);
-            if (kind == TreeKind::Static) != want_static {
-                // Body changed type: drop from the old tree, insert into the
-                // matching one. Without this a proxy would linger in the
-                // wrong tree after a static/dynamic flip.
-                self.tree_of(kind).remove_leaf(node);
-                self.tree_of(kind).free_node(node);
-                self.proxies[i] = None;
-                self.insert_new(i, body.body_type, Self::fat_aabb(swept[i]));
-                if want_static {
-                    static_changed = true;
-                } else {
-                    dynamic.push(i);
-                    dirty.push(i);
-                }
-                continue;
-            }
-            if !swept_same || !filter_same {
-                if want_static {
-                    // Same pose but new filters: unmoved dynamics would never
-                    // be re-tested against it — take the full path instead of
-                    // risking a stale buffered pair.
-                    static_changed = true;
-                } else {
-                    dirty.push(i);
-                }
-            }
-            let needs_refit = self.proxies[i]
-                .as_ref()
-                .is_some_and(|p| !p.fat.contains_aabb(&swept[i]));
+    fn classify_proxy_refresh(
+        &self,
+        i: usize,
+        body: &RigidBody,
+        swept_i: AABB,
+    ) -> (ProxyRefreshAction, Option<(TreeKind, usize)>, bool, bool) {
+        let filter = (body.is_trigger, body.collision_layer, body.collision_mask);
+        let want_static = body.body_type == BodyType::Static;
+        let Some(proxy) = self.proxies.get(i).and_then(|p| p.as_ref()) else {
+            return (ProxyRefreshAction::Insert, None, want_static, true);
+        };
+        let (kind, node) = (proxy.kind, proxy.node);
+        if (kind == TreeKind::Static) != want_static {
+            return (
+                ProxyRefreshAction::Flip,
+                Some((kind, node)),
+                want_static,
+                true,
+            );
+        }
+        let known = i < self.prev_swept.len() && i < self.prev_filter.len();
+        let swept_same =
+            known && self.prev_swept[i].min == swept_i.min && self.prev_swept[i].max == swept_i.max;
+        let filter_same = known && self.prev_filter[i] == filter;
+        let changed = !swept_same || !filter_same;
+        let needs_refit = !proxy.fat.contains_aabb(&swept_i);
+        (
             if needs_refit {
-                let fat = Self::fat_aabb(swept[i]);
-                if let Some(proxy) = self.proxies[i].as_mut() {
-                    proxy.fat = fat;
-                    proxy.moved = true;
-                }
-                let tree = self.tree_of(kind);
-                tree.remove_leaf(node);
-                tree.nodes[node].aabb = fat;
-                tree.insert_leaf(node);
+                ProxyRefreshAction::Refit
+            } else {
+                ProxyRefreshAction::Keep
+            },
+            Some((kind, node)),
+            want_static,
+            changed,
+        )
+    }
+
+    fn flip_proxy_tree(
+        &mut self,
+        i: usize,
+        old_kind: TreeKind,
+        node: usize,
+        body_type: BodyType,
+        swept_i: AABB,
+    ) {
+        self.tree_of(old_kind).remove_leaf(node);
+        self.tree_of(old_kind).free_node(node);
+        self.proxies[i] = None;
+        self.insert_new(i, body_type, Self::fat_aabb(swept_i));
+    }
+
+    fn set_proxy_fat(&mut self, i: usize, fat: AABB) {
+        if let Some(proxy) = self.proxies[i].as_mut() {
+            proxy.fat = fat;
+            proxy.moved = true;
+        }
+    }
+
+    fn refit_proxy(&mut self, i: usize, kind: TreeKind, node: usize, swept_i: AABB) {
+        let fat = Self::fat_aabb(swept_i);
+        self.set_proxy_fat(i, fat);
+        let tree = self.tree_of(kind);
+        tree.remove_leaf(node);
+        tree.nodes[node].aabb = fat;
+        tree.insert_leaf(node);
+    }
+
+    fn record_proxy_flags(
+        i: usize,
+        want_static: bool,
+        changed: bool,
+        out: &mut (Vec<usize>, Vec<usize>, bool),
+    ) {
+        if want_static {
+            if changed {
+                out.2 = true;
             }
-            if !want_static {
-                dynamic.push(i);
+        } else {
+            out.0.push(i);
+            if changed {
+                out.1.push(i);
             }
         }
-        // Publish current history for the next update's dirty check.
+    }
+
+    fn refresh_one_proxy(
+        &mut self,
+        i: usize,
+        body: &RigidBody,
+        swept_i: AABB,
+        out: &mut (Vec<usize>, Vec<usize>, bool),
+    ) {
+        let (action, old, want_static, changed) = self.classify_proxy_refresh(i, body, swept_i);
+        match (action, old) {
+            (ProxyRefreshAction::Insert, _) => {
+                self.insert_new(i, body.body_type, Self::fat_aabb(swept_i))
+            }
+            (ProxyRefreshAction::Flip, Some((kind, node))) => {
+                self.flip_proxy_tree(i, kind, node, body.body_type, swept_i)
+            }
+            (ProxyRefreshAction::Refit, Some((kind, node))) => {
+                self.refit_proxy(i, kind, node, swept_i)
+            }
+            _ => {}
+        }
+        Self::record_proxy_flags(i, want_static, changed, out);
+    }
+
+    fn publish_history(&mut self, bodies: &[RigidBody], swept: &[AABB]) {
         self.prev_swept.resize(
             bodies.len(),
             AABB {
@@ -826,7 +928,19 @@ impl DynamicAabbTree {
             self.prev_swept[i] = swept[i];
             self.prev_filter[i] = (body.is_trigger, body.collision_layer, body.collision_mask);
         }
-        (dynamic, dirty, static_changed)
+    }
+
+    fn refresh_proxies(
+        &mut self,
+        bodies: &[RigidBody],
+        swept: &[AABB],
+    ) -> (Vec<usize>, Vec<usize>, bool) {
+        let mut out = (Vec::new(), Vec::new(), false);
+        bodies.iter().enumerate().for_each(|(i, body)| {
+            self.refresh_one_proxy(i, body, swept[i], &mut out);
+        });
+        self.publish_history(bodies, swept);
+        out
     }
 
     fn insert_new(&mut self, i: usize, kind: BodyType, fat: AABB) {
