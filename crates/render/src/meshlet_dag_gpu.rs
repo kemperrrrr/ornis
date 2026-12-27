@@ -19,7 +19,8 @@
 
 use glam::{Mat4, Vec3};
 use ornis_assets::cluster_dag::{
-    ClusterDag, DagView, ResidencyTracker, demand, payload_bytes, total_payload_bytes,
+    ClusterDag, DagView, ResidencyPlan, ResidencyTracker, demand, payload_bytes,
+    total_payload_bytes,
 };
 use ornis_assets::meshlets::MeshletSet;
 
@@ -328,6 +329,50 @@ fn demand_views(instances: &[InstanceData], eye: Vec3, pixels_per_unit: f32) -> 
         .collect()
 }
 
+/// Applies one residency step to `renderer` under `vp`/`eye`: demand,
+/// tracker update, evict then load, and the pool-versus-tracker
+/// accounting check; returns the plan applied. `total` is the DAG's
+/// whole payload, for the unmet message.
+fn apply_paged_plan(
+    renderer: &Renderer3D,
+    queue: &wgpu::Queue,
+    dag: &ClusterDag,
+    flat: &[u32],
+    instances: &[InstanceData],
+    total: u64,
+    vp: Mat4,
+    eye: Vec3,
+    tracker: &mut ResidencyTracker,
+) -> ResidencyPlan {
+    let demanded = demand(dag, &demand_views(instances, eye, pixels_per_unit(vp)));
+    let plan = tracker.update(dag, &demanded);
+    assert!(
+        plan.unmet.is_empty(),
+        "demand unmet {:?} (budget {}B of {total}B)",
+        plan.unmet,
+        tracker.budget_bytes()
+    );
+    for &cluster in &plan.evict {
+        renderer.evict_shared_cluster(cluster);
+    }
+    for &cluster in &plan.load {
+        assert!(
+            renderer.load_shared_cluster(queue, flat, cluster),
+            "cluster {cluster} loads"
+        );
+        assert!(
+            renderer.shared_cluster_resident(cluster),
+            "cluster {cluster} is resident"
+        );
+    }
+    assert_eq!(
+        u64::from(renderer.shared_pool_used_words()),
+        tracker.resident_bytes() / 4,
+        "the pool holds exactly the tracker's resident payload"
+    );
+    plan
+}
+
 /// Residency streaming (#385): under a pool budget below the DAG's
 /// whole payload, the demanded clusters — and only they — load, and
 /// the frames draw meshlets pixel-identical to the full upload: the
@@ -351,37 +396,6 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
     let flat = meshlet_indices(&set);
     let instances = field();
     let total = total_payload_bytes(&dag);
-
-    let apply_plan =
-        |renderer: &Renderer3D, vp: Mat4, eye: Vec3, tracker: &mut ResidencyTracker| {
-            let demanded = demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)));
-            let plan = tracker.update(&dag, &demanded);
-            assert!(
-                plan.unmet.is_empty(),
-                "demand unmet {:?} (budget {}B of {total}B)",
-                plan.unmet,
-                tracker.budget_bytes()
-            );
-            for &cluster in &plan.evict {
-                renderer.evict_shared_cluster(cluster);
-            }
-            for &cluster in &plan.load {
-                assert!(
-                    renderer.load_shared_cluster(&queue, &flat, cluster),
-                    "cluster {cluster} loads"
-                );
-                assert!(
-                    renderer.shared_cluster_resident(cluster),
-                    "cluster {cluster} is resident"
-                );
-            }
-            assert_eq!(
-                u64::from(renderer.shared_pool_used_words()),
-                tracker.resident_bytes() / 4,
-                "the pool holds exactly the tracker's resident payload"
-            );
-            plan
-        };
 
     // The path's eyes: near (the gate camera), close (a finer band —
     // loads landing after frames have drawn), far (the coarse band).
@@ -431,7 +445,17 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
         for renderer in [&full, &paged] {
             renderer.set_camera(&queue, &vp.to_cols_array_2d(), eye.to_array());
         }
-        let plan = apply_plan(&paged, *vp, *eye, &mut tracker);
+        let plan = apply_paged_plan(
+            &paged,
+            &queue,
+            &dag,
+            &flat,
+            &instances,
+            total,
+            *vp,
+            *eye,
+            &mut tracker,
+        );
         if step > 0 {
             assert!(
                 !plan.load.is_empty(),
