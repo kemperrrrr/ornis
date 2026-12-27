@@ -167,6 +167,31 @@ pub fn meshlet_culling_from_env() -> bool {
     meshlet_culling_for(std::env::var(MESHLET_CULLING_ENV).ok().as_deref())
 }
 
+/// Environment variable bounding the paged meshlet pool (#385):
+/// `ORNIS_MESHLET_POOL_BYTES=<bytes>` arms the sphere's DAG
+/// paged (its indices stream through a pool of that many bytes under
+/// the host's residency demand) instead of whole. Unset, invalid
+/// or `0` keeps the whole upload; only meaningful together with
+/// [`MESHLET_CULLING_ENV`].
+pub const MESHLET_POOL_ENV: &str = "ORNIS_MESHLET_POOL_BYTES";
+
+/// The paged pool budget for a given [`MESHLET_POOL_ENV`] value: the
+/// parsed byte count when positive, [`None`] otherwise (unset,
+/// invalid and `0` included).
+#[must_use]
+pub fn meshlet_pool_for(value: Option<&str>) -> Option<u64> {
+    value
+        .and_then(|spec| spec.trim().parse().ok())
+        .filter(|bytes| *bytes > 0)
+}
+
+/// The paged pool budget every host applies: [`MESHLET_POOL_ENV`]'s
+/// choice, whole-upload otherwise.
+#[must_use]
+pub fn meshlet_pool_from_env() -> Option<u64> {
+    meshlet_pool_for(std::env::var(MESHLET_POOL_ENV).ok().as_deref())
+}
+
 /// Environment variable selecting the distance and screen-size culling of
 /// the camera view (#233): `off`, `DISTANCE`, or `DISTANCE,SIZE`
 /// ([`DetailCulling::from_spec`]). Unset or unknown keeps

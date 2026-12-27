@@ -116,6 +116,7 @@ mod input;
 mod provenance;
 mod reduce;
 mod refit;
+mod residency;
 mod select;
 
 use bvh::SimplifiedGroup;
@@ -128,6 +129,9 @@ use input::{ATTRIBUTES, Corner};
 pub use input::{DagAttributes, DagSkin};
 pub use provenance::{DagProvenance, DagReduction};
 pub use refit::{JointMatrix, PosedSphere};
+pub use residency::{
+    DEMAND_MARGIN, ResidencyPlan, ResidencyTracker, demand, payload_bytes, total_payload_bytes,
+};
 pub use select::DagView;
 
 /// A point or offset in object space.

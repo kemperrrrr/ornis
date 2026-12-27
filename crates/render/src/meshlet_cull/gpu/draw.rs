@@ -82,6 +82,15 @@ impl MeshletCull {
         }
     }
 
+    /// Forgets the template last copied into the draw buffer, so the
+    /// next [`record`](super::MeshletCull::record) recopies it: a host
+    /// load has patched the template's words since (the paged pool's
+    /// `first_index`), which only the copy carries into the draw
+    /// buffer the culling dispatches through.
+    pub fn invalidate_template(&mut self) {
+        self.templated = None;
+    }
+
     /// Copies `template` (a geometry's draw template) over the draw records
     /// unless the draw buffer already holds it.
     pub(super) fn copy_template(
