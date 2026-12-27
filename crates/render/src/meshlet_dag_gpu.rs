@@ -332,9 +332,12 @@ fn demand_views(instances: &[InstanceData], eye: Vec3, pixels_per_unit: f32) -> 
 /// whole payload, the demanded clusters — and only they — load, and
 /// the frames draw meshlets pixel-identical to the full upload: the
 /// demand from the CPU cut (widened) covers every pair the GPU culling
-/// keeps. Moving the eye far away shifts the demand to coarser
-/// clusters: the tracker evicts the fine ones, loads the coarse, and
-/// the frames still match the full upload.
+/// keeps. The moves happen after frames have already drawn, so a
+/// load's `first_index` patch must reach the draws the culling
+/// dispatches through: moving the eye closer streams finer clusters
+/// in over the resident band, and moving it far afterwards evicts the
+/// fine clusters for the coarse band; every phase still matches the
+/// full upload.
 #[test]
 fn paged_dag_streams_demand_and_matches_full_upload() {
     let name = "paged_dag_streams_demand_and_matches_full_upload";
@@ -372,18 +375,35 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
                     "cluster {cluster} is resident"
                 );
             }
+            assert_eq!(
+                u64::from(renderer.shared_pool_used_words()),
+                tracker.resident_bytes() / 4,
+                "the pool holds exactly the tracker's resident payload"
+            );
+            plan
         };
 
-    let vp1 = camera_vp();
-    let demanded1 = demand(
-        &dag,
-        &demand_views(&instances, Vec3::from(EYE), pixels_per_unit(vp1)),
-    );
-    let need1: u64 = demanded1.iter().map(|&c| payload_bytes(&dag, c)).sum();
-    let budget = need1 + need1 / 4;
+    // The path's eyes: near (the gate camera), close (a finer band —
+    // loads landing after frames have drawn), far (the coarse band).
+    let eye_near = Vec3::from(EYE);
+    let eye_close = Vec3::new(0.0, 1.25, 4.75);
+    let eye_far = Vec3::new(0.0, 6.0, 45.0);
+    let vp_near = camera_vp();
+    let vp_close = camera_vp_at(eye_close);
+    let vp_far = camera_vp_at(eye_far);
+    let demanded = |vp: Mat4, eye: Vec3| {
+        demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)))
+    };
+    let need = |clusters: &[u32]| -> u64 { clusters.iter().map(|&c| payload_bytes(&dag, c)).sum() };
+    let need_near = need(&demanded(vp_near, eye_near));
+    let need_close = need(&demanded(vp_close, eye_close));
+    // The budget holds the largest band on the path exactly: the near
+    // band resident leaves no room for the close one without evictions,
+    // and the far band then evicts fine clusters for coarse ones.
+    let budget = need_close.max(need_near);
     assert!(
-        need1 > 0 && budget < total,
-        "demand {need1}B streams in a strict subset of the {total}B payload (budget {budget}B)"
+        need_near > 0 && need_close > 0 && budget < total,
+        "bands fit a streaming budget: near {need_near}B, close {need_close}B of {total}B"
     );
 
     let full = lit_renderer(&device, &queue);
@@ -401,46 +421,40 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
         "the paged DAG shares"
     );
     let mut tracker = ResidencyTracker::new(budget);
-    apply_plan(&paged, vp1, Vec3::from(EYE), &mut tracker);
-    assert_eq!(
-        u64::from(paged.shared_pool_used_words()),
-        tracker.resident_bytes() / 4,
-        "the pool holds exactly the tracker's resident payload"
-    );
-    let mut pixels_paged = Vec::new();
-    for index in 0..FRAMES {
-        pixels_paged = frame_under(gpu, &paged, (&mesh, &instances), vp1);
-        assert_eq!(
-            paged.meshlet_draw_status(),
-            MeshletDrawStatus::Drawn,
-            "paged frame {index}"
-        );
-    }
-    let pixels_full = frame_under(gpu, &full, (&mesh, &instances), vp1);
-    assert_eq!(
-        pixels_paged, pixels_full,
-        "the streamed subset draws the full frame"
-    );
 
-    // The far eye: demand shifts coarse, the pool follows.
-    let eye2 = Vec3::new(0.0, 6.0, 45.0);
-    let vp2 = camera_vp_at(eye2);
-    for renderer in [&full, &paged] {
-        renderer.set_camera(&queue, &vp2.to_cols_array_2d(), eye2.to_array());
-    }
-    apply_plan(&paged, vp2, eye2, &mut tracker);
-    let mut pixels_paged = Vec::new();
-    for index in 0..FRAMES {
-        pixels_paged = frame_under(gpu, &paged, (&mesh, &instances), vp2);
+    let phases: [(Mat4, Vec3, &str); 3] = [
+        (vp_near, eye_near, "near"),
+        (vp_close, eye_close, "close"),
+        (vp_far, eye_far, "far"),
+    ];
+    for (step, (vp, eye, label)) in phases.iter().enumerate() {
+        for renderer in [&full, &paged] {
+            renderer.set_camera(&queue, &vp.to_cols_array_2d(), eye.to_array());
+        }
+        let plan = apply_plan(&paged, *vp, *eye, &mut tracker);
+        if step > 0 {
+            assert!(
+                !plan.load.is_empty(),
+                "the {label} move loads clusters after drawn frames"
+            );
+            assert!(
+                !plan.evict.is_empty(),
+                "the {label} move evicts under the tight budget"
+            );
+        }
+        let mut pixels_paged = Vec::new();
+        for index in 0..FRAMES {
+            pixels_paged = frame_under(gpu, &paged, (&mesh, &instances), *vp);
+            assert_eq!(
+                paged.meshlet_draw_status(),
+                MeshletDrawStatus::Drawn,
+                "paged {label} frame {index}"
+            );
+        }
+        let pixels_full = frame_under(gpu, &full, (&mesh, &instances), *vp);
         assert_eq!(
-            paged.meshlet_draw_status(),
-            MeshletDrawStatus::Drawn,
-            "paged far frame {index}"
+            pixels_paged, pixels_full,
+            "the streamed subset draws the full {label} frame"
         );
     }
-    let pixels_full = frame_under(gpu, &full, (&mesh, &instances), vp2);
-    assert_eq!(
-        pixels_paged, pixels_full,
-        "the streamed subset draws the full far frame"
-    );
 }

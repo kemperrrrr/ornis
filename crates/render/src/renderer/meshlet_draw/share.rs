@@ -278,6 +278,10 @@ impl Renderer3D {
             template,
             bytemuck::cast_slice(&[offset]),
         );
+        // The staged culling pasted the template into its draw buffer
+        // when it was first recorded; the patched `first_index` only
+        // reaches the draws from here on a recopy.
+        self.invalidate_meshlet_template();
         true
     }
 

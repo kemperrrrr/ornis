@@ -206,16 +206,10 @@ fn hierarchy_words(bvh: &GpuBvh, seeds: &[u32]) -> Vec<u32> {
     words
 }
 
-/// Whether every meshlet of `set` lies within its arrays, so
-/// [`super::meshlet_indices`] can flatten it: its triangles in
-/// `set.triangles`, its `vertex_count` vertices in `set.vertices`, and
-/// every local vertex of its triangles among those.
-#[must_use]
-/// The paged pool's shape under `budget_bytes`: its index words and
-/// their byte size; [`None`] when the budget holds not one word.
 /// The paged buffers' usages: the indices are read by the culling's
 /// indirect draw and written by the host per load; the draws template
-/// is copied into the indirect buffer per frame and patched per load.
+/// is copied into the indirect buffer when the geometry is staged or
+/// a load has patched it, and written by the host per load.
 fn paged_usages() -> (wgpu::BufferUsages, wgpu::BufferUsages) {
     (
         super::INDEX_USAGE | wgpu::BufferUsages::COPY_DST,
@@ -223,11 +217,18 @@ fn paged_usages() -> (wgpu::BufferUsages, wgpu::BufferUsages) {
     )
 }
 
+/// The paged pool's shape under `budget_bytes`: its index words and
+/// their byte size; [`None`] when the budget holds not one word.
 fn paged_pool(budget_bytes: u64) -> Option<(u32, u64)> {
     let words = u32::try_from(budget_bytes / WORD_BYTES).ok()?;
     (words > 0).then_some((words, u64::from(words) * WORD_BYTES))
 }
 
+/// Whether every meshlet of `set` lies within its arrays, so
+/// [`super::meshlet_indices`] can flatten it: its triangles in
+/// `set.triangles`, its `vertex_count` vertices in `set.vertices`, and
+/// every local vertex of its triangles among those.
+#[must_use]
 pub(crate) fn meshlets_in_bounds(set: &MeshletSet) -> bool {
     set.meshlets.iter().all(|meshlet| {
         let triangles = set
