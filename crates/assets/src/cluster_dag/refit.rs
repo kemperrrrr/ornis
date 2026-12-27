@@ -21,11 +21,13 @@
 //! finiteness, sign and a positive sum), so normalizing is the caller's
 //! side of the contract.
 //!
-//! Only geometry is refit: the clusters' LOD errors and the hierarchy's
-//! walk skipping stay bind-pose quantities, so no posed LOD selection
-//! is claimed here.
+//! The posed LOD errors and hierarchy LOD spheres are refit in
+//! [`errors`] (the same largest-distance quantity in posed space), so
+//! LOD selection follows the pose; this module refits the bounds.
 
 use std::collections::BTreeMap;
+
+pub(super) mod errors;
 
 use super::reduce::merge;
 use super::{BvhChildren, ClusterDag, DagSkin, LodSphere};
@@ -283,7 +285,7 @@ impl ClusterDag {
     /// spheres are untouched: walk skipping stays bind-pose (see the
     /// module docs). [`None`] when [`Self::posed_spheres`] is, or when
     /// a merged node sphere overflows to non-finite bounds.
-    // qual:api — public refit; the animated (posed) culling of #385 consumes it in a later step.
+    // qual:api — public refit; the posed GPU records of #385 build on `posed_bvh_spheres_from`.
     #[must_use]
     pub fn posed_bvh_spheres(
         &self,

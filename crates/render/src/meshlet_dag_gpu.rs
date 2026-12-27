@@ -53,7 +53,7 @@ struct DagBench {
 }
 
 /// The test device, or `None` (gate `name` skipped) without an adapter.
-fn bench_device(name: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
+pub(super) fn bench_device(name: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
     test_util::try_device().or_else(|| {
         eprintln!("SKIPPED ({name}): no wgpu adapter");
         None
@@ -297,7 +297,7 @@ const FRAME_HEIGHT: u32 = 180;
 
 /// The gates' perspective view-projection from `eye` (the
 /// [`camera_vp`] framing at another eye).
-fn camera_vp_at(eye: Vec3) -> Mat4 {
+pub(super) fn camera_vp_at(eye: Vec3) -> Mat4 {
     let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::from(TARGET), Vec3::Y);
     let proj =
         glam::camera::rh::proj::directx::perspective(55.0f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
@@ -306,7 +306,7 @@ fn camera_vp_at(eye: Vec3) -> Mat4 {
 
 /// Pixels one object unit covers at distance one for `view_proj` at the
 /// gates' threshold: the value a [`DagView`] carries.
-fn pixels_per_unit(view_proj: Mat4) -> f32 {
+pub(super) fn pixels_per_unit(view_proj: Mat4) -> f32 {
     meshlet_lod_scale(view_proj, FRAME_HEIGHT, CLUSTER_LOD_THRESHOLD)
         .expect("a perspective view has a lod scale")
         * CLUSTER_LOD_THRESHOLD
@@ -315,7 +315,9 @@ fn pixels_per_unit(view_proj: Mat4) -> f32 {
 /// One [`DagView`] per instance for the world-space `eye`: the eye in
 /// each instance's object space (the instances are uniformly scaled,
 /// as `DagView` assumes).
-fn demand_views(instances: &[InstanceData], eye: Vec3, pixels_per_unit: f32) -> Vec<DagView> {
+pub(super) fn demand_views(
+    instances: &[InstanceData], eye: Vec3, pixels_per_unit: f32,
+) -> Vec<DagView> {
     instances
         .iter()
         .map(|instance| {

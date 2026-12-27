@@ -425,3 +425,133 @@ fn empty_dag_refits_to_empty() {
     assert_eq!(dag.posed_spheres(&[], &skin, &[]), Some(Vec::new()));
     assert_eq!(dag.posed_bvh_spheres(&[], &skin, &[]), Some(Vec::new()));
 }
+
+/// The group key of a bind sphere, as the refit groups by it.
+fn sphere_bits(sphere: &LodSphere) -> ([u32; 3], u32, u32) {
+    (
+        sphere.center.map(f32::to_bits),
+        sphere.radius.to_bits(),
+        sphere.error.to_bits(),
+    )
+}
+
+#[test]
+fn posed_lods_mirror_the_bind_structure() {
+    let case = skinned_grid();
+    let skin = case.skin();
+    let posed = case
+        .dag
+        .posed_lods(&case.positions, &skin, &case.palette)
+        .expect("the pose inputs are valid");
+    let bind = case.dag.lods();
+    assert_eq!(posed.len(), bind.len());
+    let level0 = case.dag.level(0).expect("level 0 exists");
+    for (index, (got, want)) in posed.iter().zip(bind).enumerate() {
+        let cluster = u32::try_from(index).expect("cluster index fits u32");
+        if level0.contains(&cluster) {
+            assert_eq!(got.own.error, 0.0, "level-0 own error stays zero");
+        }
+        assert!(got.own.center.iter().all(|lane| lane.is_finite()));
+        assert!(got.own.radius.is_finite() && got.own.error.is_finite());
+        if want.parent.error.is_infinite() {
+            assert!(got.parent.error.is_infinite(), "a root parent stays infinite");
+            assert_eq!(got.parent.center, got.own.center);
+            assert_eq!(got.parent.radius, got.own.radius);
+        } else {
+            assert!(
+                got.parent.error.is_finite() && got.parent.error >= 0.0,
+                "posed parent error is sane"
+            );
+            assert!(got.own.error >= 0.0, "posed own error is sane");
+        }
+    }
+}
+
+#[test]
+fn posed_lods_share_group_errors() {
+    let case = skinned_grid();
+    let skin = case.skin();
+    let posed = case
+        .dag
+        .posed_lods(&case.positions, &skin, &case.palette)
+        .expect("the pose inputs are valid");
+    let bind = case.dag.lods();
+    let mut groups: std::collections::BTreeMap<([u32; 3], u32, u32), f32> =
+        std::collections::BTreeMap::new();
+    for (want, got) in bind.iter().zip(&posed) {
+        if want.parent.error.is_finite() {
+            if let Some(previous) = groups.insert(sphere_bits(&want.parent), got.parent.error) {
+                assert_eq!(
+                    previous, got.parent.error,
+                    "group members share the posed parent error"
+                );
+            }
+        }
+    }
+    assert!(!groups.is_empty(), "the grid DAG has simplified groups");
+    let level0 = case.dag.level(0).expect("level 0 exists");
+    for (index, (want, got)) in bind.iter().zip(&posed).enumerate() {
+        let cluster = u32::try_from(index).expect("cluster index fits u32");
+        if !level0.contains(&cluster) {
+            assert_eq!(
+                groups.get(&sphere_bits(&want.own)),
+                Some(&got.own.error),
+                "produced clusters carry their group's posed error as own"
+            );
+        }
+    }
+}
+
+#[test]
+fn posed_lods_follow_the_pose() {
+    let case = skinned_grid();
+    let skin = case.skin();
+    let posed = case
+        .dag
+        .posed_lods(&case.positions, &skin, &case.palette)
+        .expect("the pose inputs are valid");
+    let bind = case.dag.lods();
+    assert!(
+        posed
+            .iter()
+            .zip(bind)
+            .any(|(got, want)| got.parent.center != want.parent.center
+                || got.parent.radius != want.parent.radius),
+        "a turned joint moves some posed parent sphere"
+    );
+    assert!(
+        posed.iter().zip(bind).any(|(got, want)| {
+            got.parent.error.is_finite() && got.parent.error != want.parent.error
+        }),
+        "the pose changes some posed parent error"
+    );
+}
+
+#[test]
+fn posed_lods_fail_closed() {
+    let case = skinned_grid();
+    let skin = case.skin();
+    assert!(
+        case.dag
+            .posed_lods(&case.positions, &skin, &case.palette[..1])
+            .is_none(),
+        "a palette short of a referenced joint"
+    );
+    let mut bad = case.palette.clone();
+    bad[1][0][0] = f32::NAN;
+    assert!(
+        case.dag.posed_lods(&case.positions, &skin, &bad).is_none(),
+        "a non-finite matrix lane"
+    );
+    let weights = vec![[TINY_SUM, 0.0, 0.0, 0.0]; case.positions.len()];
+    let lanes = DagSkin {
+        joints: &case.joints,
+        weights: &weights,
+    };
+    assert!(
+        case.dag
+            .posed_lods(&case.positions, &lanes, &case.palette)
+            .is_none(),
+        "a weight sum at the runtime threshold"
+    );
+}

@@ -3,7 +3,9 @@
 //! cluster, in cluster order, and the walk's records of the hierarchy
 //! ([`GpuBvh`]).
 
-use super::{BvhChildren, BvhNode, ClusterDag, ClusterLod, LodSphere};
+use super::{
+    BvhChildren, BvhNode, ClusterDag, ClusterLod, DagSkin, JointMatrix, LodSphere, PosedSphere,
+};
 
 /// `f32` words of one cluster's record: the own sphere's centre and
 /// radius, the parent sphere's centre and radius, the own error, the
@@ -118,6 +120,65 @@ impl ClusterDag {
     #[must_use]
     pub fn gpu_lods(&self) -> Vec<f32> {
         self.lods.iter().flat_map(ClusterLod::gpu_record).collect()
+    }
+
+    /// The hierarchy as the GPU walk binds it under one pose (see
+    /// [`GpuBvh`]): the nodes' LOD spheres and bounds refit from the
+    /// posed clusters ([`Self::posed_lods`]), the links and widths
+    /// unchanged. [`None`] when the pose inputs fail closed (the
+    /// conditions of [`Self::posed_lods`]).
+    // qual:api — posed walk records; the renderer's posed upload of #385 consumes them.
+    #[must_use]
+    pub fn posed_gpu_bvh(
+        &self,
+        positions: &[[f32; 3]],
+        skin: &DagSkin<'_>,
+        palette: &[JointMatrix],
+    ) -> Option<GpuBvh> {
+        let posed = self.posed_lods(positions, skin, palette)?;
+        let spheres: Vec<PosedSphere> = posed
+            .iter()
+            .map(|lod| PosedSphere {
+                center: lod.own.center,
+                radius: lod.own.radius,
+            })
+            .collect();
+        let bounds = self.posed_bvh_spheres_from(&spheres)?;
+        let lods = super::refit::errors::posed_node_lods(self, &posed);
+        let nodes: Vec<f32> = self
+            .bvh
+            .nodes
+            .iter()
+            .zip(&lods)
+            .zip(&bounds)
+            .flat_map(|((_, lod), bound)| {
+                let words = [
+                    lod.center[0],
+                    lod.center[1],
+                    lod.center[2],
+                    lod.radius,
+                    bound.center[0],
+                    bound.center[1],
+                    bound.center[2],
+                    bound.radius,
+                    gpu_error(lod.error),
+                ]
+                .into_iter()
+                .chain(NODE_PADDING);
+                let mut record = [0.0; GPU_NODE_WORDS];
+                record
+                    .iter_mut()
+                    .zip(words)
+                    .for_each(|(slot, word)| *slot = word);
+                record
+            })
+            .collect();
+        let bind = self.gpu_bvh();
+        Some(GpuBvh {
+            nodes,
+            tree: bind.tree,
+            widths: bind.widths,
+        })
     }
 
     /// The hierarchy as the GPU walk binds it (see [`GpuBvh`]).

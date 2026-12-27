@@ -1,7 +1,7 @@
 //! The uploads of the shared batch's meshlets: their sharing, and a
 //! cluster DAG's clusters as meshlets (#385).
 
-use ornis_assets::cluster_dag::ClusterDag;
+use ornis_assets::cluster_dag::{ClusterDag, DagSkin, JointMatrix};
 use ornis_assets::meshlets::MeshletSet;
 
 use super::{SharedMeshlets, fits_mesh};
@@ -46,6 +46,33 @@ impl Renderer3D {
     ) -> bool {
         let levels = mesh.lods.len().max(1);
         let uploaded = MeshletGeometry::of_cluster_dag(device, dag, levels);
+        self.share_meshlets(mesh, uploaded)
+    }
+
+    /// [`Self::set_shared_cluster_dag`] under one pose: the LOD records
+    /// and hierarchy refit (see [`MeshletGeometry::of_cluster_dag_posed`])
+    /// instead of the bind ones, so the culling selects for the pose.
+    /// Whether the posed DAG took; [`false`] keeps the previous share.
+    // qual:allow(srp, max_parameters=6) reason: "the bind setter's device, mesh and DAG, plus positions, skin and palette: the one pose refit in one call"
+    // qual:api — posed share entry; the animated host stage of #385 wires it per frame.
+    pub fn set_shared_cluster_dag_posed(
+        &self,
+        device: &wgpu::Device,
+        mesh: &Mesh,
+        dag: &ClusterDag,
+        positions: &[[f32; 3]],
+        skin: &DagSkin<'_>,
+        palette: &[JointMatrix],
+    ) -> bool {
+        let levels = mesh.lods.len().max(1);
+        let uploaded = MeshletGeometry::of_cluster_dag_posed(
+            device,
+            dag,
+            levels,
+            positions,
+            skin,
+            palette,
+        );
         self.share_meshlets(mesh, uploaded)
     }
 

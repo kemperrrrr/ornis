@@ -101,9 +101,9 @@
 //! ([`ClusterDag::posed_spheres`](crate::cluster_dag::ClusterDag::posed_spheres),
 //! [`ClusterDag::posed_bvh_spheres`](crate::cluster_dag::ClusterDag::posed_bvh_spheres),
 //! `refit.rs`): per joint, the bind box of the cluster's influenced
-//! vertices, transformed and unioned. Only geometry refits — LOD errors
-//! and walk skipping stay bind-pose quantities, so posed selection is a
-//! later step, not claimed here.
+//! vertices, transformed and unioned. The posed LOD errors (and the
+//! hierarchy's posed LOD spheres) refit in `refit::errors`, so LOD
+//! selection follows the pose ([`ClusterDag::posed_lods`]).
 
 use std::ops::Range;
 
