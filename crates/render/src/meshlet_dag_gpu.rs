@@ -396,12 +396,13 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
     let need = |clusters: &[u32]| -> u64 { clusters.iter().map(|&c| payload_bytes(&dag, c)).sum() };
     let need_near = need(&demanded(vp_near, eye_near));
     let need_close = need(&demanded(vp_close, eye_close));
-    // The budget holds the largest band on the path exactly: the near
-    // band resident leaves no room for the close one without evictions,
-    // and the far band then evicts fine clusters for coarse ones.
-    let budget = need_close.max(need_near);
+    // The budget holds the close band exactly: after the close move
+    // the resident set is that band alone (the near band is a subset
+    // of it or evicted around it), so the far move can only load its
+    // coarse clusters by evicting fine ones.
+    let budget = need_close;
     assert!(
-        need_near > 0 && need_close > 0 && budget < total,
+        need_near > 0 && need_close >= need_near && budget < total,
         "bands fit a streaming budget: near {need_near}B, close {need_close}B of {total}B"
     );
 
@@ -434,11 +435,16 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
         if step > 0 {
             assert!(
                 !plan.load.is_empty(),
-                "the {label} move loads clusters after drawn frames"
+                "the {label} move loads after drawn frames ({} clusters load)",
+                plan.load.len()
             );
+        }
+        if step == 2 {
             assert!(
                 !plan.evict.is_empty(),
-                "the {label} move evicts under the tight budget"
+                "the {label} move evicts for the coarse band ({} evict, {} load)",
+                plan.evict.len(),
+                plan.load.len()
             );
         }
         let mut pixels_paged = Vec::new();
