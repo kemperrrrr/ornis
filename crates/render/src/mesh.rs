@@ -6,12 +6,8 @@ use wgpu::util::DeviceExt;
 
 /// Components in a `vec3` / position / normal / tangent attribute.
 const VEC3_COMPONENTS: usize = 3;
-/// Components in a `vec2` / UV attribute.
-const VEC2_COMPONENTS: usize = 2;
 /// Half-extent of a unit box / UV patch center.
 const HALF: f32 = 0.5;
-/// Max joint influences per skinned vertex.
-const MAX_INFLUENCES: usize = 4;
 /// Faces on a box mesh.
 const BOX_FACES: usize = 6;
 /// Vertices emitted per box face (unique UVs).
@@ -24,16 +20,6 @@ const CYLINDER_INDICES_PER_SEGMENT: u32 = 12;
 const MIN_RADIAL_SEGMENTS: u32 = 3;
 /// Minimum sphere stacks.
 const MIN_SPHERE_STACKS: u32 = 2;
-/// Vertex attribute locations (must match the mesh shaders).
-const ATTR_LOC_POSITION: u32 = 0;
-const ATTR_LOC_NORMAL: u32 = 1;
-const ATTR_LOC_UV: u32 = 2;
-const ATTR_LOC_TANGENT: u32 = 3;
-const ATTR_LOC_JOINTS: u32 = 4;
-const ATTR_LOC_WEIGHTS: u32 = 5;
-/// Bitangent sign. Not a joint attribute: skinned shaders may ignore it.
-const ATTR_LOC_HANDEDNESS: u32 = 6;
-
 /// Box corner indices (unit box centered at origin).
 const C_LDB: usize = 0; // −x −y −z
 const C_RDB: usize = 1; // +x −y −z
@@ -52,96 +38,7 @@ pub fn vertex_radius(vertices: &[Vertex]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-pub use ornis_render_core::{LodLevel, Mesh, MeshSlice, Vertex};
-
-/// GPU skinned-vertex layout: bind-pose [`Vertex`] attributes (locations
-/// 0–3 and the location-6 handedness, same offsets) plus joint influences —
-/// joints as `vec4<u32>` at location 4, canonicalized weights as `vec4<f32>`
-/// at location 5.
-///
-/// Matches the skinned vertex stage input (`SkinnedVertexInput` in
-/// [`crate::skinning`]: locations 0–3 mirror the classic attributes, 4–5
-/// carry the influences): one interleaved buffer, so a skinned [`Mesh`]
-/// reuses the same upload/draw shape as a classic one (only the pipeline,
-/// bind group and buffer contents differ).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct SkinnedVertex {
-    /// Bind-pose position.
-    pub position: [f32; 3],
-    /// Bind-pose shading normal.
-    pub normal: [f32; 3],
-    /// Texture coordinates in [0, 1] (passthrough).
-    pub uv: [f32; 2],
-    /// Bind-pose surface tangent.
-    pub tangent: [f32; 3],
-    /// Bitangent sign, same layout as [`Vertex::handedness`].
-    pub handedness: [f32; 2],
-    /// Influencing joints (top-4, `< joint count` — validated at staging).
-    pub joints: [u32; 4],
-    /// Influence weights (canonicalized at staging, see
-    /// [`ornis_animation::canonical_staged_weights`]).
-    pub weights: [f32; 4],
-}
-
-impl SkinnedVertex {
-    /// wgpu vertex buffer layout matching this struct's memory layout.
-    pub fn desc() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: ATTR_LOC_POSITION,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; VEC3_COMPONENTS]>() as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_NORMAL,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2)
-                        as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_UV,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
-                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>())
-                        as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_TANGENT,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
-                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
-                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>())
-                        as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_HANDEDNESS,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
-                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
-                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>()
-                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>())
-                        as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_JOINTS,
-                    format: wgpu::VertexFormat::Uint32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<Vertex>()
-                        + std::mem::size_of::<[u32; MAX_INFLUENCES]>())
-                        as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_WEIGHTS,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        }
-    }
-}
+pub use ornis_render_core::{LodLevel, Mesh, MeshSlice, SkinnedVertex, Vertex};
 
 /// Generate a UV sphere with positions, normals, UVs and tangents, uploading
 /// it to `device`. `sectors`/`stacks` are clamped to at least 3/2 so degenerate

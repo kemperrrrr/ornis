@@ -66,41 +66,7 @@ pub struct LightUploadStats {
 /// Floor for light range / attenuation denominators (m).
 const LIGHT_RANGE_EPS: f32 = 1e-3;
 
-/// GPU light entry: kind-selected evaluation in both fragment entries
-/// (deferred lighting and forward PBR share the layer evaluators).
-///
-/// The WGSL `Light` declaration is generated from this layout
-/// ([`GpuLight::WGSL_SOURCE`]). `align(16)` matches the WGSL struct alignment
-/// so the derive's nested-layout check holds (cf. physics `GpuBodyState`).
-///
-/// Layout note: `kind` is a full vec4 (kind in `x`) rather than a scalar —
-/// a bare `f32` ahead of the vec4s would insert implicit padding that
-/// `bytemuck::Pod` rejects and the derive cannot spell.
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "Light")]
-pub(crate) struct GpuLight {
-    /// Evaluation kind in `x`: 0.0 directional, 1.0 point, 2.0 spot,
-    /// 3.0 rectangle, 4.0 disk. For area lights `yzw` carries the second
-    /// emitter axis (rectangle) or the disk normal.
-    pub(crate) kind: [f32; 4],
-    /// Direction toward the light (directional) or spot axis from the
-    /// light into the scene (spot); rectangle u axis for rectangles
-    /// (`w = 0` for area lights); `[0, 0, 1, 0]` for points and disks.
-    pub(crate) direction: [f32; 4],
-    /// World-space position (point/spot) or emitter centre (area);
-    /// unused by directionals.
-    pub(crate) position: [f32; 4],
-    /// Emission color RGB + radiometric intensity in alpha.
-    pub(crate) color: [f32; 4],
-    /// `(range, cos_inner, cos_outer, shadow_layer)` for point/spot;
-    /// `(range, half_width, half_height, shadow_layer)` for rectangles;
-    /// `(range, radius, 0, shadow_layer)` for disks.
-    pub params: [f32; 4],
-    /// Light-space clip matrix for the shadow map (`params.w` layer);
-    /// identity when the light casts no shadow.
-    pub shadow_vp: [[f32; 4]; 4],
-}
+pub(crate) use ornis_render_core::{CsmBlock, CsmVp, GpuLight, LightingUniform};
 
 /// Typed evaluation kind of a [`GpuLight`] entry (mirrors `LIGHT_KIND_*`
 /// scalars carried in `kind.x`; the declaration order is the scalar order,
@@ -148,41 +114,6 @@ impl GpuLightKind {
     }
 }
 
-impl GpuLight {
-    /// Evaluation kind scalar carried in `kind.x` (0/1/2 =
-    /// directional/point/spot, see `LIGHT_KIND_*`).
-    #[allow(dead_code)]
-    pub(crate) fn kind_scalar(&self) -> f32 {
-        self.kind[0]
-    }
-
-    /// Typed evaluation kind from `kind.x`; `None` for unknown scalars.
-    /// Prefer [`GpuLight::kind_scalar`] only for raw shader debugging.
-    #[allow(dead_code)]
-    pub(crate) fn kind_units(&self) -> Option<GpuLightKind> {
-        GpuLightKind::from_scalar(self.kind[0])
-    }
-
-    /// Emission color (RGB, exposure-baked) plus radiometric intensity in
-    /// alpha, as linear RGBA.
-    #[allow(dead_code)]
-    pub(crate) fn color_units(&self) -> ornis_core::units::LinearRgba {
-        ornis_core::units::LinearRgba::new(self.color)
-    }
-
-    /// Range cutoff carried in `params.x` (point/spot).
-    #[allow(dead_code)]
-    pub(crate) fn range_cutoff(&self) -> f32 {
-        self.params[0]
-    }
-
-    /// Range cutoff in meters (point/spot).
-    #[allow(dead_code)]
-    pub(crate) fn range_units(&self) -> ornis_core::units::Meters {
-        ornis_core::units::Meters::new(self.params[0])
-    }
-}
-
 /// Which term the deferred lighting pass writes.
 ///
 /// [`ShadingDebug::Beauty`] is the default and leaves the image unchanged.
@@ -217,44 +148,6 @@ pub enum ShadingDebug {
     ClusterHeat = 8,
 }
 
-/// One cascade light-space VP: mat4 wrapper so [`CsmBlock`] can spell an
-/// array of VPs (the derive accepts structs with a WGSL layout, not
-/// nested raw arrays, as array elements). `align(16)` satisfies the
-/// derive's nested-struct precondition (cf. [`GpuLight`]).
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "CsmVp")]
-pub(crate) struct CsmVp {
-    /// Column-major clip matrix.
-    pub(super) cols: [[f32; 4]; 4],
-}
-
-/// Cascaded-shadow data for a single directional light (#121).
-///
-/// The WGSL `Csm` declaration is generated from this layout
-/// ([`CsmBlock::WGSL_SOURCE`]); the field order keeps every `vec4` on a
-/// 16-byte boundary (cf. [`GpuLight`]) and the trailing pad rounds the
-/// block size up to a multiple of 16.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "Csm")]
-pub(crate) struct CsmBlock {
-    /// One light-space VP per cascade (index = CSM layer).
-    #[wgsl(to = "CsmVp")]
-    pub(super) vps: [CsmVp; 4],
-    /// Camera view direction (`w` = 0): cascade select uses view depth.
-    pub(super) view_fwd: [f32; 4],
-    /// Slice boundaries as view depths: camera near, then the first three
-    /// splits (spells `vec4f`; the far edge rides in [`split_far`](Self::split_far)).
-    pub(super) splits_lo: [f32; 4],
-    /// Far edge of the last cascade (camera far).
-    pub(super) split_far: f32,
-    /// Active cascade count (`0` = CSM off, legacy path).
-    pub(super) cascade_count: u32,
-    /// Trailing pad: keeps the block size (304 bytes) a multiple of 16.
-    pub(super) _pad: [u32; 2],
-}
-
 /// Compile-time pin: the WGSL derive only accepts integer literals for
 /// array lengths, so [`CsmBlock::vps`] spells `4` literally — this assert
 /// keeps the spell and the limit in sync (cf. [`MAX_LIGHTS`]).
@@ -272,38 +165,6 @@ pub struct CsmCamera {
     pub far: f32,
     /// Camera view direction in world space (normalized at use).
     pub forward: [f32; 3],
-}
-
-/// Lighting uniform block: ambient + fixed light array + count.
-///
-/// The WGSL `Lighting` declaration is generated from this layout
-/// ([`LightingUniform::WGSL_SOURCE`]); the field list here is the single
-/// source of truth for the buffer layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "Lighting")]
-pub(crate) struct LightingUniform {
-    pub(super) ambient_color: [f32; 4],
-    /// Eight lights; spelled `array<Light, 8>` in WGSL (the inner struct's
-    /// `name` override is not visible here, hence the explicit `to`).
-    /// The evaluators iterate `0..light_count`, so directional-only scenes
-    /// with ≤4 lights render pixel-identical to the old 4-wide block.
-    #[wgsl(to = "Light")]
-    pub(super) lights: [GpuLight; 8],
-    pub(super) light_count: u32,
-    /// Split-sum IBL weight. `0` (default) keeps the direct-light result.
-    pub(super) ibl_weight: f32,
-    /// Highest mip of the prefiltered specular cube (`0` when IBL is off).
-    pub(super) ibl_max_mip: f32,
-    /// [`ShadingDebug`] discriminant. `0` is beauty.
-    pub(super) debug_view: u32,
-    /// Cascaded shadow data for one directional light (#121); zeroed
-    /// (inactive) unless [`Renderer3D::set_lights_full`] fits cascades.
-    /// The evaluators take the CSM path only for the directional entry
-    /// whose `params.x` carries the cascade count — everything else stays
-    /// pixel-identical to the pre-CSM block.
-    #[wgsl(to = "Csm")]
-    pub(super) csm: CsmBlock,
 }
 
 /// Identity clip matrix for lights that cast no shadow.

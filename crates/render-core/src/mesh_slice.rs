@@ -9,6 +9,10 @@ const ATTR_LOC_POSITION: u32 = 0;
 const ATTR_LOC_NORMAL: u32 = 1;
 const ATTR_LOC_UV: u32 = 2;
 const ATTR_LOC_TANGENT: u32 = 3;
+const ATTR_LOC_JOINTS: u32 = 4;
+const ATTR_LOC_WEIGHTS: u32 = 5;
+/// Max joint influences per skinned vertex.
+const MAX_INFLUENCES: usize = 4;
 /// Bitangent sign. Not a joint attribute: skinned shaders may ignore it.
 const ATTR_LOC_HANDEDNESS: u32 = 6;
 
@@ -156,5 +160,93 @@ impl Mesh {
             .or(self.lods.last())
             .copied()
             .unwrap_or(full)
+    }
+}
+
+/// GPU skinned-vertex layout: bind-pose [`Vertex`] attributes (locations
+/// 0–3 and the location-6 handedness, same offsets) plus joint influences —
+/// joints as `vec4<u32>` at location 4, canonicalized weights as `vec4<f32>`
+/// at location 5.
+///
+/// Matches the skinned vertex stage input (`SkinnedVertexInput`: locations
+/// 0–3 mirror the classic attributes, 4–5 carry the influences): one
+/// interleaved buffer, so a skinned [`Mesh`] reuses the same upload/draw
+/// shape as a classic one (only the pipeline, bind group and buffer contents
+/// differ).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SkinnedVertex {
+    /// Bind-pose position.
+    pub position: [f32; 3],
+    /// Bind-pose shading normal.
+    pub normal: [f32; 3],
+    /// Texture coordinates in [0, 1] (passthrough).
+    pub uv: [f32; 2],
+    /// Bind-pose surface tangent.
+    pub tangent: [f32; 3],
+    /// Bitangent sign, same layout as [`Vertex::handedness`].
+    pub handedness: [f32; 2],
+    /// Influencing joints (top-4, `< joint count` — validated at staging).
+    pub joints: [u32; 4],
+    /// Influence weights (canonicalized at staging).
+    pub weights: [f32; 4],
+}
+
+impl SkinnedVertex {
+    /// wgpu vertex buffer layout matching this struct's memory layout.
+    pub fn desc() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: ATTR_LOC_POSITION,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: std::mem::size_of::<[f32; VEC3_COMPONENTS]>() as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_NORMAL,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2)
+                        as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_UV,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>())
+                        as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_TANGENT,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>())
+                        as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_HANDEDNESS,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>())
+                        as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_JOINTS,
+                    format: wgpu::VertexFormat::Uint32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<Vertex>()
+                        + std::mem::size_of::<[u32; MAX_INFLUENCES]>())
+                        as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_WEIGHTS,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        }
     }
 }

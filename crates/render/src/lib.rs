@@ -80,10 +80,10 @@ pub mod gpu_resources;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod gpu_test;
+/// GPU IK → FK → joint palette compute pass (issue #381).
+pub use ornis_render_animation::ik;
 /// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
 pub use ornis_render_sky::ibl;
-/// GPU IK → FK → joint palette compute pass (issue #381).
-pub mod ik;
 /// Reverse-Z, infinite far planes, and camera-relative matrices (#156).
 pub mod large_world;
 mod legacy_tangent;
@@ -92,7 +92,7 @@ pub mod light;
 /// Mesh LOD selection of the camera view (#126).
 pub mod lod;
 /// Device-local cache for extracted material images.
-pub mod material_images;
+pub use ornis_render_textures::material_images;
 /// GPU mesh representation and primitive generation.
 pub mod mesh;
 /// Upload of `ornis-mesh-editor` mesh data to the GPU.
@@ -102,7 +102,7 @@ pub mod mesh_upload;
 /// draw.
 pub mod meshlet_cull;
 /// Morph targets ("blend shapes"): staging + GPU layout (morphs before skinning).
-pub mod morph;
+pub use ornis_render_animation::morph;
 /// Deferred MSAA edge mask (covered samples only; clear normal is not +Z-shaded).
 pub mod msaa_edge;
 /// Tangent-space normals: MikkTSpace tangents, normal-map decode, occlusion.
@@ -122,11 +122,13 @@ pub mod renderer;
 /// E1 (S5e) bridge: frame passes projected as ordinary core `Schedule`
 /// systems (declaration twins; level parity pinned by `scheduler_parity`).
 pub mod schedule_bridge;
-/// WGSL shader assembly and Rust-side BRDF math kernels.
-pub mod shaders;
 /// Phase D GPU skinning: joint-palette layout, skinned vertex stage and
 /// palette upload bytes (CPU-skinned extraction stays the fallback).
-pub mod skinning;
+pub use ornis_render_animation::skinning;
+/// WGSL shader assembly and Rust-side BRDF math kernels.
+pub use ornis_render_shaders as shaders;
+#[cfg(test)]
+mod skinning_wasm2gpu_tests;
 /// Sky and environment maps: HDRI cubes, procedural sky, colour sampling (#157).
 pub mod sky;
 /// GPU compute bake of the sky cube and split-sum IBL (#157).
@@ -137,9 +139,9 @@ pub mod sprite2d;
 /// Typed plan systems + single declaration registry (d3).
 pub mod system;
 /// Compressed-format selection and material mip-chain upload.
-pub mod texture_upload;
+pub use ornis_render_textures::texture_upload;
 /// glTF texture image upload (`LoadedImage` → `wgpu` texture + sampler).
-pub mod textures;
+pub use ornis_render_textures::textures;
 /// 2D tile maps: layered grids over one tile set with partial updates and
 /// streaming visible-window geometry.
 pub mod tilemap;

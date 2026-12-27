@@ -195,7 +195,7 @@ static WARNED_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static WARNED_TILE_LIMIT: AtomicBool = AtomicBool::new(false);
 
 /// Generated WGSL of the translated atlas blit (`ornis-gpu-particle-atlas`).
-const ATLAS_WGSL: &str = include_str!("../shaders/particle_atlas_generated.wgsl");
+const ATLAS_WGSL: &str = ornis_render_shaders::PARTICLE_ATLAS_GENERATED_WGSL;
 /// Vertex count of the fullscreen quad.
 const BLIT_VERTICES: u32 = 4;
 

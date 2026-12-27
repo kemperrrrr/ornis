@@ -1,0 +1,21 @@
+[package]
+name = "ornis-render-textures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Texture cache, dynamic/volume textures, image upload, and material image resolution for ornis-render"
+
+[dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0" }
+ornis-assets = { path = "../assets", version = "0.1.0" }
+ornis-texture = { path = "../texture", version = "0.1.0" }
+wgpu = "31"
+thiserror = "2.0"
+
+[dev-dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0", features = ["test-util"] }
+
+[lints]
+workspace = true

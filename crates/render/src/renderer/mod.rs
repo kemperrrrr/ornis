@@ -23,7 +23,6 @@ use ornis_animation::SkinningMode;
 use ornis_assets::scene::LightDesc;
 use ornis_core::Entity;
 use ornis_core::material::{OPENPBR_MATERIAL_SIZE, OpenPBRMaterial};
-use ornis_macros::WgslStruct;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -62,16 +61,18 @@ pub(crate) mod test_util;
 mod triangle_cull;
 mod window_view;
 
-pub(crate) use aa::{AaPipelines, AaState, AaUniform};
+pub(crate) use aa::{AaPipelines, AaState};
 /// Anti-aliasing pass inputs (re-exported for pass authors; see
 /// [`TaaInputs`]).
 pub use aa::{EdgeInputs, TaaInputs};
+pub(crate) use ao::AoPipelines;
 /// AO pass inputs (re-exported for pass authors; see [`AoRawInputs`]).
 pub use ao::{AoBlurInputs, AoRawInputs};
-pub(crate) use ao::{AoPipelines, AoUniform};
 pub use buffers::{InstanceData, MaterialIdx, PerObjectGpu};
 pub use clusters::ClusterLightStats;
-pub(crate) use clusters::{ClusterParams, ClusterSpan, ClusteredLights};
+#[cfg(test)]
+pub(crate) use clusters::ClusterSpan;
+pub(crate) use clusters::{ClusterParams, ClusteredLights};
 // Cluster-assignment reference, heat ramp mirror and readback selector for
 // the GPU parity gates (test-only, like the extraction culler's CPU mirror).
 #[cfg(test)]
@@ -118,8 +119,8 @@ pub use meshes::{
     upload_skinned_mesh, upload_vertex_rows,
 };
 pub(crate) use post::ColorGradingPass;
+pub(crate) use post::FogPipeline;
 pub use post::{BloomPass, CompositeInputs, CompositePass, CompositeResources, FogInputs};
-pub(crate) use post::{BloomUniform, FogPipeline, FogUniform};
 pub use shadows::{
     CSM_CASCADES, CSM_SPLIT_LAMBDA, POINT_SHADOW_CUBES, SHADOW_CUBE_NEAR, SHADOW_CUBE_SIZE,
     SHADOW_LAYERS, SHADOW_ORTHO_HALF, SHADOW_SIZE, shadow_fit_for_bounds,
@@ -226,26 +227,7 @@ pub(crate) fn draw_level_args(
     }
 }
 
-/// Frame-global camera uniform (binding shared by every pass).
-///
-/// The WGSL `Camera` declaration is generated from this layout
-/// ([`CameraUniform::WGSL_SOURCE`]); the field list here is the single source
-/// of truth for the buffer layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "Camera")]
-pub struct CameraUniform {
-    /// View-projection matrix of the frame being rendered (jittered in TAA).
-    pub view_proj: [[f32; 4]; 4],
-    /// Its inverse: reconstructs world position from depth in the lighting pass.
-    pub inv_view_proj: [[f32; 4]; 4],
-    /// World-space eye position (`w` = 1) for specular falloff.
-    pub camera_pos: [f32; 4],
-    /// Previous frame's view-projection matrix (jittered in TAA): paired
-    /// with the previous object transform to write the G-buffer motion
-    /// vector, including camera motion.
-    pub previous_view_proj: [[f32; 4]; 4],
-}
+pub use ornis_render_core::CameraUniform;
 
 /// Native MSAA sample count: 4x multisampled color/depth with resolve into
 /// the presented/observed texture.

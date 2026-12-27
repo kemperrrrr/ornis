@@ -1,0 +1,34 @@
+[package]
+name = "ornis-render-shaders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WGSL shader modules, generated shader sources, resource tables, and CPU math mirrors for ornis-render"
+
+[dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0" }
+ornis-render-particles = { path = "../render-particles", version = "0.1.0" }
+ornis-render-postfx = { path = "../render-postfx", version = "0.1.0" }
+ornis-render-sky = { path = "../render-sky", version = "0.1.0" }
+ornis-render-textures = { path = "../render-textures", version = "0.1.0" }
+wgpu = "31"
+naga = { version = "31", features = ["wgsl-out"] }
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+ornis-core = { path = "../core", version = "0.1.0" }
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
+ornis-macros = { path = "../macros", version = "0.1.0" }
+
+[features]
+test-util = []
+
+[dev-dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0", features = ["test-util"] }
+ornis-gpu-openpbr = { path = "../gpu-openpbr", version = "0.1.0" }
+ornis-gpu-pbr = { path = "../gpu-pbr", version = "0.1.0" }
+ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
+
+[lints]
+workspace = true

@@ -2372,84 +2372,84 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-composite"),
         Some("all"),
-        "crates/render/src/shaders/composite_generated.wgsl",
+        "crates/render-shaders/src/composite_generated.wgsl",
         "cargo xtask build-shaders --check (composite WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-hdr-composite"),
         Some("all"),
-        "crates/render/src/shaders/hdr_composite_generated.wgsl",
+        "crates/render-shaders/src/hdr_composite_generated.wgsl",
         "cargo xtask build-shaders --check (hdr composite WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-aa-edge"),
         Some("all"),
-        "crates/render/src/shaders/aa_edge_generated.wgsl",
+        "crates/render-shaders/src/aa_edge_generated.wgsl",
         "cargo xtask build-shaders --check (aa edge WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-aa-taa"),
         Some("all"),
-        "crates/render/src/shaders/aa_taa_generated.wgsl",
+        "crates/render-shaders/src/aa_taa_generated.wgsl",
         "cargo xtask build-shaders --check (aa taa WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-volume-probe"),
         Some("cs_main_texture_3d"),
-        "crates/render/src/shaders/texture_3d_generated.wgsl",
+        "crates/render-shaders/src/texture_3d_generated.wgsl",
         "cargo xtask build-shaders --check (3D texture probe WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-gbuffer"),
         Some("all"),
-        "crates/render/src/shaders/gbuffer_generated.wgsl",
+        "crates/render-shaders/src/gbuffer_generated.wgsl",
         "cargo xtask build-shaders --check (gbuffer WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-gbuffer"),
         Some("vs_main"),
-        "crates/render/src/shaders/gbuffer_vertex_generated.wgsl",
+        "crates/render-shaders/src/gbuffer_vertex_generated.wgsl",
         "cargo xtask build-shaders --check (gbuffer vertex-only WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-pbr"),
         Some("fs_main"),
-        "crates/render/src/shaders/pbr_generated.wgsl",
+        "crates/render-shaders/src/pbr_generated.wgsl",
         "cargo xtask build-shaders --check (forward PBR WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-pbr"),
         Some("fs_main_textured"),
-        "crates/render/src/shaders/pbr_textured_generated.wgsl",
+        "crates/render-shaders/src/pbr_textured_generated.wgsl",
         "cargo xtask build-shaders --check (textured forward PBR WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-lighting"),
         Some("fs_main_lighting"),
-        "crates/render/src/shaders/lighting_generated.wgsl",
+        "crates/render-shaders/src/lighting_generated.wgsl",
         "cargo xtask build-shaders --check (deferred lighting WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-lighting"),
         Some("fs_main_lighting_textured"),
-        "crates/render/src/shaders/lighting_textured_generated.wgsl",
+        "crates/render-shaders/src/lighting_textured_generated.wgsl",
         "cargo xtask build-shaders --check (textured deferred lighting WGSL drift)",
     );
     check_shader_artifact_listed(
         stages,
         Some("ornis-gpu-lighting"),
         Some("fs_main_lighting_msaa"),
-        "crates/render/src/shaders/lighting_msaa_generated.wgsl",
+        "crates/render-shaders/src/lighting_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (deferred lighting 4x WGSL drift)",
         "0:4,0:5,0:8",
     );
@@ -2457,7 +2457,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-lighting"),
         Some("fs_main_lighting_textured_msaa"),
-        "crates/render/src/shaders/lighting_textured_msaa_generated.wgsl",
+        "crates/render-shaders/src/lighting_textured_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (textured deferred lighting 4x WGSL drift)",
         "0:4,0:5,0:8",
     );
@@ -2514,49 +2514,49 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-quad"),
         Some("vs_main_quad"),
-        "crates/render/src/shaders/quad_vertex_generated.wgsl",
+        "crates/render-shaders/src/quad_vertex_generated.wgsl",
         "cargo xtask build-shaders --check (shared quad vertex WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-skinning"),
         Some("vs_main_skinned"),
-        "crates/render/src/shaders/skinning_generated.wgsl",
+        "crates/render-shaders/src/skinning_generated.wgsl",
         "cargo xtask build-shaders --check (skinned vertex WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-morph"),
         Some("cs_main"),
-        "crates/render/src/shaders/morph_generated.wgsl",
+        "crates/render-shaders/src/morph_generated.wgsl",
         "cargo xtask build-shaders --check (morph pre-pass WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-ik"),
         Some("all"),
-        "crates/render/src/shaders/ik_generated.wgsl",
+        "crates/render-shaders/src/ik_generated.wgsl",
         "cargo xtask build-shaders --check (IK pre-pass WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-outline"),
         Some("vs_main"),
-        "crates/render/src/shaders/outline_vertex_generated.wgsl",
+        "crates/render-shaders/src/outline_vertex_generated.wgsl",
         "cargo xtask build-shaders --check (outline vertex WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-outline"),
         Some("fs_main"),
-        "crates/render/src/shaders/outline_fragment_generated.wgsl",
+        "crates/render-shaders/src/outline_fragment_generated.wgsl",
         "cargo xtask build-shaders --check (outline fragment WGSL drift)",
     );
     check_shader_artifact_listed(
         stages,
         Some("ornis-gpu-aa-taa"),
         Some("all"),
-        "crates/render/src/shaders/aa_taa_msaa_generated.wgsl",
+        "crates/render-shaders/src/aa_taa_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (aa taa 4x WGSL drift)",
         "0:2",
     );
@@ -2564,21 +2564,21 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-bloom"),
         Some("all"),
-        "crates/render/src/shaders/bloom_generated.wgsl",
+        "crates/render-shaders/src/bloom_generated.wgsl",
         "cargo xtask build-shaders --check (bloom WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-fog"),
         Some("all"),
-        "crates/render/src/shaders/fog_generated.wgsl",
+        "crates/render-shaders/src/fog_generated.wgsl",
         "cargo xtask build-shaders --check (fog WGSL drift)",
     );
     check_shader_artifact_listed(
         stages,
         Some("ornis-gpu-fog"),
         Some("all"),
-        "crates/render/src/shaders/fog_msaa_generated.wgsl",
+        "crates/render-shaders/src/fog_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (fog 4x WGSL drift)",
         "0:2",
     );
@@ -2586,14 +2586,14 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-sky"),
         Some("all"),
-        "crates/render/src/shaders/sky_generated.wgsl",
+        "crates/render-shaders/src/sky_generated.wgsl",
         "cargo xtask build-shaders --check (sky WGSL drift)",
     );
     check_shader_artifact_listed(
         stages,
         Some("ornis-gpu-sky"),
         Some("all"),
-        "crates/render/src/shaders/sky_msaa_generated.wgsl",
+        "crates/render-shaders/src/sky_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (sky 4x WGSL drift)",
         "0:2",
     );
@@ -2615,7 +2615,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-gtao"),
         Some("fs_main"),
-        "crates/render/src/shaders/gtao_generated.wgsl",
+        "crates/render-shaders/src/gtao_generated.wgsl",
         "cargo xtask build-shaders --check (gtao WGSL drift)",
     );
     check_shader_artifact(
@@ -2727,35 +2727,35 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-ssao"),
         Some("fs_main"),
-        "crates/render/src/shaders/ssao_generated.wgsl",
+        "crates/render-shaders/src/ssao_generated.wgsl",
         "cargo xtask build-shaders --check (ssao WGSL drift)",
     );
     check_shader_artifact_multisampled(
         stages,
         Some("ornis-gpu-gtao"),
         Some("fs_main"),
-        "crates/render/src/shaders/gtao_msaa_generated.wgsl",
+        "crates/render-shaders/src/gtao_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (gtao 4x WGSL drift)",
     );
     check_shader_artifact_multisampled(
         stages,
         Some("ornis-gpu-ssao"),
         Some("fs_main"),
-        "crates/render/src/shaders/ssao_msaa_generated.wgsl",
+        "crates/render-shaders/src/ssao_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (ssao 4x WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-decal"),
         Some("all"),
-        "crates/render/src/shaders/decal_generated.wgsl",
+        "crates/render-shaders/src/decal_generated.wgsl",
         "cargo xtask build-shaders --check (decal WGSL drift)",
     );
     check_shader_artifact_listed(
         stages,
         Some("ornis-gpu-decal"),
         Some("all"),
-        "crates/render/src/shaders/decal_msaa_generated.wgsl",
+        "crates/render-shaders/src/decal_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (decal 4x WGSL drift)",
         "0:0,0:7",
     );
@@ -2778,7 +2778,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-blur"),
         Some("fs_main"),
-        "crates/render/src/shaders/ao_blur_generated.wgsl",
+        "crates/render-shaders/src/ao_blur_generated.wgsl",
         "cargo xtask build-shaders --check (ao blur WGSL drift)",
     );
     check_shader_artifact(
@@ -2792,7 +2792,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-particle-atlas"),
         Some("all"),
-        "crates/render/src/shaders/particle_atlas_generated.wgsl",
+        "crates/render-shaders/src/particle_atlas_generated.wgsl",
         "cargo xtask build-shaders --check (particle atlas blit WGSL drift)",
     );
     // The cross-crate fixture: its kernel calls non-`#[inline]` functions of

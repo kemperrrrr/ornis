@@ -4,7 +4,8 @@
 //!
 //! Keeping these leaf definitions in a small dependency-free crate breaks
 //! cyclic dependencies so vertical subcrates (particles, sky/IBL, post-FX,
-//! recording, etc.) compile in parallel with the rest of `ornis-render`.
+//! recording, textures, shaders, animation, etc.) compile in parallel with
+//! the rest of `ornis-render`.
 
 #![warn(missing_docs)]
 
@@ -17,17 +18,22 @@ pub mod pass_profiler;
 pub mod shader_resource;
 pub mod texture_types;
 pub mod tonemap;
+pub mod uniforms;
 
 pub use frame_buffers::FrameCommandBuffers;
 pub use material_idx::MaterialIdx;
-pub use mesh_slice::{LodLevel, Mesh, MeshSlice, Vertex};
+pub use mesh_slice::{LodLevel, Mesh, MeshSlice, SkinnedVertex, Vertex};
 pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use shader_resource::{
     Resource, ResourceKind, bgl_entry, bgl_entry_for_samples, bind_group_entries, compute_pipeline,
     resource_stays_multisampled,
 };
-pub use texture_types::{GpuTexture, TextureHandle};
+pub use texture_types::{AnisotropyLevel, GpuTexture, SamplerKind, TextureHandle};
 pub use tonemap::aces_tonemap;
+pub use uniforms::{
+    AaUniform, AoMethod, AoUniform, BloomUniform, CameraUniform, ClusterParams, ClusterSpan,
+    CsmBlock, CsmVp, FogUniform, GpuLight, LightingUniform, PerObjectGpu,
+};
 
 /// Sample count used when MSAA is enabled.
 pub const MSAA_SAMPLE_COUNT: u32 = 4;

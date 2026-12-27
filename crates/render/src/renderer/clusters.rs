@@ -5,7 +5,6 @@
 //! slice boundaries live in that kernel, and the constants below are what the
 //! shaders and the CPU reference ([`cpu`], test-only) share so the two cannot
 //! drift. The ones only the reference reads are test-only for that reason.
-use super::WgslStruct;
 
 #[cfg(test)]
 pub(crate) mod cpu;
@@ -89,37 +88,7 @@ pub(crate) fn cluster_slice_scale() -> f32 {
     (CLUSTER_SLICE_COUNT as f32 - 1.0) / cluster_log_ratio()
 }
 
-/// One cluster's slice into the shared light index list (#130): the
-/// `grid` storage buffer is `array<ClusterSpan>`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "ClusterSpan")]
-pub(crate) struct ClusterSpan {
-    /// First word of the span in `cluster_light_indices`.
-    pub(crate) offset: u32,
-    /// Words in the span (intersecting lights, ascending storage order).
-    pub(crate) count: u32,
-}
-
-/// Cluster-assignment parameters uploaded by
-/// [`Renderer3D::set_lights_full`](super::Renderer3D::set_lights_full)
-/// and bound in every lit stage plus the compute pass. `clustered` is
-/// the runtime flag: the shading lookup multiplies the span by it, so
-/// the off path is bit-identical to the legacy window loop.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "ClusterParams")]
-pub(crate) struct ClusterParams {
-    /// Total light records in the cluster storage (head + clustered).
-    pub(crate) light_count: u32,
-    /// Head size: the uniform-window records every pixel evaluates
-    /// before the cluster slots (equals `lighting.light_count`).
-    pub(crate) head_count: u32,
-    /// 1 while clustered lighting is enabled, 0 otherwise.
-    pub(crate) clustered: u32,
-    /// Tail pad keeping the uniform block 16 bytes.
-    pub(crate) _pad: u32,
-}
+pub(crate) use ornis_render_core::{ClusterParams, ClusterSpan};
 
 /// Cluster-side report published through
 /// [`Renderer3D::cluster_light_stats`](super::Renderer3D::cluster_light_stats).

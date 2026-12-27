@@ -8,41 +8,19 @@
 //! only the lighting bind group re-selects the AO view per frame.
 mod build;
 
-use super::{FULLSCREEN_QUAD_VERTS, Renderer3D, WgslStruct};
+use super::{FULLSCREEN_QUAD_VERTS, Renderer3D};
 use crate::ao::{AoSettings, DEFAULT_AO_BLUR_SIGMA};
 use crate::shaders;
 
-/// Per-frame AO parameters for the raw and blur passes.
-///
-/// `radius`/`intensity`/`bias` feed the kernels, `blur_sigma` the bilateral
-/// depth weight — the same math as the [`crate::ao`] CPU reference.
-///
-/// The WGSL `AoParams` declaration is generated from this layout
-/// ([`AoUniform::WGSL_SOURCE`]); the field list here is the single source
-/// of truth for the buffer layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "AoParams")]
-pub(crate) struct AoUniform {
-    /// Sample radius in meters.
-    radius: f32,
-    /// Occlusion strength in `[0, 1]`.
-    intensity: f32,
-    /// Depth bias in meters (SSAO only; GTAO ignores it).
-    bias: f32,
-    /// Bilateral depth sigma in meters (blur only).
-    blur_sigma: f32,
-}
+pub(crate) use ornis_render_core::AoUniform;
 
-impl AoUniform {
-    /// Packs validated [`AoSettings`] for upload.
-    pub(crate) fn pack(settings: AoSettings) -> Self {
-        Self {
-            radius: settings.radius(),
-            intensity: settings.intensity(),
-            bias: settings.bias(),
-            blur_sigma: DEFAULT_AO_BLUR_SIGMA,
-        }
+/// Packs validated [`AoSettings`] for upload.
+pub(crate) fn pack_ao_uniform(settings: AoSettings) -> AoUniform {
+    AoUniform {
+        radius: settings.radius(),
+        intensity: settings.intensity(),
+        bias: settings.bias(),
+        blur_sigma: DEFAULT_AO_BLUR_SIGMA,
     }
 }
 
@@ -157,7 +135,7 @@ impl Renderer3D {
         queue.write_buffer(
             &self.ao_passes.params_buffer,
             0,
-            bytemuck::bytes_of(&AoUniform::pack(settings)),
+            bytemuck::bytes_of(&pack_ao_uniform(settings)),
         );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ao raw bind group"),
@@ -219,7 +197,7 @@ impl Renderer3D {
         queue.write_buffer(
             &self.ao_passes.params_buffer,
             0,
-            bytemuck::bytes_of(&AoUniform::pack(settings)),
+            bytemuck::bytes_of(&pack_ao_uniform(settings)),
         );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ao blur bind group"),
@@ -291,7 +269,7 @@ mod tests {
             AoUniform::FIELD_NAMES,
             &["radius", "intensity", "bias", "blur_sigma"]
         );
-        let packed = AoUniform::pack(AoSettings::default());
+        let packed = pack_ao_uniform(AoSettings::default());
         assert_eq!(packed.radius, crate::ao::DEFAULT_AO_RADIUS);
         assert_eq!(packed.intensity, crate::ao::DEFAULT_AO_INTENSITY);
         assert_eq!(packed.bias, crate::ao::DEFAULT_AO_BIAS);

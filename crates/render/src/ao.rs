@@ -34,22 +34,7 @@ pub const DEFAULT_AO_BIAS: f32 = 0.025;
 /// Depth sigma of the bilateral blur, in meters.
 pub const DEFAULT_AO_BLUR_SIGMA: f32 = 0.1;
 
-/// Which occlusion kernel the raw AO pass runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum AoMethod {
-    /// Horizon-search occlusion (quality default on desktop GPUs).
-    #[default]
-    Gtao,
-    /// Classic hemisphere sampling (cheap fallback for weak adapters).
-    Ssao,
-}
-
-impl AoMethod {
-    /// `true` for the classic hemisphere kernel.
-    pub fn is_ssao(self) -> bool {
-        matches!(self, Self::Ssao)
-    }
-}
+pub use ornis_render_core::AoMethod;
 
 /// Validated AO settings (always the enabled state; disabled AO is the
 /// absence of [`AoWiring`] on the plan, which leaves the frame

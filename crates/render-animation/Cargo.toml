@@ -1,0 +1,38 @@
+[package]
+name = "ornis-render-animation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GPU inverse kinematics, skeletal skinning, and morph target passes for ornis-render"
+
+[dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0" }
+ornis-render-shaders = { path = "../render-shaders", version = "0.1.0" }
+ornis-animation = { path = "../animation", version = "0.1.0" }
+ornis-core = { path = "../core", version = "0.1.0" }
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
+ornis-macros = { path = "../macros", version = "0.1.0" }
+wgpu = "31"
+naga = { version = "31", features = ["wgsl-out"] }
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+thiserror = "2.0"
+ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0", optional = true }
+
+[features]
+test-util = [
+    "ornis-render-core/test-util",
+    "ornis-render-shaders/test-util",
+    "dep:ornis-wasm2gpu-testkit",
+]
+
+[dev-dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0", features = ["test-util"] }
+ornis-render-shaders = { path = "../render-shaders", version = "0.1.0", features = ["test-util"] }
+ornis-gpu-ik = { path = "../gpu-ik", version = "0.1.0" }
+ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0" }
+
+[lints]
+workspace = true

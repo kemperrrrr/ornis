@@ -193,9 +193,8 @@ impl CameraTextures {
     /// borrowed mutably during the upload, so the bindings cannot hold a
     /// second borrow of its texture cache.
     pub fn bindings(&self, cache: &TextureCache) -> CameraTextureBindings {
-        CameraTextureBindings {
-            entries: self
-                .textures
+        CameraTextureBindings::from_entries(
+            self.textures
                 .iter()
                 .filter_map(|entry| {
                     Some((
@@ -204,38 +203,11 @@ impl CameraTextures {
                     ))
                 })
                 .collect(),
-        }
+        )
     }
 }
 
-/// Resolved name → handle map handed to the material upload.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct CameraTextureBindings {
-    entries: Vec<(RenderTextureId, TextureHandle)>,
-}
-
-impl CameraTextureBindings {
-    /// Cache handle named `id`, if the texture exists.
-    pub fn handle(&self, id: &RenderTextureId) -> Option<TextureHandle> {
-        self.entries
-            .iter()
-            .find(|(name, _)| name == id)
-            .map(|(_, handle)| *handle)
-    }
-
-    /// Adds the texture named `id` unless a camera texture already owns that
-    /// name (a camera output wins over a dynamic texture of the same name).
-    pub(crate) fn insert_if_absent(&mut self, id: RenderTextureId, handle: TextureHandle) {
-        if self.handle(&id).is_none() {
-            self.entries.push((id, handle));
-        }
-    }
-
-    /// True when no camera texture is bound.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
+pub use ornis_render_textures::CameraTextureBindings;
 
 /// One `Rgba8Unorm*`/`Rgba16Float` texture a camera renders into, with the
 /// default view and sampler the material pass binds.

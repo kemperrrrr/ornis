@@ -9,10 +9,12 @@ description = "Shared foundational render types, shader resource tables, pass pr
 
 [dependencies]
 wgpu = "31"
+naga = { version = "31", features = ["wgsl-out"] }
 glam = "0.34"
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
+ornis-macros = { path = "../macros", version = "0.1.0" }
 ornis-texture = { path = "../texture", version = "0.1.0" }
 ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = true }
 

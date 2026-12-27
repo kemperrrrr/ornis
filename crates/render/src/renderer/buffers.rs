@@ -9,32 +9,8 @@ use temporal::{previous_instance_state, previous_palette_frame};
 #[cfg(feature = "test-util")]
 mod profile_hooks;
 pub(crate) use instance_records::{InstanceFrame, RecordCache};
-/// GPU per-instance record mirroring CPU [`InstanceData`] with padding to 16 bytes.
-///
-/// The WGSL `PerObject` declaration is generated from this layout
-/// ([`PerObjectGpu::WGSL_SOURCE`]); the field list here is the single source
-/// of truth for the buffer layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "PerObject")]
-pub struct PerObjectGpu {
-    /// Local-to-world matrix.
-    pub model: [[f32; 4]; 4],
-    /// Inverse-transpose model matrix (normal transform).
-    pub normal_matrix: [[f32; 4]; 4],
-    /// Previous frame's local-to-world matrix: paired with the previous
-    /// camera and skin palette to write object motion into the g-buffer.
-    pub previous_model: [[f32; 4]; 4],
-    /// Index into the material buffer uploaded by `upload_materials`.
-    pub material_index: MaterialIdx,
-    /// Whether the previous vertex position is trustworthy for temporal reprojection.
-    pub motion_valid: u32,
-    /// Aligns the record to 16-byte stride (padding: not shader-visible).
-    #[wgsl(skip)]
-    _padding: [u32; 2],
-}
-
 pub use ornis_render_core::MaterialIdx;
+pub use ornis_render_core::PerObjectGpu;
 
 /// CPU-side description of one drawn instance.
 #[derive(Debug, Clone, Copy)]
