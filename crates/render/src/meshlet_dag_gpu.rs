@@ -443,9 +443,8 @@ fn evict_spare_and_reload(
         .find(|&c| !tracker.is_resident(c) && payload_bytes(gate.dag, c) > 0)
         .expect("a cluster is non-resident under the close budget");
     let spare_bytes = payload_bytes(gate.dag, spare);
-    let payload = |clusters: &[u32]| -> u64 {
-        clusters.iter().map(|&c| payload_bytes(gate.dag, c)).sum()
-    };
+    let payload =
+        |clusters: &[u32]| -> u64 { clusters.iter().map(|&c| payload_bytes(gate.dag, c)).sum() };
     let need_gap = payload(gate.demanded_close) - payload(gate.demanded_near);
     assert!(
         spare_bytes <= near_far && spare_bytes <= need_gap,
@@ -521,9 +520,8 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
     let vp_near = camera_vp();
     let vp_close = camera_vp_at(eye_close);
     let vp_far = camera_vp_at(eye_far);
-    let demanded = |vp: Mat4, eye: Vec3| {
-        demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)))
-    };
+    let demanded =
+        |vp: Mat4, eye: Vec3| demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)));
     let need = |clusters: &[u32]| -> u64 { clusters.iter().map(|&c| payload_bytes(&dag, c)).sum() };
     let demanded_near = demanded(vp_near, eye_near);
     let demanded_close = demanded(vp_close, eye_close);
