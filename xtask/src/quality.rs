@@ -2766,6 +2766,13 @@ fn ci_stages(stages: &mut StageList<'_>) {
         "crates/runner/src/stats/blit_generated.wgsl",
         "cargo xtask build-shaders --check (stats blit WGSL drift)",
     );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-particle-atlas"),
+        Some("all"),
+        "crates/render/src/shaders/particle_atlas_generated.wgsl",
+        "cargo xtask build-shaders --check (particle atlas blit WGSL drift)",
+    );
     // The cross-crate fixture: its kernel calls non-`#[inline]` functions of
     // another workspace crate and of `libm`, so this stage only passes when the
     // dependency closure is linked into one module before translation.

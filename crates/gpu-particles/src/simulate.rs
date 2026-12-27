@@ -47,6 +47,7 @@ use ornis_gpu_abi::particles::COL_SHAPE;
 use ornis_gpu_abi::particles::COL_SPAWN;
 use ornis_gpu_abi::particles::COL_SPEED;
 use ornis_gpu_abi::particles::COL_STEP;
+use ornis_gpu_abi::particles::COL_TILE;
 use ornis_gpu_abi::particles::COL_TRAIL;
 use ornis_gpu_abi::particles::COL_VIEW;
 use ornis_gpu_abi::particles::COL_VIEW_ORIGIN;
@@ -765,6 +766,7 @@ pub fn spawn_desc(params: Params, origin: Vec3, seed: u32, owner: u32) -> SpawnD
     let (angular_min, angular_max, _, _) = column::<{ COL_ANGULAR }>(params);
     let (frame_rate, frame_count, atlas_columns, atlas_rows) = column::<{ COL_FLIPBOOK }>(params);
     let (frame_mode, _, _, _) = column::<{ COL_FLIPBOOK_MODE }>(params);
+    let (tile_slot, _, _, _) = column::<{ COL_TILE }>(params);
     let (trail_length, _, _, _) = column::<{ COL_TRAIL }>(params);
     let (camera, forward) = camera_axes(params);
     SpawnDesc {
@@ -791,6 +793,7 @@ pub fn spawn_desc(params: Params, origin: Vec3, seed: u32, owner: u32) -> SpawnD
         frame_mode,
         atlas_columns,
         atlas_rows,
+        tile_slot: tile_slot as u32,
         curve: curve_from_params(params),
         trail_length: trail_length as u32,
         camera,
