@@ -56,14 +56,14 @@ mod split;
 #[cfg(test)]
 mod engine_policy_tests;
 
+/// Analytic closest-point and distance queries between convex shapes.
+pub use collision::distance;
 /// Featherstone articulated-body engine: reduced-coordinate ABA forward
 /// dynamics for jointed mechanisms (R6, opt-in; overturns the P6 verdict).
 pub use ornis_physics_articulated as articulated;
 /// AVBD rigid-body engine: second [`engine::PhysicsEngine`] implementation
 /// (M1, Genesis-style engine-level modularity).
-pub mod avbd;
-/// Analytic closest-point and distance queries between convex shapes.
-pub use collision::distance;
+pub use ornis_physics_avbd as avbd;
 /// Rigid bodies: [`RigidBody`], mass model and body handles/types.
 pub use ornis_physics_core::body;
 /// The physics step pipeline and the [`crate::engine::PhysicsEngine`] trait.

@@ -65,10 +65,6 @@
 //! `llvm2gpu/tests/llvm_e2e.rs` and by the device parity gates here.
 
 mod aba;
-#[cfg(test)]
-mod avbd_deform_tests;
-#[cfg(test)]
-mod avbd_tests;
 mod si_batches;
 
 pub use aba::{
@@ -92,7 +88,6 @@ pub use ornis_physics_gpu_avbd::{
     avbd_scene_dual_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
     avbd_stamp_angular_row_cpu, avbd_stamp_row_cpu, avbd_stub_wgsl,
 };
-pub(crate) use ornis_physics_gpu_avbd::{ELEMENT_WORDS, GPU_BOOL_THRESHOLD};
 pub use si_batches::{
     GpuBatch, LaneInput, SI_CONTACT_ENTRY, contact_solver_wgsl, pack_single_point_batches,
     write_back_acc,
