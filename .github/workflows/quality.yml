@@ -235,12 +235,22 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
-      # TEMP-SRP-DIAG (remove before merge): surface SRP module warnings for touched files.
-      - name: TEMP rustqual srp diag
+      # TEMP-COUNT-DIAG (remove before merge): name the rustqual count that moved.
+      - name: TEMP rustqual count diag
         if: always()
         run: |
-          ./third_party/rustqual/target/release/rustqual 2>/dev/null | grep -iE "srp|cohesion|independent" | head -n 30 | sed 's/^/::error title=srp-diag::/' || true
-          ./third_party/rustqual/target/release/rustqual 2>/dev/null | grep -E "errors\.rs|refit\.rs|cluster_dag/gpu\.rs|meshlet_cull/dag\.rs|meshlet_draw/share\.rs|cluster_dag\.rs|dag_posed_gpu|meshlet_dag_gpu|renderer/mod\.rs" | head -n 40 | sed 's/^/::error title=srp-diag::/' || true
+          python3 - <<'PY' || true
+          import json
+          try:
+              cur = json.load(open('target/rustqual_cur.json'))
+              base = json.load(open('baseline.json'))
+          except Exception as e:
+              print(f'::error title=count-diag::TEMP diag unavailable: {e}')
+              raise SystemExit
+          for k in sorted(set(base) | set(cur)):
+              if base.get(k) != cur.get(k):
+                  print(f'::error title=count-diag::{k}: {base.get(k)} -> {cur.get(k)}')
+          PY
 
       - name: Upload shard log
         if: always()
