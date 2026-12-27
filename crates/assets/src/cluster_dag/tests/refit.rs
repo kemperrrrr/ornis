@@ -454,7 +454,10 @@ fn posed_lods_mirror_the_bind_structure() {
         assert!(got.own.center.iter().all(|lane| lane.is_finite()));
         assert!(got.own.radius.is_finite() && got.own.error.is_finite());
         if want.parent.error.is_infinite() {
-            assert!(got.parent.error.is_infinite(), "a root parent stays infinite");
+            assert!(
+                got.parent.error.is_infinite(),
+                "a root parent stays infinite"
+            );
             assert_eq!(got.parent.center, got.own.center);
             assert_eq!(got.parent.radius, got.own.radius);
         } else {
@@ -479,13 +482,14 @@ fn posed_lods_share_group_errors() {
     let mut groups: std::collections::BTreeMap<([u32; 3], u32, u32), f32> =
         std::collections::BTreeMap::new();
     for (want, got) in bind.iter().zip(&posed) {
-        if want.parent.error.is_finite() {
-            if let Some(previous) = groups.insert(sphere_bits(&want.parent), got.parent.error) {
-                assert_eq!(
-                    previous, got.parent.error,
-                    "group members share the posed parent error"
-                );
-            }
+        if !want.parent.error.is_finite() {
+            continue;
+        }
+        if let Some(previous) = groups.insert(sphere_bits(&want.parent), got.parent.error) {
+            assert_eq!(
+                previous, got.parent.error,
+                "group members share the posed parent error"
+            );
         }
     }
     assert!(!groups.is_empty(), "the grid DAG has simplified groups");

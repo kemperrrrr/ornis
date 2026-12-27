@@ -316,7 +316,9 @@ pub(super) fn pixels_per_unit(view_proj: Mat4) -> f32 {
 /// each instance's object space (the instances are uniformly scaled,
 /// as `DagView` assumes).
 pub(super) fn demand_views(
-    instances: &[InstanceData], eye: Vec3, pixels_per_unit: f32,
+    instances: &[InstanceData],
+    eye: Vec3,
+    pixels_per_unit: f32,
 ) -> Vec<DagView> {
     instances
         .iter()

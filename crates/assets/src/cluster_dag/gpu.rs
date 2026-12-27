@@ -83,22 +83,29 @@ impl ClusterLod {
     }
 }
 
+/// The GPU node record of `lod` over the bound (`center`, `radius`):
+/// what the walk binds per node (see [`GPU_NODE_WORDS`]).
+fn node_record(lod: &LodSphere, center: [f32; 3], radius: f32) -> [f32; GPU_NODE_WORDS] {
+    let words = lod
+        .center
+        .into_iter()
+        .chain([lod.radius])
+        .chain(center)
+        .chain([radius, gpu_error(lod.error)])
+        .chain(NODE_PADDING);
+    let mut record = [0.0; GPU_NODE_WORDS];
+    record
+        .iter_mut()
+        .zip(words)
+        .for_each(|(slot, word)| *slot = word);
+    record
+}
+
 impl BvhNode {
     /// The GPU record of this node (see [`GPU_NODE_WORDS`]).
     #[must_use]
     pub fn gpu_record(&self) -> [f32; GPU_NODE_WORDS] {
-        let [x, y, z] = self.lod.center;
-        let [bx, by, bz] = self.center;
-        let words = [x, y, z, self.lod.radius, bx, by, bz, self.radius]
-            .into_iter()
-            .chain([gpu_error(self.lod.error)])
-            .chain(NODE_PADDING);
-        let mut record = [0.0; GPU_NODE_WORDS];
-        record
-            .iter_mut()
-            .zip(words)
-            .for_each(|(slot, word)| *slot = word);
-        record
+        node_record(&self.lod, self.center, self.radius)
     }
 
     /// The GPU link of this node (see [`GPU_LINK_WORDS`]), the members of
@@ -151,27 +158,7 @@ impl ClusterDag {
             .iter()
             .zip(&lods)
             .zip(&bounds)
-            .flat_map(|((_, lod), bound)| {
-                let words = [
-                    lod.center[0],
-                    lod.center[1],
-                    lod.center[2],
-                    lod.radius,
-                    bound.center[0],
-                    bound.center[1],
-                    bound.center[2],
-                    bound.radius,
-                    gpu_error(lod.error),
-                ]
-                .into_iter()
-                .chain(NODE_PADDING);
-                let mut record = [0.0; GPU_NODE_WORDS];
-                record
-                    .iter_mut()
-                    .zip(words)
-                    .for_each(|(slot, word)| *slot = word);
-                record
-            })
+            .flat_map(|((_, lod), bound)| node_record(lod, bound.center, bound.radius))
             .collect();
         let bind = self.gpu_bvh();
         Some(GpuBvh {

@@ -71,6 +71,23 @@ pub fn cluster_dag_meshlets(dag: &ClusterDag, levels: usize) -> Option<MeshletSe
 
 impl MeshletGeometry {
     /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
+    /// levels)` with the LOD records `words` after the bounds and the
+    /// hierarchy `bvh`: the shared tail of the bind and posed uploads.
+    fn upload_cluster_dag(
+        device: &wgpu::Device,
+        dag: &ClusterDag,
+        levels: usize,
+        words: Vec<f32>,
+        bvh: &GpuBvh,
+    ) -> Option<(Self, MeshletSet)> {
+        let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
+        meshlet_count(&set)?;
+        let mut geometry = Self::upload(device, &set, &words)?;
+        geometry.tree = DagTree::upload(device, bvh);
+        Some((geometry, set))
+    }
+
+    /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
     /// levels)` with their LOD records (`ClusterDag::gpu_lods`) after the
     /// bounds: the kernel then keeps a pair only when the instance's LOD
     /// cut for the view's eye ([`super::MeshletView::lod_scale`]) holds
@@ -85,11 +102,7 @@ impl MeshletGeometry {
         dag: &ClusterDag,
         levels: usize,
     ) -> Option<(Self, MeshletSet)> {
-        let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
-        meshlet_count(&set)?;
-        let mut geometry = Self::upload(device, &set, &dag.gpu_lods())?;
-        geometry.tree = DagTree::upload(device, &dag.gpu_bvh());
-        Some((geometry, set))
+        Self::upload_cluster_dag(device, dag, levels, dag.gpu_lods(), &dag.gpu_bvh())
     }
 
     /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
@@ -109,13 +122,10 @@ impl MeshletGeometry {
         skin: &DagSkin<'_>,
         palette: &[JointMatrix],
     ) -> Option<(Self, MeshletSet)> {
-        let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
-        meshlet_count(&set)?;
         let posed = dag.posed_lods(positions, skin, palette)?;
         let words: Vec<f32> = posed.iter().flat_map(ClusterLod::gpu_record).collect();
-        let mut geometry = Self::upload(device, &set, &words)?;
-        geometry.tree = DagTree::upload(device, &dag.posed_gpu_bvh(positions, skin, palette)?);
-        Some((geometry, set))
+        let bvh = dag.posed_gpu_bvh(positions, skin, palette)?;
+        Self::upload_cluster_dag(device, dag, levels, words, &bvh)
     }
 
     /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,

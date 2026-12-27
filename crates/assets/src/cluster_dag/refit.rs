@@ -45,6 +45,13 @@ const PAD: f32 = 1.0 / 4096.0;
 /// refit fails closed rather than bound a pose it did not model.
 const MIN_WEIGHT_SUM: f32 = 1.0e-6;
 
+/// One vertex's weight sum, kept when the runtime skinning normalizes
+/// by it: finite and above [`MIN_WEIGHT_SUM`].
+fn usable_sum<const LANES: usize>(weights: &[f32; LANES]) -> Option<f32> {
+    let sum: f32 = weights.iter().sum();
+    (sum.is_finite() && sum > MIN_WEIGHT_SUM).then_some(sum)
+}
+
 /// One joint's pose matrix, column-major like the skinning palette:
 /// skinning a point `p` by it is
 /// `m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3]`, lane-wise over `xyz`
@@ -229,10 +236,7 @@ impl ClusterDag {
         let finite_positions = positions
             .iter()
             .all(|position| position.iter().all(|lane| lane.is_finite()));
-        let sums_ok = skin.weights.iter().all(|weights| {
-            let sum: f32 = weights.iter().sum();
-            sum.is_finite() && sum > MIN_WEIGHT_SUM
-        });
+        let sums_ok = skin.weights.iter().all(|weights| usable_sum(weights).is_some());
         if !skin.valid(positions.len()) || !finite_positions || !sums_ok {
             return None;
         }

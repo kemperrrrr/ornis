@@ -29,7 +29,13 @@ fn posed_dag_selection_matches_posed_upload() {
     let (positions, indices) = sphere_soup(1.0, 64, 48);
     let joints: Vec<[u16; 4]> = positions
         .iter()
-        .map(|p| if p[0] < 0.0 { [0, 0, 0, 0] } else { [1, 0, 0, 0] })
+        .map(|p| {
+            if p[0] < 0.0 {
+                [0, 0, 0, 0]
+            } else {
+                [1, 0, 0, 0]
+            }
+        })
         .collect();
     let weights: Vec<[f32; 4]> = positions.iter().map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
     let skin = DagSkin {
@@ -82,9 +88,8 @@ fn posed_dag_selection_matches_posed_upload() {
         renderer.set_indirect_draw(true);
         renderer.set_meshlet_culling(true);
         assert!(
-            renderer.set_shared_cluster_dag_posed(
-                &device, &mesh, &dag, &positions, &skin, &palette,
-            ),
+            renderer
+                .set_shared_cluster_dag_posed(&device, &mesh, &dag, &positions, &skin, &palette),
             "the posed DAG takes"
         );
     };
