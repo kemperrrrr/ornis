@@ -94,6 +94,16 @@ impl LodLevel {
 }
 
 impl Mesh {
+    /// Borrowed GPU buffer slice for instanced passes (such as mesh particles).
+    #[must_use]
+    pub fn as_slice(&self) -> MeshSlice<'_> {
+        MeshSlice {
+            vertex_buffer: &self.vertex_buffer,
+            index_buffer: &self.index_buffer,
+            num_indices: self.num_indices,
+        }
+    }
+
     /// Detail level `level` (#126): the level itself, the coarsest one past
     /// the end of [`Self::lods`], and the full mesh when there are none.
     #[must_use]
@@ -119,67 +129,7 @@ pub fn vertex_radius(vertices: &[Vertex]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// GPU vertex layout shared by every mesh (must match the WGSL inputs).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct Vertex {
-    /// Object-space position.
-    pub position: [f32; 3],
-    /// Shading normal (unit length for generated primitives).
-    pub normal: [f32; 3],
-    /// Texture coordinates in [0, 1].
-    pub uv: [f32; 2],
-    /// Surface tangent for normal mapping / anisotropy.
-    pub tangent: [f32; 3],
-    /// Bitangent sign in `x` (`+1` right-handed, `-1` mirrored UVs). `y` is unused.
-    ///
-    /// A separate attribute (location 6) so the untextured shaders keep reading
-    /// the `vec3` tangent. The sign is not transformed: `b = cross(n, t) * w`.
-    pub handedness: [f32; 2],
-}
-
-impl Vertex {
-    /// wgpu vertex buffer layout matching this struct's memory layout.
-    pub fn desc() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: ATTR_LOC_POSITION,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; VEC3_COMPONENTS]>() as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_NORMAL,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2)
-                        as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_UV,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
-                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>())
-                        as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_TANGENT,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
-                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
-                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>())
-                        as wgpu::BufferAddress,
-                    shader_location: ATTR_LOC_HANDEDNESS,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-            ],
-        }
-    }
-}
+pub use ornis_render_core::{MeshSlice, Vertex};
 
 /// GPU skinned-vertex layout: bind-pose [`Vertex`] attributes (locations
 /// 0–3 and the location-6 handedness, same offsets) plus joint influences —

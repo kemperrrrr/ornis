@@ -1,0 +1,33 @@
+[package]
+name = "ornis-render-particles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GPU-simulated particle emitters, CPU reference, colliders, and indirect draw pass"
+
+[dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0" }
+ornis-core = { path = "../core", version = "0.1.0" }
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
+ornis-macros = { path = "../macros", version = "0.1.0" }
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.34"
+ron = "0.12"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2.0"
+wgpu = "31"
+
+[features]
+# Exposes internal GPU-test helpers so `ornis-render` integration tests
+# (mesh particles and packed sprite atlases) share one helper set without
+# duplicating boilerplate.
+test-util = ["ornis-render-core/test-util"]
+
+[dev-dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0", features = ["test-util"] }
+serde_json = "1"
+
+[lints]
+workspace = true

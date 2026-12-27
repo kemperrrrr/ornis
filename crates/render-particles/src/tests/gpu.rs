@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=3819) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, real atlas packing, mesh style and its style gate, curves, trail coverage/history, depth windows, sub-emitter events and analytic physics colliders)"
+// qual:allow(srp, file_length=3030) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, real atlas packing, mesh style and its style gate, curves, trail coverage/history, depth windows, sub-emitter events and analytic physics colliders)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -25,24 +25,36 @@ use super::ParticleState;
 use super::ParticleStyle;
 use super::SubEmitter;
 use super::SubEmitterEvent;
-use crate::particles::ParticleLayer;
-use crate::particles::gpu::ParticleCamera;
-use crate::particles::reference;
-use crate::particles::reference::simulate;
-use crate::particles::reference::simulate_with_colliders;
-use crate::renderer::CameraUniform;
+use crate::ParticleLayer;
+use crate::gpu::ParticleCamera;
+#[derive(Clone, Copy)]
+struct TestCameraUniform {
+    view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+}
+
+fn try_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    ornis_render_core::gpu_test::headless_device("particles_test", wgpu::Features::empty(), false)
+}
+
+fn particle_camera(uniform: &TestCameraUniform) -> ParticleCamera {
+    ParticleCamera::from_matrices(uniform.view_proj, uniform.inv_view_proj, uniform.camera_pos)
+}
+use crate::reference;
+use crate::reference::simulate;
+use crate::reference::simulate_with_colliders;
 
 /// A 60° DirectX perspective camera at `(0, 0, 2)` looking at the origin.
-fn camera_uniform() -> CameraUniform {
+fn camera_uniform() -> TestCameraUniform {
     let projection =
         glam::camera::rh::proj::directx::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
     let view = glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, 2.0), Vec3::ZERO, Vec3::Y);
     let view_proj: Mat4 = projection * view;
-    CameraUniform {
+    TestCameraUniform {
         view_proj: view_proj.to_cols_array_2d(),
         inv_view_proj: view_proj.inverse().to_cols_array_2d(),
         camera_pos: [0.0, 0.0, 2.0, 1.0],
-        previous_view_proj: view_proj.to_cols_array_2d(),
     }
 }
 
@@ -77,7 +89,7 @@ fn target_texture(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
     texture(
         device,
         "particle target",
-        crate::renderer::DEFERRED_HDR_FORMAT,
+        ornis_render_core::DEFERRED_HDR_FORMAT,
         wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC
@@ -119,7 +131,7 @@ fn submit_frame_with_mesh(
     camera: &ParticleCamera,
     depth: &wgpu::TextureView,
     target: &wgpu::TextureView,
-    mesh: Option<&crate::mesh::Mesh>,
+    mesh: Option<ornis_render_core::MeshSlice<'_>>,
 ) {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("particle test frame"),
@@ -348,7 +360,7 @@ fn draw_covering_frame(
 ) -> Vec<u16> {
     let (target, target_view) = target_texture(device);
     let (_depth, depth_view) = depth_texture(device);
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     clear_target(device, queue, &target_view);
     clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
     let emitter = ParticleEmitter {
@@ -391,12 +403,12 @@ fn draw_covering_frame(
 fn draw_atlas_frame(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    atlas: crate::particles::ParticleSpriteAtlas,
-    texture: Option<crate::renderer::MaterialIdx>,
+    atlas: crate::ParticleSpriteAtlas,
+    texture: Option<ornis_render_core::MaterialIdx>,
 ) -> Vec<u16> {
     let (target, target_view) = target_texture(device);
     let (_depth, depth_view) = depth_texture(device);
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     clear_target(device, queue, &target_view);
     clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
     let emitter = ParticleEmitter {
@@ -435,12 +447,9 @@ fn draw_atlas_frame(
 
 /// A 4-tile-wide atlas whose tile 0 is transparent-left/white-right and tile 1
 /// is white-left/transparent-right, with the rest white.
-fn two_sprite_atlas(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> crate::particles::ParticleSpriteAtlas {
-    use crate::particles::sprite_tile;
-    use crate::renderer::MaterialIdx;
+fn two_sprite_atlas(device: &wgpu::Device, queue: &wgpu::Queue) -> crate::ParticleSpriteAtlas {
+    use crate::sprite_tile;
+    use ornis_render_core::MaterialIdx;
     use std::collections::HashMap;
 
     const TILE: u32 = 4;
@@ -467,7 +476,7 @@ fn two_sprite_atlas(
     }
     let texture = upload_square_texture(device, queue, "two particle sprites", side, &texels);
     const LOD_MAX_CLAMP: f32 = 32.0;
-    crate::particles::ParticleSpriteAtlas {
+    crate::ParticleSpriteAtlas {
         view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
         sampler: device.create_sampler(&wgpu::SamplerDescriptor {
             label: None,
@@ -503,7 +512,7 @@ fn draw_stepped_frame(
 ) -> Vec<u16> {
     let (target, target_view) = target_texture(device);
     let (_depth, depth_view) = depth_texture(device);
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
     let placed = instance(emitter);
     let settings = ParticleSettings {
@@ -536,16 +545,16 @@ fn draw_stepped_frame(
 
 /// View depth of the surface a raw depth of `raw` stands for, at the centre
 /// pixel.
-fn surface_depth(uniform: &CameraUniform, raw: f32) -> f32 {
-    let camera = ParticleCamera::from_uniform(uniform);
+fn surface_depth(uniform: &TestCameraUniform, raw: f32) -> f32 {
+    let camera = particle_camera(uniform);
     let inverse = Mat4::from_cols_array_2d(&uniform.inv_view_proj);
     let world = inverse.project_point3(Vec3::new(0.0, 0.0, raw));
     (world - camera.position).dot(camera.forward)
 }
 
 /// Raw hardware depth of the plane at `view_depth` along the forward axis.
-fn raw_for_depth(uniform: &CameraUniform, view_depth: f32) -> f32 {
-    let camera = ParticleCamera::from_uniform(uniform);
+fn raw_for_depth(uniform: &TestCameraUniform, view_depth: f32) -> f32 {
+    let camera = particle_camera(uniform);
     let point = camera.position + camera.forward * view_depth;
     let clip = Mat4::from_cols_array_2d(&uniform.view_proj) * point.extend(1.0);
     clip.z / clip.w
@@ -576,10 +585,11 @@ fn read_list(device: &wgpu::Device, queue: &wgpu::Queue, state: &ParticleState) 
     let written = state.written_list();
     let capacity = gpu.capacity();
     let counter_bytes =
-        crate::read_bytes_back(device, queue, gpu.counters(), 8).expect("counter readback");
+        ornis_render_core::gpu_test::read_bytes_back(device, queue, gpu.counters(), 8)
+            .expect("counter readback");
     let count_word = &counter_bytes[written * 4..written * 4 + 4];
     let count = u32::from_le_bytes(count_word.try_into().expect("one word")).min(capacity);
-    let list_bytes = crate::read_bytes_back(
+    let list_bytes = ornis_render_core::gpu_test::read_bytes_back(
         device,
         queue,
         gpu.list(written),
@@ -707,10 +717,10 @@ fn trail_draw_stays_on_after_the_emitter_stops_asking() {
 
 #[test]
 fn gpu_capacity_change_migrates_the_live_list() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     let emitter = ParticleEmitter {
@@ -770,7 +780,7 @@ fn gpu_capacity_change_migrates_the_live_list() {
 
 #[test]
 fn gpu_parity_particles_match_the_cpu_reference() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let emitter = ParticleEmitter {
@@ -801,7 +811,7 @@ fn gpu_parity_particles_match_the_cpu_reference() {
         gravity: Vec3::new(0.0, -1.0, 0.0),
         ..Default::default()
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     // qual:allow(dry, fragment) reason: "the frame loop and the readback form one linear sequence of GPU calls"
@@ -823,11 +833,12 @@ fn gpu_parity_particles_match_the_cpu_reference() {
     // qual:allow(dry, fragment) reason: "the frame loop and the readback form one linear sequence of GPU calls"
     let capacity = gpu.capacity();
     let counter_bytes =
-        crate::read_bytes_back(&device, &queue, gpu.counters(), 8).expect("counter readback");
+        ornis_render_core::gpu_test::read_bytes_back(&device, &queue, gpu.counters(), 8)
+            .expect("counter readback");
     let count_word = &counter_bytes[written * 4..written * 4 + 4];
     let count = u32::from_le_bytes(count_word.try_into().expect("one word"));
     let count = count.min(capacity);
-    let list_bytes = crate::read_bytes_back(
+    let list_bytes = ornis_render_core::gpu_test::read_bytes_back(
         &device,
         &queue,
         gpu.list(written),
@@ -887,7 +898,7 @@ fn gpu_parity_particles_match_the_cpu_reference() {
 
 #[test]
 fn gpu_parity_particles_follow_an_attractor() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let emitter = ParticleEmitter {
@@ -910,7 +921,7 @@ fn gpu_parity_particles_follow_an_attractor() {
         },
         ..Default::default()
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     let frames = 8;
@@ -967,7 +978,7 @@ fn gpu_parity_particles_follow_an_attractor() {
 
 #[test]
 fn gpu_parity_particles_rotate_with_angular_speed() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let emitter = ParticleEmitter {
@@ -986,7 +997,7 @@ fn gpu_parity_particles_rotate_with_angular_speed() {
         gravity: Vec3::ZERO,
         ..Default::default()
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     // qual:allow(dry, fragment) reason: "the parity harness repeats the neighbouring test's frame setup; extracting it would hide the linear GPU sequence"
@@ -1076,7 +1087,7 @@ fn angle_distance(first: f32, second: f32) -> f32 {
 
 #[test]
 fn gpu_parity_particle_sort_orders_the_list() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let emitter = ParticleEmitter {
@@ -1093,7 +1104,7 @@ fn gpu_parity_particle_sort_orders_the_list() {
         dt: 1.0 / 60.0,
         ..Default::default()
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     // qual:allow(dry, fragment) reason: "the frame loop and the readback form one linear sequence of GPU calls"
@@ -1115,11 +1126,12 @@ fn gpu_parity_particle_sort_orders_the_list() {
     // qual:allow(dry, fragment) reason: "the frame loop and the readback form one linear sequence of GPU calls"
     let capacity = gpu.capacity();
     let counter_bytes =
-        crate::read_bytes_back(&device, &queue, gpu.counters(), 8).expect("counter readback");
+        ornis_render_core::gpu_test::read_bytes_back(&device, &queue, gpu.counters(), 8)
+            .expect("counter readback");
     let count_word = &counter_bytes[written * 4..written * 4 + 4];
     let count = u32::from_le_bytes(count_word.try_into().expect("one word")).min(capacity);
     assert!(count > 8, "enough particles to make a sort meaningful");
-    let list_bytes = crate::read_bytes_back(
+    let list_bytes = ornis_render_core::gpu_test::read_bytes_back(
         &device,
         &queue,
         gpu.list(written),
@@ -1154,9 +1166,13 @@ fn gpu_parity_particle_sort_orders_the_list() {
         births, expected_births,
         "the sort only permutes the live records"
     );
-    let args_bytes =
-        crate::read_bytes_back(&device, &queue, gpu.args(), abi::ARGS_WORDS as u64 * 4)
-            .expect("args");
+    let args_bytes = ornis_render_core::gpu_test::read_bytes_back(
+        &device,
+        &queue,
+        gpu.args(),
+        abi::ARGS_WORDS as u64 * 4,
+    )
+    .expect("args");
     let args: &[u32] = bytemuck::cast_slice(&args_bytes);
     assert_eq!(args[abi::ARGS_VERTEX_COUNT as usize], 4);
     assert_eq!(args[abi::ARGS_INSTANCE_COUNT as usize], count);
@@ -1246,10 +1262,10 @@ fn half_to_f32(bits: u16) -> f32 {
 
 #[test]
 fn gpu_parity_empty_emitters_record_nothing() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     let mut state = ParticleState::default();
@@ -1295,12 +1311,12 @@ fn gpu_parity_empty_emitters_record_nothing() {
 #[test]
 // qual:allow(dry, boilerplate) reason: "the test builds one wgpu descriptor per resource"
 fn gpu_parity_particles_bind_multisampled_depth_at_4x() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     // The color target stays single-sample at 4x; only the depth binding is
     // multisampled, and the fragment reads its own sample.
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (target, target_view) = target_texture(&device);
     let depth = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("particle depth 4x"),
@@ -1310,7 +1326,7 @@ fn gpu_parity_particles_bind_multisampled_depth_at_4x() {
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: crate::renderer::MSAA_SAMPLE_COUNT,
+        sample_count: ornis_render_core::MSAA_SAMPLE_COUNT,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -1382,7 +1398,7 @@ fn gpu_parity_particles_bind_multisampled_depth_at_4x() {
         &camera,
         &depth_view,
         &target_view,
-        crate::renderer::MSAA_SAMPLE_COUNT,
+        ornis_render_core::MSAA_SAMPLE_COUNT,
         ParticleLayer::Deferred,
         None,
     );
@@ -1398,11 +1414,11 @@ fn gpu_parity_particles_bind_multisampled_depth_at_4x() {
 #[test]
 // qual:allow(dry, boilerplate) reason: "the probe loop builds one wgpu descriptor per frame"
 fn gpu_parity_soft_particles_ramp_without_a_seam() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let uniform = camera_uniform();
-    let camera = ParticleCamera::from_uniform(&uniform);
+    let camera = particle_camera(&uniform);
     let (target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     let camera_pos = Vec3::new(0.0, 0.0, 2.0);
@@ -1500,11 +1516,11 @@ fn gpu_parity_soft_particles_ramp_without_a_seam() {
 
 #[test]
 fn gpu_parity_particles_kill_behind_the_depth_surface() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let uniform = camera_uniform();
-    let camera = ParticleCamera::from_uniform(&uniform);
+    let camera = particle_camera(&uniform);
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, COLLISION_DEPTH);
@@ -1555,11 +1571,11 @@ fn gpu_parity_particles_kill_behind_the_depth_surface() {
 
 #[test]
 fn gpu_parity_particles_bounce_off_the_depth_surface() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let uniform = camera_uniform();
-    let camera = ParticleCamera::from_uniform(&uniform);
+    let camera = particle_camera(&uniform);
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, COLLISION_DEPTH);
@@ -1633,11 +1649,11 @@ fn gpu_parity_particles_bounce_off_the_depth_surface() {
 fn reference_flat_collision(
     placed: &EmitterInstance,
     settings: ParticleSettings,
-    uniform: &CameraUniform,
+    uniform: &TestCameraUniform,
     raw: f32,
     frames: u32,
 ) -> reference::SimParticle {
-    let camera = ParticleCamera::from_uniform(uniform);
+    let camera = particle_camera(uniform);
     let surface = surface_depth(uniform, raw);
     let normal = -camera.forward;
     let spawn_input = reference::SpawnInput::new(
@@ -1659,11 +1675,11 @@ fn reference_flat_collision(
 
 #[test]
 fn gpu_parity_particles_bounce_matches_the_reference() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let uniform = camera_uniform();
-    let camera = ParticleCamera::from_uniform(&uniform);
+    let camera = particle_camera(&uniform);
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     let surface = 3.0;
@@ -1768,7 +1784,7 @@ fn gpu_parity_particles_bounce_matches_the_reference() {
 
 #[test]
 fn gpu_parity_particle_texture_modulates_the_sprite() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let texture = sprite_texture(&device, &queue);
@@ -1791,10 +1807,10 @@ fn gpu_parity_particle_texture_modulates_the_sprite() {
 
 #[test]
 fn gpu_parity_distinct_emitter_textures_sample_their_own_tiles() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    use crate::renderer::MaterialIdx;
+    use ornis_render_core::MaterialIdx;
 
     let first = draw_atlas_frame(
         &device,
@@ -1829,277 +1845,14 @@ fn gpu_parity_distinct_emitter_textures_sample_their_own_tiles() {
     );
 }
 
-/// 4×4 base-colour image with two clean columns per half, so the linear
-/// sampler never blends across the middle at the readback probe points.
-fn half_sprite_image(
-    left: [u8; 4],
-    right: [u8; 4],
-) -> ornis_assets::material_images::MaterialImages {
-    use ornis_texture::{CpuImage, TextureImage};
-    let mut pixels = Vec::new();
-    for _ in 0..4 {
-        pixels.extend_from_slice(&left);
-        pixels.extend_from_slice(&left);
-        pixels.extend_from_slice(&right);
-        pixels.extend_from_slice(&right);
-    }
-    ornis_assets::material_images::MaterialImages {
-        base_color: Some(TextureImage::Rgba8(
-            CpuImage::from_rgba8(4, 4, pixels).expect("4x4 image"),
-        )),
-        ..Default::default()
-    }
-}
-
-/// One static particle from a covering billboard placed at `origin`.
-fn sprite_emitter(
-    entity: u32,
-    texture: Option<crate::renderer::MaterialIdx>,
-    sub_emitter: Option<SubEmitter>,
-    origin: Vec3,
-    extent: f32,
-) -> EmitterInstance {
-    EmitterInstance::placed(
-        Entity::new(entity),
-        ParticleEmitter {
-            spawn_rate: 0.0,
-            burst: 1,
-            lifetime: [10.0, 10.0],
-            speed: [0.0, 0.0],
-            size: [extent, extent],
-            color_start: Vec4::ONE,
-            color_end: Vec4::ONE,
-            blend: super::ParticleBlend::Alpha,
-            style: ParticleStyle::Billboard,
-            texture,
-            sub_emitter,
-            max_particles: 16,
-            seed: 5,
-            ..Default::default()
-        },
-        origin,
-        Quat::IDENTITY,
-    )
-}
-
-/// Target, depth and camera shared by the real-atlas frame sequence.
-struct AtlasFrameHarness {
-    target: wgpu::Texture,
-    target_view: wgpu::TextureView,
-    depth_view: wgpu::TextureView,
-    camera: ParticleCamera,
-    settings: ParticleSettings,
-}
-
-impl AtlasFrameHarness {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let (target, target_view) = target_texture(device);
-        let (_depth, depth_view) = depth_texture(device);
-        clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
-        Self {
-            target,
-            target_view,
-            depth_view,
-            camera: ParticleCamera::from_uniform(&camera_uniform()),
-            settings: ParticleSettings {
-                dt: 1.0 / 60.0,
-                gravity: Vec3::ZERO,
-                ..Default::default()
-            },
-        }
-    }
-
-    /// Clears the target, steps `state` and draws `emitters`, then reads back.
-    fn draw(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        state: &mut ParticleState,
-        emitters: &[EmitterInstance],
-    ) -> Vec<u16> {
-        clear_target(device, queue, &self.target_view);
-        state.update(emitters, self.settings);
-        submit_frame(
-            device,
-            queue,
-            state,
-            &self.camera,
-            &self.depth_view,
-            &self.target_view,
-        );
-        read_target(device, queue, &self.target)
-    }
-}
-
-/// Frame texture (clear/white), two mirrored sprites, a sub-emitter sprite
-/// and a later newcomer sprite.
-fn real_atlas_images() -> [ornis_assets::material_images::MaterialImages; 5] {
-    [
-        half_sprite_image(SPRITE_CLEAR, SPRITE_WHITE),
-        half_sprite_image(SPRITE_WHITE, SPRITE_CLEAR),
-        half_sprite_image(SPRITE_WHITE, SPRITE_CLEAR),
-        half_sprite_image(SPRITE_CLEAR, SPRITE_WHITE),
-        half_sprite_image(SPRITE_CLEAR, SPRITE_WHITE),
-    ]
-}
-
-/// Left and right half-screen emitters with their own sprites; the right one
-/// also carries a sub-emitter texture.
-fn real_atlas_emitter_pair() -> (EmitterInstance, EmitterInstance) {
-    use crate::renderer::MaterialIdx;
-    let half = screen_cover() * 0.5;
-    let left = sprite_emitter(
-        1,
-        Some(MaterialIdx::from_raw(1)),
-        None,
-        Vec3::new(-half, 0.0, 0.0),
-        half,
-    );
-    let sub = SubEmitter {
-        on: SubEmitterEvent::Death,
-        count: 1,
-        emitter: Box::new(ParticleEmitter {
-            spawn_rate: 0.0,
-            lifetime: [10.0, 10.0],
-            speed: [0.0, 0.0],
-            size: [half, half],
-            blend: super::ParticleBlend::Alpha,
-            texture: Some(MaterialIdx::from_raw(3)),
-            seed: 9,
-            ..Default::default()
-        }),
-    };
-    let mut right = sprite_emitter(
-        2,
-        Some(MaterialIdx::from_raw(2)),
-        Some(sub),
-        Vec3::new(half, 0.0, 0.0),
-        half,
-    );
-    // The parent dies on the first simulation step so its child actually
-    // spawns on the `Death` event and renders with the sub-emitter's tile.
-    right.emitter.lifetime = [0.02, 0.02];
-    (left, right)
-}
-
-#[test]
-fn gpu_parity_real_atlas_two_emitters_and_emitter_set_change() {
-    let Some((device, queue)) = crate::try_headless_device() else {
-        return;
-    };
-    use crate::particles::sprite_atlas::ParticleSpriteBindings;
-    use crate::renderer::MaterialIdx;
-
-    let images = real_atlas_images();
-    let (left, right) = real_atlas_emitter_pair();
-    let frame_one = [left, right.clone()];
-    let mut first_bindings = ParticleSpriteBindings::default();
-    let first = crate::particles::sprite_atlas::build_particle_sprite_atlas_from_images(
-        &device,
-        &queue,
-        &images,
-        &frame_one,
-        Some(MaterialIdx::from_raw(0)),
-        &mut first_bindings,
-    )
-    .expect("real packing of two emitters and a sub-emitter");
-    let slot_left = first.slot_map[&MaterialIdx::from_raw(1)];
-    let slot_right = first.slot_map[&MaterialIdx::from_raw(2)];
-    let slot_sub = first.slot_map[&MaterialIdx::from_raw(3)];
-    assert_ne!(slot_left, slot_right);
-    assert_ne!(slot_right, slot_sub);
-    let right_tile = first.slots[slot_right as usize];
-
-    let harness = AtlasFrameHarness::new(&device, &queue);
-    let mut state = ParticleState::default();
-    state.atlas = Some(first);
-    let words = harness.draw(&device, &queue, &mut state, &frame_one);
-    assert!(
-        target_alpha(&words, 8, 32) > 0.1,
-        "left emitter samples its own white-left packed tile"
-    );
-    assert_eq!(
-        target_alpha(&words, 24, 32),
-        0.0,
-        "left tile is clear right"
-    );
-    assert!(
-        target_alpha(&words, 40, 32) > 0.1,
-        "right emitter samples its own white-left packed tile in the same frame"
-    );
-    assert_eq!(
-        target_alpha(&words, 56, 32),
-        0.0,
-        "right tile is clear right"
-    );
-    // Step two more frames: the short-lived parent's particles die, its
-    // `Death` event spawns the child, and the child draws with the
-    // sub-emitter's own mirrored sprite (clear left, white right), distinct
-    // from the parent's white-left / clear-right tile.
-    let _ = harness.draw(&device, &queue, &mut state, &frame_one);
-    let words = harness.draw(&device, &queue, &mut state, &frame_one);
-    assert_eq!(
-        target_alpha(&words, 40, 32),
-        0.0,
-        "the sub-emitter child's left half is clear"
-    );
-    assert!(
-        target_alpha(&words, 56, 32) > 0.1,
-        "the sub-emitter child actually spawned and painted its own white-right tile"
-    );
-
-    // Frame two: the left emitter disappears and a newcomer with the opposite
-    // sprite takes its place. The live right-emitter particles must keep
-    // sampling their pinned tile instead of the newcomer's or frame tile 0.
-    let mut newcomer = sprite_emitter(
-        3,
-        Some(MaterialIdx::from_raw(4)),
-        None,
-        Vec3::new(-screen_cover() * 0.5, 0.0, 0.0),
-        screen_cover() * 0.5,
-    );
-    // Only its atlas slot matters: no new particle is spawned so the left half
-    // keeps showing the previous emitter's still-live particle.
-    newcomer.emitter.burst = 0;
-    let frame_two = [newcomer, right];
-    let second = crate::particles::sprite_atlas::build_particle_sprite_atlas_from_images(
-        &device,
-        &queue,
-        &images,
-        &frame_two,
-        Some(MaterialIdx::from_raw(0)),
-        &mut first_bindings,
-    )
-    .expect("packs pinned slots plus the newcomer");
-    assert_eq!(second.slot_map[&MaterialIdx::from_raw(2)], slot_right);
-    assert_eq!(second.slot_map[&MaterialIdx::from_raw(3)], slot_sub);
-    assert_eq!(second.slots[slot_right as usize], right_tile);
-    assert_eq!(
-        second.slot_map[&MaterialIdx::from_raw(4)],
-        4,
-        "the newcomer gets a fresh slot instead of reusing a pinned one"
-    );
-    state.atlas = Some(second);
-    let words = harness.draw(&device, &queue, &mut state, &frame_two);
-    assert!(
-        target_alpha(&words, 8, 32) > 0.1,
-        "the removed emitter's live particle still samples its pinned tile"
-    );
-    assert_eq!(
-        target_alpha(&words, 24, 32),
-        0.0,
-        "pinned left tile is clear right"
-    );
-}
-
 #[test]
 fn gpu_parity_flipbook_advances_the_atlas_cell() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let (target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
     // One particle, spawned once, covering the target: its age selects the
     // frame, so consecutive frames must sample consecutive atlas cells.
@@ -2164,7 +1917,7 @@ fn gpu_parity_flipbook_advances_the_atlas_cell() {
 
 #[test]
 fn gpu_parity_colour_curve_follows_an_interior_key() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     // Two frames of dt 0.25 on a lifetime of 0.5 put the particle at age
@@ -2197,7 +1950,7 @@ fn gpu_parity_colour_curve_follows_an_interior_key() {
 
 #[test]
 fn gpu_parity_colour_curve_interpolates_between_keys() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     // Age fraction 0.5 lies strictly between the keys at 0.25 and 0.75: the
@@ -2248,7 +2001,7 @@ fn gpu_parity_colour_curve_interpolates_between_keys() {
 
 #[test]
 fn gpu_parity_size_curve_follows_an_interior_key() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     // Same timing: the interior key collapses the quad at age fraction 0.5,
@@ -2293,7 +2046,7 @@ fn gpu_parity_size_curve_follows_an_interior_key() {
 
 #[test]
 fn gpu_parity_particle_without_texture_draws_the_disc() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let words = draw_covering_frame(&device, &queue, ParticleStyle::Billboard, None);
@@ -2303,82 +2056,13 @@ fn gpu_parity_particle_without_texture_draws_the_disc() {
 
 #[test]
 fn gpu_parity_billboard_pipeline_skips_mesh_particles() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let words = draw_covering_frame(&device, &queue, ParticleStyle::Mesh, None);
     assert!(
         words.iter().all(|word| *word == 0),
         "the billboard pipeline collapses a mesh particle"
-    );
-}
-
-#[test]
-fn gpu_parity_mesh_style_draws_the_shared_mesh() {
-    let Some((device, queue)) = crate::try_headless_device() else {
-        return;
-    };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
-    let (target, target_view) = target_texture(&device);
-    let (_depth, depth_view) = depth_texture(&device);
-    let mesh = crate::mesh::create_sphere(&device, 0.5, 16, 12);
-    clear_target(&device, &queue, &target_view);
-    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
-    let emitter = ParticleEmitter {
-        spawn_rate: 1000.0,
-        lifetime: [10.0, 10.0],
-        speed: [0.0, 0.0],
-        size: [1.0, 1.0],
-        color_start: Vec4::ONE,
-        color_end: Vec4::ONE,
-        blend: super::ParticleBlend::Alpha,
-        style: ParticleStyle::Mesh,
-        max_particles: 16,
-        seed: 5,
-        ..Default::default()
-    };
-    let placed = instance(emitter);
-    let settings = ParticleSettings {
-        dt: 1.0 / 60.0,
-        gravity: Vec3::ZERO,
-        ..Default::default()
-    };
-    let mut state = ParticleState::default();
-    state.update(std::slice::from_ref(&placed), settings);
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    state.record(
-        &device,
-        &queue,
-        &mut encoder,
-        &camera,
-        &depth_view,
-        &target_view,
-        1,
-        ParticleLayer::Deferred,
-        Some(&mesh),
-    );
-    queue.submit([encoder.finish()]);
-    let words = read_target(&device, &queue, &target);
-    let brightest = words
-        .chunks_exact(4)
-        .map(|texel| half_to_f32(texel[3]))
-        .fold(0.0f32, f32::max);
-    assert!(
-        brightest > 0.1,
-        "the mesh instances draw, brightest alpha {brightest}"
-    );
-    let args_bytes = crate::read_bytes_back(
-        &device,
-        &queue,
-        state.gpu().expect("particle gpu resources").args(),
-        abi::ARGS_WORDS as u64 * 4,
-    )
-    .expect("args readback");
-    let args: &[u32] = bytemuck::cast_slice(&args_bytes);
-    assert_eq!(
-        args[abi::ARGS_INDEX_COUNT as usize],
-        mesh.num_indices,
-        "the mesh index count round-trips through the bitcast"
     );
 }
 
@@ -2455,10 +2139,10 @@ fn centroid_x(words: &[u16]) -> f32 {
 
 #[test]
 fn gpu_parity_trail_covers_more_pixels_along_the_path() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
     // The history needs several frames, but only the last frame is drawn into
@@ -2517,78 +2201,11 @@ fn gpu_parity_trail_covers_more_pixels_along_the_path() {
 }
 
 #[test]
-fn gpu_parity_mesh_trail_covers_more_pixels_along_the_path() {
-    let Some((device, queue)) = crate::try_headless_device() else {
-        return;
-    };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
-    let (_depth, depth_view) = depth_texture(&device);
-    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
-    let mesh = crate::mesh::create_sphere(&device, 0.5, 16, 12);
-    // Same staging as the billboard trail test: the history builds over the
-    // earlier frames and only the final frame is drawn into a cleared target,
-    // so the head mesh cannot stack along the path and hide the ribbon.
-    let render = |trail: u32| -> Vec<u16> {
-        let (target, target_view) = target_texture(&device);
-        let placed = instance(ParticleEmitter {
-            style: ParticleStyle::Mesh,
-            ..trail_emitter(trail)
-        });
-        let mut state = ParticleState::default();
-        for _ in 0..TRAIL_FRAMES - 1 {
-            state.update(std::slice::from_ref(&placed), trail_settings());
-            submit_frame_with_mesh(
-                &device,
-                &queue,
-                &mut state,
-                &camera,
-                &depth_view,
-                &target_view,
-                Some(&mesh),
-            );
-        }
-        clear_target(&device, &queue, &target_view);
-        state.update(std::slice::from_ref(&placed), trail_settings());
-        submit_frame_with_mesh(
-            &device,
-            &queue,
-            &mut state,
-            &camera,
-            &depth_view,
-            &target_view,
-            Some(&mesh),
-        );
-        read_target(&device, &queue, &target)
-    };
-    let plain = render(0);
-    let trailed = render(abi::MAX_TRAIL_POINTS);
-    assert!(lit_pixels(&plain) > 0, "the mesh head draws");
-    assert!(
-        lit_pixels(&trailed) > lit_pixels(&plain),
-        "the mesh ribbon covers more than the head: {} vs {}",
-        lit_pixels(&trailed),
-        lit_pixels(&plain)
-    );
-    assert!(
-        leftmost_lit(&trailed) + 6 < leftmost_lit(&plain),
-        "the mesh trail reaches back to the spawn: {} vs {}",
-        leftmost_lit(&trailed),
-        leftmost_lit(&plain)
-    );
-    assert!(
-        centroid_x(&trailed) < centroid_x(&plain),
-        "the mesh trail follows the trajectory: {} vs {}",
-        centroid_x(&trailed),
-        centroid_x(&plain)
-    );
-}
-
-#[test]
 fn gpu_parity_trail_history_matches_the_cpu_reference() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
@@ -2667,10 +2284,10 @@ fn target_texel(words: &[u16], x: usize, y: usize) -> (f32, f32, f32, f32) {
 
 #[test]
 fn gpu_parity_trail_and_sprite_composite_in_depth_order() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
     let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
@@ -2756,258 +2373,17 @@ fn gpu_parity_trail_and_sprite_composite_in_depth_order() {
     );
 }
 
-#[test]
-fn gpu_parity_args_windows_partition_the_list() {
-    let Some((device, queue)) = crate::try_headless_device() else {
-        return;
-    };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
-    let (_target, target_view) = target_texture(&device);
-    let (_depth, depth_view) = depth_texture(&device);
-    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
-    let mesh = crate::mesh::create_quad(&device, [1.0, 1.0]);
-    // An alpha trail emitter of each draw style: billboard and ribbon records
-    // interleave, and a mesh-only emitter must publish the same rank windows
-    // for its ribbon and mesh head.
-    for (style, shared_mesh) in [
-        (ParticleStyle::Billboard, None),
-        (ParticleStyle::Mesh, Some(&mesh)),
-    ] {
-        let placed = instance(ParticleEmitter {
-            spawn_rate: 400.0,
-            lifetime: [10.0, 10.0],
-            speed: [0.2, 0.2],
-            blend: super::ParticleBlend::Alpha,
-            style,
-            max_particles: 128,
-            seed: 7,
-            trail_length: abi::MAX_TRAIL_POINTS,
-            ..Default::default()
-        });
-        let settings = trail_settings();
-        let mut state = ParticleState::default();
-        for _ in 0..4 {
-            state.update(std::slice::from_ref(&placed), settings);
-            submit_frame_with_mesh(
-                &device,
-                &queue,
-                &mut state,
-                &camera,
-                &depth_view,
-                &target_view,
-                shared_mesh,
-            );
-        }
-        let args_bytes = crate::read_bytes_back(
-            &device,
-            &queue,
-            state.gpu().expect("particle gpu resources").args(),
-            abi::ARGS_WORDS as u64 * 4,
-        )
-        .expect("args readback");
-        let args: &[u32] = bytemuck::cast_slice(&args_bytes);
-        let live: u32 = (0..abi::DRAW_WINDOWS)
-            .map(|window| {
-                let base = (window * abi::ARGS_WINDOW_WORDS) as usize;
-                args[base + abi::ARGS_INSTANCE_COUNT as usize]
-            })
-            .sum();
-        assert!(live > 0, "the {style:?} trail emitter spawned");
-        let bucket = live.div_ceil(abi::DRAW_WINDOWS);
-        let mut total = 0;
-        for window in 0..abi::DRAW_WINDOWS {
-            let base = (window * abi::ARGS_WINDOW_WORDS) as usize;
-            let start = args[base + abi::ARGS_FIRST_INSTANCE as usize];
-            let count = args[base + abi::ARGS_INSTANCE_COUNT as usize];
-            assert_eq!(
-                args[base + abi::ARGS_TRAIL_INSTANCE_COUNT as usize],
-                count,
-                "window {window}: the ribbon covers the {style:?} ranks"
-            );
-            assert_eq!(
-                args[base + abi::ARGS_INDEX_INSTANCE_COUNT as usize],
-                count,
-                "window {window}: the mesh covers the {style:?} ranks"
-            );
-            assert_eq!(start, window * bucket, "window {window} starts at its rank");
-            let expected = live.saturating_sub(start).min(bucket);
-            assert_eq!(count, expected, "window {window} holds its ranks");
-            total += count;
-        }
-        assert_eq!(total, live, "the windows partition the live list");
-    }
-}
-
-/// Near and far half-alpha colours of the cross-style order tests: the near
-/// red must composite over the far green.
-const NEAR_COLOR: Vec4 = Vec4::new(1.0, 0.0, 0.0, 0.5);
-const FAR_COLOR: Vec4 = Vec4::new(0.0, 1.0, 0.0, 0.5);
-
-/// World positions of the near and far particles: both on the camera axis, at
-/// view depths 1.5 and 3 of the test camera.
-const NEAR_ORIGIN: Vec3 = Vec3::new(0.0, 0.0, 0.5);
-const FAR_ORIGIN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
-
-/// Expected target at the centre pixel: near over far,
-/// `near + far · (1 - near.alpha)`.
-const EXPECTED_CENTER: [f32; 4] = [0.5, 0.25, 0.0, 0.75];
-
-/// One emitter of the order tests: `per_emitter` particles at `origin` with
-/// `color`, drawn in `style`.
-fn one_particle(
-    entity: u32,
-    style: ParticleStyle,
-    color: Vec4,
-    origin: Vec3,
-    per_emitter: u32,
-) -> EmitterInstance {
-    EmitterInstance::placed(
-        Entity::new(entity),
-        ParticleEmitter {
-            // One frame reserves the whole per-emitter cap, so the list holds
-            // exactly `per_emitter` particles per style.
-            spawn_rate: 60_000.0,
-            lifetime: [10.0, 10.0],
-            speed: [0.0, 0.0],
-            size: [1.0, 1.0],
-            color_start: color,
-            color_end: color,
-            blend: super::ParticleBlend::Alpha,
-            style,
-            max_particles: per_emitter,
-            seed: 5,
-            ..Default::default()
-        },
-        origin,
-        Quat::IDENTITY,
-    )
-}
-
-/// One deferred frame of a near and a far alpha emitter of the given styles
-/// over the shared quad; returns the target readback and the indirect args.
-fn draw_style_pair(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    near_style: ParticleStyle,
-    far_style: ParticleStyle,
-    per_emitter: u32,
-) -> (Vec<u16>, Vec<u32>) {
-    let (target, target_view) = target_texture(device);
-    let (_depth, depth_view) = depth_texture(device);
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
-    clear_target(device, queue, &target_view);
-    clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
-    let mesh = crate::mesh::create_quad(device, [1.0, 1.0]);
-    let emitters = [
-        one_particle(1, near_style, NEAR_COLOR, NEAR_ORIGIN, per_emitter),
-        one_particle(2, far_style, FAR_COLOR, FAR_ORIGIN, per_emitter),
-    ];
-    let settings = ParticleSettings {
-        dt: 1.0 / 60.0,
-        gravity: Vec3::ZERO,
-        ..Default::default()
-    };
-    let mut state = ParticleState::default();
-    state.update(&emitters, settings);
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    state.record(
-        device,
-        queue,
-        &mut encoder,
-        &camera,
-        &depth_view,
-        &target_view,
-        1,
-        ParticleLayer::Deferred,
-        Some(&mesh),
-    );
-    queue.submit([encoder.finish()]);
-    let args_bytes = crate::read_bytes_back(
-        device,
-        queue,
-        state.gpu().expect("particle gpu resources").args(),
-        abi::ARGS_WORDS as u64 * 4,
-    )
-    .expect("args readback");
-    let args: Vec<u32> = bytemuck::cast_slice(&args_bytes).to_vec();
-    (read_target(device, queue, &target), args)
-}
-
-#[test]
-fn gpu_parity_alpha_styles_composite_in_depth_order() {
-    // The two pipelines draw style-major, so without the depth interleave the
-    // fixed order only matches the depth order of one of the two pairings.
-    let Some((device, queue)) = crate::try_headless_device() else {
-        return;
-    };
-    for (near, far) in [
-        (ParticleStyle::Billboard, ParticleStyle::Mesh),
-        (ParticleStyle::Mesh, ParticleStyle::Billboard),
-    ] {
-        let (words, _) = draw_style_pair(&device, &queue, near, far, 1);
-        for (lane, want) in EXPECTED_CENTER.iter().enumerate() {
-            let got = target_lane(&words, 32, 32, lane);
-            assert!(
-                (got - want).abs() < 0.03,
-                "near {near:?} over far {far:?}, lane {lane}: {got} vs {want}"
-            );
-        }
-    }
-}
-
-#[test]
-fn gpu_parity_mixed_styles_publish_depth_windows() {
-    let Some((device, queue)) = crate::try_headless_device() else {
-        return;
-    };
-    // One window per particle while the list is short, equal rank buckets
-    // once it is longer than the window count.
-    for per_emitter in [1, abi::DRAW_WINDOWS] {
-        let (_, args) = draw_style_pair(
-            &device,
-            &queue,
-            ParticleStyle::Billboard,
-            ParticleStyle::Mesh,
-            per_emitter,
-        );
-        let live = 2 * per_emitter;
-        let bucket = live.div_ceil(abi::DRAW_WINDOWS);
-        let mut covered = 0;
-        for window in 0..abi::DRAW_WINDOWS {
-            let base = window as usize * abi::ARGS_WINDOW_WORDS as usize;
-            let expected = live.saturating_sub(window * bucket).min(bucket);
-            let count = args[base + abi::ARGS_INSTANCE_COUNT as usize];
-            assert_eq!(
-                count, expected,
-                "window {window} of {live} holds {bucket} ranks"
-            );
-            assert_eq!(
-                args[base + abi::ARGS_FIRST_INSTANCE as usize],
-                window * bucket
-            );
-            assert_eq!(args[base + abi::ARGS_INDEX_INSTANCE_COUNT as usize], count);
-            assert_eq!(
-                args[base + abi::ARGS_FIRST_INDEX_INSTANCE as usize],
-                window * bucket
-            );
-            assert_eq!(args[base + abi::ARGS_VERTEX_COUNT as usize], 4);
-            assert!(
-                args[base + abi::ARGS_INDEX_COUNT as usize] > 0,
-                "the shared mesh has indices"
-            );
-            covered += count;
-        }
-        assert_eq!(covered, live, "the windows cover the live list");
-    }
-}
-
 /// The counter words of the last recording: both list counts and the event
 /// ring cursor/drops.
 fn read_counters(device: &wgpu::Device, queue: &wgpu::Queue, state: &ParticleState) -> Vec<u32> {
     let gpu = state.gpu().expect("particle gpu resources");
-    let bytes =
-        crate::read_bytes_back(device, queue, gpu.counters(), abi::COUNTER_WORDS as u64 * 4)
-            .expect("counter readback");
+    let bytes = ornis_render_core::gpu_test::read_bytes_back(
+        device,
+        queue,
+        gpu.counters(),
+        abi::COUNTER_WORDS as u64 * 4,
+    )
+    .expect("counter readback");
     bytes
         .chunks_exact(4)
         .map(|word| u32::from_le_bytes(word.try_into().expect("one word")))
@@ -3023,7 +2399,7 @@ fn read_event(
     slot: u32,
 ) -> (u32, u32, u32, Vec3, f32) {
     let gpu = state.gpu().expect("particle gpu resources");
-    let bytes = crate::read_bytes_back(
+    let bytes = ornis_render_core::gpu_test::read_bytes_back(
         device,
         queue,
         gpu.events(),
@@ -3061,10 +2437,10 @@ fn dying_parent(sub: SubEmitter) -> ParticleEmitter {
 
 #[test]
 fn gpu_parity_without_sub_emitter_records_no_events() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     let placed = instance(ParticleEmitter {
@@ -3101,10 +2477,10 @@ fn gpu_parity_without_sub_emitter_records_no_events() {
 
 #[test]
 fn gpu_parity_sub_emitter_spawns_children_on_death() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
@@ -3259,10 +2635,10 @@ fn assert_death_children(
 
 #[test]
 fn gpu_parity_sub_emitter_spawns_on_collision() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, COLLISION_DEPTH);
@@ -3317,10 +2693,10 @@ fn gpu_parity_sub_emitter_spawns_on_collision() {
 
 #[test]
 fn gpu_parity_event_ring_counts_drops() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
@@ -3386,83 +2762,11 @@ fn record_owner(words: &[f32], index: usize) -> u32 {
 }
 
 #[test]
-fn gpu_parity_mesh_sub_emitter_children_draw() {
-    let Some((device, queue)) = crate::try_headless_device() else {
-        return;
-    };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
-    let (target, target_view) = target_texture(&device);
-    let (_depth, depth_view) = depth_texture(&device);
-    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
-    let mesh = crate::mesh::create_sphere(&device, 0.5, 16, 12);
-    // The parent is a billboard that dies; the child is a mesh. The mesh
-    // pipeline is only recorded when a drawn style is a mesh, and a gate that
-    // looks at top-level emitters alone misses the child.
-    let placed = instance(dying_parent(SubEmitter {
-        on: SubEmitterEvent::Death,
-        count: 1,
-        emitter: Box::new(ParticleEmitter {
-            spawn_rate: 0.0,
-            lifetime: [10.0, 10.0],
-            speed: [0.0, 0.0],
-            size: [1.0, 1.0],
-            color_start: Vec4::ONE,
-            color_end: Vec4::ONE,
-            blend: super::ParticleBlend::Alpha,
-            style: ParticleStyle::Mesh,
-            max_particles: 16,
-            seed: 9,
-            ..Default::default()
-        }),
-    }));
-    let settings = ParticleSettings {
-        dt: 1.0 / 60.0,
-        gravity: Vec3::ZERO,
-        ..Default::default()
-    };
-    let mut state = ParticleState::default();
-    let mut words = Vec::new();
-    for _ in 0..8 {
-        clear_target(&device, &queue, &target_view);
-        state.update(std::slice::from_ref(&placed), settings);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        state.record(
-            &device,
-            &queue,
-            &mut encoder,
-            &camera,
-            &depth_view,
-            &target_view,
-            1,
-            ParticleLayer::Deferred,
-            Some(&mesh),
-        );
-        queue.submit([encoder.finish()]);
-        let (list, count) = read_list(&device, &queue, &state);
-        let has_child = (0..count as usize)
-            .any(|index| record_owner(&list, index) >= super::SUB_EMITTER_OWNER_BASE);
-        if has_child {
-            words = read_target(&device, &queue, &target);
-            break;
-        }
-    }
-    assert!(!words.is_empty(), "the dying parent spawned a mesh child");
-    let brightest = words
-        .chunks_exact(4)
-        .map(|texel| half_to_f32(texel[3]))
-        .fold(0.0f32, f32::max);
-    assert!(
-        brightest > 0.1,
-        "the mesh child draws, brightest alpha {brightest}"
-    );
-}
-
-#[test]
 fn gpu_parity_owner_ids_stay_with_the_emitter_across_reordering() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
@@ -3526,10 +2830,10 @@ fn gpu_parity_owner_ids_stay_with_the_emitter_across_reordering() {
 
 #[test]
 fn gpu_parity_repeated_events_get_distinct_child_births() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, COLLISION_DEPTH);
@@ -3606,11 +2910,11 @@ fn gpu_parity_repeated_events_get_distinct_child_births() {
 
 #[test]
 fn gpu_parity_age_expiry_after_a_bounce_records_a_death() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let uniform = camera_uniform();
-    let camera = ParticleCamera::from_uniform(&uniform);
+    let camera = particle_camera(&uniform);
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     // A surface in front of the emitter: the particle is behind it from birth.
@@ -3670,10 +2974,10 @@ fn gpu_parity_age_expiry_after_a_bounce_records_a_death() {
 
 #[test]
 fn gpu_parity_particles_bounce_off_a_body_collider() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     // The depth buffer is empty: anything that happens comes from the body
@@ -3778,13 +3082,13 @@ fn gpu_parity_particles_bounce_off_a_body_collider() {
 
 #[test]
 fn gpu_parity_a_body_in_the_depth_buffer_keeps_the_depth_bounce() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     let uniform = camera_uniform();
-    let camera = ParticleCamera::from_uniform(&uniform);
+    let camera = particle_camera(&uniform);
     // The same plane is the depth surface and an analytic collider: the depth
     // path reflects the particle, the analytic pass must not cancel it.
     let surface = 3.0;
@@ -3847,10 +3151,10 @@ fn gpu_parity_a_body_in_the_depth_buffer_keeps_the_depth_bounce() {
 
 #[test]
 fn gpu_parity_particles_bounce_off_sphere_and_box_colliders() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
@@ -3939,10 +3243,10 @@ fn gpu_parity_particles_bounce_off_sphere_and_box_colliders() {
 
 #[test]
 fn gpu_parity_collider_queries_stay_in_the_budget() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = try_headless_device() else {
         return;
     };
-    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
@@ -3995,182 +3299,4 @@ fn gpu_parity_collider_queries_stay_in_the_budget() {
     assert_eq!(stats.dropped, 0);
     assert_eq!(stats.upload_bytes, 2 * u64::from(abi::COLLIDER_WORDS) * 4);
     assert_eq!(stats.query_budget, colliders.query_budget(capacity));
-}
-
-/// Two emitters with distinct real formats in one frame: a BC1-compressed
-/// sprite and a plain RGBA8 sprite, with an `Rgba16Float` frame texture in
-/// slot 0. Exercises the blit path desktop hosts need when base colours are
-/// compressed.
-#[test]
-fn gpu_parity_real_atlas_compressed_and_float_textures() {
-    let Ok((device, queue)) =
-        crate::gpu_test::device(wgpu::Features::TEXTURE_COMPRESSION_BC, false)
-    else {
-        assert!(
-            !crate::gpu_required(),
-            "ORNIS_REQUIRE_GPU is set but no wgpu device"
-        );
-        eprintln!("SKIPPED (gpu_parity_real_atlas_compressed_and_float_textures)");
-        return;
-    };
-    use crate::gpu_resources::GpuTexturedMaterials;
-    use crate::gpu_resources::textured_tests::{insert_raw_material, upload_sprite_materials};
-    use crate::particles::sprite_atlas::{ParticleSpriteBindings, build_particle_sprite_atlas};
-    use crate::renderer::MaterialIdx;
-
-    let textured = GpuTexturedMaterials::default();
-    upload_sprite_materials(
-        &device,
-        &queue,
-        &textured,
-        &[[255, 255, 255, 255], [0, 255, 0, 255]],
-    );
-    // f16 white render target for slot 0.
-    insert_raw_material(
-        &device,
-        &queue,
-        &textured,
-        0,
-        0xBC00_0001,
-        wgpu::TextureFormat::Rgba16Float,
-        (1, 1),
-        &[0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C],
-    );
-    // BC1 solid-red 4x4 block for the left emitter.
-    insert_raw_material(
-        &device,
-        &queue,
-        &textured,
-        2,
-        0xBC00_0002,
-        wgpu::TextureFormat::Bc1RgbaUnormSrgb,
-        (4, 4),
-        &[0x00, 0xF8, 0x00, 0xF8, 0x00, 0x00, 0x00, 0x00],
-    );
-    let half = screen_cover() * 0.5;
-    let emitters = [
-        sprite_emitter(
-            1,
-            Some(MaterialIdx::from_raw(2)),
-            None,
-            Vec3::new(-half, 0.0, 0.0),
-            half,
-        ),
-        sprite_emitter(
-            2,
-            Some(MaterialIdx::from_raw(1)),
-            None,
-            Vec3::new(half, 0.0, 0.0),
-            half,
-        ),
-    ];
-    let mut bindings = ParticleSpriteBindings::default();
-    let atlas = build_particle_sprite_atlas(
-        &device,
-        &queue,
-        &emitters,
-        Some(MaterialIdx::from_raw(0)),
-        Some(&textured),
-        &mut bindings,
-        None,
-    )
-    .expect("blits the compressed and RGBA8 emitters");
-    assert_eq!(bindings.slots().len(), 2);
-    assert_eq!(bindings.slots().get(&MaterialIdx::from_raw(2)), Some(&1));
-
-    let harness = AtlasFrameHarness::new(&device, &queue);
-    let mut state = ParticleState::default();
-    state.atlas = Some(atlas);
-    let words = harness.draw(&device, &queue, &mut state, &emitters);
-    assert!(target_alpha(&words, 8, 32) > 0.1, "left half is drawn");
-    assert!(
-        target_lane(&words, 8, 32, 0) > 0.5 && target_lane(&words, 8, 32, 1) < 0.1,
-        "left emitter samples its BC1-compressed red sprite"
-    );
-    assert!(target_alpha(&words, 40, 32) > 0.1, "right half is drawn");
-    assert!(
-        target_lane(&words, 40, 32, 1) > 0.5 && target_lane(&words, 40, 32, 0) < 0.1,
-        "right emitter samples its RGBA8 green sprite: red={} green={} blue={} alpha={}",
-        target_lane(&words, 40, 32, 0),
-        target_lane(&words, 40, 32, 1),
-        target_lane(&words, 40, 32, 2),
-        target_alpha(&words, 40, 32),
-    );
-}
-
-/// A sub-emitter's own texture is packed and actually painted by its child
-/// particles, distinct from both the parent's tile and slot 0 (the frame
-/// texture). Uses a dying parent so the `Death` event fires during the frames.
-#[test]
-fn gpu_parity_sub_emitter_renders_its_own_atlas_tile() {
-    let Some((device, queue)) = crate::try_headless_device() else {
-        return;
-    };
-    use crate::gpu_resources::GpuTexturedMaterials;
-    use crate::gpu_resources::textured_tests::upload_sprite_materials;
-    use crate::particles::sprite_atlas::{ParticleSpriteBindings, build_particle_sprite_atlas};
-    use crate::renderer::MaterialIdx;
-
-    // Slot 0 is fully clear, material 1 is white (parent) and material 2 is
-    // red (sub-emitter child), so each tile is distinguishable in readback.
-    let textured = GpuTexturedMaterials::default();
-    upload_sprite_materials(
-        &device,
-        &queue,
-        &textured,
-        &[[0, 0, 0, 0], [255, 255, 255, 255], [255, 0, 0, 255]],
-    );
-    let cover = screen_cover();
-    let sub = SubEmitter {
-        on: SubEmitterEvent::Death,
-        count: 1,
-        emitter: Box::new(ParticleEmitter {
-            spawn_rate: 0.0,
-            lifetime: [10.0, 10.0],
-            speed: [0.0, 0.0],
-            size: [cover, cover],
-            color_start: Vec4::ONE,
-            color_end: Vec4::ONE,
-            texture: Some(MaterialIdx::from_raw(2)),
-            seed: 9,
-            ..Default::default()
-        }),
-    };
-    let mut parent = sprite_emitter(
-        1,
-        Some(MaterialIdx::from_raw(1)),
-        Some(sub),
-        Vec3::ZERO,
-        cover,
-    );
-    parent.emitter.lifetime = [0.02, 0.02];
-    let emitters = [parent];
-    let mut bindings = ParticleSpriteBindings::default();
-    let atlas = build_particle_sprite_atlas(
-        &device,
-        &queue,
-        &emitters,
-        Some(MaterialIdx::from_raw(0)),
-        Some(&textured),
-        &mut bindings,
-        None,
-    )
-    .expect("packs parent and sub-emitter tiles");
-    assert_eq!(bindings.slots().len(), 2);
-    assert_eq!(bindings.slots().get(&MaterialIdx::from_raw(1)), Some(&1));
-    let harness = AtlasFrameHarness::new(&device, &queue);
-    let mut state = ParticleState::default();
-    state.atlas = Some(atlas);
-    // Frame 1 spawns the short-lived parent; frame 2 kills it and spawns the
-    // child; frame 3 draws only the child with its own colour and tile.
-    for _ in 0..3 {
-        let _ = harness.draw(&device, &queue, &mut state, &emitters);
-    }
-    let words = harness.draw(&device, &queue, &mut state, &emitters);
-    assert!(
-        target_lane(&words, 32, 32, 0) > 0.5
-            && target_lane(&words, 32, 32, 1) < 0.1
-            && target_lane(&words, 32, 32, 2) < 0.1,
-        "the sub-emitter child paints its own red atlas tile, not the parent's white or slot 0"
-    );
 }

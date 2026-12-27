@@ -2763,14 +2763,14 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-particles"),
         Some("all"),
-        "crates/render/src/shaders/particles_generated.wgsl",
+        "crates/render-particles/src/shader/particles_generated.wgsl",
         "cargo xtask build-shaders --check (particles WGSL drift)",
     );
     check_shader_artifact_listed(
         stages,
         Some("ornis-gpu-particles"),
         Some("all"),
-        "crates/render/src/shaders/particles_msaa_generated.wgsl",
+        "crates/render-particles/src/shader/particles_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (particles 4x WGSL drift)",
         "0:6",
     );

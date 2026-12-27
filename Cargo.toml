@@ -56,6 +56,8 @@ members = [
     "crates/physics",
     "crates/wgpu_backend",
     "crates/audio",
+    "crates/render-core",
+    "crates/render-particles",
     "crates/render",
     "crates/texture",
     "crates/schedule",

@@ -1,0 +1,27 @@
+[package]
+name = "ornis-render-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared foundational render types, shader resource tables, and GPU test bootstrap"
+
+[dependencies]
+wgpu = "31"
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = true }
+
+[features]
+# Headless GPU-gate helpers (`gpu_required`, `headless_device`,
+# `read_bytes_back`). Test-only: production builds never pull the test
+# backend in.
+test-util = ["ornis-wgpu-backend/test-util"]
+
+[dev-dependencies]
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }
+
+[lints]
+workspace = true

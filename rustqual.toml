@@ -137,6 +137,8 @@ paths = [
     "crates/assets/**",
     "crates/animation/**",
     "crates/physics/**",
+    "crates/render-core/**",
+    "crates/render-particles/**",
     "crates/render/**",
     "crates/audio/**",
     "crates/materialx/**",

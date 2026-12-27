@@ -3,13 +3,13 @@
 
 use glam::Vec3;
 
-use crate::particles::EmitterRuntime;
-use crate::particles::ParticleEffect;
-use crate::particles::ParticleEffectEmitter;
-use crate::particles::ParticleEmitter;
-use crate::particles::ParticleSettings;
-use crate::particles::SpawnBatch;
-use crate::particles::reference;
+use crate::EmitterRuntime;
+use crate::ParticleEffect;
+use crate::ParticleEffectEmitter;
+use crate::ParticleEmitter;
+use crate::ParticleSettings;
+use crate::SpawnBatch;
+use crate::reference;
 
 #[test]
 fn repeating_burst_fires_on_the_interval() {

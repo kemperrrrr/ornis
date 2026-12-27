@@ -40,20 +40,21 @@ use super::ParticleBlend;
 use super::ParticleColliderStats;
 use super::ParticleColliders;
 use super::ParticleField;
-use super::ParticleForces;
 use super::ParticleParams;
 use super::ParticleSettings;
 use super::ParticleStyle;
 use super::SUB_EMITTER_OWNER_BASE;
 use super::SpawnBatch;
-use crate::mesh::Mesh;
-use crate::renderer::CameraUniform;
-use crate::renderer::DEFERRED_HDR_FORMAT;
-use crate::renderer::MaterialIdx;
-use crate::renderer::Renderer3D;
-use crate::renderer::read_lock;
-use crate::renderer::write_lock;
-use crate::shaders::particles_generated as shader;
+use ornis_render_core::DEFERRED_HDR_FORMAT;
+use ornis_render_core::MSAA_SAMPLE_COUNT;
+use ornis_render_core::MaterialIdx;
+use ornis_render_core::MeshSlice;
+use ornis_render_core::ResourceKind;
+use ornis_render_core::Vertex;
+use ornis_render_core::bgl_entry;
+use ornis_render_core::compute_pipeline;
+
+use crate::shader;
 
 /// Bytes between uniform parameter blocks: the wgpu default
 /// `min_uniform_buffer_offset_alignment` (256) rounded up to cover the
@@ -137,7 +138,7 @@ const FRAME_BLOCK: usize = 0;
 /// Which HDR layer the billboards composite into: the deferred target (one
 /// premultiplied draw) or the forward target (an additive and an alpha draw).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ParticleLayer {
+pub enum ParticleLayer {
     /// Blend into the deferred HDR layer, weighted `1` by the composite.
     Deferred,
     /// Blend into the forward HDR layer, which the composite multiplies by
@@ -266,17 +267,23 @@ struct SubEmitterFrame {
 /// The camera values the particle kernels read, snapshotted from the camera
 /// uniform.
 #[derive(Clone, Copy)]
-pub(crate) struct ParticleCamera {
-    pub(crate) view_proj: Mat4,
-    pub(crate) inv_view_proj: Mat4,
-    pub(crate) position: Vec3,
-    pub(crate) forward: Vec3,
-    pub(crate) right: Vec3,
-    pub(crate) up: Vec3,
+pub struct ParticleCamera {
+    /// Camera view-projection matrix.
+    pub view_proj: Mat4,
+    /// Inverse view-projection matrix.
+    pub inv_view_proj: Mat4,
+    /// Camera position in world space.
+    pub position: Vec3,
+    /// Normalized camera forward direction.
+    pub forward: Vec3,
+    /// Normalized camera right direction.
+    pub right: Vec3,
+    /// Normalized camera up direction.
+    pub up: Vec3,
     /// World-space eye subtracted from particle positions on the GPU.
-    pub(crate) view_origin: Vec3,
+    pub view_origin: Vec3,
     /// Depth the scene pass cleared to (`1` standard, `0` reverse-Z).
-    pub(crate) depth_clear: f32,
+    pub depth_clear: f32,
 }
 
 impl ParticleCamera {
@@ -285,15 +292,15 @@ impl ParticleCamera {
     /// The basis comes from unprojecting the NDC axes with the inverse
     /// view-projection already on the uniform, so no extra matrix is stored
     /// and the result is right for perspective and orthographic cameras.
-    pub(crate) fn from_uniform(uniform: &CameraUniform) -> Self {
-        let view_proj = Mat4::from_cols_array_2d(&uniform.view_proj);
-        let inv_view_proj = Mat4::from_cols_array_2d(&uniform.inv_view_proj);
-        let position = Vec3::new(
-            uniform.camera_pos[0],
-            uniform.camera_pos[1],
-            uniform.camera_pos[2],
-        );
-        let reverse = uniform.camera_pos[3] < REVERSE_Z_W;
+    pub fn from_matrices(
+        view_proj_cols: [[f32; 4]; 4],
+        inv_view_proj_cols: [[f32; 4]; 4],
+        camera_pos: [f32; 4],
+    ) -> Self {
+        let view_proj = Mat4::from_cols_array_2d(&view_proj_cols);
+        let inv_view_proj = Mat4::from_cols_array_2d(&inv_view_proj_cols);
+        let position = Vec3::new(camera_pos[0], camera_pos[1], camera_pos[2]);
+        let reverse = camera_pos[3] < REVERSE_Z_W;
         let near_z = if reverse { 1.0 } else { 0.0 };
         let far_z = if reverse { HALF_NDC } else { 1.0 };
         let near = inv_view_proj.project_point3(Vec3::new(0.0, 0.0, near_z));
@@ -316,7 +323,7 @@ impl ParticleCamera {
 }
 
 /// GPU resources of one particle list capacity.
-pub(crate) struct ParticleGpu {
+pub struct ParticleGpu {
     capacity: u32,
     /// Parameter blocks per recording slot at creation
     /// (`emitters + FIXED_BLOCKS`, grown when a frame has more emitters).
@@ -506,14 +513,12 @@ impl ParticlePipelines {
         };
         let single = module(shader::wgsl_source(), "particle shader");
         let multisampled = module(
-            shader::wgsl_source_for_samples(crate::renderer::MSAA_SAMPLE_COUNT),
+            shader::wgsl_source_for_samples(MSAA_SAMPLE_COUNT),
             "particle shader 4x",
         );
         let compute = |module: &wgpu::ShaderModule, sample_count: u32| {
             let layout = create_compute_layout(device, sample_count);
-            let pipeline = |label, entry| {
-                crate::auto_exposure::compute_pipeline(device, label, &layout, module, entry)
-            };
+            let pipeline = |label, entry| compute_pipeline(device, label, &layout, module, entry);
             ComputeSet {
                 clear: pipeline("particle clear", shader::CLEAR_ENTRY),
                 simulate: pipeline("particle simulate", shader::SIMULATE_ENTRY),
@@ -569,7 +574,7 @@ impl ParticlePipelines {
         Self {
             compute: [
                 compute(&single, 1),
-                compute(&multisampled, crate::renderer::MSAA_SAMPLE_COUNT),
+                compute(&multisampled, MSAA_SAMPLE_COUNT),
             ],
             draw: [variant(false, &single), variant(true, &multisampled)],
         }
@@ -654,9 +659,9 @@ fn create_compute_layout(device: &wgpu::Device, sample_count: u32) -> wgpu::Bind
     let entries = shader::COMPUTE_RESOURCES
         .iter()
         .map(|resource| {
-            let multisampled = sample_count > 1
-                && matches!(resource.kind, crate::shaders::ResourceKind::TextureDepth);
-            let mut entry = crate::shaders::bgl_entry(resource, multisampled);
+            let multisampled =
+                sample_count > 1 && matches!(resource.kind, ResourceKind::TextureDepth);
+            let mut entry = bgl_entry(resource, multisampled);
             let dynamic = resource.binding == 0;
             if let (
                 true,
@@ -681,9 +686,9 @@ fn create_draw_layout(device: &wgpu::Device, multisampled_depth: bool) -> wgpu::
     let entries = shader::DRAW_RESOURCES
         .iter()
         .map(|resource| {
-            let multisampled = multisampled_depth
-                && matches!(resource.kind, crate::shaders::ResourceKind::TextureDepth);
-            crate::shaders::bgl_entry(resource, multisampled)
+            let multisampled =
+                multisampled_depth && matches!(resource.kind, ResourceKind::TextureDepth);
+            bgl_entry(resource, multisampled)
         })
         .collect::<Vec<_>>();
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -773,7 +778,7 @@ fn create_draw_pipeline(
     });
     // The mesh stage reads the g-buffer's classic vertex layout; the
     // billboard stage takes no vertex buffer.
-    let mesh_buffers = [Some(crate::mesh::Vertex::desc())];
+    let mesh_buffers = [Some(Vertex::desc())];
     let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = match vertex {
         DrawVertex::Billboard | DrawVertex::Trail => &[],
         DrawVertex::Mesh => &mesh_buffers,
@@ -812,7 +817,7 @@ fn create_draw_pipeline(
 /// CPU-side particle state of the renderer: the emitter runtimes, the current
 /// generation's spawn reservations and the lazily created GPU resources.
 #[derive(Default)]
-pub(crate) struct ParticleState {
+pub struct ParticleState {
     /// Generation of the last non-empty emitter list.
     generation: u64,
     /// Generation whose compute was last recorded (one recording per
@@ -844,7 +849,7 @@ pub(crate) struct ParticleState {
     next_slot: usize,
     /// Packed sprite atlas of the frame; `None` uses the single
     /// [`Self::texture`] view (or its white fallback).
-    pub(crate) atlas: Option<ParticleSpriteAtlas>,
+    pub atlas: Option<ParticleSpriteAtlas>,
     /// Host-provided sprite base-colour view; `None` binds the white
     /// fallback.
     texture: Option<wgpu::TextureView>,
@@ -863,7 +868,7 @@ impl ParticleState {
     /// retired, see [`EmitterRuntimes`]); disabled ones keep it but spawn
     /// nothing. An empty enabled set records no work, so the frame stays
     /// bit-identical to one without the pass.
-    pub(crate) fn update(&mut self, emitters: &[EmitterInstance], settings: ParticleSettings) {
+    pub fn update(&mut self, emitters: &[EmitterInstance], settings: ParticleSettings) {
         let present = emitters
             .iter()
             .map(|instance| (instance.entity, instance.slot))
@@ -923,13 +928,13 @@ impl ParticleState {
     }
 
     /// Whether the current generation records any work.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.emitters.is_empty()
     }
 
     /// Whether any drawn source - a top-level emitter or a sub-emitter child -
     /// uses the mesh style (the mesh pipeline is only recorded then).
-    pub(crate) fn draws_mesh(&self) -> bool {
+    pub fn draws_mesh(&self) -> bool {
         self.emitters
             .iter()
             .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Mesh)
@@ -941,7 +946,7 @@ impl ParticleState {
 
     /// Whether any drawn source - a top-level emitter or a sub-emitter child -
     /// uses the billboard style.
-    pub(crate) fn draws_billboard(&self) -> bool {
+    pub fn draws_billboard(&self) -> bool {
         self.emitters
             .iter()
             .any(|emitter| emitter.instance.emitter.style == ParticleStyle::Billboard)
@@ -953,7 +958,7 @@ impl ParticleState {
 
     /// Whether any drawn source blends premultiplied alpha, which needs the
     /// far-to-near sort.
-    pub(crate) fn blends_alpha(&self) -> bool {
+    pub fn blends_alpha(&self) -> bool {
         self.emitters
             .iter()
             .any(|emitter| emitter.instance.emitter.blend == ParticleBlend::Alpha)
@@ -1020,7 +1025,7 @@ impl ParticleState {
 
     /// Sets the sprite base-colour texture and sampler; `None` unbinds them
     /// and the draw uses the white fallback.
-    pub(crate) fn set_texture(
+    pub fn set_texture(
         &mut self,
         texture: Option<wgpu::TextureView>,
         sampler: Option<wgpu::Sampler>,
@@ -1030,13 +1035,13 @@ impl ParticleState {
     }
 
     /// Replaces the analytic collider set the simulate kernel tests.
-    pub(crate) fn set_colliders(&mut self, colliders: ParticleColliders) {
+    pub fn set_colliders(&mut self, colliders: ParticleColliders) {
         self.colliders = colliders;
     }
 
     /// Bounded collider work of the last recording: colliders uploaded, the
     /// drops of the budget, the uploaded bytes and the worst-case query count.
-    pub(crate) fn collider_stats(&self) -> ParticleColliderStats {
+    pub fn collider_stats(&self) -> ParticleColliderStats {
         self.collider_stats
     }
 
@@ -1069,7 +1074,7 @@ impl ParticleState {
     /// emitter instances; `None` draws billboards only).
     // qual:allow(srp, max_parameters=9) reason: "the frame's inputs: device, queue, encoder, camera, depth, target, sample count, layer and the shared mesh"
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record(
+    pub fn record(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1079,7 +1084,7 @@ impl ParticleState {
         target: &wgpu::TextureView,
         sample_count: u32,
         layer: ParticleLayer,
-        mesh: Option<&Mesh>,
+        mesh: Option<MeshSlice<'_>>,
     ) {
         if self.is_empty() {
             return;
@@ -1295,7 +1300,16 @@ fn ensure_linear_sampler(slot: &mut Option<wgpu::Sampler>, device: &wgpu::Device
     if let Some(sampler) = slot {
         return sampler.clone();
     }
-    let sampler = device.create_sampler(&crate::flags::SamplerKind::LinearClamp.descriptor());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("particles linear clamp"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
+    });
     *slot = Some(sampler.clone());
     sampler
 }
@@ -1761,7 +1775,7 @@ fn record_draw(
     sample_count: u32,
     layer: ParticleLayer,
     sprite: &SpriteBinding,
-    mesh: Option<&Mesh>,
+    mesh: Option<MeshSlice<'_>>,
     plan: DrawPlan,
 ) {
     let variant = gpu.pipelines.draw_for(sample_count);
@@ -1844,242 +1858,55 @@ fn record_draw(
     }
 }
 
-impl Renderer3D {
-    /// Replaces the frame's particle emitters and advances their spawn
-    /// accounting by the renderer's measured frame delta
-    /// ([`Renderer3D::set_frame_time`]).
-    /// Call once per frame, after [`Renderer3D::set_camera`] (the pass reads
-    /// the camera uniform for billboarding and depth sorting). An empty list
-    /// disables the pass for the frame, which then records nothing.
-    pub fn set_particles(&self, emitters: &[EmitterInstance], forces: ParticleForces) {
-        let settings = forces.settings(self.frame_dt_seconds());
-        let mut state = write_lock(&self.particle_state);
-        state.update(emitters, settings);
-    }
-
-    /// Replaces the analytic physics colliders the particle simulation tests.
-    ///
-    /// The set is bounded ([`MAX_COLLIDERS`](ornis_gpu_abi::particles::MAX_COLLIDERS)):
-    /// the kernel walks at most that many per particle and the host uploads at
-    /// most `MAX_COLLIDERS · COLLIDER_WORDS · 4` bytes per frame. An empty set
-    /// (the default) disables the physics collision path without touching the
-    /// depth collision. Unlike the depth path, the test is world-space: a
-    /// collider outside the camera still counts.
-    pub fn set_particle_colliders(&self, colliders: &ParticleColliders) {
-        write_lock(&self.particle_state).set_colliders(colliders.clone());
-    }
-
-    /// Bounded collider work of the last recorded particle frame: colliders
-    /// uploaded, budget drops, uploaded bytes and the worst-case query count
-    /// (`list capacity · colliders`). The exact GPU query count is the
-    /// [`QUERY_COUNTER`](ornis_gpu_abi::particles::QUERY_COUNTER) word of the
-    /// counter buffer.
-    pub fn particle_collider_stats(&self) -> ParticleColliderStats {
-        read_lock(&self.particle_state).collider_stats()
-    }
-
-    /// Sets the base-colour texture the particle sprites sample.
-    ///
-    /// `None` unbinds it: the draw binds a white 1x1 fallback and a linear
-    /// clamp sampler, which leaves the plain radial disc bit-identical. The
-    /// ECS path resolves it from [`ParticleTexture`](super::ParticleTexture)
-    /// in `RenderSubmit`.
-    pub fn set_particle_texture(
-        &self,
-        texture: Option<wgpu::TextureView>,
-        sampler: Option<wgpu::Sampler>,
-    ) {
-        write_lock(&self.particle_state).set_texture(texture, sampler);
-    }
-
-    /// Sets the frame's packed sprite atlas for emitters with distinct
-    /// [`ParticleEmitter::texture`](super::ParticleEmitter::texture) values.
-    ///
-    /// `None` restores the single [`Self::set_particle_texture`] path. The
-    /// ECS submit builds the atlas from the frame's material table and calls
-    /// this once per frame; hosts without a material table leave it unset.
-    pub fn set_particle_sprite_atlas(&self, atlas: Option<ParticleSpriteAtlas>) {
-        write_lock(&self.particle_state).atlas = atlas;
-    }
-
-    /// Slot map currently installed in the renderer, for submit tests.
-    #[cfg(test)]
-    pub(crate) fn particle_sprite_atlas_slot_map(
-        &self,
-    ) -> Option<std::collections::HashMap<crate::renderer::MaterialIdx, u32>> {
-        read_lock(&self.particle_state)
-            .atlas
-            .as_ref()
-            .map(|atlas| atlas.slot_map.clone())
-    }
-
-    /// Records one frame of the particle pass into `encoder` for the
-    /// criterion bench: the same record path the frame plan runs, without
-    /// the rest of the frame.
-    ///
-    /// `#[doc(hidden)]`: public only so the bench (a separate crate root
-    /// that never compiles this library under `cfg(test)`) can time it,
-    /// exactly like [`try_headless_device`](crate::try_headless_device).
-    /// Not a stable API.
-    // qual:allow(srp, max_parameters=6) reason: "one argument per frame input: device, queue, encoder, depth, target and the shared mesh"
-    #[cfg(feature = "test-util")]
-    #[doc(hidden)]
-    pub fn record_particles_for_bench(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        depth: &wgpu::TextureView,
-        target: &wgpu::TextureView,
-        mesh: &Mesh,
-    ) {
-        self.render_particles(device, queue, encoder, depth, target, mesh);
-    }
-
-    /// Records the particle simulation and its indirect billboard/mesh draws
-    /// into the deferred HDR layer.
-    ///
-    /// `mesh` is the frame's shared mesh: a mesh-style emitter instances it
-    /// once per particle.
-    ///
-    /// At most four recordings of one generation before a submit keep their
-    /// own parameter blocks; a fifth reuses the oldest (the decal upload
-    /// ring's contract).
-    // qual:allow(srp, max_parameters=6) reason: "one argument per frame input: device, queue, encoder, depth, target and the shared mesh"
-    pub(crate) fn render_particles(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        depth: &wgpu::TextureView,
-        target: &wgpu::TextureView,
-        mesh: &Mesh,
-    ) {
-        self.render_particles_into(
-            device,
-            queue,
-            encoder,
-            depth,
-            target,
-            ParticleLayer::Deferred,
-            mesh,
-        );
-    }
-
-    /// Records the particle simulation and its indirect billboard/mesh draws
-    /// into the forward HDR layer.
-    ///
-    /// At 4x the forward layer is multisampled; its resolve view is the
-    /// single-sample target this pass draws into (the composite samples it
-    /// too), so the draw pipeline stays at one sample.
-    // qual:allow(srp, max_parameters=6) reason: "one argument per frame input: device, queue, encoder, depth, forward target and the shared mesh"
-    pub(crate) fn render_particles_forward(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        depth: &wgpu::TextureView,
-        hdr_fwd: &wgpu::TextureView,
-        mesh: &Mesh,
-    ) {
-        let target = if self.sample_count() > 1 {
-            self.forward_resolve_view().unwrap_or(hdr_fwd)
-        } else {
-            hdr_fwd
-        };
-        self.render_particles_into(
-            device,
-            queue,
-            encoder,
-            depth,
-            target,
-            ParticleLayer::Forward,
-            mesh,
-        );
-    }
-
-    /// Shared body of the two particle draw entry points.
-    // qual:allow(srp, max_parameters=7) reason: "the frame inputs: device, queue, encoder, depth, target, layer and the shared mesh"
-    #[allow(clippy::too_many_arguments)]
-    fn render_particles_into(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        depth: &wgpu::TextureView,
-        target: &wgpu::TextureView,
-        layer: ParticleLayer,
-        mesh: &Mesh,
-    ) {
-        let camera = {
-            let uniform = read_lock(&self.camera_cpu);
-            let mut camera = ParticleCamera::from_uniform(&uniform);
-            if self.camera_relative() {
-                camera.view_origin = self.world_camera_eye().as_vec3();
-            }
-            camera
-        };
-        let sample_count = self.sample_count();
-        let mut state = write_lock(&self.particle_state);
-        state.record(
-            device,
-            queue,
-            encoder,
-            &camera,
-            depth,
-            target,
-            sample_count,
-            layer,
-            Some(mesh),
-        );
-    }
-}
-
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
 impl ParticleGpu {
     /// Ping-pong list `parity` of the last generation.
-    pub(crate) fn list(&self, parity: usize) -> &wgpu::Buffer {
+    pub fn list(&self, parity: usize) -> &wgpu::Buffer {
         &self.lists[parity]
     }
 
     /// Ping-pong list counts.
     // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
-    pub(crate) fn counters(&self) -> &wgpu::Buffer {
+    pub fn counters(&self) -> &wgpu::Buffer {
         &self.counters
     }
 
     /// Draw-indirect record.
     // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
-    pub(crate) fn args(&self) -> &wgpu::Buffer {
+    pub fn args(&self) -> &wgpu::Buffer {
         &self.args
     }
 
     /// Event ring of the last recording.
     // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
-    pub(crate) fn events(&self) -> &wgpu::Buffer {
+    pub fn events(&self) -> &wgpu::Buffer {
         &self.events
     }
 
     /// List capacity in records.
     // qual:allow(dry, boilerplate) reason: "a test accessor over a private field; the field stays private to the pass"
-    pub(crate) fn capacity(&self) -> u32 {
+    pub fn capacity(&self) -> u32 {
         self.capacity
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
 impl ParticleState {
     /// GPU resources of the last generation, if any.
-    pub(crate) fn gpu(&self) -> Option<&ParticleGpu> {
+    pub fn gpu(&self) -> Option<&ParticleGpu> {
         self.gpu.as_ref()
     }
 
     /// List half the last recording wrote (`1 - parity`).
+    #[cfg(test)]
     pub(crate) fn written_list(&self) -> usize {
         1 - self.parity
     }
 
     /// Whether the ribbon draw stays enabled (see [`Self::trail`]).
+    #[cfg(test)]
     pub(crate) fn draws_trail(&self) -> bool {
         self.trail
     }

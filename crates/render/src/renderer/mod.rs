@@ -266,7 +266,7 @@ pub struct CameraUniform {
 ///   count for its geometry layers (sampling the single-sample resolves
 ///   owned here — see [`Renderer3D::forward_resolve_view`]): every
 ///   pipeline's `multisample.count` matches its attachments.
-pub const MSAA_SAMPLE_COUNT: u32 = 4;
+pub use ornis_render_core::MSAA_SAMPLE_COUNT;
 
 /// Single-sample count: the default everywhere (headless gates, plan pool,
 /// shadow maps, fullscreen passes) and the documented fallback when the
@@ -282,7 +282,7 @@ pub const SINGLE_SAMPLE_COUNT: u32 = 1;
 /// becomes a hard white pixel and a walking normal quantizes into a
 /// whole-body flicker. The composite still tonemaps once into the
 /// swapchain.
-pub const DEFERRED_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub use ornis_render_core::DEFERRED_HDR_FORMAT;
 
 /// Clamps a requested sample count to the supported set (`{1, 4}`):
 /// [`MSAA_SAMPLE_COUNT`] passes through, anything else (including 0, 2, 8)

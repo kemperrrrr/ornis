@@ -1792,7 +1792,7 @@ fn particle_effect_round_trips_through_ron() {
                         size: 0.1,
                         color: Vec4::new(1.0, 0.5, 0.0, 1.0),
                     }],
-                    texture: Some(crate::renderer::MaterialIdx::from_raw(3)),
+                    texture: Some(ornis_render_core::MaterialIdx::from_raw(3)),
                     seed: 7,
                     sub_emitter: Some(SubEmitter {
                         on: SubEmitterEvent::Death,
@@ -1838,7 +1838,7 @@ fn particle_effect_round_trips_through_ron() {
     assert_eq!(back, effect.sanitized());
     assert_eq!(
         back.emitters[0].emitter.texture,
-        Some(crate::renderer::MaterialIdx::from_raw(3))
+        Some(ornis_render_core::MaterialIdx::from_raw(3))
     );
 }
 

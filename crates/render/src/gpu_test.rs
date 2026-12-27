@@ -9,30 +9,7 @@
 //! request actually reaches lavapipe / MoltenVK instead of being masked by a
 //! hard-coded all-backends instance.
 
-use wgpu::Features;
-
-pub use ornis_wgpu_backend::test_gpu::adapter;
-
-/// A cached device for `wanted` features (intersected with the adapter's)
-/// and the requested limits, or the request error.
-///
-/// `raise_storage_limit` widens `max_storage_buffer_binding_size` to the
-/// adapter's own maximum for kernels binding more than
-/// `Limits::default()` allows; the shared cache keys the full limit set.
-pub fn device(
-    wanted: Features,
-    raise_storage_limit: bool,
-) -> Result<(wgpu::Device, wgpu::Queue), String> {
-    let limits = if raise_storage_limit {
-        wgpu::Limits {
-            max_storage_buffer_binding_size: adapter()?.limits().max_storage_buffer_binding_size,
-            ..wgpu::Limits::default()
-        }
-    } else {
-        wgpu::Limits::default()
-    };
-    ornis_wgpu_backend::test_gpu::device(wanted, limits)
-}
+pub use ornis_render_core::gpu_test::{adapter, device};
 
 /// Records a one-workgroup timestamp bracket around a GPU measurement.
 /// The end of the leading bracket and start of the trailing bracket delimit

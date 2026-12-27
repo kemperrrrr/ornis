@@ -41,7 +41,7 @@ use ornis_gpu_abi::particles::TRAIL_WORDS;
 use ornis_gpu_abi::particles::TRAIL_WORDS_PER_POINT;
 use ornis_gpu_abi::particles::UNIT_SCALE;
 
-use crate::particles::{
+use crate::{
     EmitterRuntime, LookCurve, ParticleColliders, ParticleCollision, ParticleCurveKey,
     ParticleEmitter, ParticleField, ParticleSettings,
 };
