@@ -430,6 +430,7 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
     // of it or evicted around it), so the far move can only load its
     // coarse clusters by evicting fine ones.
     let budget = need_close;
+    eprintln!("paged gate bands: near {need_near}B close {need_close}B total {total}B");
     assert!(
         need_near > 0 && need_close >= need_near && budget < total,
         "bands fit a streaming budget: near {need_near}B, close {need_close}B of {total}B"
@@ -467,6 +468,13 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
             renderer.set_camera(&queue, &vp.to_cols_array_2d(), eye.to_array());
         }
         let plan = apply_paged_plan(&paged, &bench, *vp, *eye, &mut tracker);
+        eprintln!(
+            "paged gate {label}: load {} evict {} resident {}B budget {}B",
+            plan.load.len(),
+            plan.evict.len(),
+            tracker.resident_bytes(),
+            tracker.budget_bytes()
+        );
         if step > 0 {
             assert!(
                 !plan.load.is_empty(),
