@@ -287,7 +287,82 @@ pub(crate) fn normalized_disambiguator_end(bytes: &[u8], at: usize) -> Option<us
 /// without parsing the rest of the symbol, which is why this is not a
 /// demangler: only the tail is needed, and a name that is not mangled has no
 /// such production and is returned whole by the caller.
+///
+/// The tail is found by scanning backwards for a digit run that ends with
+/// the tail's length, but a match only counts when the digits start at a
+/// production boundary the left-to-right walk in `tiling_boundaries` actually
+/// lands on. A crate hash is base-62 text (`hEXr42qLEY2`): the `42` inside it
+/// equals the length of the long suffix after it, so an unguarded scan
+/// returned that suffix as the segment and the `gpu_dot3_xyz` import never
+/// matched. Names the walk cannot tile fall back to the scan alone, which
+/// keeps its previous answers for them.
 fn segment(symbol: &str) -> Option<&str> {
+    let boundaries = tiling_boundaries(symbol);
+    segment_backward(symbol, &boundaries).or_else(|| segment_backward(symbol, &[]))
+}
+
+/// Production boundaries a left-to-right walk of a v0 symbol lands on.
+///
+/// `Cs<base62>_` crate disambiguators, bare `s<base62>_` impl disambiguators
+/// and `B<base62>_` path references are consumed whole, so their digits are
+/// never read as a length prefix; a `<length><identifier>` production
+/// records its starting position and is jumped over, so digits inside an
+/// identifier are not read as one either. This is the same walking
+/// discipline `stable_v0` uses, kept separate because the two passes need
+/// different things from it.
+fn tiling_boundaries(symbol: &str) -> Vec<usize> {
+    let bytes = symbol.as_bytes();
+    let mut boundaries = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let tag = match bytes[at] {
+            b'C' if bytes.get(at + 1) == Some(&b's') => 2,
+            b's' => 1,
+            _ => 0,
+        };
+        let mut end = at + tag;
+        while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        if tag > 0 && end > at + tag && bytes.get(end) == Some(&b'_') {
+            at = end + 1;
+            continue;
+        }
+        if bytes[at] == b'B' && end > at + 1 && bytes.get(end) == Some(&b'_') {
+            at = end + 1;
+            continue;
+        }
+        if bytes[at].is_ascii_digit() {
+            let mut digits_end = at;
+            while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
+            }
+            let length = symbol[at..digits_end].parse::<usize>().unwrap_or(0);
+            let production_end = digits_end.saturating_add(length);
+            if length > 0
+                && production_end <= bytes.len()
+                && bytes[digits_end..production_end]
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                boundaries.push(at);
+                at = production_end;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    boundaries
+}
+
+/// The backward scan itself: the longest tail whose preceding digit run ends
+/// with the tail's length. The run may continue into the previous production
+/// (`…2M413normal_matrix`: the run is `413`, the length prefix is its `13`
+/// suffix), so every suffix of the run is tried; with `boundaries` non-empty
+/// a suffix only counts when it starts at a walked boundary, and empty
+/// boundaries accept any start.
+fn segment_backward(symbol: &str, boundaries: &[usize]) -> Option<&str> {
+    let bytes = symbol.as_bytes();
     for length in (1..=symbol.len()).rev() {
         let start = symbol.len() - length;
         let candidate = &symbol[start..];
@@ -297,17 +372,16 @@ fn segment(symbol: &str) -> Option<&str> {
         {
             break;
         }
-        let prefix = &symbol[..start];
-        let digits: String = prefix
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        if !digits.is_empty() && digits.parse::<usize>() == Ok(length) {
-            return Some(candidate);
+        let mut run_start = start;
+        while run_start > 0 && bytes[run_start - 1].is_ascii_digit() {
+            run_start -= 1;
+        }
+        for split in run_start..start {
+            if symbol[split..start].parse::<usize>() == Ok(length)
+                && (boundaries.is_empty() || boundaries.contains(&split))
+            {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -399,6 +473,31 @@ mod tests {
             imported("_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi21texture_load_2d_f32x4"),
             "texture_load_2d_f32x4",
             "a segment without the `import_` prefix is not an import name"
+        );
+    }
+
+    /// A digit run inside the base-62 crate hash is not a length prefix: in
+    /// `hEXr42qLEY2` the `42` equals the 42 characters after it, and an
+    /// unguarded backward scan returned that whole suffix as the segment, so
+    /// the `gpu_dot3_xyz` import never matched and entries calling it failed
+    /// to translate.
+    #[test]
+    fn a_digit_run_in_the_crate_hash_is_not_a_length_prefix() {
+        assert_eq!(
+            imported("_RNvNtCshEXr42qLEY2_16ornis_gpu_shader3abi12gpu_dot3_xyz"),
+            "gpu_dot3_xyz"
+        );
+    }
+
+    /// Production boundaries are walked, not guessed: a path through a
+    /// `B<base62>_` reference keeps its final identifier even though the
+    /// digit run before it (`413`) continues into the previous production's
+    /// last digit.
+    #[test]
+    fn a_referenced_paths_final_identifier_survives_the_scan() {
+        assert_eq!(
+            imported("_RNvMs_NtCs7qzl3DdH8fB_12ornis_gpu_ik4mathNtB5_2M413normal_matrix"),
+            "normal_matrix"
         );
     }
 
