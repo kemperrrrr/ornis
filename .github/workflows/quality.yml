@@ -448,12 +448,6 @@ jobs:
           ulimit -c unlimited || echo "ulimit -c unlimited refused (limit: $(ulimit -c))"
           cargo xtask quality --ci --only test,test-render,test-lockfree 2>&1 | tee target/quality-test.log
 
-      - name: TEMP paged gate diagnostics
-        if: always()
-        shell: bash
-        run: |
-          grep -h "paged gate" target/quality-test.log | while IFS= read -r line; do echo "::error title=paged-gate-diag::$line"; done || true
-
       # Best effort only: missing cores, gdb or symbols just shorten the
       # report, they never fail the job (#410). A core exists only when a
       # native crash happened, so this normally prints "no core file".
