@@ -355,6 +355,8 @@ struct PagedGate<'a> {
     vp_far: Mat4,
     /// The near eye (the reload phase's camera).
     eye_near: Vec3,
+    /// The DAG's cluster count (its `lods` are crate-private).
+    cluster_count: u32,
 }
 
 /// Applies one residency step's `demanded` clusters to `renderer`:
@@ -439,7 +441,7 @@ fn evict_spare_and_reload(
         .filter(|c| !gate.demanded_far.contains(c))
         .map(|&c| payload_bytes(gate.dag, c))
         .sum();
-    let spare = (0..gate.dag.lods.len() as u32)
+    let spare = (0..gate.cluster_count)
         .find(|&c| !tracker.is_resident(c) && payload_bytes(gate.dag, c) > 0)
         .expect("a cluster is non-resident under the close budget");
     let spare_bytes = payload_bytes(gate.dag, spare);
@@ -572,6 +574,7 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
         vp_near,
         vp_far,
         eye_near,
+        cluster_count: u32::try_from(set.meshlets.len()).expect("the DAG's clusters fit u32"),
     };
     let mut tracker = ResidencyTracker::new(budget);
 
