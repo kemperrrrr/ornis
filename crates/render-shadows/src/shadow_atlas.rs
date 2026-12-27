@@ -12,7 +12,7 @@
 //! atlas sample is not continuous across a cube edge (#161): the seam is
 //! about one texel, where the legacy cube sampler would filter across.
 
-use super::shadows::CUBE_FACE_COUNT;
+use crate::math::CUBE_FACE_COUNT;
 
 /// Square tile sides the packer may assign, largest first.
 pub const ATLAS_TILE_SIZES: [u32; 5] = [2048, 1024, 512, 256, 128];
@@ -82,7 +82,7 @@ pub struct AtlasRequest {
 
 /// One depth draw into the atlas.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct AtlasGpuDraw {
+pub struct AtlasGpuDraw {
     /// Index into the scene light slice.
     pub id: u64,
     /// Light-space clip matrix for this tile.
@@ -96,7 +96,7 @@ pub(super) struct AtlasGpuDraw {
 }
 
 /// How many atlas draws the renderer keeps VP buffers for.
-pub(super) const MAX_ATLAS_DRAWS: usize = 128;
+pub const MAX_ATLAS_DRAWS: usize = 128;
 
 /// A square already placed in the atlas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,7 +178,7 @@ pub fn plan_atlas(
 
 /// [`plan_atlas`] that also refuses a light whose tiles would not all fit
 /// in `max_tiles`. A point is six draws: it is packed whole or dropped.
-pub(super) fn plan_atlas_limited(
+pub fn plan_atlas_limited(
     requests: &[AtlasRequest],
     side: u32,
     memory: &mut AtlasMemory,
@@ -338,7 +338,7 @@ fn pack(
     pack::pack_tiles(side, sized, max_tiles)
 }
 
-pub(super) use pack::{requests_from_lights, stamp_vps};
+pub use pack::{requests_from_lights, stamp_vps};
 
 #[cfg(test)]
 mod tests {
@@ -431,7 +431,7 @@ mod tests {
             tiles[0].rect.x + tiles[0].rect.size + ATLAS_GUTTER
         );
         let vps: Vec<_> = (0..CUBE_FACE_COUNT)
-            .map(|face| super::super::shadows::point_cube_face_vp([1.0, 2.0, 3.0], 10.0, face))
+            .map(|face| crate::math::point_cube_face_vp([1.0, 2.0, 3.0], 10.0, face))
             .collect();
         assert!(vps.windows(2).all(|pair| pair[0] != pair[1]));
     }

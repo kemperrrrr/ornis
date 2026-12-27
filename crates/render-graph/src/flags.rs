@@ -7,7 +7,7 @@
 //! conversions so existing tests and call sites migrate incrementally.
 
 /// Read/write access to a frame resource (typed replacement for
-/// [`crate::system::AccessDesc`] `write: bool`).
+/// `AccessDesc` `write: bool`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Access {
     /// Sample the resource's contents; never creates the texture.

@@ -17,6 +17,8 @@ ornis-render-sky = { path = "../render-sky", version = "0.1.0" }
 ornis-render-textures = { path = "../render-textures", version = "0.1.0" }
 ornis-render-shaders = { path = "../render-shaders", version = "0.1.0" }
 ornis-render-animation = { path = "../render-animation", version = "0.1.0" }
+ornis-render-shadows = { path = "../render-shadows", version = "0.1.0" }
+ornis-render-graph = { path = "../render-graph", version = "0.1.0" }
 ornis-texture = { path = "../texture", version = "0.1.0" }
 wgpu = "31"
 naga = { version = "31", features = ["wgsl-out"] }

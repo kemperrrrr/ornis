@@ -12,7 +12,7 @@
 //! The resource table below is still the single source of truth for the bind
 //! group layout, and it matches the `#[gpu(...)]` attributes in the kernel.
 
-use super::{Resource, ResourceKind};
+use ornis_render_core::{Resource, ResourceKind};
 
 /// Vertex entry point of the translated module.
 pub const VS_ENTRY: &str = "vs_main";
@@ -91,11 +91,19 @@ mod tests {
         // The module keeps the IR's declaration order, so the entries are
         // matched by name and stage rather than by position.
         assert_eq!(
-            super::super::entry_stage(&module, VS_ENTRY),
+            module
+                .entry_points
+                .iter()
+                .find(|e| e.name == VS_ENTRY)
+                .map(|e| e.stage),
             Some(naga::ShaderStage::Vertex)
         );
         assert_eq!(
-            super::super::entry_stage(&module, FS_ENTRY),
+            module
+                .entry_points
+                .iter()
+                .find(|e| e.name == FS_ENTRY)
+                .map(|e| e.stage),
             Some(naga::ShaderStage::Fragment)
         );
         assert_eq!(module.entry_points.len(), 2);
@@ -105,7 +113,11 @@ mod tests {
     #[test]
     fn composite_resources_cover_shader_and_layout() {
         let module = naga::front::wgsl::parse_str(&wgsl_source()).expect("parse");
-        let bindings = super::super::declared_bindings(&module);
+        let bindings: std::collections::BTreeSet<(u32, u32)> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, v)| v.binding.as_ref().map(|b| (b.group, b.binding)))
+            .collect();
         assert_eq!(COMPOSITE_RESOURCES.len(), 4);
         for resource in COMPOSITE_RESOURCES {
             assert!(

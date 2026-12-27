@@ -10,17 +10,17 @@
 // clippy gate in `dead_code`. Native clippy still reports real dead code;
 // wasm-only items are rare enough to review by hand.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+/// Client-side orbit camera and backend-neutral input consumer.
+pub use ornis_render_graph::camera;
 /// Anti-aliasing: the mode selection, the temporal jitter and the CPU
 /// reference of the resolve kernels (TAA, FXAA, SMAA).
-pub mod antialias;
+pub use ornis_render_postfx::antialias;
 /// Screen-space ambient occlusion (classic SSAO plus GTAO).
-pub mod ao;
+pub use ornis_render_postfx::ao;
 /// GPU eye adaptation (auto-exposure) from a log-luminance histogram of
 /// the lit HDR target: the histogram compute pass, the adapted exposure
 /// the composite reads, and the manual/auto [`auto_exposure::ExposureMode`].
 pub use ornis_render_postfx::auto_exposure;
-/// Client-side orbit camera and backend-neutral input consumer.
-pub mod camera;
 /// The LOD cut through a cluster DAG on the GPU (#385): per (instance,
 /// cluster) the Nanite-style error test of `ornis_assets::cluster_dag`.
 pub mod cluster_lod;
@@ -28,13 +28,13 @@ pub mod cluster_lod;
 /// white balance, lift/gamma/gain, contrast, saturation and vignette.
 pub use ornis_render_postfx::color_grading;
 /// Final PBR/UI blend pass (legacy path).
-pub mod composite;
+pub use ornis_render_postfx::composite;
 /// Dynamic CPU bounding-volume hierarchy ([`cull_bvh::CullBvh`]) and shared
 /// visibility queries for camera, shadow, and probe culling.
 pub mod cull_bvh;
 /// Immediate-mode debug geometry (#163): lines, AABBs, spheres and
 /// frusta queued from any code and drained once per frame by the renderer.
-pub mod debug_draw;
+pub use ornis_render_graph::debug_draw;
 /// Projected decals: oriented boxes painted into the deferred g-buffer.
 pub mod decal;
 /// Distance and screen-size culling of the camera view (#233), off by
@@ -43,7 +43,7 @@ pub mod detail_cull;
 /// Shared ECS-to-render extraction and logical render-world frame host.
 pub mod extraction;
 /// Typed replacements for `bool`/`u32` frame-plan flags.
-pub mod flags;
+pub use ornis_render_graph::flags;
 /// wgpu executor mapping plan slots to textures and running passes.
 pub mod frame_exec;
 /// Typed pass implementations wired into the frame plan.
@@ -82,10 +82,10 @@ pub mod gpu_resources;
 pub mod gpu_test;
 /// GPU IK → FK → joint palette compute pass (issue #381).
 pub use ornis_render_animation::ik;
+/// Reverse-Z, infinite far planes, and camera-relative matrices (#156).
+pub use ornis_render_graph::large_world;
 /// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
 pub use ornis_render_sky::ibl;
-/// Reverse-Z, infinite far planes, and camera-relative matrices (#156).
-pub mod large_world;
 mod legacy_tangent;
 /// Typed directional light spawned into a world light rig.
 pub mod light;
@@ -116,7 +116,7 @@ pub use ornis_render_recording as recording;
 /// Backend-neutral rendering trait plus its factory.
 pub mod render_backend;
 /// Camera output textures and multi-camera draw order (render to texture).
-pub mod render_targets;
+pub use ornis_render_graph::render_targets;
 /// The deferred [`renderer::Renderer3D`] and its passes.
 pub mod renderer;
 /// E1 (S5e) bridge: frame passes projected as ordinary core `Schedule`
@@ -145,12 +145,12 @@ pub use ornis_render_textures::textures;
 /// 2D tile maps: layered grids over one tile set with partial updates and
 /// streaming visible-window geometry.
 pub mod tilemap;
+/// Transient pool — the dynamic half of the dissolved frame-plan shell
+/// (d2): declaration snapshots compile into shared layouts here.
+pub use ornis_render_graph::transient_pool;
 /// Shared inset math of sprite-frame and tile UV rectangles.
 /// Shared CPU texture representations used by import and rendering.
 pub use ornis_texture::{Ktx2Image, TextureEncoding, TextureImage};
-/// Transient pool — the dynamic half of the dissolved frame-plan shell
-/// (d2): declaration snapshots compile into shared layouts here.
-pub mod transient_pool;
 
 pub use antialias::{
     AaWiring, AntiAliasMode, EdgeFilterSettings, JitterSequence, MotionValidity, TaaSettings,

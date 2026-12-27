@@ -5,11 +5,11 @@
 //! UI bytes to linear light first (see the WGSL comment) so the hardware's
 //! single OETF re-encode lands on the correct value.
 
-//! Legacy composite is now served via Rust→WGSL: see `crate::shaders::composite_generated`.
+//! Legacy composite is now served via Rust→WGSL: see `ornis_render_shaders::composite_generated`.
 
 /// WGSL source for the composite pass, generated from Rust (single source of truth).
 fn composite_shader_source() -> String {
-    crate::shaders::composite_generated::wgsl_source()
+    crate::composite_generated::wgsl_source()
 }
 
 /// Final full-screen pass blending the lit PBR image with the 2D UI layer.
@@ -33,9 +33,9 @@ impl CompositePass {
 
         // Layout entries come from the pass resource table.
         let bgl_entries: Vec<wgpu::BindGroupLayoutEntry> =
-            crate::shaders::composite_generated::COMPOSITE_RESOURCES
+            crate::composite_generated::COMPOSITE_RESOURCES
                 .iter()
-                .map(|r| crate::shaders::bgl_entry(r, false))
+                .map(|r| ornis_render_core::bgl_entry(r, false))
                 .collect();
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("composite bind group layout"),
@@ -53,13 +53,13 @@ impl CompositePass {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some(crate::shaders::composite_generated::VS_ENTRY),
+                entry_point: Some(crate::composite_generated::VS_ENTRY),
                 buffers: &[],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some(crate::shaders::composite_generated::FS_ENTRY),
+                entry_point: Some(crate::composite_generated::FS_ENTRY),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: surface_format,
                     blend: Some(wgpu::BlendState::REPLACE),
@@ -88,7 +88,7 @@ impl CompositePass {
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("composite sampler"),
-            ..crate::flags::SamplerKind::LinearClamp.descriptor()
+            ..ornis_render_core::SamplerKind::LinearClamp.descriptor()
         });
 
         Self {
@@ -110,8 +110,8 @@ impl CompositePass {
         pbr_texture: &wgpu::TextureView,
         ui_texture: &wgpu::TextureView,
     ) {
-        let Some(entries) = crate::shaders::bind_group_entries(
-            &crate::shaders::composite_generated::COMPOSITE_RESOURCES,
+        let Some(entries) = ornis_render_core::bind_group_entries(
+            &crate::composite_generated::COMPOSITE_RESOURCES,
             |r| match r.name {
                 "pbr_tex" => Some(wgpu::BindingResource::TextureView(pbr_texture)),
                 "pbr_sampler" => Some(wgpu::BindingResource::Sampler(&self.sampler)),
@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn composite_shader_validates_with_naga() {
-        let source = crate::shaders::composite_generated::wgsl_source();
+        let source = crate::composite_generated::wgsl_source();
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("composite shader must parse: {e}"));
         let mut validator = naga::valid::Validator::new(
@@ -188,7 +188,7 @@ mod tests {
     /// Shared bootstrap: one cached instance/adapter per process and
     /// serialized device creation (issue #143).
     fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        crate::try_headless_device()
+        ornis_render_core::gpu_test::try_headless_device()
     }
 
     fn solid_texture(

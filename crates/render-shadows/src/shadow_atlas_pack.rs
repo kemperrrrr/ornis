@@ -209,7 +209,7 @@ pub(super) fn stats_of(tiles: &[AtlasTile], dropped: u32, side: u32) -> AtlasSta
 /// on the cascade. A directional without CSM, inside the window, is packed
 /// here. Stamps stay zero: the cache is opt-in, and the caller writes the
 /// view-projection hash when it is on.
-pub(crate) fn requests_from_lights(
+pub fn requests_from_lights(
     lights: &[LightDesc],
     camera: [f32; 3],
     viewport_height: u32,
@@ -306,7 +306,7 @@ fn project_influence(
 /// Hashing the matrix keeps the cache in step with range, cone angle,
 /// direction and the camera fit. A zero hash becomes 1 so the caller can
 /// still use 0 to mean "always redraw".
-pub(crate) fn stamp_vps(vps: &[[[f32; 4]; 4]], caster: u64) -> u64 {
+pub fn stamp_vps(vps: &[[[f32; 4]; 4]], caster: u64) -> u64 {
     let mut hash = FNV_OFFSET ^ caster;
     for vp in vps {
         for column in vp {

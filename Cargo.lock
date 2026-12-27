@@ -4640,10 +4640,12 @@ dependencies = [
  "ornis-render-2d",
  "ornis-render-animation",
  "ornis-render-core",
+ "ornis-render-graph",
  "ornis-render-particles",
  "ornis-render-postfx",
  "ornis-render-recording",
  "ornis-render-shaders",
+ "ornis-render-shadows",
  "ornis-render-sky",
  "ornis-render-textures",
  "ornis-schedule",
@@ -4708,6 +4710,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-render-graph"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-assets",
+ "ornis-core",
+ "ornis-render-core",
+ "ornis-render-textures",
+ "ornis-schedule",
+ "wgpu",
+]
+
+[[package]]
 name = "ornis-render-particles"
 version = "0.1.0"
 dependencies = [
@@ -4731,6 +4746,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "naga",
+ "ornis-core",
  "ornis-gpu-abi",
  "ornis-macros",
  "ornis-render-core",
@@ -4770,6 +4786,19 @@ dependencies = [
  "ornis-render-postfx",
  "ornis-render-sky",
  "ornis-render-textures",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-shadows"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "ornis-assets",
+ "ornis-core",
+ "ornis-gpu-pbr",
+ "ornis-texture",
  "wgpu",
 ]
 

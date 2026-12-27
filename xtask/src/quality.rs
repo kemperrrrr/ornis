@@ -2372,7 +2372,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-composite"),
         Some("all"),
-        "crates/render-shaders/src/composite_generated.wgsl",
+        "crates/render-postfx/src/composite_generated.wgsl",
         "cargo xtask build-shaders --check (composite WGSL drift)",
     );
     check_shader_artifact(

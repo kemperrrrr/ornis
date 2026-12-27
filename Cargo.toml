@@ -65,6 +65,8 @@ members = [
     "crates/render-textures",
     "crates/render-shaders",
     "crates/render-animation",
+    "crates/render-shadows",
+    "crates/render-graph",
     "crates/render",
     "crates/texture",
     "crates/schedule",

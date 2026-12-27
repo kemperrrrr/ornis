@@ -55,7 +55,8 @@ pub fn format_bytes_per_pixel(format: wgpu::TextureFormat) -> u32 {
 }
 
 /// Builds the actionable budget error: top slots by bytes.
-pub(crate) fn budget_exceeded(budget: u64, required: u64, layout: &FrameLayout) -> BudgetExceeded {
+/// Constructs a [`BudgetExceeded`] error from a compiled layout.
+pub fn budget_exceeded(budget: u64, required: u64, layout: &FrameLayout) -> BudgetExceeded {
     let mut slots: Vec<&PoolSlot> = layout.slots.iter().collect();
     slots.sort_by_key(|s| std::cmp::Reverse(slot_bytes(s, layout.surface_size)));
     let offenders = slots
@@ -296,19 +297,25 @@ pub struct PassLayout {
 /// Result of compiling a `PoolInput` — the computed frame layout.
 #[derive(Debug, Clone)]
 pub struct FrameLayout {
-    pub(crate) surface_size: (u32, u32),
+    /// Surface dimensions used to resolve relative texture sizes.
+    pub surface_size: (u32, u32),
     /// Passes in execution order (insertion order, disabled passes dropped).
-    pub(crate) passes: Vec<PassLayout>,
+    /// Enabled passes in topological execution order.
+    pub passes: Vec<PassLayout>,
     /// Resources (parallel to the registry's declaration order).
-    pub(crate) resources: Vec<ResourceLayout>,
+    /// Per-resource lifetimes and assigned pool slots.
+    pub resources: Vec<ResourceLayout>,
     /// Pool slots.
-    pub(crate) slots: Vec<PoolSlot>,
+    /// Physical texture slots allocated by the pool.
+    pub slots: Vec<PoolSlot>,
     /// Live resources per pass (by index into `passes`).
-    pub(crate) pass_alive: Vec<Vec<ResourceId>>,
+    /// Resources alive at each pass index.
+    pub pass_alive: Vec<Vec<ResourceId>>,
     /// Parallel execution levels (bitset plan via `ornis-schedule`),
     /// computed once per build and cached in the layout (audit §4.3 —
     /// no recomputation per `levels()` call).
-    pub(crate) levels: Vec<Vec<usize>>,
+    /// Parallel execution levels (indices into `passes`).
+    pub levels: Vec<Vec<usize>>,
 }
 
 impl FrameLayout {
@@ -448,7 +455,7 @@ impl FrameLayout {
 /// `Forward<OwnsDepth>` — reads its own cleared depth), as in core.
 /// Debug-only: compiled out in release.
 #[cfg(debug_assertions)]
-pub(crate) fn assert_pass_access_declared(layout: &FrameLayout, pass_index: usize, id: ResourceId) {
+pub fn assert_pass_access_declared(layout: &FrameLayout, pass_index: usize, id: ResourceId) {
     let pass = &layout.passes[pass_index];
     let declared =
         pass.reads.contains(&id) || pass.writes.iter().any(|(written, _)| *written == id);
@@ -526,8 +533,10 @@ impl std::fmt::Display for BudgetExceeded {
 /// A declared resource, as seen by the pool compiler: name, spec, and
 /// the import/external flags that shape validation and slot assignment.
 #[derive(Debug, Clone)]
-pub(crate) struct ResourceNode {
+pub struct ResourceNode {
+    /// Logical name of the resource.
     pub name: ResourceName,
+    /// Texture specification (format, size policy, sample count).
     pub spec: TextureSpec,
     /// Imported (external) resource: the "first touch must be a write"
     /// rule does not apply.
@@ -536,7 +545,7 @@ pub(crate) struct ResourceNode {
     /// never pooled, `slot` is always `None`.
     pub external: bool,
     /// MSAA-eligible typed resource (see
-    /// [`crate::system::FrameResource::multisampled`]): [`SystemSet::set_sample_count`](crate::system::SystemSet::set_sample_count)
+    /// `FrameResource::multisampled`): `SystemSet::set_sample_count`
     /// rewrites `spec.samples` in place for these. Imperative specs stay
     /// caller-owned (`false`).
     pub multisampled: bool,
@@ -551,10 +560,14 @@ impl ResourceNode {
 
 /// A declared pass, as seen by the pool compiler.
 #[derive(Debug, Clone)]
-pub(crate) struct PassNode {
+pub struct PassNode {
+    /// Logical name of the pass.
     pub name: PassName,
+    /// Resources read by this pass.
     pub reads: Vec<ResourceId>,
+    /// Resources written by this pass, with optional clear colour.
     pub writes: Vec<(ResourceId, Option<wgpu::Color>)>,
+    /// Whether this pass is enabled (`false` culls it from the layout).
     pub enabled: bool,
 }
 
@@ -575,11 +588,16 @@ impl PassNode {
 /// the d3 consolidation); the pool only borrows them for the duration
 /// of the compile.
 #[derive(Debug)]
-pub(crate) struct PoolInput<'a> {
+pub struct PoolInput<'a> {
+    /// Declared resource nodes.
     pub resources: &'a [ResourceNode],
+    /// Declared pass nodes.
     pub passes: &'a [PassNode],
+    /// Explicit ordering edges `(before, after)`.
     pub ordering: &'a [(PassId, PassId)],
+    /// Surface dimensions in pixels.
     pub surface_size: (u32, u32),
+    /// Memory budget for pooled textures.
     pub budget: Budget,
 }
 
@@ -802,7 +820,7 @@ impl TransientPool {
     ///
     /// Returns [`BudgetExceeded`] when the compiled pool does not fit
     /// `input.budget`; nothing is cached in that case.
-    pub(crate) fn ensure(
+    pub fn ensure(
         &mut self,
         generation: u64,
         input: &PoolInput<'_>,
@@ -826,7 +844,7 @@ impl TransientPool {
     }
 
     /// The memoized snapshot, if any (set by the last successful [`TransientPool::ensure`]).
-    pub(crate) fn cached(&self) -> Option<&Arc<FrameLayout>> {
+    pub fn cached(&self) -> Option<&Arc<FrameLayout>> {
         self.cached.as_ref().map(|(_, layout)| layout)
     }
 
@@ -859,7 +877,6 @@ mod tests {
     //! drive `TransientPool::ensure` — the unit-level tests that the
     //! `FramePlan` module used to host before the d2/d3 split.
     use super::*;
-    use crate::system::SystemSet;
 
     // ── helpers ───────────────────────────────────────────────────────
 
@@ -1092,30 +1109,6 @@ mod tests {
 
     #[test]
     fn disabled_pass_culls_its_resources() {
-        // p1 is disabled — its resource 'a' must drop out of the layout
-        // even though 'a' is declared. Use the registry path so the
-        // disabled flag is set after the pass is created.
-        let mut set = SystemSet::new();
-        set.set_surface_size((320, 240));
-        let a = set.create_resource("a", spec(wgpu::TextureFormat::Rgba8Unorm, 1));
-        let b = set.create_resource("b", spec(wgpu::TextureFormat::Rgba8Unorm, 1));
-        let p1 = set.add_pass("p1").write(a).id();
-        set.add_pass("p2").write(b);
-        set.set_pass_state(p1, crate::flags::PassState::Disabled);
-        let layout = set.build();
-        assert_eq!(layout.passes.len(), 1);
-        assert_eq!(layout.passes[0].name, "p2");
-        let ra = &layout.resources[a.0 as usize];
-        assert_eq!(
-            ra.first_use,
-            usize::MAX,
-            "a is not used by any enabled pass"
-        );
-        assert_eq!(ra.slot, None);
-        assert_eq!(layout.slots.len(), 1, "only b gets a slot");
-
-        // Also exercise the direct (non-registry) path: a disabled
-        // pass declaration must be skipped by the pool itself.
         let resources = vec![
             res("a", spec(wgpu::TextureFormat::Rgba8Unorm, 1)),
             res("b", spec(wgpu::TextureFormat::Rgba8Unorm, 1)),
@@ -1124,6 +1117,14 @@ mod tests {
         let layout = compile(resources, passes, (320, 240));
         assert_eq!(layout.passes.len(), 1);
         assert_eq!(layout.passes[0].name, "p2");
+        let ra = &layout.resources[0];
+        assert_eq!(
+            ra.first_use,
+            usize::MAX,
+            "a is not used by any enabled pass"
+        );
+        assert_eq!(ra.slot, None);
+        assert_eq!(layout.slots.len(), 1, "only b gets a slot");
     }
 
     // ── levels (parallel passes with no shared resources) ─────────────
@@ -1183,15 +1184,18 @@ mod tests {
         // gbuffer writes 'a'; lighting reads 'a' writes 'b'; composite reads 'b'.
         // Per-pass `pass_alive` and per-resource `slot` must line up with the
         // pass index — the contract the executor's view dispatch relies on.
-        let mut set = SystemSet::new();
-        set.set_surface_size((640, 480));
-        let a = set.create_resource("a", spec(wgpu::TextureFormat::Rgba8Unorm, 1));
-        let b = set.create_resource("b", spec(wgpu::TextureFormat::Rgba16Float, 1));
-        set.add_pass("gbuffer").write(a);
-        set.add_pass("lighting").read(a).write(b);
-        set.add_pass("composite").read(b);
-
-        let layout = set.build();
+        let a = ResourceId(0);
+        let b = ResourceId(1);
+        let resources = vec![
+            res("a", spec(wgpu::TextureFormat::Rgba8Unorm, 1)),
+            res("b", spec(wgpu::TextureFormat::Rgba16Float, 1)),
+        ];
+        let passes = vec![
+            pass("gbuffer", &[], &[0]),
+            pass("lighting", &[0], &[1]),
+            pass("composite", &[1], &[]),
+        ];
+        let layout = compile(resources, passes, (640, 480));
         let visits: Vec<(usize, Vec<ResourceId>, Option<usize>)> = layout
             .passes
             .iter()

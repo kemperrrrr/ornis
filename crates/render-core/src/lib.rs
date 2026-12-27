@@ -41,3 +41,6 @@ pub const MSAA_SAMPLE_COUNT: u32 = 4;
 /// HDR colour target format used by the deferred lighting, sky, decal, and
 /// particle passes.
 pub const DEFERRED_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Highest valid render-layer index (`0..=MAX_RENDER_LAYER`, 16 layers total).
+pub const MAX_RENDER_LAYER: u8 = 15;

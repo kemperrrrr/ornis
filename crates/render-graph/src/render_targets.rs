@@ -4,7 +4,7 @@
 //! named texture instead of the window, and a `MaterialRenderTargets` slot
 //! of a material samples that texture by the same name. This module owns the
 //! GPU side of that link: `CameraTextures` keeps one texture per name in the
-//! material [`TextureCache`](crate::textures::TextureCache) (so the existing
+//! material [`TextureCache`](ornis_render_textures::TextureCache) (so the existing
 //! bind-group assembly resolves it like any uploaded image) and recreates it
 //! on a size or format change *without* changing the name, which is what
 //! keeps the material binding alive across a resize.
@@ -20,7 +20,7 @@ use glam::{Mat4, Vec3};
 use ornis_assets::scene::{CameraDesc, CameraTextureDesc, RenderTextureFormat, ViewportRect};
 
 use crate::camera::{CameraView, camera_view_projection};
-use crate::textures::{
+use ornis_render_textures::{
     GpuTexture, TextureCache, TextureHandle, TextureRole, sampler_descriptor_for_role,
 };
 
@@ -239,7 +239,7 @@ fn create_render_target(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let sampler = device.create_sampler(&sampler_descriptor_for_role(
         TextureRole::BaseColor,
-        crate::flags::AnisotropyLevel::DEFAULT,
+        ornis_render_core::AnisotropyLevel::DEFAULT,
     ));
     GpuTexture {
         texture,
@@ -301,7 +301,7 @@ impl CameraPass {
 
     /// Whether this camera draws an object on layer `index`.
     pub fn sees(&self, index: u8) -> bool {
-        index <= crate::extraction::RenderLayer::MAX && (self.layers & (1 << index)) != 0
+        index <= ornis_render_core::MAX_RENDER_LAYER && (self.layers & (1 << index)) != 0
     }
 }
 
@@ -341,7 +341,7 @@ pub struct WindowCamera {
 impl WindowCamera {
     /// Whether this camera draws an object on layer `index`.
     pub fn sees(&self, index: u8) -> bool {
-        index <= crate::extraction::RenderLayer::MAX && (self.layers & (1 << index)) != 0
+        index <= ornis_render_core::MAX_RENDER_LAYER && (self.layers & (1 << index)) != 0
     }
 
     /// Pixel size of the region on a window of `surface` size.
@@ -609,7 +609,7 @@ mod tests {
 
     #[test]
     fn resize_replaces_the_texture_but_keeps_the_name_bound() {
-        let Some((device, _queue)) = crate::try_headless_device() else {
+        let Some((device, _queue)) = ornis_render_core::gpu_test::try_headless_device() else {
             eprintln!("SKIP: no wgpu adapter");
             return;
         };

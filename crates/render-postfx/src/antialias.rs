@@ -99,7 +99,7 @@ pub enum MotionValidity {
 
 impl MotionValidity {
     /// `u32` encoding consumed by the g-buffer shader.
-    pub(crate) const fn shader_flag(self) -> u32 {
+    pub const fn shader_flag(self) -> u32 {
         match self {
             Self::Valid => 1,
             Self::Invalid => 0,

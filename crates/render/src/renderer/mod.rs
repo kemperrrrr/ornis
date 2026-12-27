@@ -52,7 +52,7 @@ mod normal_map_gpu;
 mod occlusion;
 pub(crate) mod outline;
 mod post;
-mod shadow_atlas;
+use ornis_render_shadows::shadow_atlas;
 mod shadows;
 mod sky;
 mod sky_draw;
@@ -351,7 +351,8 @@ pub fn negotiate_sample_count(adapter: &wgpu::Adapter, requested: u32) -> u32 {
 /// Components in an RGB / xyz triple.
 const VEC3_COMPONENTS: usize = 3;
 
-/// Midpoint / half-extent scale.
+/// Midpoint / half-extent scale (used by renderer tests).
+#[cfg(test)]
 const HALF: f32 = 0.5;
 
 /// Indices per triangle.
