@@ -426,6 +426,7 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
     // of it or evicted around it), so the far move can only load its
     // coarse clusters by evicting fine ones.
     let budget = need_close;
+    eprintln!("paged gate bands: near {need_near}B close {need_close}B total {total}B");
     assert!(
         need_near > 0 && need_close >= need_near && budget < total,
         "bands fit a streaming budget: near {need_near}B, close {need_close}B of {total}B"
@@ -488,6 +489,16 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
             );
         }
         let pixels_full = frame_under(gpu, &full, (&mesh, &instances), *vp);
+        let differing = pixels_paged
+            .iter()
+            .zip(&pixels_full)
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!(
+            "paged gate {label}: {differing} differing bytes (load {}, evict {})",
+            plan.load.len(),
+            plan.evict.len()
+        );
         assert_eq!(
             pixels_paged, pixels_full,
             "the streamed subset draws the full {label} frame"
