@@ -61,7 +61,7 @@ pub(crate) fn skin_positions(
             return None;
         }
         let sum = usable_sum(&weights)?;
-        let mut point: [f32; 3] = Default::default();
+        let mut point = [0.0, 0.0, 0.0];
         for (&weight, &joint) in weights.iter().zip(&joints) {
             if weight > 0.0 {
                 let matrix = palette.get(joint as usize)?;
@@ -173,7 +173,7 @@ struct PoseGroups {
 
 /// The groups of `dag` by exact sphere bits (see the module docs).
 fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
-    let level0 = dag.clusters.levels.first().copied()?;
+    let level0 = dag.clusters.levels.first().cloned()?;
     let mut groups = PoseGroups {
         members: BTreeMap::new(),
         produced: BTreeMap::new(),
@@ -182,10 +182,18 @@ fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
     for (index, lod) in dag.lods.iter().enumerate() {
         let cluster = u32::try_from(index).ok()?;
         if lod.parent.error.is_finite() {
-            groups.members.entry(sphere_key(&lod.parent)).or_default().push(cluster);
+            groups
+                .members
+                .entry(sphere_key(&lod.parent))
+                .or_default()
+                .push(cluster);
         }
         if !level0.contains(&cluster) {
-            groups.produced.entry(sphere_key(&lod.own)).or_default().push(cluster);
+            groups
+                .produced
+                .entry(sphere_key(&lod.own))
+                .or_default()
+                .push(cluster);
         }
     }
     Some(groups)
@@ -265,22 +273,21 @@ impl ClusterDag {
                     *errors.get(&sphere_key(&lod.own))?
                 },
             };
-            let parent = if lod.parent.error.is_infinite() {
-                LodSphere {
-                    error: f32::INFINITY,
-                    ..own
-                }
-            } else {
+            let mut parent = own;
+            parent.error = f32::INFINITY;
+            if !lod.parent.error.is_infinite() {
                 let key = sphere_key(&lod.parent);
                 let bound = enclose(
-                    groups.members.get(&key)?.iter().map(|&member| spheres[member as usize]),
+                    groups
+                        .members
+                        .get(&key)?
+                        .iter()
+                        .map(|&member| spheres[member as usize]),
                 );
-                LodSphere {
-                    center: bound.center,
-                    radius: bound.radius,
-                    error: errors[&key],
-                }
-            };
+                parent.center = bound.center;
+                parent.radius = bound.radius;
+                parent.error = errors[&key];
+            }
             out.push(ClusterLod { own, parent });
         }
         Some(out)
@@ -294,12 +301,7 @@ impl ClusterDag {
 pub(crate) fn posed_node_lods(dag: &ClusterDag, posed: &[ClusterLod]) -> Vec<LodSphere> {
     use super::super::reduce::merge;
 
-    let zero = LodSphere {
-        center: Default::default(),
-        radius: 0.0,
-        error: 0.0,
-    };
-    let mut lods = vec![zero; dag.bvh.nodes.len()];
+    let mut lods = vec![LodSphere::default(); dag.bvh.nodes.len()];
     for (index, node) in dag.bvh.nodes.iter().enumerate().rev() {
         let merged = match &node.children {
             BvhChildren::Clusters(range) => merge(

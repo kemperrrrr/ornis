@@ -235,6 +235,24 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
+      # TEMP-AGNOSTIC-DIAG (remove before merge): surface new rustqual finding identities.
+      - name: TEMP rustqual identity diag
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          try:
+              cur = json.load(open('target/rustqual_cur.json'))
+              base = json.load(open('baseline.json'))
+          except Exception as e:
+              print(f'::error title=rustqual-diag::TEMP diag unavailable: {e}')
+              raise SystemExit
+          def ids(r):
+              return {(v.get('file', ''), v.get('name', '')) for v in r.get('violation_details', [])}
+          for f, n in sorted(ids(cur) - ids(base)):
+              print(f'::error title=rustqual-new::{f} :: {n}')
+          PY
+
       - name: Upload shard log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

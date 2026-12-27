@@ -435,14 +435,18 @@ fn sphere_bits(sphere: &LodSphere) -> ([u32; 3], u32, u32) {
     )
 }
 
+/// The skinned grid's posed LODs under its pose.
+fn posed_grid_lods(case: &Case) -> Vec<ClusterLod> {
+    let skin = case.skin();
+    case.dag
+        .posed_lods(&case.positions, &skin, &case.palette)
+        .expect("the pose inputs are valid")
+}
+
 #[test]
 fn posed_lods_mirror_the_bind_structure() {
     let case = skinned_grid();
-    let skin = case.skin();
-    let posed = case
-        .dag
-        .posed_lods(&case.positions, &skin, &case.palette)
-        .expect("the pose inputs are valid");
+    let posed = posed_grid_lods(&case);
     let bind = case.dag.lods();
     assert_eq!(posed.len(), bind.len());
     let level0 = case.dag.level(0).expect("level 0 exists");
@@ -473,11 +477,7 @@ fn posed_lods_mirror_the_bind_structure() {
 #[test]
 fn posed_lods_share_group_errors() {
     let case = skinned_grid();
-    let skin = case.skin();
-    let posed = case
-        .dag
-        .posed_lods(&case.positions, &skin, &case.palette)
-        .expect("the pose inputs are valid");
+    let posed = posed_grid_lods(&case);
     let bind = case.dag.lods();
     let mut groups: std::collections::BTreeMap<([u32; 3], u32, u32), f32> =
         std::collections::BTreeMap::new();
@@ -509,11 +509,7 @@ fn posed_lods_share_group_errors() {
 #[test]
 fn posed_lods_follow_the_pose() {
     let case = skinned_grid();
-    let skin = case.skin();
-    let posed = case
-        .dag
-        .posed_lods(&case.positions, &skin, &case.palette)
-        .expect("the pose inputs are valid");
+    let posed = posed_grid_lods(&case);
     let bind = case.dag.lods();
     assert!(
         posed

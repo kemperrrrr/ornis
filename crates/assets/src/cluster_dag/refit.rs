@@ -236,7 +236,10 @@ impl ClusterDag {
         let finite_positions = positions
             .iter()
             .all(|position| position.iter().all(|lane| lane.is_finite()));
-        let sums_ok = skin.weights.iter().all(|weights| usable_sum(weights).is_some());
+        let sums_ok = skin
+            .weights
+            .iter()
+            .all(|weights| usable_sum(weights).is_some());
         if !skin.valid(positions.len()) || !finite_positions || !sums_ok {
             return None;
         }

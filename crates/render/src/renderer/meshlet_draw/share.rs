@@ -71,11 +71,7 @@ impl Renderer3D {
 
     /// Shares one uploaded DAG geometry with the batch (see
     /// [`Self::share_meshlets`]).
-    fn share_uploaded(
-        &self,
-        mesh: &Mesh,
-        uploaded: Option<(MeshletGeometry, MeshletSet)>,
-    ) -> bool {
+    fn share_uploaded(&self, mesh: &Mesh, uploaded: Option<(MeshletGeometry, MeshletSet)>) -> bool {
         self.share_meshlets(mesh, uploaded)
     }
 
