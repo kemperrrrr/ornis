@@ -50,7 +50,7 @@ pub mod migration;
 /// Versioned serde world snapshots (P8): deterministic capture plus RON
 /// round-trips. Unlike [`migration`]'s transient handoff struct, these are
 /// serializable and bit-faithful (warm starts, sleep and tuning included).
-pub mod snapshot;
+pub use ornis_physics_snapshot as snapshot;
 mod split;
 
 #[cfg(test)]

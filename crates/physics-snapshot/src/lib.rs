@@ -40,6 +40,18 @@
 //! bit-identically (pinned by test, including `-0.0` and `inf`); `NaN`
 //! payloads canonicalize (physics state must be finite anyway).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use ornis_physics_core::body::{BodyHandle as CoreBodyHandle, RigidBody as CoreRigidBody};
+use ornis_physics_core::collision::broadphase::{
+    BroadPhaseKind as CoreBroadPhaseKind, StepBudget as CoreStepBudget,
+};
+pub(crate) use ornis_physics_core::collision::{broadphase, shape};
+pub(crate) use ornis_physics_core::{body, errors, invariants, joint, migration, trigger};
+use ornis_physics_si::SequentialImpulseEngine as CoreSiEngine;
+pub(crate) use ornis_physics_si::sequential_impulse;
+pub(crate) use ornis_physics_xpbd::{soft, xpbd};
+
 use serde::{Deserialize, Serialize};
 
 use crate::body::{BodyHandle, BodyType, RigidBody};
@@ -846,15 +858,8 @@ impl WorldSnapshot {
     /// sequential-impulse engine cannot own them — restore through
     /// [`Engine::restore_world_snapshot`](crate::Engine::restore_world_snapshot),
     /// which re-parks them).
-    pub fn instantiate_si(&self) -> Result<crate::SequentialImpulseEngine, SnapshotError> {
-        if !self.soft_bodies.is_empty() {
-            return Err(SnapshotError::Unsupported {
-                detail:
-                    "snapshot holds soft bodies: restore through Engine::restore_world_snapshot"
-                        .to_string(),
-            });
-        }
-        let mut engine = crate::SequentialImpulseEngine::new(vec3(self.gravity));
+    pub fn instantiate_si(&self) -> Result<CoreSiEngine, SnapshotError> {
+        let mut engine = CoreSiEngine::new(vec3(self.gravity));
         restore_si_world_snapshot(&mut engine, self)?;
         Ok(engine)
     }
@@ -901,86 +906,224 @@ impl PoseSnapshot {
 }
 
 impl ShapeSnapshot {
-    /// Mirrors a live shape into plain data (every variant, recursively).
-    pub(crate) fn from_shape(shape: &Shape) -> Self {
+    fn from_primitive(shape: &Shape) -> Option<Self> {
         match shape {
-            Shape::Sphere { radius } => Self::Sphere { radius: *radius },
-            Shape::Box { half_extents } => Self::Box {
+            Shape::Sphere { radius } => Some(Self::Sphere { radius: *radius }),
+            Shape::Box { half_extents } => Some(Self::Box {
                 half_extents: v3(*half_extents),
-            },
+            }),
             Shape::Capsule {
                 radius,
                 half_height,
-            } => Self::Capsule {
+            } => Some(Self::Capsule {
                 radius: *radius,
                 half_height: *half_height,
-            },
+            }),
             Shape::Cylinder {
                 radius,
                 half_height,
-            } => Self::Cylinder {
+            } => Some(Self::Cylinder {
                 radius: *radius,
                 half_height: *half_height,
-            },
+            }),
             Shape::Cone {
                 radius,
                 half_height,
-            } => Self::Cone {
+            } => Some(Self::Cone {
                 radius: *radius,
                 half_height: *half_height,
-            },
-            Shape::ConvexHull(hull) => Self::ConvexHull {
+            }),
+            Shape::ConvexHull(hull) => Some(Self::ConvexHull {
                 vertices: hull.vertices.iter().map(|v| v3(*v)).collect(),
                 faces: hull.faces.iter().map(|t| t.as_u32()).collect(),
-            },
-            Shape::Heightfield(hf) => Self::Heightfield {
+            }),
+            Shape::Heightfield(hf) => Some(Self::Heightfield {
                 heights: hf.heights.clone(),
                 rows: hf.rows,
                 cols: hf.cols,
                 cell: hf.cell,
-            },
-            Shape::TriMesh(mesh) => Self::TriMesh {
-                tris: mesh.tris.iter().map(Self::from_shape).collect(),
-                centroids: mesh.centroids.iter().map(|v| v3(*v)).collect(),
-                local_min: v3(mesh.local_min),
-                local_max: v3(mesh.local_max),
-                bound_radius: mesh.bound_radius,
-                min_feature: mesh.min_feature,
-            },
-            Shape::Compound { shapes } => Self::Compound {
-                shapes: shapes
-                    .iter()
-                    .map(|(s, p)| (Self::from_shape(s), PoseSnapshot::from_pose(*p)))
-                    .collect(),
-            },
-            Shape::Round {
-                inner,
-                border_radius,
-            } => Self::Round {
-                inner: Box::new(Self::from_shape(inner)),
-                border_radius: *border_radius,
-            },
-            Shape::HalfSpace { normal } => Self::HalfSpace {
+            }),
+            Shape::HalfSpace { normal } => Some(Self::HalfSpace {
                 normal: v3(normal.get()),
-            },
+            }),
+            Shape::TriMesh(_) | Shape::Compound { .. } | Shape::Round { .. } => None,
         }
     }
 
-    /// Rebuilds the live shape. Constructions that went through checked
-    /// builders are rebuilt through the same builders (same deterministic
-    /// output); `pub`-field structs (`ConvexHull`, `Heightfield`) are
-    /// rebuilt literally with explicit validation. The mesh BVH rebuilds
-    /// from the snapshotted ordered triangles, so it comes back
-    /// bit-identical.
-    ///
-    /// # Errors
-    ///
-    /// [`SnapshotError::InvalidData`] on non-finite scalars, empty
-    /// compounds, dangling mesh triangles or rejected half-space normals.
-    pub(crate) fn to_shape(&self) -> Result<Shape, SnapshotError> {
+    fn from_trimesh(mesh: &TriMesh) -> Self {
+        Self::TriMesh {
+            tris: mesh.tris.iter().map(Self::from_shape).collect(),
+            centroids: mesh.centroids.iter().map(|v| v3(*v)).collect(),
+            local_min: v3(mesh.local_min),
+            local_max: v3(mesh.local_max),
+            bound_radius: mesh.bound_radius,
+            min_feature: mesh.min_feature,
+        }
+    }
+
+    fn from_compound(shapes: &[(Shape, Pose)]) -> Self {
+        Self::Compound {
+            shapes: shapes
+                .iter()
+                .map(|(s, p)| (Self::from_shape(s), PoseSnapshot::from_pose(*p)))
+                .collect(),
+        }
+    }
+
+    fn from_round(inner: &Shape, border_radius: f32) -> Self {
+        Self::Round {
+            inner: Box::new(Self::from_shape(inner)),
+            border_radius,
+        }
+    }
+
+    /// Mirrors a live shape into plain data (every variant, recursively).
+    pub(crate) fn from_shape(shape: &Shape) -> Self {
+        match shape {
+            Shape::TriMesh(mesh) => Self::from_trimesh(mesh),
+            Shape::Compound { shapes } => Self::from_compound(shapes),
+            Shape::Round {
+                inner,
+                border_radius,
+            } => Self::from_round(inner, *border_radius),
+            _ => Self::from_primitive(shape).unwrap_or(Self::Sphere { radius: 0.0 }),
+        }
+    }
+
+    fn to_convex_hull(vertices: &[[f32; 3]], faces: &[[u32; 3]]) -> Result<Shape, SnapshotError> {
+        let mut verts = Vec::with_capacity(vertices.len());
+        for v in vertices {
+            verts.push(vec3(finite_array(*v, "hull vertex")?));
+        }
+        let mut tris = Vec::with_capacity(faces.len());
+        for f in faces {
+            tris.push(Triangle::from_raw(*f));
+        }
+        Ok(Shape::ConvexHull(ConvexHull {
+            vertices: verts,
+            faces: tris,
+        }))
+    }
+
+    fn to_heightfield(
+        heights: &[f32],
+        rows: usize,
+        cols: usize,
+        cell: f32,
+    ) -> Result<Shape, SnapshotError> {
         let bad = |detail: &str| SnapshotError::InvalidData {
             detail: detail.to_string(),
         };
+        if rows == 0 || cols == 0 {
+            return Err(bad("heightfield grid is empty"));
+        }
+        if rows.checked_mul(cols) != Some(heights.len()) {
+            return Err(bad("heightfield heights.len() != rows * cols"));
+        }
+        if !cell.is_finite() || cell <= 0.0 {
+            return Err(bad("heightfield cell must be positive finite"));
+        }
+        if heights.iter().any(|h| !h.is_finite()) {
+            return Err(bad("heightfield has non-finite samples"));
+        }
+        Ok(Shape::Heightfield(Heightfield {
+            heights: heights.to_vec(),
+            rows,
+            cols,
+            cell,
+        }))
+    }
+
+    fn to_trimesh_children(tris: &[Self]) -> Result<Vec<Shape>, SnapshotError> {
+        let mut live_tris = Vec::with_capacity(tris.len());
+        for t in tris {
+            let shape = t.to_shape()?;
+            if !matches!(shape, Shape::ConvexHull(_)) {
+                return Err(SnapshotError::InvalidData {
+                    detail: "trimesh child is not a convex hull".to_string(),
+                });
+            }
+            live_tris.push(shape);
+        }
+        Ok(live_tris)
+    }
+
+    fn check_trimesh_lengths(tris_len: usize, centroids_len: usize) -> Result<(), SnapshotError> {
+        if tris_len != centroids_len {
+            return Err(SnapshotError::InvalidData {
+                detail: "trimesh tris/centroids length mismatch".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn build_trimesh_shape(
+        live_tris: Vec<Shape>,
+        centroids: &[[f32; 3]],
+        bounds: ([f32; 3], [f32; 3], f32, f32),
+    ) -> Result<Shape, SnapshotError> {
+        let live_centroids: Vec<glam::Vec3> = centroids
+            .iter()
+            .map(|c| finite_array(*c, "trimesh centroid").map(vec3))
+            .collect::<Result<_, _>>()?;
+        let (nodes, order) = TriMesh::build_bvh(&live_tris, &live_centroids);
+        let (local_min, local_max, bound_radius, min_feature) = bounds;
+        Ok(Shape::TriMesh(TriMesh {
+            tris: live_tris,
+            centroids: live_centroids,
+            nodes,
+            order,
+            local_min: vec3(finite_array(local_min, "trimesh local_min")?),
+            local_max: vec3(finite_array(local_max, "trimesh local_max")?),
+            bound_radius: finite(bound_radius, "trimesh bound_radius")?,
+            min_feature: finite(min_feature, "trimesh min_feature")?,
+        }))
+    }
+
+    fn to_trimesh(
+        tris: &[Self],
+        centroids: &[[f32; 3]],
+        bounds: ([f32; 3], [f32; 3], f32, f32),
+    ) -> Result<Shape, SnapshotError> {
+        Self::check_trimesh_lengths(tris.len(), centroids.len())?;
+        let live_tris = Self::to_trimesh_children(tris)?;
+        Self::build_trimesh_shape(live_tris, centroids, bounds)
+    }
+
+    fn to_compound(shapes: &[(Self, PoseSnapshot)]) -> Result<Shape, SnapshotError> {
+        if shapes.is_empty() {
+            return Err(SnapshotError::InvalidData {
+                detail: "compound shape has no children".to_string(),
+            });
+        }
+        let mut live = Vec::with_capacity(shapes.len());
+        for (s, p) in shapes {
+            live.push((s.to_shape()?, p.to_pose()));
+        }
+        Ok(Shape::Compound { shapes: live })
+    }
+
+    fn to_round(inner: &Self, border_radius: f32) -> Result<Shape, SnapshotError> {
+        Ok(Shape::Round {
+            inner: Box::new(inner.to_shape()?),
+            border_radius: finite(border_radius, "round border_radius")?,
+        })
+    }
+
+    fn to_halfspace(normal: [f32; 3]) -> Result<Shape, SnapshotError> {
+        let n = vec3(finite_array(normal, "half-space normal")?);
+        crate::invariants::UnitVec3::try_from(n)
+            .map(|_| Shape::HalfSpace {
+                // SAFETY: try_from just proved unit length on the same value;
+                // the unchecked wrap preserves its bits exactly instead of dividing by ~1.0.
+                normal: unsafe { crate::invariants::UnitVec3::from_unit_unchecked(n) },
+            })
+            .ok_or_else(|| SnapshotError::InvalidData {
+                detail: "half-space normal is not unit length".to_string(),
+            })
+    }
+
+    fn to_primitive(&self) -> Result<Shape, SnapshotError> {
         match self {
             Self::Sphere { radius } => Ok(Shape::Sphere {
                 radius: finite(*radius, "sphere radius")?,
@@ -1009,45 +1152,27 @@ impl ShapeSnapshot {
                 radius: finite(*radius, "cone radius")?,
                 half_height: finite(*half_height, "cone half_height")?,
             }),
-            Self::ConvexHull { vertices, faces } => {
-                let mut verts = Vec::with_capacity(vertices.len());
-                for v in vertices {
-                    verts.push(vec3(finite_array(*v, "hull vertex")?));
-                }
-                let mut tris = Vec::with_capacity(faces.len());
-                for f in faces {
-                    tris.push(Triangle::from_raw(*f));
-                }
-                Ok(Shape::ConvexHull(ConvexHull {
-                    vertices: verts,
-                    faces: tris,
-                }))
-            }
+            _ => Err(SnapshotError::InvalidData {
+                detail: "unexpected composite shape".to_string(),
+            }),
+        }
+    }
+
+    /// Rebuilds the live shape.
+    ///
+    /// # Errors
+    ///
+    /// SnapshotError::InvalidData on non-finite scalars, empty
+    /// compounds, dangling mesh triangles or rejected half-space normals.
+    pub(crate) fn to_shape(&self) -> Result<Shape, SnapshotError> {
+        match self {
+            Self::ConvexHull { vertices, faces } => Self::to_convex_hull(vertices, faces),
             Self::Heightfield {
                 heights,
                 rows,
                 cols,
                 cell,
-            } => {
-                if *rows == 0 || *cols == 0 {
-                    return Err(bad("heightfield grid is empty"));
-                }
-                if rows.checked_mul(*cols) != Some(heights.len()) {
-                    return Err(bad("heightfield heights.len() != rows * cols"));
-                }
-                if !cell.is_finite() || *cell <= 0.0 {
-                    return Err(bad("heightfield cell must be positive finite"));
-                }
-                if heights.iter().any(|h| !h.is_finite()) {
-                    return Err(bad("heightfield has non-finite samples"));
-                }
-                Ok(Shape::Heightfield(Heightfield {
-                    heights: heights.clone(),
-                    rows: *rows,
-                    cols: *cols,
-                    cell: *cell,
-                }))
-            }
+            } => Self::to_heightfield(heights, *rows, *cols, *cell),
             Self::TriMesh {
                 tris,
                 centroids,
@@ -1055,65 +1180,18 @@ impl ShapeSnapshot {
                 local_max,
                 bound_radius,
                 min_feature,
-            } => {
-                if tris.len() != centroids.len() {
-                    return Err(bad("trimesh tris/centroids length mismatch"));
-                }
-                let mut live_tris = Vec::with_capacity(tris.len());
-                for t in tris {
-                    let shape = t.to_shape()?;
-                    if !matches!(shape, Shape::ConvexHull(_)) {
-                        return Err(bad("trimesh child is not a convex hull"));
-                    }
-                    live_tris.push(shape);
-                }
-                let live_centroids: Vec<glam::Vec3> = centroids
-                    .iter()
-                    .map(|c| finite_array(*c, "trimesh centroid").map(vec3))
-                    .collect::<Result<_, _>>()?;
-                let (nodes, order) = TriMesh::build_bvh(&live_tris, &live_centroids);
-                Ok(Shape::TriMesh(TriMesh {
-                    tris: live_tris,
-                    centroids: live_centroids,
-                    nodes,
-                    order,
-                    local_min: vec3(finite_array(*local_min, "trimesh local_min")?),
-                    local_max: vec3(finite_array(*local_max, "trimesh local_max")?),
-                    bound_radius: finite(*bound_radius, "trimesh bound_radius")?,
-                    min_feature: finite(*min_feature, "trimesh min_feature")?,
-                }))
-            }
-            Self::Compound { shapes } => {
-                if shapes.is_empty() {
-                    return Err(bad("compound shape has no children"));
-                }
-                let mut live = Vec::with_capacity(shapes.len());
-                for (s, p) in shapes {
-                    live.push((s.to_shape()?, p.to_pose()));
-                }
-                Ok(Shape::Compound { shapes: live })
-            }
+            } => Self::to_trimesh(
+                tris,
+                centroids,
+                (*local_min, *local_max, *bound_radius, *min_feature),
+            ),
+            Self::Compound { shapes } => Self::to_compound(shapes),
             Self::Round {
                 inner,
                 border_radius,
-            } => Ok(Shape::Round {
-                inner: Box::new(inner.to_shape()?),
-                border_radius: finite(*border_radius, "round border_radius")?,
-            }),
-            Self::HalfSpace { normal } => {
-                let n = vec3(finite_array(*normal, "half-space normal")?);
-                // The stored normal came from a validated unit vector;
-                // re-wrapping must not re-normalize (that would cost a bit
-                // of precision for nothing).
-                crate::invariants::UnitVec3::try_from(n)
-                    .map(|_| Shape::HalfSpace {
-                        // SAFETY: `try_from` just proved unit length on the
-                        // same value; the unchecked wrap preserves its bits
-                        // exactly instead of dividing by ~1.0.
-                        normal: unsafe { crate::invariants::UnitVec3::from_unit_unchecked(n) },
-                    })
-                    .ok_or_else(|| bad("half-space normal is not unit length"))
-            }
+            } => Self::to_round(inner, *border_radius),
+            Self::HalfSpace { normal } => Self::to_halfspace(*normal),
+            _ => self.to_primitive(),
         }
     }
 }
@@ -1121,7 +1199,7 @@ impl ShapeSnapshot {
 impl BodySnapshot {
     /// Mirrors a live body into plain data (every field verbatim,
     /// including sleep-zeroed inverse masses).
-    pub(crate) fn from_body(body: &RigidBody) -> Self {
+    pub fn from_body(body: &RigidBody) -> Self {
         Self {
             position: v3(body.position),
             orientation: q4(body.orientation),
@@ -1157,7 +1235,7 @@ impl BodySnapshot {
     /// unchecked here — a live body may legitimately hold infinities such
     /// as the default fracture threshold; only the shape constructors
     /// validate).
-    pub(crate) fn to_body(&self) -> Result<RigidBody, SnapshotError> {
+    pub fn to_body(&self) -> Result<RigidBody, SnapshotError> {
         Ok(RigidBody {
             position: vec3(self.position),
             orientation: quat(self.orientation),
@@ -1582,7 +1660,7 @@ impl ContactEventKindSnapshot {
 }
 
 impl ContactEventSnapshot {
-    pub(crate) fn from_event(e: &ContactEvent) -> Self {
+    pub fn from_event(e: &ContactEvent) -> Self {
         Self {
             a: e.body_a.as_u32(),
             b: e.body_b.as_u32(),
@@ -1590,7 +1668,7 @@ impl ContactEventSnapshot {
         }
     }
 
-    pub(crate) fn to_event(self) -> ContactEvent {
+    pub fn to_event(self) -> ContactEvent {
         ContactEvent {
             body_a: BodyHandle::from_raw(self.a),
             body_b: BodyHandle::from_raw(self.b),
@@ -1600,7 +1678,7 @@ impl ContactEventSnapshot {
 }
 
 impl TriggerEventSnapshot {
-    pub(crate) fn from_event(e: &TriggerEvent) -> Self {
+    pub fn from_event(e: &TriggerEvent) -> Self {
         Self {
             a: e.body_a.as_u32(),
             b: e.body_b.as_u32(),
@@ -1608,7 +1686,7 @@ impl TriggerEventSnapshot {
         }
     }
 
-    pub(crate) fn to_event(self) -> TriggerEvent {
+    pub fn to_event(self) -> TriggerEvent {
         TriggerEvent {
             body_a: BodyHandle::from_raw(self.a),
             body_b: BodyHandle::from_raw(self.b),
@@ -1622,7 +1700,7 @@ impl TriggerEventSnapshot {
 }
 
 impl ContactForceEventSnapshot {
-    pub(crate) fn from_event(e: &ContactForceEvent) -> Self {
+    pub fn from_event(e: &ContactForceEvent) -> Self {
         Self {
             a: e.a.as_u32(),
             b: e.b.as_u32(),
@@ -1631,7 +1709,7 @@ impl ContactForceEventSnapshot {
         }
     }
 
-    pub(crate) fn to_event(self) -> ContactForceEvent {
+    pub fn to_event(self) -> ContactForceEvent {
         ContactForceEvent {
             a: BodyHandle::from_raw(self.a),
             b: BodyHandle::from_raw(self.b),
@@ -1642,14 +1720,14 @@ impl ContactForceEventSnapshot {
 }
 
 impl FractureEventSnapshot {
-    pub(crate) fn from_event(e: &crate::trigger::FractureEvent) -> Self {
+    pub fn from_event(e: &crate::trigger::FractureEvent) -> Self {
         Self {
             parent: e.parent.as_u32(),
             pieces: [e.pieces[0].as_u32(), e.pieces[1].as_u32()],
         }
     }
 
-    pub(crate) fn to_event(self) -> crate::trigger::FractureEvent {
+    pub fn to_event(self) -> crate::trigger::FractureEvent {
         crate::trigger::FractureEvent {
             parent: BodyHandle::from_raw(self.parent),
             pieces: [
@@ -1661,7 +1739,7 @@ impl FractureEventSnapshot {
 }
 
 impl SoftContactEventSnapshot {
-    pub(crate) fn from_event(e: &SoftContactEvent) -> Self {
+    pub fn from_event(e: &SoftContactEvent) -> Self {
         Self {
             soft: e.soft.as_u32(),
             body: e.body.as_u32(),
@@ -1669,7 +1747,7 @@ impl SoftContactEventSnapshot {
         }
     }
 
-    pub(crate) fn to_event(self) -> SoftContactEvent {
+    pub fn to_event(self) -> SoftContactEvent {
         SoftContactEvent {
             soft: crate::soft::SoftHandle::from_raw(self.soft),
             body: BodyHandle::from_raw(self.body),
@@ -1721,7 +1799,7 @@ impl DeformKindSnapshot {
 impl SoftBodySnapshot {
     /// Mirrors a parked soft body into plain data (persistent state
     /// only — the substep-live multipliers are `begin_substep` scratch).
-    pub(crate) fn from_soft(body: &SoftBody) -> Self {
+    pub fn from_soft(body: &SoftBody) -> Self {
         Self {
             particles: body
                 .particles
@@ -1771,7 +1849,7 @@ impl SoftBodySnapshot {
     /// # Errors
     ///
     /// [`SnapshotError::InvalidData`] on dangling particle indices.
-    pub(crate) fn to_soft(&self) -> Result<SoftBody, SnapshotError> {
+    pub fn to_soft(&self) -> Result<SoftBody, SnapshotError> {
         let bad = |detail: &str| SnapshotError::InvalidData {
             detail: detail.to_string(),
         };
@@ -1883,9 +1961,7 @@ pub(crate) fn check_joint_motor(motor: &JointMotor) -> Result<(), SnapshotError>
 }
 
 /// Captures a versioned WorldSnapshot from a SequentialImpulseEngine.
-pub(crate) fn capture_si_world_snapshot(
-    engine: &crate::SequentialImpulseEngine,
-) -> Result<WorldSnapshot, SnapshotError> {
+pub fn capture_si_world_snapshot(engine: &CoreSiEngine) -> Result<WorldSnapshot, SnapshotError> {
     let raw = engine.export_raw_snapshot()?;
     Ok(WorldSnapshot {
         version: WORLD_SNAPSHOT_VERSION,
@@ -1901,10 +1977,10 @@ pub(crate) fn capture_si_world_snapshot(
                 .map(|b| (b.max_pair_substeps, b.min_substeps)),
             max_ccd_substeps: raw.tuning.max_ccd_substeps,
             broadphase: match raw.tuning.broadphase {
-                crate::BroadPhaseKind::SweepAndPrune => BroadPhaseSnapshot::SweepAndPrune,
-                crate::BroadPhaseKind::UniformGrid => BroadPhaseSnapshot::UniformGrid,
-                crate::BroadPhaseKind::DynamicAabbTree => BroadPhaseSnapshot::DynamicAabbTree,
-                crate::BroadPhaseKind::Auto => BroadPhaseSnapshot::Auto,
+                CoreBroadPhaseKind::SweepAndPrune => BroadPhaseSnapshot::SweepAndPrune,
+                CoreBroadPhaseKind::UniformGrid => BroadPhaseSnapshot::UniformGrid,
+                CoreBroadPhaseKind::DynamicAabbTree => BroadPhaseSnapshot::DynamicAabbTree,
+                CoreBroadPhaseKind::Auto => BroadPhaseSnapshot::Auto,
             },
             wide_solver: raw.tuning.wide_solver,
         },
@@ -2095,7 +2171,7 @@ fn validate_si_snapshot_refs(snap: &WorldSnapshot) -> Result<(), SnapshotError> 
 
 fn build_si_raw_snapshot(
     snap: &WorldSnapshot,
-    bodies: Vec<crate::RigidBody>,
+    bodies: Vec<CoreRigidBody>,
 ) -> ornis_physics_si::SiRawSnapshot {
     ornis_physics_si::SiRawSnapshot {
         gravity: vec3(snap.gravity),
@@ -2107,16 +2183,16 @@ fn build_si_raw_snapshot(
             step_budget: snap
                 .tuning
                 .step_budget
-                .map(|(max_pair_substeps, min_substeps)| crate::StepBudget {
+                .map(|(max_pair_substeps, min_substeps)| CoreStepBudget {
                     max_pair_substeps,
                     min_substeps,
                 }),
             max_ccd_substeps: snap.tuning.max_ccd_substeps,
             broadphase: match snap.tuning.broadphase {
-                BroadPhaseSnapshot::SweepAndPrune => crate::BroadPhaseKind::SweepAndPrune,
-                BroadPhaseSnapshot::UniformGrid => crate::BroadPhaseKind::UniformGrid,
-                BroadPhaseSnapshot::DynamicAabbTree => crate::BroadPhaseKind::DynamicAabbTree,
-                BroadPhaseSnapshot::Auto => crate::BroadPhaseKind::Auto,
+                BroadPhaseSnapshot::SweepAndPrune => CoreBroadPhaseKind::SweepAndPrune,
+                BroadPhaseSnapshot::UniformGrid => CoreBroadPhaseKind::UniformGrid,
+                BroadPhaseSnapshot::DynamicAabbTree => CoreBroadPhaseKind::DynamicAabbTree,
+                BroadPhaseSnapshot::Auto => CoreBroadPhaseKind::Auto,
             },
             wide_solver: snap.tuning.wide_solver,
         },
@@ -2148,8 +2224,8 @@ fn build_si_raw_snapshot(
             .joints
             .iter()
             .map(|j| ornis_physics_si::SiRawJoint {
-                body_a: crate::BodyHandle::from(j.a as usize),
-                body_b: crate::BodyHandle::from(j.b as usize),
+                body_a: CoreBodyHandle::from(j.a as usize),
+                body_b: CoreBodyHandle::from(j.b as usize),
                 kind: j.spec.to_spec(),
                 acc_lin: j.acc_lin,
                 acc_ang: j.acc_ang,
@@ -2171,8 +2247,8 @@ fn build_si_raw_snapshot(
 }
 
 /// Validates and restores a WorldSnapshot into a SequentialImpulseEngine.
-pub(crate) fn restore_si_world_snapshot(
-    engine: &mut crate::SequentialImpulseEngine,
+pub fn restore_si_world_snapshot(
+    engine: &mut CoreSiEngine,
     snap: &WorldSnapshot,
 ) -> Result<(), SnapshotError> {
     validate_si_snapshot_lengths(snap)?;

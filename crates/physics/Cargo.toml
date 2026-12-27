@@ -21,6 +21,7 @@ ornis-physics-query = { path = "../physics-query", version = "0.1.0" }
 ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false }
 ornis-physics-avbd = { path = "../physics-avbd", version = "0.1.0", default-features = false }
 ornis-physics-si = { path = "../physics-si", version = "0.1.0", default-features = false }
+ornis-physics-snapshot = { path = "../physics-snapshot", version = "0.1.0" }
 # The wide/scalar solvers call the same isotropic contact row the GPU kernel
 # (`cs_main_contact`) is translated from, so the row cannot live on the CPU
 # side: one arithmetic, two consumers (`ornis_gpu_si::row`).

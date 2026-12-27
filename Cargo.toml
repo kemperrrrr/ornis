@@ -60,6 +60,7 @@ members = [
     "crates/physics-gpu-avbd",
     "crates/physics-avbd",
     "crates/physics-si",
+    "crates/physics-snapshot",
     "crates/physics",
     "crates/wgpu_backend",
     "crates/audio",

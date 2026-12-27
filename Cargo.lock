@@ -4602,6 +4602,7 @@ dependencies = [
  "ornis-physics-gpu-avbd",
  "ornis-physics-query",
  "ornis-physics-si",
+ "ornis-physics-snapshot",
  "ornis-physics-xpbd",
  "ornis-schedule",
  "ornis-wgpu-backend",
@@ -4699,6 +4700,18 @@ dependencies = [
  "rustc-hash 2.1.5",
  "thiserror 2.0.24",
  "wgpu",
+]
+
+[[package]]
+name = "ornis-physics-snapshot"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-physics-core",
+ "ornis-physics-si",
+ "ornis-physics-xpbd",
+ "ron",
+ "serde",
 ]
 
 [[package]]
