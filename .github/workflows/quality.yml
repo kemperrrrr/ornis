@@ -699,8 +699,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          grep -E "error(\[[A-Z0-9]+\])?:|warning:|panicked at|FAILED" target/quality-macos.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
-          tail -80 target/quality-macos.log
+          perl -pe 's/\e\[[0-9;]*m//g' target/quality-macos.log | grep -E "error(\[[A-Z0-9]+\])?:|warning:|panicked at|FAILED" | head -40 | while IFS= read -r line; do echo "::error::$line"; done || true
 
       - name: Upload shard log
         if: always()
