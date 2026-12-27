@@ -108,7 +108,7 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// triangle, else the closest edge.
 fn triangle_distance(point: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
     // The distance from `point` to the closest point of a segment.
-    let segment_distance = |from, to| {
+    let segment_distance = |from: &[f32], to: &[f32]| {
         let edge = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let to_point = [point[0] - from[0], point[1] - from[1], point[2] - from[2]];
         let length_sq = dot(edge, edge);
@@ -140,9 +140,9 @@ fn triangle_distance(point: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> 
             return dot(ap, cross(ab, ac)).abs() / denom.sqrt();
         }
     }
-    segment_distance(a, b)
-        .min(segment_distance(b, c))
-        .min(segment_distance(c, a))
+    segment_distance(&a, &b)
+        .min(segment_distance(&b, &c))
+        .min(segment_distance(&c, &a))
 }
 
 /// The posed triangles of `cluster` (see [`skin_positions`]).
