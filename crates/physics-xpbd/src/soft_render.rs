@@ -28,7 +28,7 @@ const FALLBACK_TANGENT: Vec3 = Vec3::NEG_Y;
 
 /// Squared length below which a chain segment counts as degenerate
 /// (zero-length) and reuses the last valid tangent.
-const MIN_SEGMENT_LEN_SQ: f32 = crate::constants::DEGENERATE_LEN2;
+const MIN_SEGMENT_LEN_SQ: f32 = ornis_physics_core::constants::DEGENERATE_LEN2;
 /// Minimum ring sides for a usable tube cross-section (a triangle).
 pub const MIN_TUBE_SIDES: u32 = 3;
 /// Indices per side quad (two triangles).

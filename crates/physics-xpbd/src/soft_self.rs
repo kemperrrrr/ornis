@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 
 use glam::Vec3;
 
-use crate::constants::NEAR_ZERO;
 use crate::soft::SoftBody;
+use ornis_physics_core::constants::NEAR_ZERO;
 
 /// One Gauss–Seidel repulsion pass over the particles of `body`.
 ///
@@ -44,7 +44,7 @@ use crate::soft::SoftBody;
 /// producing NaN; non-finite positions are skipped. `h` is the substep size,
 /// currently unused (rigid contact, no compliance) and kept for solver-pass
 /// signature symmetry.
-pub(crate) fn solve_self_collision(body: &mut SoftBody, h: f32) {
+pub fn solve_self_collision(body: &mut SoftBody, h: f32) {
     let _ = h;
     let r = body.contact_radius;
     if !r.is_finite() || r <= 0.0 {

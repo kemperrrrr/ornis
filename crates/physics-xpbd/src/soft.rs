@@ -1,6 +1,6 @@
 //! Deformable bodies (PLAN B2/D1): particles and distance constraints.
 //!
-//! [`Particle`] is a 3-DOF point mass — deliberately not a [`crate::body::RigidBody`]:
+//! [`Particle`] is a 3-DOF point mass — deliberately not a [`ornis_physics_core::body::RigidBody`]:
 //! hauling a quaternion and an inertia tensor per cloth vertex is wasteful
 //! and meaningless. [`SoftBody`] bundles particles with a distance-constraint
 //! topology (structural/shear/bend groups, each with its own compliance).
@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use glam::Vec3;
 
-use crate::body::RigidBody;
-use crate::constants::{DEGENERATE_LEN2, NEAR_ZERO, TET_VOLUME_DIVISOR};
+use ornis_physics_core::body::RigidBody;
+use ornis_physics_core::constants::{DEGENERATE_LEN2, NEAR_ZERO, TET_VOLUME_DIVISOR};
 
 /// Corners of the soft-cube particle lattice.
 const CUBE_CORNERS: usize = 8;
@@ -42,6 +42,7 @@ const EDGE_BIT_X: u32 = 1;
 const EDGE_BIT_Y: u32 = 2;
 const EDGE_BIT_Z: u32 = 4;
 /// Default contact radius as a fraction of the cube edge length.
+const SIGNED_VOLUME_DIVISOR: f32 = 6.0;
 const CUBE_CONTACT_RADIUS_FRAC: f32 = 0.1;
 /// Default contact radius as a fraction of chain/cloth spacing.
 const STRAND_CONTACT_RADIUS_FRAC: f32 = 0.2;
@@ -57,7 +58,7 @@ const C111: u32 = 7;
 
 /// Stable index of a soft body inside [`crate::xpbd::XpbdEngine`].
 ///
-/// Dense like [`crate::body::BodyHandle`]: removal swaps the last body into
+/// Dense like [`ornis_physics_core::body::BodyHandle`]: removal swaps the last body into
 /// the freed slot, so only the moved body's handle changes.
 ///
 /// Newtype over `u32` so soft-body handles never mix with rigid-body or
@@ -193,28 +194,34 @@ impl Particle {
     /// free particle) or [`Particle::pinned`] for anchors. Deprecated —
     /// do not use in new code, kept only for compat.
     pub fn new(position: Vec3, mass: f32) -> Self {
-        Self::from_kind(position, crate::invariants::MassKind::from_f32(mass))
+        Self::from_kind(
+            position,
+            ornis_physics_core::invariants::MassKind::from_f32(mass),
+        )
     }
 
     /// Checked free particle at `position`: `Some` only when `mass` is
     /// finite and `> 0`; `None` (instead of a silent pin) otherwise.
     pub fn try_new(position: Vec3, mass: f32) -> Option<Self> {
-        let kind = crate::invariants::MassKind::try_free(mass)?;
+        let kind = ornis_physics_core::invariants::MassKind::try_free(mass)?;
         Some(Self::from_kind(position, kind))
     }
 
     /// Pinned anchor particle at `position`.
     pub fn pinned(position: Vec3) -> Self {
-        Self::from_kind(position, crate::invariants::MassKind::Fixed)
+        Self::from_kind(position, ornis_physics_core::invariants::MassKind::Fixed)
     }
 
     /// Free particle with a statically checked positive mass.
-    pub fn free(position: Vec3, mass: crate::invariants::PositiveF32) -> Self {
-        Self::from_kind(position, crate::invariants::MassKind::Free(mass))
+    pub fn free(position: Vec3, mass: ornis_physics_core::invariants::PositiveF32) -> Self {
+        Self::from_kind(
+            position,
+            ornis_physics_core::invariants::MassKind::Free(mass),
+        )
     }
 
-    /// Particle from an explicit [`crate::invariants::MassKind`].
-    pub fn from_kind(position: Vec3, kind: crate::invariants::MassKind) -> Self {
+    /// Particle from an explicit [`ornis_physics_core::invariants::MassKind`].
+    pub fn from_kind(position: Vec3, kind: ornis_physics_core::invariants::MassKind) -> Self {
         Self {
             position,
             prev_position: position,
@@ -224,13 +231,13 @@ impl Particle {
     }
 
     /// Current mass classification.
-    pub fn mass_kind(&self) -> crate::invariants::MassKind {
+    pub fn mass_kind(&self) -> ornis_physics_core::invariants::MassKind {
         if self.inv_mass <= 0.0 {
-            crate::invariants::MassKind::Fixed
+            ornis_physics_core::invariants::MassKind::Fixed
         } else {
-            match crate::invariants::PositiveF32::try_new(1.0 / self.inv_mass) {
-                Some(m) => crate::invariants::MassKind::Free(m),
-                None => crate::invariants::MassKind::Fixed,
+            match ornis_physics_core::invariants::PositiveF32::try_new(1.0 / self.inv_mass) {
+                Some(m) => ornis_physics_core::invariants::MassKind::Free(m),
+                None => ornis_physics_core::invariants::MassKind::Fixed,
             }
         }
     }
@@ -340,11 +347,12 @@ pub struct SoftBody {
     /// `crate::soft_self::solve_self_collision`): the Small-Steps analogue
     /// of the contact warm-start cache. Zero entries are dropped so the map
     /// only holds active contacts.
-    pub(crate) self_collision_lambda: HashMap<(u32, u32), f32>,
+    pub self_collision_lambda: HashMap<(u32, u32), f32>,
 }
 
 impl SoftBody {
     /// Bare body without a volume surface (volume row disabled).
+    #[cfg(test)]
     fn raw(particles: Vec<Particle>, constraints: Vec<DeformConstraint>) -> Self {
         Self {
             particles,
@@ -379,32 +387,60 @@ impl SoftBody {
         let mut particles = Vec::with_capacity(count);
         for i in 0..count {
             let pos = origin + dir * (i as f32 * spacing);
-            let mut p = Particle::try_new(pos, mass).unwrap_or_else(|| Particle::pinned(pos));
-            if i == 0 {
-                p.pin();
-            }
+            let inv_mass = if i == 0 || !mass.is_finite() || mass <= 0.0 {
+                0.0
+            } else {
+                1.0 / mass
+            };
+            let p = Particle {
+                position: pos,
+                prev_position: pos,
+                velocity: Vec3::ZERO,
+                inv_mass,
+            };
             particles.push(p);
         }
         let mut constraints = Vec::with_capacity(count.saturating_sub(1));
         for i in 0..count.saturating_sub(1) {
             constraints.push(DeformConstraint {
-                a: ParticleIdx::from(i),
-                b: ParticleIdx::from(i + 1),
+                a: ParticleIdx((i) as u32),
+                b: ParticleIdx((i + 1) as u32),
                 rest: spacing,
                 compliance,
                 kind: DeformKind::Structural,
                 lambda: 0.0,
             });
         }
-        let mut body = Self::raw(particles, constraints);
-        body.contact_radius = spacing * STRAND_CONTACT_RADIUS_FRAC;
-        body
+        Self {
+            particles,
+            constraints,
+            triangles: Vec::new(),
+            surface: Vec::new(),
+            volume_rest: 0.0,
+            volume_compliance: 0.0,
+            volume_lambda: 0.0,
+            damping: 0.0,
+            contact_radius: spacing * STRAND_CONTACT_RADIUS_FRAC,
+            tear_strain: 0.0,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
+            self_collision_lambda: HashMap::new(),
+        }
     }
 
     /// Typed rope entry point: spacing as [`ornis_core::units::Meters`],
     /// per-particle mass as [`ornis_core::units::Kilograms`]. Returns `None`
     /// unless the spacing and mass are positive and finite and the
     /// compliance is finite and `>= 0`.
+    fn valid_soft_units(spacing: f32, mass: f32, compliances: &[f32]) -> bool {
+        spacing.is_finite()
+            && spacing > 0.0
+            && mass.is_finite()
+            && mass > 0.0
+            && compliances.iter().all(|c| c.is_finite() && *c >= 0.0)
+    }
+
+    /// Typed rope constructor with checked `Meters` and `Kilograms`.
     pub fn try_chain_units(
         origin: Vec3,
         dir: Vec3,
@@ -414,14 +450,8 @@ impl SoftBody {
         compliance: f32,
     ) -> Option<Self> {
         let (s, m) = (spacing.get(), mass.get());
-        if !(s.is_finite() && s > 0.0)
-            || !(m.is_finite() && m > 0.0)
-            || !compliance.is_finite()
-            || compliance < 0.0
-        {
-            return None;
-        }
-        Some(Self::chain(origin, dir, count, s, m, compliance))
+        Self::valid_soft_units(s, m, &[compliance])
+            .then(|| Self::chain(origin, dir, count, s, m, compliance))
     }
 
     /// Spacing-derived contact radius in meters.
@@ -461,7 +491,7 @@ impl SoftBody {
         bend: f32,
         pin: ClothPin,
     ) -> Self {
-        let at = |c: usize, r: usize| ParticleIdx::from(r * cols + c);
+        let at = |c: usize, r: usize| ParticleIdx((r * cols + c) as u32);
         let pinned = |c: usize, r: usize| match pin {
             ClothPin::None => false,
             ClothPin::TopRow => r == 0,
@@ -471,9 +501,18 @@ impl SoftBody {
         for r in 0..rows {
             for c in 0..cols {
                 let pos = origin + Vec3::new(c as f32 * spacing, -(r as f32) * spacing, 0.0);
-                let mut p = Particle::try_new(pos, mass).unwrap_or_else(|| Particle::pinned(pos));
+                let mut p = Particle {
+                    position: pos,
+                    prev_position: pos,
+                    velocity: Vec3::ZERO,
+                    inv_mass: if mass.is_finite() && mass > 0.0 {
+                        1.0 / mass
+                    } else {
+                        0.0
+                    },
+                };
                 if pinned(c, r) {
-                    p.pin();
+                    p.inv_mass = 0.0;
                 }
                 particles.push(p);
             }
@@ -541,10 +580,21 @@ impl SoftBody {
                 }
             }
         }
-        let mut body = Self::raw(particles, constraints);
-        body.contact_radius = spacing * STRAND_CONTACT_RADIUS_FRAC;
-        body.surface = surface;
-        body
+        Self {
+            particles,
+            constraints,
+            triangles: Vec::new(),
+            surface,
+            volume_rest: 0.0,
+            volume_compliance: 0.0,
+            volume_lambda: 0.0,
+            damping: 0.0,
+            contact_radius: spacing * STRAND_CONTACT_RADIUS_FRAC,
+            tear_strain: 0.0,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
+            self_collision_lambda: HashMap::new(),
+        }
     }
 
     /// Typed cloth entry point (`None` unless spacing/mass are positive
@@ -562,17 +612,8 @@ impl SoftBody {
         pin: ClothPin,
     ) -> Option<Self> {
         let (s, m) = (spacing.get(), mass.get());
-        if !(s.is_finite() && s > 0.0) || !(m.is_finite() && m > 0.0) {
-            return None;
-        }
-        for c in [structural, shear, bend] {
-            if !c.is_finite() || c < 0.0 {
-                return None;
-            }
-        }
-        Some(Self::cloth_grid(
-            origin, cols, rows, s, m, structural, shear, bend, pin,
-        ))
+        Self::valid_soft_units(s, m, &[structural, shear, bend])
+            .then(|| Self::cloth_grid(origin, cols, rows, s, m, structural, shear, bend, pin))
     }
 
     /// Soft cube of edge `size` at `origin` (minimum corner): 8 particles,
@@ -596,9 +637,16 @@ impl SoftBody {
             for y in 0..CUBE_AXIS {
                 for x in 0..CUBE_AXIS {
                     let pos = corner(x, y, z);
-                    particles.push(
-                        Particle::try_new(pos, mass).unwrap_or_else(|| Particle::pinned(pos)),
-                    );
+                    particles.push(Particle {
+                        position: pos,
+                        prev_position: pos,
+                        velocity: Vec3::ZERO,
+                        inv_mass: if mass.is_finite() && mass > 0.0 {
+                            1.0 / mass
+                        } else {
+                            0.0
+                        },
+                    });
                 }
             }
         }
@@ -610,8 +658,8 @@ impl SoftBody {
                 // Exactly one coordinate differs: cube edge.
                 if diff == EDGE_BIT_X || diff == EDGE_BIT_Y || diff == EDGE_BIT_Z {
                     constraints.push(DeformConstraint {
-                        a: ParticleIdx::from(a),
-                        b: ParticleIdx::from(b),
+                        a: ParticleIdx((a) as u32),
+                        b: ParticleIdx((b) as u32),
                         rest: size,
                         compliance: edge_compliance,
                         kind: DeformKind::Structural,
@@ -675,14 +723,28 @@ impl SoftBody {
                 triangles.push([x, y, z]);
             }
         }
-        let volume_rest = mesh_volume(&positions, &triangles).abs();
-        let mut body = Self::raw(particles, constraints);
-        body.triangles = triangles.clone();
-        body.surface = triangles;
-        body.volume_rest = volume_rest;
-        body.volume_compliance = volume_compliance;
-        body.contact_radius = size * CUBE_CONTACT_RADIUS_FRAC;
-        body
+        let mut sum = 0.0f32;
+        for &[i, j, k] in &triangles {
+            sum += positions[i.0 as usize]
+                .cross(positions[j.0 as usize])
+                .dot(positions[k.0 as usize]);
+        }
+        let volume_rest = (sum / SIGNED_VOLUME_DIVISOR).abs();
+        Self {
+            particles,
+            constraints,
+            triangles: triangles.clone(),
+            surface: triangles,
+            volume_rest,
+            volume_compliance,
+            volume_lambda: 0.0,
+            damping: 0.0,
+            contact_radius: size * CUBE_CONTACT_RADIUS_FRAC,
+            tear_strain: 0.0,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
+            self_collision_lambda: HashMap::new(),
+        }
     }
 
     /// Typed soft-cube entry point (`None` unless the edge size and mass
@@ -695,21 +757,8 @@ impl SoftBody {
         volume_compliance: f32,
     ) -> Option<Self> {
         let (s, m) = (size.get(), mass.get());
-        if !(s.is_finite() && s > 0.0) || !(m.is_finite() && m > 0.0) {
-            return None;
-        }
-        for c in [edge_compliance, volume_compliance] {
-            if !c.is_finite() || c < 0.0 {
-                return None;
-            }
-        }
-        Some(Self::soft_cube(
-            origin,
-            s,
-            m,
-            edge_compliance,
-            volume_compliance,
-        ))
+        Self::valid_soft_units(s, m, &[edge_compliance, volume_compliance])
+            .then(|| Self::soft_cube(origin, s, m, edge_compliance, volume_compliance))
     }
 
     /// Number of particles.
@@ -1350,10 +1399,10 @@ mod tests {
 
     /// Coupling filter contract (`discover_soft_contacts` side): defaults
     /// couple with everything, masks filter mutually like
-    /// [`crate::body::RigidBody::can_collide_with`].
+    /// [`ornis_physics_core::body::RigidBody::can_collide_with`].
     #[test]
     fn collision_filter_defaults_and_coupling() {
-        use crate::body::RigidBody;
+        use ornis_physics_core::body::RigidBody;
 
         let chain = SoftBody::chain(Vec3::ZERO, Vec3::NEG_Y, 3, 0.5, 1.0, 0.0);
         let cloth =

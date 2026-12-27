@@ -28,7 +28,7 @@
 //! - Rigid↔rigid contacts are discrete (no CCD): substeps shrink the
 //!   tunneling window but fast/thin rigid bodies can still tunnel.
 //!   Particles get a once-per-substep conservative-advancement clamp
-//!   through `crate::distance::cast_shape` (each advance bounded by the
+//!   through `ornis_physics_core::distance::cast_shape` (each advance bounded by the
 //!   exact current gap): a fast particle stops at the first rigid wall
 //!   instead of tunneling through it. Resting contact stays the discrete
 //!   solver's job (a sweep reports no hit from a touching start).
@@ -53,7 +53,7 @@
 //!   neighbour re-wakes a sleeper on impact instead. Soft↔rigid begin/end
 //!   transitions drain through [`XpbdEngine::drain_soft_contact_events`];
 //!   rigid↔rigid and trigger events are not produced here: use
-//!   [`crate::engine::SequentialImpulseEngine`] or
+//!   [`ornis_physics_core::engine::SequentialImpulseEngine`] or
 //!   [`crate::avbd::AvbdEngine`] when those are needed. Full islands remain
 //!   the documented next step.
 //! - Soft bodies ([`crate::soft::SoftBody`], PLAN B2/D1): particles +
@@ -76,18 +76,19 @@ use std::collections::BTreeSet;
 use glam::{Quat, Vec3};
 use rustc_hash::FxHashMap;
 
-use crate::body::{BodyHandle, BodyType, RigidBody};
-use crate::broadphase::PrevPose;
-use crate::constants::{AXIS_REST_LEN2, COINCIDENT_LEN2, DEGENERATE_LEN2, NEAR_ZERO};
-use crate::distance::{ShapeRef, cast_shape, shape_distance};
-use crate::engine::{PhysicsEngine, raycast_shape_hit};
-use crate::errors::{JointError, QueryError};
-use crate::joint::{JointHandle, JointKind, JointMotor, resolve_joint};
-use crate::math::{Ray, RaycastHit, tangent_basis};
-use crate::migration::{JointReference, JointSnapshot, validate_joint};
-use crate::shape::Shape;
 use crate::soft::{SoftBody, SoftHandle};
-use crate::trigger::{CONTACT_BEGIN_SLOP, ContactEventKind};
+use ornis_physics_core::body::{BodyHandle, BodyType, RigidBody};
+use ornis_physics_core::broadphase::PrevPose;
+use ornis_physics_core::collision::raycast::raycast_shape_hit;
+use ornis_physics_core::constants::{AXIS_REST_LEN2, COINCIDENT_LEN2, DEGENERATE_LEN2, NEAR_ZERO};
+use ornis_physics_core::distance::{ShapeRef, cast_shape, shape_distance};
+use ornis_physics_core::engine::PhysicsEngine;
+use ornis_physics_core::errors::{JointError, QueryError};
+use ornis_physics_core::joint::{JointHandle, JointKind, JointMotor, resolve_joint};
+use ornis_physics_core::math::{Ray, RaycastHit, tangent_basis};
+use ornis_physics_core::migration::{JointReference, JointSnapshot, validate_joint};
+use ornis_physics_core::shape::Shape;
+use ornis_physics_core::trigger::{CONTACT_BEGIN_SLOP, ContactEventKind};
 
 /// Structural joint model supported by [`XpbdEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +230,7 @@ struct SoftSleep {
 }
 
 /// A solid-contact transition between a soft-body particle cloud and a
-/// rigid body, drained after the step like [`crate::trigger::TriggerEvent`].
+/// rigid body, drained after the step like [`ornis_physics_core::trigger::TriggerEvent`].
 /// Pairs are reported per `(soft body, rigid body)` — individual particle
 /// touches aggregate to their body pair — in deterministic sorted order
 /// (begins before ends).
@@ -496,7 +497,7 @@ impl XpbdEngine {
     /// Sleepers migrate awake with their mass model restored (warm-start
     /// state never migrates, and a zeroed inverse mass must not leak into
     /// the new engine — AVBD parity).
-    pub(crate) fn bodies_snapshot(&self) -> Vec<RigidBody> {
+    pub fn bodies_snapshot(&self) -> Vec<RigidBody> {
         self.bodies
             .iter()
             .map(|b| {
@@ -510,7 +511,7 @@ impl XpbdEngine {
     /// Driver baselines for migration: XPBD derives velocities from substep
     /// positions and keeps no cross-step driver history, so the live poses
     /// seed the target without manufacturing motion.
-    pub(crate) fn body_baselines(&self) -> Vec<PrevPose> {
+    pub fn body_baselines(&self) -> Vec<PrevPose> {
         self.bodies
             .iter()
             .map(|b| PrevPose {
@@ -522,22 +523,22 @@ impl XpbdEngine {
 
     /// Baseline restore after rebuilding: no-op (see
     /// [`XpbdEngine::body_baselines`] — there is no driver history to seed).
-    pub(crate) fn restore_body_baseline(&mut self, _h: BodyHandle, _pose: PrevPose) {}
+    pub fn restore_body_baseline(&mut self, _h: BodyHandle, _pose: PrevPose) {}
 
     /// Completed-step rigid event baseline: XPBD tracks no rigid↔rigid
     /// contact/trigger pairs (those stay a sequential-impulse/AVBD job —
     /// see the module scope docs), so migration seeds nothing.
-    pub(crate) fn event_state(&self) -> crate::migration::EventState {
-        crate::migration::EventState::default()
+    pub fn event_state(&self) -> ornis_physics_core::migration::EventState {
+        ornis_physics_core::migration::EventState::default()
     }
 
     /// Event-baseline restore after rebuilding: no-op (see
     /// [`XpbdEngine::event_state`]).
-    pub(crate) fn restore_event_state(&mut self, _state: crate::migration::EventState) {}
+    pub fn restore_event_state(&mut self, _state: ornis_physics_core::migration::EventState) {}
 
     /// Physical joint state in handle order: the stored spec plus the stored
     /// assembly reference (numerical state never migrates).
-    pub(crate) fn joint_snapshots(&self) -> Vec<JointSnapshot> {
+    pub fn joint_snapshots(&self) -> Vec<JointSnapshot> {
         self.joints
             .iter()
             .map(|j| JointSnapshot {
@@ -554,7 +555,7 @@ impl XpbdEngine {
     /// payload is replaced verbatim (so a later migration back out stays
     /// lossless) and the structural rest state (distance-rod length,
     /// fixed-joint relative rotation) follows it.
-    pub(crate) fn restore_joint_reference(&mut self, h: JointHandle, r: JointReference) {
+    pub fn restore_joint_reference(&mut self, h: JointHandle, r: JointReference) {
         let Some(j) = self.joints.get_mut(h.index()) else {
             return;
         };
@@ -569,7 +570,7 @@ impl XpbdEngine {
     }
 
     /// Generalized motor override on an assembled joint (see
-    /// [`crate::joint::JointMotor`]): stored as a migration payload and
+    /// [`ornis_physics_core::joint::JointMotor`]): stored as a migration payload and
     /// reported by [`XpbdEngine::joint_motor`], but never driven — XPBD
     /// solves no motors (see the module scope docs). Only revolute and
     /// prismatic joints take one (there are no wheel joints here); spring
@@ -585,7 +586,7 @@ impl XpbdEngine {
         motor: Option<JointMotor>,
     ) -> Result<(), JointError> {
         if let Some(m) = motor {
-            crate::migration::validate_motor(&m)?;
+            ornis_physics_core::migration::validate_motor(&m)?;
         }
         let Some(j) = self.joints.get(handle.index()) else {
             return Err(JointError::UnknownRef {
@@ -611,7 +612,7 @@ impl XpbdEngine {
     }
 
     /// Restore the motor override after a solver migration (verbatim).
-    pub(crate) fn restore_joint_motor(&mut self, h: JointHandle, motor: Option<JointMotor>) {
+    pub fn restore_joint_motor(&mut self, h: JointHandle, motor: Option<JointMotor>) {
         if let Some(j) = self.joints.get_mut(h.index()) {
             j.servo = motor;
         }
@@ -620,19 +621,19 @@ impl XpbdEngine {
     /// Soft bodies in handle order, cloned for solver migration (the
     /// orchestrator parks them outside the XPBD path and re-registers them
     /// 1:1 on return, so handles stay valid across the switch).
-    pub(crate) fn soft_bodies_snapshot(&self) -> Vec<SoftBody> {
+    pub fn soft_bodies_snapshot(&self) -> Vec<SoftBody> {
         self.soft_bodies.clone()
     }
     /// Live soft↔rigid touch triples for migration: indices survive the
     /// ordered rebuild (rigid and soft registries both restore 1:1), so the
     /// set transfers verbatim and the target emits no manufactured begins.
-    pub(crate) fn soft_touch_state(&self) -> BTreeSet<(usize, usize, usize)> {
+    pub fn soft_touch_state(&self) -> BTreeSet<(usize, usize, usize)> {
         self.soft_touch.clone()
     }
 
     /// Restore the migrated touch set (see [`XpbdEngine::soft_touch_state`]).
     /// Triples outside the rebuilt registries are dropped, never indexed.
-    pub(crate) fn restore_soft_touch_state(&mut self, state: BTreeSet<(usize, usize, usize)>) {
+    pub fn restore_soft_touch_state(&mut self, state: BTreeSet<(usize, usize, usize)>) {
         self.soft_touch = state
             .into_iter()
             .filter(|&(s, p, b)| {
@@ -647,9 +648,7 @@ impl XpbdEngine {
     /// routing): bodies in handle order plus the live touch set. Sleep,
     /// warm-start and queued events are dropped — parking is a migration,
     /// and sleep/warm state never migrates.
-    pub(crate) fn drain_soft_registry(
-        &mut self,
-    ) -> (Vec<SoftBody>, BTreeSet<(usize, usize, usize)>) {
+    pub fn drain_soft_registry(&mut self) -> (Vec<SoftBody>, BTreeSet<(usize, usize, usize)>) {
         self.soft_sleep.clear();
         self.soft_lambda_cache.clear();
         self.soft_contact_events.clear();
@@ -668,12 +667,10 @@ impl XpbdEngine {
     /// velocities. Sleeping bodies skip integration (rigid sleepers via
     /// zeroed inverse mass, soft sleepers via an explicit flag) but still
     /// anchor contacts: corrections apply to the awake side only.
-    fn substep(&mut self, h: f32) {
+    fn integrate_rigid_bodies(&mut self, h: f32) -> (Vec<Vec3>, Vec<Quat>, Vec<Vec3>) {
         let n = self.bodies.len();
         let mut prev_pos = vec![Vec3::ZERO; n];
         let mut prev_rot = vec![Quat::IDENTITY; n];
-        // Integrated pose, before any constraint moves the body. Contact
-        // push-out past this travel must not become BDF1 velocity.
         let mut predicted = vec![Vec3::ZERO; n];
         for (i, b) in self.bodies.iter_mut().enumerate() {
             prev_pos[i] = b.position;
@@ -683,7 +680,6 @@ impl XpbdEngine {
                 continue;
             }
             b.velocity += h * self.gravity;
-            // Newton–Euler angular integration with the gyroscopic term.
             let iw = world_inertia(b.inertia, b.orientation, b.angular_velocity);
             let ang_acc = apply_inv_inertia(
                 b.inertia,
@@ -696,67 +692,96 @@ impl XpbdEngine {
             b.orientation = integrate_orientation(b.orientation, b.angular_velocity, h);
             predicted[i] = b.position;
         }
+        (prev_pos, prev_rot, predicted)
+    }
 
-        let mut contacts = self.discover_contacts();
-        // Time-scaled compliance: α̃ = α/h² (Macklin et al. 2016, §4).
-        let alpha_c = self.contact_compliance / (h * h);
-        let alpha_j = self.joint_compliance / (h * h);
-        for (s, body) in self.soft_bodies.iter_mut().enumerate() {
-            if self.soft_sleep[s].asleep {
-                continue;
-            }
-            body.integrate(h, self.gravity);
-            body.begin_substep();
-        }
-        // Particle CCD, once per substep: clamp the integrated prediction
-        // before discovery so no witness can start across a wall.
-        for (s, body) in self.soft_bodies.iter_mut().enumerate() {
-            if self.soft_sleep[s].asleep {
-                continue;
-            }
-            Self::clamp_soft_ccd(&self.bodies, body);
-        }
-        let mut soft_contacts = self.discover_soft_contacts();
-        self.wake_on_impact(&contacts, &soft_contacts);
-        let mut contact_shift = vec![Vec3::ZERO; n];
-        for _ in 0..self.iterations {
-            for i in 0..contacts.len() {
-                self.solve_contact(i, &mut contacts, alpha_c, &mut contact_shift);
-            }
-            for j in 0..self.joints.len() {
-                self.solve_joint(j, alpha_j, h);
-            }
-            for (s, body) in self.soft_bodies.iter_mut().enumerate() {
-                if self.soft_sleep[s].asleep {
-                    continue;
-                }
+    fn scaled_compliances(&self, h: f32) -> (f32, f32) {
+        let h2 = h * h;
+        (self.contact_compliance / h2, self.joint_compliance / h2)
+    }
+
+    fn integrate_awake_soft_bodies(&mut self, h: f32) {
+        let gravity = self.gravity;
+        let sleep = &self.soft_sleep;
+        self.soft_bodies
+            .iter_mut()
+            .enumerate()
+            .filter(|(s, _)| !sleep[*s].asleep)
+            .for_each(|(_, body)| {
+                body.integrate(h, gravity);
+                body.begin_substep();
+            });
+    }
+
+    fn clamp_awake_soft_ccd(&mut self) {
+        let bodies = &self.bodies;
+        let sleep = &self.soft_sleep;
+        self.soft_bodies
+            .iter_mut()
+            .enumerate()
+            .filter(|(s, _)| !sleep[*s].asleep)
+            .for_each(|(_, body)| Self::clamp_soft_ccd(bodies, body));
+    }
+
+    fn solve_awake_soft_constraints(&mut self, h: f32) {
+        let sleep = &self.soft_sleep;
+        self.soft_bodies
+            .iter_mut()
+            .enumerate()
+            .filter(|(s, _)| !sleep[*s].asleep)
+            .for_each(|(_, body)| {
                 body.solve_constraints(h);
                 body.solve_volume(h);
                 crate::soft_self::solve_self_collision(body, h);
-            }
-            for i in 0..soft_contacts.len() {
-                self.solve_soft_contact(i, &mut soft_contacts, alpha_c, &mut contact_shift);
-            }
-            // Write the normal impulses back to the warm-start cache while
-            // the witnesses are still live.
-            for c in &soft_contacts {
-                self.soft_lambda_cache
-                    .insert((c.soft, c.particle, c.body), c.lambda);
-            }
+            });
+    }
+
+    fn cache_soft_lambdas(&mut self, soft_contacts: &[SoftContact]) {
+        for c in soft_contacts {
+            self.soft_lambda_cache
+                .insert((c.soft, c.particle, c.body), c.lambda);
         }
-        // Topology surgery outside the constraint iterations: broken rows
-        // must not shift indices mid-sweep.
-        for (s, body) in self.soft_bodies.iter_mut().enumerate() {
-            if self.soft_sleep[s].asleep {
-                continue;
-            }
-            body.apply_breakage();
-        }
+    }
+
+    fn run_constraint_iteration(
+        &mut self,
+        contacts: &mut [Contact],
+        soft_contacts: &mut [SoftContact],
+        compliances: (f32, f32, f32),
+        contact_shift: &mut [Vec3],
+    ) {
+        let (alpha_c, alpha_j, h) = compliances;
+        (0..contacts.len()).for_each(|i| {
+            self.solve_contact(i, contacts, alpha_c, contact_shift);
+        });
+        (0..self.joints.len()).for_each(|j| self.solve_joint(j, alpha_j, h));
+        self.solve_awake_soft_constraints(h);
+        (0..soft_contacts.len()).for_each(|i| {
+            self.solve_soft_contact(i, soft_contacts, alpha_c, contact_shift);
+        });
+        self.cache_soft_lambdas(soft_contacts);
+    }
+
+    fn apply_awake_soft_breakage(&mut self) {
+        let sleep = &self.soft_sleep;
+        self.soft_bodies
+            .iter_mut()
+            .enumerate()
+            .filter(|(s, _)| !sleep[*s].asleep)
+            .for_each(|(_, body)| body.apply_breakage());
+    }
+
+    fn finalize_rigid_velocities(
+        &mut self,
+        prev_pos: &[Vec3],
+        prev_rot: &[Quat],
+        predicted: &[Vec3],
+        contact_shift: &[Vec3],
+        h: f32,
+    ) {
         for b in &mut self.bodies {
             b.orientation = b.orientation.normalize();
         }
-
-        // BDF1-style velocity update from the solved positions.
         for (i, b) in self.bodies.iter_mut().enumerate() {
             if b.body_type != BodyType::Dynamic || b.inv_mass <= 0.0 {
                 continue;
@@ -764,9 +789,34 @@ impl XpbdEngine {
             b.velocity = bdf1_velocity(b.position, prev_pos[i], predicted[i], contact_shift[i], h);
             b.angular_velocity = angular_velocity_from_delta(b.orientation, prev_rot[i], h);
         }
-        for body in &mut self.soft_bodies {
-            body.update_velocities(h);
-        }
+    }
+
+    fn update_soft_velocities(&mut self, h: f32) {
+        self.soft_bodies
+            .iter_mut()
+            .for_each(|body| body.update_velocities(h));
+    }
+
+    fn substep(&mut self, h: f32) {
+        let (prev_pos, prev_rot, predicted) = self.integrate_rigid_bodies(h);
+        let mut contacts = self.discover_contacts();
+        let (alpha_c, alpha_j) = self.scaled_compliances(h);
+        self.integrate_awake_soft_bodies(h);
+        self.clamp_awake_soft_ccd();
+        let mut soft_contacts = self.discover_soft_contacts();
+        self.wake_on_impact(&contacts, &soft_contacts);
+        let mut contact_shift = vec![Vec3::ZERO; self.bodies.len()];
+        (0..self.iterations).for_each(|_| {
+            self.run_constraint_iteration(
+                &mut contacts,
+                &mut soft_contacts,
+                (alpha_c, alpha_j, h),
+                &mut contact_shift,
+            );
+        });
+        self.apply_awake_soft_breakage();
+        self.finalize_rigid_velocities(&prev_pos, &prev_rot, &predicted, &contact_shift, h);
+        self.update_soft_velocities(h);
         self.solve_velocities(&contacts, h);
         self.solve_soft_velocities(&soft_contacts, h);
         self.solve_spring_damping(h);
@@ -778,7 +828,7 @@ impl XpbdEngine {
     /// exact `shape_distance` query per surviving pair.
     fn discover_contacts(&self) -> Vec<Contact> {
         let n = self.bodies.len();
-        let aabbs: Vec<crate::math::AABB> = self
+        let aabbs: Vec<ornis_physics_core::math::AABB> = self
             .bodies
             .iter()
             .map(|b| b.shape.aabb(b.position, b.orientation))
@@ -1131,8 +1181,8 @@ impl XpbdEngine {
                     return;
                 }
                 let alpha = match motor.model {
-                    crate::joint::MotorModel::ForceBased => 1.0 / motor.stiffness,
-                    crate::joint::MotorModel::AccelerationBased => w / motor.stiffness,
+                    ornis_physics_core::joint::MotorModel::ForceBased => 1.0 / motor.stiffness,
+                    ornis_physics_core::joint::MotorModel::AccelerationBased => w / motor.stiffness,
                 };
                 self.solve_anchor_distance(&joint, joint.rest_length, alpha / (h * h));
             }
@@ -1267,8 +1317,8 @@ impl XpbdEngine {
             // opposes it (`jt < 0` pulls the pair back together).
             let vrel = (point_velocity(ba, ra) - point_velocity(bb, rb)).dot(n);
             let c = match motor.model {
-                crate::joint::MotorModel::ForceBased => motor.damping,
-                crate::joint::MotorModel::AccelerationBased => motor.damping / w,
+                ornis_physics_core::joint::MotorModel::ForceBased => motor.damping,
+                ornis_physics_core::joint::MotorModel::AccelerationBased => motor.damping / w,
             };
             let cap = motor.max_force * h;
             let jt = (-c * vrel * h).clamp(-cap, cap);
@@ -1747,20 +1797,120 @@ impl XpbdEngine {
         }
     }
 
-    /// Canonical key for the no-collide joint set.
-    fn pair_key(a: usize, b: usize) -> (usize, usize) {
-        (a.min(b), a.max(b))
-    }
-
     /// Rebuild the no-collide set after structural edits (fixed joints are
     /// excluded: weld assemblies keep their structural contacts).
     fn rebuild_joint_pairs(&mut self) {
         self.joint_pairs.clear();
         for j in &self.joints {
             if j.kind != XpbdJointKind::Fixed {
-                self.joint_pairs.insert(Self::pair_key(j.a, j.b));
+                let key = if j.a < j.b { (j.a, j.b) } else { (j.b, j.a) };
+                self.joint_pairs.insert(key);
             }
         }
+    }
+
+    fn substep_dt(&self, dt: f32) -> Option<f32> {
+        if !dt.is_finite() || dt <= 0.0 || (self.bodies.is_empty() && self.soft_bodies.is_empty()) {
+            None
+        } else {
+            Some(dt / self.substeps as f32)
+        }
+    }
+
+    fn step_with_h(&mut self, h: f32, dt: f32) {
+        (0..self.substeps).for_each(|_| self.substep(h));
+        self.reconcile_soft_events();
+        self.update_sleep(dt);
+    }
+
+    fn remove_body_slot(&mut self, hi: usize) -> bool {
+        if hi >= self.bodies.len() {
+            return false;
+        }
+        let last = self.bodies.len() - 1;
+        self.bodies.swap_remove(hi);
+        self.rigid_asleep.swap_remove(hi);
+        self.rigid_quiet.swap_remove(hi);
+        let map = |h: usize| if h == last { hi } else { h };
+        self.joints.retain(|j| j.a != hi && j.b != hi);
+        for j in &mut self.joints {
+            j.a = map(j.a);
+            j.b = map(j.b);
+        }
+        self.soft_lambda_cache.clear();
+        self.soft_touch.clear();
+        self.soft_contact_events.clear();
+        true
+    }
+
+    fn validate_joint_endpoints(
+        &self,
+        body_a: BodyHandle,
+        body_b: BodyHandle,
+        kind: &JointKind,
+    ) -> Result<(usize, usize, XpbdJointKind), JointError> {
+        let (ia, ib) = (usize::from(body_a), usize::from(body_b));
+        if ia == ib {
+            return Err(JointError::SelfJoint { handle: ia });
+        }
+        if ia >= self.bodies.len() || ib >= self.bodies.len() {
+            return Err(JointError::InvalidHandles { a: ia, b: ib });
+        }
+        let model = match kind {
+            JointKind::Ball { .. } => XpbdJointKind::Ball,
+            JointKind::Revolute { .. } => XpbdJointKind::Revolute,
+            JointKind::Prismatic { .. } => XpbdJointKind::Prismatic,
+            JointKind::Fixed { .. } => XpbdJointKind::Fixed,
+            JointKind::Distance { .. } => XpbdJointKind::Distance,
+            JointKind::Rope { .. } => XpbdJointKind::Rope,
+            JointKind::Spring { .. } => XpbdJointKind::Spring,
+            JointKind::Motor { .. } => XpbdJointKind::Motor,
+            JointKind::Wheel { .. } | JointKind::Gear { .. } | JointKind::SixDof { .. } => {
+                return Err(JointError::Unsupported {
+                    detail:
+                        "xpbd supports ball/revolute/prismatic/fixed/distance/rope/spring/motor only"
+                            .to_string(),
+                });
+            }
+        };
+        Ok((ia, ib, model))
+    }
+
+    fn push_xpbd_joint(
+        &mut self,
+        endpoints: (usize, usize, XpbdJointKind),
+        kind: JointKind,
+        resolved: ornis_physics_core::joint::ResolvedJoint,
+    ) -> JointHandle {
+        let (ia, ib, model) = endpoints;
+        let rest_length = match kind {
+            JointKind::Rope { max_distance, .. } => max_distance,
+            JointKind::Spring { motor, .. } => motor.target_position,
+            _ => resolved.ref_distance,
+        };
+        self.joints.push(XpbdJoint {
+            a: ia,
+            b: ib,
+            kind: model,
+            spec: kind,
+            reference: JointReference::from(resolved),
+            la: resolved.la,
+            lb: resolved.lb,
+            ax_a: resolved.ax_a,
+            ax_b: resolved.ax_b,
+            rest_length,
+            q_ref: resolved.ref_quat,
+            servo: None,
+        });
+        JointHandle::from(self.joints.len() - 1)
+    }
+
+    fn remove_joint_slot(&mut self, index: usize) -> bool {
+        if index >= self.joints.len() {
+            return false;
+        }
+        self.joints.swap_remove(index);
+        true
     }
 
     /// Shared raycast kernel over all bodies (local-frame query, like the
@@ -1785,18 +1935,9 @@ impl XpbdEngine {
 
 impl PhysicsEngine for XpbdEngine {
     fn step(&mut self, dt: f32) {
-        if !dt.is_finite() || dt <= 0.0 {
-            return;
-        }
-        let h = dt / self.substeps as f32;
-        for _ in 0..self.substeps {
-            if self.bodies.is_empty() && self.soft_bodies.is_empty() {
-                return;
-            }
-            self.substep(h);
-        }
-        self.reconcile_soft_events();
-        self.update_sleep(dt);
+        self.substep_dt(dt)
+            .into_iter()
+            .for_each(|h| self.step_with_h(h, dt));
     }
 
     fn add_body(&mut self, body: RigidBody) -> BodyHandle {
@@ -1807,25 +1948,8 @@ impl PhysicsEngine for XpbdEngine {
     }
 
     fn remove_body(&mut self, handle: BodyHandle) {
-        let hi = handle.index();
-        if hi >= self.bodies.len() {
-            return;
-        }
-        let last = self.bodies.len() - 1;
-        self.bodies.swap_remove(hi);
-        self.rigid_asleep.swap_remove(hi);
-        self.rigid_quiet.swap_remove(hi);
-        let map = |h: usize| if h == last { hi } else { h };
-        self.joints.retain(|j| j.a != hi && j.b != hi);
-        for j in &mut self.joints {
-            j.a = map(j.a);
-            j.b = map(j.b);
-        }
-        self.rebuild_joint_pairs();
-        // Indices shifted: soft caches keyed by body index go stale.
-        self.soft_lambda_cache.clear();
-        self.soft_touch.clear();
-        self.soft_contact_events.clear();
+        self.remove_body_slot(handle.index())
+            .then(|| self.rebuild_joint_pairs());
     }
 
     fn get_body(&self, handle: BodyHandle) -> Option<&RigidBody> {
@@ -1843,33 +1967,7 @@ impl PhysicsEngine for XpbdEngine {
         kind: JointKind,
     ) -> Result<JointHandle, JointError> {
         validate_joint(&kind)?;
-        let (ia, ib) = (usize::from(body_a), usize::from(body_b));
-        if ia == ib {
-            return Err(JointError::SelfJoint { handle: ia });
-        }
-        if ia >= self.bodies.len() || ib >= self.bodies.len() {
-            return Err(JointError::InvalidHandles { a: ia, b: ib });
-        }
-        let model = match kind {
-            JointKind::Ball { .. } => XpbdJointKind::Ball,
-            JointKind::Revolute { .. } => XpbdJointKind::Revolute,
-            JointKind::Prismatic { .. } => XpbdJointKind::Prismatic,
-            JointKind::Fixed { .. } => XpbdJointKind::Fixed,
-            JointKind::Distance { .. } => XpbdJointKind::Distance,
-            JointKind::Rope { .. } => XpbdJointKind::Rope,
-            JointKind::Spring { .. } => XpbdJointKind::Spring,
-            JointKind::Motor { .. } => XpbdJointKind::Motor,
-            // Wheel needs a suspension spring with axle lock, gear couples
-            // other joints and six-DOF needs per-axis configs: all rejected
-            // rather than silently mis-solved.
-            JointKind::Wheel { .. } | JointKind::Gear { .. } | JointKind::SixDof { .. } => {
-                return Err(JointError::Unsupported {
-                    detail:
-                        "xpbd supports ball/revolute/prismatic/fixed/distance/rope/spring/motor only"
-                            .to_string(),
-                });
-            }
-        };
+        let (ia, ib, model) = self.validate_joint_endpoints(body_a, body_b, &kind)?;
         let resolved = resolve_joint(
             &kind,
             self.bodies[ia].position,
@@ -1880,45 +1978,20 @@ impl PhysicsEngine for XpbdEngine {
         .ok_or_else(|| JointError::BadAxis {
             detail: "unresolvable joint frames".to_string(),
         })?;
-        // Distance rest length is the assembly separation; rope maximum and
-        // spring rest ride in the spec (immutable after creation).
-        let rest_length = match kind {
-            JointKind::Rope { max_distance, .. } => max_distance,
-            JointKind::Spring { motor, .. } => motor.target_position,
-            _ => resolved.ref_distance,
-        };
-        self.joints.push(XpbdJoint {
-            a: ia,
-            b: ib,
-            kind: model,
-            spec: kind,
-            reference: JointReference::from(resolved),
-            la: resolved.la,
-            lb: resolved.lb,
-            ax_a: resolved.ax_a,
-            ax_b: resolved.ax_b,
-            rest_length,
-            q_ref: resolved.ref_quat,
-            servo: None,
-        });
+        let handle = self.push_xpbd_joint((ia, ib, model), kind, resolved);
         self.rebuild_joint_pairs();
-        // A new joint changes the constraint set: wake both members so a
-        // frozen assembly cannot hold a stale pose (SI parity on edits).
         self.wake_rigid(ia);
         self.wake_rigid(ib);
-        Ok(JointHandle::from(self.joints.len() - 1))
+        Ok(handle)
     }
 
     fn remove_joint(&mut self, handle: JointHandle) {
-        if handle.index() >= self.joints.len() {
-            return;
-        }
-        self.joints.swap_remove(handle.index());
-        self.rebuild_joint_pairs();
+        self.remove_joint_slot(handle.index())
+            .then(|| self.rebuild_joint_pairs());
     }
 
     fn raycast(&self, ray: Ray, max_dist: f32) -> Result<Option<RaycastHit>, QueryError> {
-        crate::errors::check_ray_input(ray.origin, ray.direction, max_dist)?;
+        ornis_physics_core::errors::check_ray_input(ray.origin, ray.direction, max_dist)?;
         let mut closest: Option<RaycastHit> = None;
         for handle in 0..self.bodies.len() {
             if let Some(hit) = self.raycast_body(&ray, handle, max_dist) {
@@ -1968,7 +2041,7 @@ impl PhysicsEngine for XpbdEngine {
 /// spring with axle lock, gear couples other joints and six-DOF needs
 /// per-axis configs — all rejected rather than silently mis-solved, so
 /// the orchestrator parks them outside the migration instead of panicking.
-pub(crate) fn xpbd_supports_joint(kind: &JointKind) -> bool {
+pub fn xpbd_supports_joint(kind: &JointKind) -> bool {
     matches!(
         kind,
         JointKind::Ball { .. }
@@ -1984,22 +2057,22 @@ pub(crate) fn xpbd_supports_joint(kind: &JointKind) -> bool {
 
 /// Drop XPBD-unsupported joints from a migration snapshot, keeping the
 /// survivors in stable order with gear references remapped (same
-/// [`crate::migration::joint_remap`] discipline as body-removal cleanup).
+/// [`ornis_physics_core::migration::joint_remap`] discipline as body-removal cleanup).
 /// Bodies and soft bodies are untouched, so their handles never move —
 /// only joint handles past a dropped joint compact.
-pub(crate) fn retain_supported_joints(joints: &mut Vec<JointSnapshot>) {
+pub fn retain_supported_joints(joints: &mut Vec<JointSnapshot>) {
     let kinds: Vec<JointKind> = joints.iter().map(|j| j.spec).collect();
     let removed: Vec<bool> = kinds.iter().map(|k| !xpbd_supports_joint(k)).collect();
     if removed.iter().all(|&r| !r) {
         return;
     }
-    let remap = crate::migration::joint_remap(&kinds, removed);
+    let remap = ornis_physics_core::migration::joint_remap(&kinds, removed);
     let mut old = 0;
     joints.retain_mut(|j| {
         let keep = remap[old].is_some();
         old += 1;
         if keep {
-            crate::migration::remap_gear(&mut j.spec, &remap);
+            ornis_physics_core::migration::remap_gear(&mut j.spec, &remap);
         }
         keep
     });
@@ -2009,7 +2082,7 @@ pub(crate) fn retain_supported_joints(joints: &mut Vec<JointSnapshot>) {
 /// `Δλ = (−C − α̃·λ) / (w + α̃)` with the time-scaled compliance
 /// `α̃ = α/h²` folded in by the caller. `α̃ = 0` is exactly PBD.
 /// Shared with [`crate::soft`] (deformable distance rows reuse it 1:1).
-pub(crate) fn delta_lambda(c: f32, lambda: f32, w_sum: f32, alpha_tilde: f32) -> f32 {
+pub fn delta_lambda(c: f32, lambda: f32, w_sum: f32, alpha_tilde: f32) -> f32 {
     (-c - alpha_tilde * lambda) / (w_sum + alpha_tilde)
 }
 
@@ -2787,7 +2860,7 @@ mod tests {
     #[test]
     fn soft_contact_begin_end_events() {
         use crate::soft::SoftBody;
-        use crate::trigger::ContactEventKind;
+        use ornis_physics_core::trigger::ContactEventKind;
 
         let mut engine = XpbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
         let floor = engine.add_body(RigidBody::new_box(

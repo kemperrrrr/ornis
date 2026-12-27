@@ -93,19 +93,17 @@ pub mod query_pipeline;
 pub mod sequential_impulse;
 /// Collision shapes with AABB projection and inertia tensors.
 pub use collision::shape;
-/// Deformable bodies (PLAN B2/D1): particles and distance topologies.
-pub mod soft;
-/// Render-only tube soup for rope/chain soft bodies (PLAN B2/D1 leftover #3).
-pub mod soft_render;
-/// Particle self-collision for soft bodies (PLAN B2/D1 leftover #1).
-pub(crate) mod soft_self;
 /// Trigger overlap event types emitted by the sequential-impulse physics engine.
 pub use ornis_physics_core::trigger;
+/// Deformable bodies (PLAN B2/D1): particles and distance topologies.
+pub use ornis_physics_xpbd::soft;
+/// Render-only tube soup for rope/chain soft bodies (PLAN B2/D1 leftover #3).
+pub use ornis_physics_xpbd::soft_render;
 /// SIMD-wide solver for single-point contact batches.
 pub mod wide;
 /// XPBD rigid-body engine: standalone [`engine::PhysicsEngine`]
 /// implementation (Small-Steps substepping over compliant constraints).
-pub mod xpbd;
+pub use ornis_physics_xpbd::xpbd;
 
 use migration::{JointSnapshot, SceneSnapshot};
 use split::{SplitBody, SplitJoint, SplitOwner, SplitState};

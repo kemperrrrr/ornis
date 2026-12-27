@@ -4599,6 +4599,7 @@ dependencies = [
  "ornis-physics-articulated",
  "ornis-physics-core",
  "ornis-physics-gpu-avbd",
+ "ornis-physics-xpbd",
  "ornis-schedule",
  "ornis-wgpu-backend",
  "pollster",
@@ -4645,6 +4646,16 @@ dependencies = [
  "pollster",
  "thiserror 2.0.24",
  "wgpu",
+]
+
+[[package]]
+name = "ornis-physics-xpbd"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-core",
+ "ornis-physics-core",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
