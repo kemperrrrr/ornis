@@ -21,7 +21,8 @@
 //! is the sole source of truth).
 
 use ornis_assets::scene::{
-    AmbientDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene, TransformDesc,
+    AmbientDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene, SkyDesc,
+    TransformDesc,
 };
 use ornis_editor::{EditorMarks, GizmoHandle};
 use serde::Deserialize;
@@ -155,6 +156,9 @@ struct RenderComponents {
     pub camera: Option<CameraDesc>,
     #[serde(rename = "Ambient", default)]
     pub ambient: Option<AmbientDesc>,
+    /// Sky / environment map. Absent means off.
+    #[serde(rename = "Sky", default)]
+    pub sky: Option<SkyDesc>,
     /// Gizmo handle identity, present only on editor chrome.
     #[serde(rename = "GizmoHandle", default)]
     pub gizmo: Option<GizmoHandle>,
@@ -220,6 +224,12 @@ impl RenderComponents {
         put(
             "Ambient",
             self.ambient
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "Sky",
+            self.sky
                 .as_ref()
                 .and_then(|value| serde_json::to_value(value).ok()),
         );

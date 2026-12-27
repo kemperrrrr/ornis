@@ -217,6 +217,8 @@ pub struct SpawnDesc {
     pub atlas_columns: f32,
     /// Atlas grid rows.
     pub atlas_rows: f32,
+    /// Stable atlas slot of the emitter that spawned this particle.
+    pub tile_slot: u32,
     /// Interior keys of the size/colour curve.
     pub curve: Curve,
     /// Trail length in history points (`0` keeps the point sprite).
@@ -290,6 +292,7 @@ pub fn spawn_particle(desc: SpawnDesc, birth: u32) -> Particle {
             mode: desc.frame_mode,
             columns: desc.atlas_columns,
             rows: desc.atlas_rows,
+            tile_slot: desc.tile_slot,
         },
         owner: desc.owner,
         curve: desc.curve,

@@ -181,6 +181,7 @@ impl Renderer3D {
         let composite_pass = Self::create_composite_pass(device, format);
         let bloom_pass = Self::create_bloom_pass(device);
         let fog = Self::create_fog_pass(device, format, sample_count);
+        let sky = Self::create_sky_pass(device, sample_count, width, height);
         let ao_passes = Self::create_ao_passes(device, sample_count);
         let aa_passes = Self::create_aa_passes(device, format, sample_count);
         let ao_white_staging =
@@ -289,6 +290,8 @@ impl Renderer3D {
                 crate::auto_exposure::DEFAULT_FRAME_DT_SECONDS,
             ),
             fog,
+            sky,
+            sky_state: super::sky::SkyState::default(),
             ao_passes,
             aa_passes,
             aa_state: AaState::new(),

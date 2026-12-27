@@ -46,16 +46,42 @@
 //! Additive emitters need no order. Premultiplied-alpha emitters are drawn
 //! with `ONE / ONE_MINUS_SRC_ALPHA`; when any alpha emitter is present the
 //! list is sorted far-to-near by a bitonic network in compute (see the `gpu`
-//! module). Billboard and mesh particles are two pipelines, so their draws are
-//! style-major; the pass alternates the pair over [`DRAW_WINDOWS`] rank windows
-//! of the sorted list, which is exact while a window holds one particle and
-//! bounds an inversion to two particles of one window beyond that. The choice
+//! module). Billboard, ribbon and mesh particles are separate pipelines, so
+//! their draws are style-major; the pass alternates them over [`DRAW_WINDOWS`]
+//! rank windows of the sorted list, which is exact while a window holds one
+//! particle and bounds an inversion to two particles of one window beyond
+//! that. The choice
 //! over OIT: the sort is one pass over the existing list with no extra
 //! attachments or composite step, and the particle count is bounded by design,
 //! so the `O(n log² n)` network stays cheap; OIT would add two full-screen
 //! targets and a resolve pass to every plan.
 //!
 //! [`DRAW_WINDOWS`]: ornis_gpu_abi::particles::DRAW_WINDOWS
+//!
+//! # Sprite textures
+//!
+//! [`ParticleEmitter::texture`] names a material in the frame's deduplicated
+//! material table; `None` falls back to the frame-level [`ParticleTexture`]
+//! resource. The host packs distinct sprite textures into one 4×4 atlas
+//! (slot 0 is the frame-level texture or the white fallback), pinning each
+//! material to a stable slot. The spawn kernel stamps that slot into the
+//! particle record, while the draw resolves the slot's UV rectangle from the
+//! current frame's uniform block and composes the flipbook cell UV inside it;
+//! atlas rebuilds therefore cannot leave live particles with stale UVs.
+//! Because every emitter samples the same bound atlas view, the pass needs no
+//! per-texture draw split: alpha particles stay in exact far-to-near order
+//! across all textures, and a frame without custom emitter textures keeps the
+//! identity tile `(0, 0, 1, 1)` and is bit-identical to the single-texture
+//! path.
+//!
+//! Limitations: `MaterialIdx` is a frame-table index, not a persistent asset
+//! id (a reloaded scene must rebind materials); sources above 512 px are
+//! scaled down into the 512x512 tile; at most 15 custom textures are packed
+//! at once (slots expire after their own particle-lifetime grace window); tile
+//! mip chains are blitted per tile by the translated `ornis-gpu-particle-atlas`
+//! shader from the source's own sampler, so compressed (BC7, ASTC, ETC2) and
+//! float render-target base colours are supported. The shared atlas sampler
+//! carries the strongest anisotropy among the packed material samplers.
 //!
 //! # Trails
 //!
@@ -76,14 +102,15 @@
 //! The ribbon is one instance per particle, drawn with the particle's sort key
 //! and the same premultiplied fragment stage as the sprite: additive emitters
 //! need no order, alpha emitters are ordered per particle (the quads of one
-//! ribbon are not sorted against each other). The billboard and trail draws
-//! alternate over rank windows of the sorted list, so a particle's ribbon and
-//! sprite composite in far-to-near order (exact while a window holds one
-//! particle, bounded otherwise).
+//! ribbon are not sorted against each other). The billboard, trail and mesh
+//! draws alternate over rank windows of the sorted list, so a particle's
+//! ribbon and sprite (or mesh head) composite in far-to-near order (exact
+//! while a window holds one particle, bounded otherwise).
 //!
-//! The ribbon stage draws billboard-style particles only: a mesh-style emitter
-//! instances the frame's shared mesh instead, so its history is recorded but
-//! never drawn as a ribbon. With `trail_length == 0` the ring is never
+//! The ribbon stage is style-independent: billboard- and mesh-style particles
+//! both expand their recorded history here, so a mesh emitter with
+//! `trail_length > 0` instances the frame's shared mesh at the head and draws
+//! the ribbon along its path. With `trail_length == 0` the ring is never
 //! advanced and the ribbon stage is not recorded, so the frame is
 //! bit-identical to one without trails.
 //!
@@ -156,6 +183,8 @@ pub mod reference;
 mod reference_colliders;
 
 mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod sprite_atlas;
 
 #[cfg(test)]
 mod tests;
@@ -168,6 +197,7 @@ pub use colliders::ParticleCollider;
 pub use colliders::ParticleColliderShape;
 pub use colliders::ParticleColliderStats;
 pub use colliders::ParticleColliders;
+pub use gpu::ParticleSpriteAtlas;
 pub use params::ParticleParams;
 pub use reference::SimParticle;
 pub use reference::collide;
@@ -211,6 +241,43 @@ pub const MAX_PARTICLES_LIMIT: u32 = 65_536;
 
 /// Smallest GPU list capacity; the sort pads to a power of two at least this.
 pub const MIN_CAPACITY: u32 = 64;
+
+/// Tiles per axis of the frame's particle sprite atlas.
+///
+/// Tile 0 holds the frame-level [`ParticleTexture`] (or the white fallback);
+/// the remaining tiles hold distinct per-emitter textures, assigned in first
+/// appearance order and capped at [`MAX_PARTICLE_SPRITE_TEXTURES`].
+pub const SPRITE_ATLAS_GRID: u32 = 4;
+
+/// Largest number of distinct sprite textures packed in one frame's atlas.
+pub const MAX_PARTICLE_SPRITE_TEXTURES: u32 = SPRITE_ATLAS_GRID * SPRITE_ATLAS_GRID;
+
+/// UV rectangle `(offset_u, offset_v, scale_u, scale_v)` of one sprite tile.
+pub type SpriteTile = [f32; 4];
+
+/// Half-texel inset keeping linear sampling on a tile's texel centres.
+const HALF_TEXEL: f32 = 0.5;
+
+/// UV rectangle of the `column`/`row` tile holding a `width × height` sprite
+/// inside a square tile of `tile_size` pixels.
+///
+/// The rectangle is inset by half a texel on each side so a linear sampler
+/// stays on the source's texel centers and never blends with a neighbouring
+/// tile. A one-pixel source collapses to its single centre texel.
+#[must_use]
+pub fn sprite_tile(column: u32, row: u32, width: u32, height: u32, tile_size: u32) -> SpriteTile {
+    let grid = SPRITE_ATLAS_GRID as f32;
+    let tile = tile_size.max(1) as f32;
+    let atlas = tile * grid;
+    let width = (width.max(1) as f32).min(tile);
+    let height = (height.max(1) as f32).min(tile);
+    [
+        (column as f32 * tile + HALF_TEXEL) / atlas,
+        (row as f32 * tile + HALF_TEXEL) / atlas,
+        (width - 1.0) / atlas,
+        (height - 1.0) / atlas,
+    ]
+}
 
 /// First owner id of a sub-emitter child.
 ///
@@ -773,14 +840,30 @@ pub struct ParticleEmitter {
     /// Sprite-sheet animation of the particle texture.
     #[serde(default)]
     pub flipbook: ParticleFlipbook,
+    /// Per-emitter sprite texture: the base-colour map of a material in the
+    /// frame's deduplicated material table (the same index space as
+    /// [`ParticleTexture`]).
+    ///
+    /// `None` (the default) uses the frame's [`ParticleTexture`] resource;
+    /// with no custom textures at all the frame is bit-identical to the
+    /// single-texture path. Emitters with different textures share one bound
+    /// sprite atlas, each particle carrying a stable slot index resolved
+    /// against the current frame's tile table, so alpha depth order is
+    /// unchanged and atlas rebuilds never invalidate live particles.
+    ///
+    /// Note: `MaterialIdx` is an index into the frame's material table, so a
+    /// serialized scene must rebuild its material table in the same order
+    /// (or rebind this field) for the reference to stay valid.
+    #[serde(default)]
+    pub texture: Option<MaterialIdx>,
     /// Child emitter spawned on this emitter's particle events; `None` (the
     /// default) spawns nothing and leaves the frame unchanged.
     #[serde(default)]
     pub sub_emitter: Option<SubEmitter>,
-    /// Trail length in history points: `0` (the default) draws the point
-    /// sprite only, a value draws a ribbon through the last `n` recorded
-    /// positions as well, clamped to
-    /// [`MAX_TRAIL_POINTS`].
+    /// Trail length in history points: `0` (the default) draws only the
+    /// particle body (billboard sprite or shared mesh), a value draws a ribbon
+    /// through the last `n` recorded positions as well, for both draw styles,
+    /// clamped to [`MAX_TRAIL_POINTS`].
     /// `n` points span `n - 1` ribbon segments.
     ///
     /// The history is sampled once per simulation step and lives in the
@@ -818,6 +901,7 @@ impl Default for ParticleEmitter {
             blend: ParticleBlend::Additive,
             style: ParticleStyle::Billboard,
             flipbook: ParticleFlipbook::default(),
+            texture: None,
             sub_emitter: None,
             trail_length: 0,
             seed: 0,

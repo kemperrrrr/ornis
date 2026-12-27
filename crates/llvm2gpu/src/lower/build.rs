@@ -194,7 +194,7 @@ fn helper_param_type(
 ) -> Result<naga::Handle<naga::Type>, TranslateError> {
     Ok(match ty {
         Ty::Float => scalar(module, naga::ScalarKind::Float),
-        Ty::I32 | Ty::I8 => scalar(module, naga::ScalarKind::Uint),
+        Ty::I32 | Ty::I8 | Ty::I24 => scalar(module, naga::ScalarKind::Uint),
         Ty::I1 => scalar(module, naga::ScalarKind::Bool),
         Ty::FloatPair => return Err(aggregate_parameter(func, name)),
         Ty::Ptr | Ty::Void => return Err(TranslateError::unsupported()),

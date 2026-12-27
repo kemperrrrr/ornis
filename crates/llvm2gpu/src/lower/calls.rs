@@ -151,6 +151,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if symbol::imported(callee).starts_with("llvm.ctpop") {
             return self.bit_count(out, args, naga::MathFunction::CountOneBits);
         }
+        if symbol::imported(callee).starts_with("llvm.bitreverse") {
+            return self.bit_reverse(out, callee, args);
+        }
         if symbol::imported(callee) == sym::GLOBAL_INVOCATION_LANE {
             return self.global_invocation_lane(out, args);
         }
