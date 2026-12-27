@@ -229,6 +229,15 @@ impl Renderer3D {
         })
     }
 
+    /// Forgets the staged culling's copied draw template: a pooled
+    /// cluster just loaded patched words the culling's draw buffer
+    /// must recopy before its next dispatch (#385).
+    fn invalidate_meshlet_template(&self) {
+        if let Some(cull) = self.meshlet_state().cull.as_mut() {
+            cull.invalidate_template();
+        }
+    }
+
     /// Loads `cluster`'s indices into its pool slot and patches its
     /// draw template's `first_index` to the slot offset (#385):
     /// `flat_indices` is the shared set's index stream

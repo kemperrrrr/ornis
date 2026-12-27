@@ -560,13 +560,4 @@ impl Renderer3D {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
-    /// Forgets the staged culling's copied draw template: a pooled
-    /// cluster just loaded patched words the culling's draw buffer
-    /// must recopy before its next dispatch (#385).
-    pub(super) fn invalidate_meshlet_template(&self) {
-        if let Some(cull) = self.meshlet_state().cull.as_mut() {
-            cull.invalidate_template();
-        }
-    }
 }

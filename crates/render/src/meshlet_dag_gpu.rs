@@ -391,9 +391,8 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
     let vp_near = camera_vp();
     let vp_close = camera_vp_at(eye_close);
     let vp_far = camera_vp_at(eye_far);
-    let demanded = |vp: Mat4, eye: Vec3| {
-        demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)))
-    };
+    let demanded =
+        |vp: Mat4, eye: Vec3| demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)));
     let need = |clusters: &[u32]| -> u64 { clusters.iter().map(|&c| payload_bytes(&dag, c)).sum() };
     let need_near = need(&demanded(vp_near, eye_near));
     let need_close = need(&demanded(vp_close, eye_close));
