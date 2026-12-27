@@ -188,7 +188,7 @@ fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
                 .or_default()
                 .push(cluster);
         }
-        if !level0.contains(&cluster) {
+        if !groups.level0.contains(&cluster) {
             groups
                 .produced
                 .entry(sphere_key(&lod.own))

@@ -235,23 +235,12 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
-      # TEMP-AGNOSTIC-DIAG (remove before merge): surface new rustqual finding identities.
-      - name: TEMP rustqual identity diag
+      # TEMP-SRP-DIAG (remove before merge): surface SRP module warnings for touched files.
+      - name: TEMP rustqual srp diag
         if: always()
         run: |
-          python3 - <<'PY'
-          import json
-          try:
-              cur = json.load(open('target/rustqual_cur.json'))
-              base = json.load(open('baseline.json'))
-          except Exception as e:
-              print(f'::error title=rustqual-diag::TEMP diag unavailable: {e}')
-              raise SystemExit
-          def ids(r):
-              return {(v.get('file', ''), v.get('name', '')) for v in r.get('violation_details', [])}
-          for f, n in sorted(ids(cur) - ids(base)):
-              print(f'::error title=rustqual-new::{f} :: {n}')
-          PY
+          ./third_party/rustqual/target/release/rustqual 2>/dev/null | grep -iE "srp|cohesion|independent" | head -n 30 | sed 's/^/::error title=srp-diag::/' || true
+          ./third_party/rustqual/target/release/rustqual 2>/dev/null | grep -E "errors\.rs|refit\.rs|cluster_dag/gpu\.rs|meshlet_cull/dag\.rs|meshlet_draw/share\.rs|cluster_dag\.rs|dag_posed_gpu|meshlet_dag_gpu|renderer/mod\.rs" | head -n 40 | sed 's/^/::error title=srp-diag::/' || true
 
       - name: Upload shard log
         if: always()
