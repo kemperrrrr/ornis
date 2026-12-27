@@ -5,7 +5,7 @@
 //! shared force projection ([`contact_force`]).
 
 use super::{DOF, LINEAR, SIDE_VERTEX, SIDE_WEIGHT, SIDE_WORDS, Sweep, VEC_EPS};
-use crate::gpu::GpuAvbdPose;
+use crate::GpuAvbdPose;
 use ornis_gpu_avbd::{
     ALPHA, C_EPS, MARGIN, PENALTY_MAX, SCENE_PAIR_B, SCENE_PAIR_POINT_COUNT,
     SCENE_PAIR_POINT_START, SCENE_PAIR_WORDS, SCENE_POINT_LAM, SCENE_POINT_PEN, SCENE_POINT_WORDS,
@@ -334,7 +334,7 @@ impl Sweep<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::{
+    use crate::{
         GpuAvbdMultiSystem, GpuAvbdPose, GpuContactPair, GpuContactPoint, GpuContactScene,
         GpuContactSide, GpuPairSides,
     };

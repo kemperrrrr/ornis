@@ -9,8 +9,8 @@ use super::{
     ColorSlots, F32_BYTES, GpuAvbdSceneId, GpuAvbdStagedInput, GpuDispatchError, MultiSweepMode,
     SceneMetadata, WgpuAvbdMultiSolver,
 };
-use crate::body::RigidBody;
-use crate::gpu::{GpuContactScene, GpuContactSceneError, JOINT_WORDS};
+use crate::types::AvbdBodyMut;
+use crate::{GpuContactScene, GpuContactSceneError, JOINT_WORDS};
 
 /// Entry point of the translated scene-dual kernel.
 pub const AVBD_SCENE_DUAL_ENTRY: &str = "cs_main_scene_dual";
@@ -60,7 +60,7 @@ impl SceneMetadata {
         let start = self.points_off as u64 * F32_BYTES;
         let end = self.byte_len()?;
         if start > end {
-            return Err(crate::gpu::GpuContactSceneError::MalformedPointRegion {
+            return Err(crate::GpuContactSceneError::MalformedPointRegion {
                 points_off: self.points_off as usize,
                 words: self.words,
             }
@@ -226,7 +226,7 @@ impl WgpuAvbdMultiSolver {
                 words: metadata.words,
             })?;
         let element_incidence_off = (metadata.elements as usize)
-            .checked_mul(crate::gpu::ELEMENT_WORDS)
+            .checked_mul(crate::ELEMENT_WORDS)
             .and_then(|words| elements_off.checked_add(words))
             .filter(|offset| *offset <= metadata.words)
             .ok_or(GpuContactSceneError::MalformedElementRegion {
@@ -325,9 +325,9 @@ impl WgpuAvbdMultiSolver {
     /// # Errors
     /// Returns an error for invalid staged state, a stale scene token, or any
     /// dispatch/readback failure. Poses are adopted only after readback succeeds.
-    pub fn sweep_body_deltas_dual_staged_scene(
+    pub fn sweep_body_deltas_dual_staged_scene<B: AvbdBodyMut>(
         &self,
-        bodies: &mut [RigidBody],
+        bodies: &mut [B],
         input: GpuAvbdStagedInput<'_>,
         scene_id: GpuAvbdSceneId,
         active: &[bool],

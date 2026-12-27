@@ -65,55 +65,39 @@
 //! `llvm2gpu/tests/llvm_e2e.rs` and by the device parity gates here.
 
 mod aba;
-mod avbd;
-mod avbd_coloring;
-mod avbd_deform;
-mod avbd_dual;
-mod avbd_joint;
-mod avbd_scene;
+#[cfg(test)]
+mod avbd_deform_tests;
+#[cfg(test)]
+mod avbd_tests;
 mod si_batches;
 
 pub use aba::{
     ABA_CHAIN_ENTRY, GpuAbaChain, GpuDriveBone, GpuDriveTick, GpuPoseBinding, GpuPoseInput,
     REQUIRED_STORAGE_BUFFERS, WgpuAbaSolver, aba_chain_wgsl,
 };
-// The pose record layout of `pose_buffer`: the IK pass's `IkRagdollJoint`
-// contract, re-exported so a consumer can read the buffer without depending on
-// the shader crate.
-pub(crate) use avbd::GPU_BOOL_THRESHOLD;
-pub use avbd::{
-    AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_SCENE_DUAL_ENTRY, AVBD_STUB_ENTRY,
-    GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GpuAvbdColorInput,
-    GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneId, GpuAvbdSceneInput,
-    GpuAvbdStagedInput, GpuAvbdSystem, GpuStepProfile, GpuSweepProfile,
-    MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
+pub use ornis_gpu_avbd::aba::{POSE_R, POSE_T, POSE_W, POSE_WORDS};
+use ornis_physics_gpu_avbd::await_map;
+pub use ornis_physics_gpu_avbd::{
+    AVBD_DUAL_ENTRY, AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_SCENE_DUAL_ENTRY, AVBD_STUB_ENTRY,
+    AvbdBodyMut, AvbdBodyRef, AvbdDeformReference, AvbdDeformScene, GPU_AVBD_DUAL_STRIDE,
+    GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BODY_STRIDE,
+    GpuAvbdColorInput, GpuAvbdColoring, GpuAvbdDual, GpuAvbdDualUpdate, GpuAvbdEdge, GpuAvbdMass,
+    GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneId, GpuAvbdSceneInput,
+    GpuAvbdStagedInput, GpuAvbdSystem, GpuBodyState, GpuContactPair, GpuContactPoint,
+    GpuContactScene, GpuContactSceneError, GpuContactSide, GpuDispatchError, GpuElement, GpuJoint,
+    GpuJointKind, GpuPairSides, GpuStepProfile, GpuSweepProfile, MULTI_REQUIRED_STORAGE_BUFFERS,
+    WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_deform_reference_dual,
+    avbd_deform_reference_sweep, avbd_diag_solve_cpu, avbd_dual_update_scalar, avbd_dual_wgsl,
     avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl,
     avbd_scene_dual_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
     avbd_stamp_angular_row_cpu, avbd_stamp_row_cpu, avbd_stub_wgsl,
 };
-pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
-pub use avbd_deform::{
-    AvbdDeformReference, AvbdDeformScene, avbd_deform_reference_dual, avbd_deform_reference_sweep,
-};
-pub use avbd_dual::{
-    AVBD_DUAL_ENTRY, GPU_AVBD_DUAL_STRIDE, GpuAvbdDual, GpuAvbdDualUpdate, WgpuAvbdDualSolver,
-    avbd_dual_update_scalar, avbd_dual_wgsl,
-};
-pub use avbd_joint::{GpuJoint, GpuJointKind};
-pub(crate) use avbd_joint::{JOINT_A, JOINT_B, JOINT_WORDS};
-pub(crate) use avbd_scene::{ELEMENT_WORDS, PAIR_A, PAIR_B, PAIR_WORDS};
-pub use avbd_scene::{
-    GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError, GpuContactSide,
-    GpuElement, GpuPairSides,
-};
-pub use ornis_gpu_avbd::aba::{POSE_R, POSE_T, POSE_W, POSE_WORDS};
+pub(crate) use ornis_physics_gpu_avbd::{ELEMENT_WORDS, GPU_BOOL_THRESHOLD};
 pub use si_batches::{
     GpuBatch, LaneInput, SI_CONTACT_ENTRY, contact_solver_wgsl, pack_single_point_batches,
     write_back_acc,
 };
 
-use glam::Vec3;
-use ornis_macros::WgslStruct;
 use std::sync::Arc;
 
 use crate::body::RigidBody;
@@ -122,10 +106,6 @@ use bytemuck::Zeroable;
 // ---------------------------------------------------------------------------
 // Buffer strides (verified against the WGSL layout by WgslStruct)
 // ---------------------------------------------------------------------------
-
-/// Number of bytes per GPU body state. The value and the per-field offsets
-/// are checked against the generated WGSL layout at compile time.
-pub const GPU_BODY_STRIDE: u64 = std::mem::size_of::<GpuBodyState>() as u64;
 
 /// Number of bytes per GPU batch (see `GpuBatch`; same compile-time check).
 pub const GPU_BATCH_STRIDE: u64 = std::mem::size_of::<GpuBatch>() as u64;
@@ -242,192 +222,39 @@ impl DispatchReport {
 /// Typed GPU dispatch failure: the device refused a buffer mapping the host
 /// waits on. Returned by the `try_download_*` paths; the legacy infallible
 /// wrappers keep the old panic-on-driver-failure behavior.
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum GpuDispatchError {
-    /// The `map_async` callback reported a device mapping failure.
-    #[error("GPU buffer mapping failed")]
-    MapFailed(#[from] wgpu::BufferAsyncError),
-    /// The buffer mapped but no view could be taken for the slice.
-    #[error("GPU mapped range unavailable")]
-    RangeUnavailable(#[from] wgpu::MapRangeError),
-    /// The mapping callback never fired (lost sender — never in practice).
-    #[error("GPU mapping callback lost before it fired")]
-    CallbackLost,
-    /// Packed contact data does not fit the allocated scene buffer.
-    #[error("packed scene has {words} words but the buffer holds {capacity_words} words")]
-    SceneTooLarge {
-        /// Required scene size in `f32` words.
-        words: usize,
-        /// Allocated scene capacity in `f32` words.
-        capacity_words: usize,
-    },
-    /// Host-rows-only iteration was requested with device-scene pair ranges.
-    #[error("host-rows-only iteration requires every pair_count to be zero")]
-    SceneRequired,
-    /// Packed contact data cannot cross the device ABI.
-    #[error(transparent)]
-    SceneLayout(#[from] avbd_scene::GpuContactSceneError),
-    /// The device does not expose enough storage buffers for the multi-row kernel.
-    #[error(
-        "multi-row AVBD requires {required} storage buffers per shader stage but the device exposes {actual}; request a device limit with max_storage_buffers_per_shader_stage >= {required}"
-    )]
-    StorageBufferLimit {
-        /// Required storage-buffer count.
-        required: u32,
-        /// Device limit.
-        actual: u32,
-    },
-    /// A dispatch exceeds the device's one-dimensional workgroup limit.
-    #[error("GPU dispatch requires {required} workgroups, device exposes {actual}")]
-    WorkgroupLimit {
-        /// Required workgroup count.
-        required: u32,
-        /// Device limit.
-        actual: u32,
-    },
-    /// The device rejected a synchronous queue poll.
-    #[error("GPU device poll failed: {0}")]
-    PollFailed(String),
-    /// An input exceeds a declared solver or device capacity.
-    #[error("{resource} requires {needed}, capacity is {capacity}")]
-    CapacityExceeded {
-        /// Buffer or roster being measured.
-        resource: &'static str,
-        /// Requested size.
-        needed: u64,
-        /// Available size.
-        capacity: u64,
-    },
-    /// A per-slot stride is not a multiple of the device's storage-buffer
-    /// offset alignment, so binding the slot at `slot * stride` would be
-    /// invalid.
-    #[error(
-        "{slot} slot stride {stride} is not a multiple of the storage-buffer offset alignment {alignment}"
-    )]
-    SlotAlignment {
-        /// Slot buffer being bound (`systems` or `rows`).
-        slot: &'static str,
-        /// Per-slot stride in bytes.
-        stride: u64,
-        /// Device `min_storage_buffer_offset_alignment` in bytes.
-        alignment: u64,
-    },
-    /// A scene-enabled system carries residual data instead of body velocities.
-    #[error("scene-enabled systems require body-state velocities in the state slot")]
-    StateKindMismatch,
-    /// A staged sweep names a different scene snapshot than the uploaded one.
-    #[error("staged scene snapshot does not match the uploaded scene")]
-    SceneSnapshotMismatch,
-    /// The staged scene lock was poisoned by a previous failure.
-    #[error("staged scene state is unavailable after a poisoned lock")]
-    SceneStatePoisoned,
-    /// A system record carries a `dof_kind` the kernel does not define.
-    #[error("body {body} has unknown dof_kind {kind}")]
-    UnknownDofKind {
-        /// Vertex whose record is malformed.
-        body: usize,
-        /// The unknown kind value.
-        kind: f32,
-    },
-    /// A particle stages rows the M0 kernel does not solve yet.
-    #[error("particle {body} stages {row} = {value}, which M0 does not support")]
-    UnsupportedParticleRow {
-        /// Vertex whose record carries the row.
-        body: usize,
-        /// Name of the unsupported field.
-        row: &'static str,
-        /// Staged value.
-        value: f32,
-    },
-}
-
-/// Wait for submitted device work without discarding backend polling errors.
-fn wait_for_device(device: &wgpu::Device) -> Result<(), GpuDispatchError> {
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        })
-        .map(|_| ())
-        .map_err(|error| GpuDispatchError::PollFailed(error.to_string()))
-}
-
-/// Block until a `map_async(Read)` callback fires and return its outcome.
-///
-/// The callback result travels through a channel: the `poll(Wait)` below
-/// drives it and `recv` proves it fired, replacing the old fire-and-forget
-/// `|_| {}` closure that dropped device errors silently. A device mapping
-/// failure becomes [`GpuDispatchError::MapFailed`].
-fn await_map(device: &wgpu::Device, slice: &wgpu::BufferSlice) -> Result<(), GpuDispatchError> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    wait_for_device(device)?;
-    match rx.recv() {
-        Ok(outcome) => outcome.map_err(GpuDispatchError::from),
-        Err(_) => Err(GpuDispatchError::CallbackLost),
+impl AvbdBodyRef for RigidBody {
+    fn is_dynamic(&self) -> bool {
+        self.body_type == crate::body::BodyType::Dynamic
+    }
+    fn inertia_diag(&self) -> glam::Vec3 {
+        self.inertia
+    }
+    fn inv_mass(&self) -> f32 {
+        self.inv_mass
+    }
+    fn linear_velocity(&self) -> glam::Vec3 {
+        self.velocity
+    }
+    fn angular_velocity(&self) -> glam::Vec3 {
+        self.angular_velocity
     }
 }
 
-// ---------------------------------------------------------------------------
-// GPU body state (32 bytes; WGSL declaration generated by WgslStruct)
-// ---------------------------------------------------------------------------
-
-/// GPU copy of the solver-relevant body state: linear + angular velocity.
-///
-/// The explicit `_pad_*` fields mirror WGSL's 16-byte `vec3<f32>` alignment;
-/// the WGSL struct declaration is generated from this layout.
-#[repr(C, align(16))]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-pub struct GpuBodyState {
-    /// Linear velocity.
-    pub velocity: [f32; 3],
-    _pad_v: f32,
-    /// Angular velocity.
-    pub angular: [f32; 3],
-    _pad_w: f32,
-}
-
-impl GpuBodyState {
-    fn from_body(b: &RigidBody) -> Self {
-        Self {
-            velocity: b.velocity.to_array(),
-            angular: b.angular_velocity.to_array(),
-            _pad_v: 0.0,
-            _pad_w: 0.0,
-        }
+impl AvbdBodyMut for RigidBody {
+    fn set_position(&mut self, position: glam::Vec3) {
+        self.position = position;
     }
-
-    /// Pack a 6-vector `(linear, angular)` residual into body-state layout
-    /// (the rung-2 base residual / solved delta). Pure (no device).
-    pub fn from_residual(v: [f32; 6]) -> Self {
-        Self {
-            velocity: [v[0], v[1], v[2]],
-            angular: [v[3], v[4], v[5]],
-            _pad_v: 0.0,
-            _pad_w: 0.0,
-        }
+    fn set_orientation(&mut self, orientation: glam::Quat) {
+        self.orientation = orientation;
     }
-
-    /// Unpack body-state layout back into a 6-vector `(linear, angular)`.
-    /// Pure (no device).
-    pub fn to_residual(&self) -> [f32; 6] {
-        [
-            self.velocity[0],
-            self.velocity[1],
-            self.velocity[2],
-            self.angular[0],
-            self.angular[1],
-            self.angular[2],
-        ]
+    fn set_linear_velocity(&mut self, velocity: glam::Vec3) {
+        self.velocity = velocity;
     }
-
-    fn write_to_body(&self, b: &mut RigidBody) {
-        b.velocity = Vec3::from_array(self.velocity);
-        b.angular_velocity = Vec3::from_array(self.angular);
+    fn set_angular_velocity(&mut self, angular_velocity: glam::Vec3) {
+        self.angular_velocity = angular_velocity;
     }
 }
+
 // ---------------------------------------------------------------------------
 // GPU sequential-impulse solver
 // ---------------------------------------------------------------------------

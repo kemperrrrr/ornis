@@ -673,23 +673,7 @@ impl WheelSuspension {
     }
 }
 
-/// Per-axis configuration of a [`JointKind::SixDof`] joint.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AxisConfig {
-    /// Axis moves freely (no constraint).
-    Free,
-    /// Axis is locked (equality constraint).
-    Locked,
-    /// Axis travels inside `[min, max]` measured from the assembly pose
-    /// (linear: meters along the axis; angular: radians of twist about the
-    /// axis). Requires `min <= max`; degenerate (`min == max`) locks.
-    Limited {
-        /// Lower bound (m or rad, relative to the assembly pose).
-        min: f32,
-        /// Upper bound (m or rad, relative to the assembly pose).
-        max: f32,
-    },
-}
+pub use ornis_physics_gpu_avbd::AxisConfig;
 
 /// Swing axis of a [`JointKind::SixDof`] angular configuration: `Some(k)`
 /// when exactly one axis is not [`AxisConfig::Locked`] (the free or limited
@@ -896,55 +880,7 @@ impl RevoluteMotor {
     }
 }
 
-/// How spring constants are interpreted: mass-dependent
-/// (acceleration targets) vs mass-independent (force targets).
-/// Rapier `MotorModel` parity, including the default.
-///
-/// - [`MotorModel::AccelerationBased`] (default, recommended): spring
-///   constants auto-scale with the driven effective mass, so heavy and
-///   light assemblies respond alike —
-///   `acceleration = stiffness * error + damping * velocity_error`.
-/// - [`MotorModel::ForceBased`]: constants produce absolute forces —
-///   `force = stiffness * error + damping * velocity_error` — so the same
-///   values behave differently across masses (more physical, retune on
-///   mass changes, Rapier `SpringJoint` default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MotorModel {
-    /// Spring constants auto-scale with mass (easier to tune, recommended).
-    #[default]
-    AccelerationBased,
-    /// Spring constants produce absolute forces (mass-dependent response).
-    ForceBased,
-}
-
-impl MotorModel {
-    /// Combines the stiffness/damping coefficients for a step of size `dt`
-    /// (Rapier `combine_coefficients` parity): returns
-    /// `(erp_inv_dt, cfm_coeff, cfm_gain)`. Acceleration-based legs put the
-    /// compliance on the mass-scaled term, force-based legs on the gain.
-    /// A zero denominator yields zero (no division by dust), never NaN.
-    pub fn combine_coefficients(self, dt: f32, stiffness: f32, damping: f32) -> (f32, f32, f32) {
-        fn inv(x: f32) -> f32 {
-            if x == 0.0 || !x.is_finite() {
-                0.0
-            } else {
-                1.0 / x
-            }
-        }
-        match self {
-            MotorModel::AccelerationBased => {
-                let erp_inv_dt = stiffness * inv(dt * stiffness + damping);
-                let cfm_coeff = inv(dt * dt * stiffness + dt * damping);
-                (erp_inv_dt, cfm_coeff, 0.0)
-            }
-            MotorModel::ForceBased => {
-                let erp_inv_dt = stiffness * inv(dt * stiffness + damping);
-                let cfm_gain = inv(dt * dt * stiffness + dt * damping);
-                (erp_inv_dt, 0.0, cfm_gain)
-            }
-        }
-    }
-}
+pub use ornis_physics_gpu_avbd::MotorModel;
 
 /// What a generalized [`JointMotor`] drives toward (Rapier `JointMotor`
 /// control-mode parity: velocity control, position control, or both).

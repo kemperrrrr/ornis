@@ -9,11 +9,11 @@
 use super::avbd_scene::{GpuContactScene, GpuContactSceneError, f32_index};
 
 /// Words per packed joint record.
-pub(crate) const JOINT_WORDS: usize = ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
+pub const JOINT_WORDS: usize = ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
 /// Offset of body A's index in a joint record.
-pub(crate) const JOINT_A: usize = ornis_gpu_avbd::SCENE_JOINT_A as usize;
+pub const JOINT_A: usize = ornis_gpu_avbd::SCENE_JOINT_A as usize;
 /// Offset of body B's index in a joint record.
-pub(crate) const JOINT_B: usize = ornis_gpu_avbd::SCENE_JOINT_B as usize;
+pub const JOINT_B: usize = ornis_gpu_avbd::SCENE_JOINT_B as usize;
 /// Offset of the joint kind (`0` = Ball, `1` = Fixed).
 pub(crate) const JOINT_KIND: usize = ornis_gpu_avbd::SCENE_JOINT_KIND as usize;
 /// Offset of body A's local anchor.
@@ -133,7 +133,7 @@ pub struct GpuJoint {
     /// Spring damping coefficient.
     pub spring_damping: f32,
     /// Spring stiffness/damping interpretation.
-    pub spring_model: crate::joint::MotorModel,
+    pub spring_model: crate::MotorModel,
     /// Wheel spin axle on body A, in A's local frame.
     pub bx_a: [f32; 3],
     /// Wheel spin axle on body B, in B's local frame.
@@ -141,9 +141,9 @@ pub struct GpuJoint {
     /// Wheel suspension `[frequency_hz, damping_ratio]`.
     pub susp: [f32; 2],
     /// SixDof linear axis configs (body A's assembly frame).
-    pub six_lin: [crate::joint::AxisConfig; 3],
+    pub six_lin: [crate::AxisConfig; 3],
     /// SixDof angular axis configs.
-    pub six_ang: [crate::joint::AxisConfig; 3],
+    pub six_ang: [crate::AxisConfig; 3],
     /// SixDof one-sided limit forces (linear XYZ, angular XYZ).
     pub sacc: [f32; 6],
     /// Linear dual multipliers.
@@ -273,10 +273,8 @@ pub(super) fn write_joints(
         words[base + JOINT_SPRING_STIFFNESS] = joint.spring_stiffness;
         words[base + JOINT_SPRING_DAMPING] = joint.spring_damping;
         words[base + JOINT_SPRING_MODEL] = match joint.spring_model {
-            crate::joint::MotorModel::ForceBased => ornis_gpu_avbd::SPRING_MODEL_FORCE as f32,
-            crate::joint::MotorModel::AccelerationBased => {
-                ornis_gpu_avbd::SPRING_MODEL_ACCEL as f32
-            }
+            crate::MotorModel::ForceBased => ornis_gpu_avbd::SPRING_MODEL_FORCE as f32,
+            crate::MotorModel::AccelerationBased => ornis_gpu_avbd::SPRING_MODEL_ACCEL as f32,
         };
         words[base + JOINT_SUSP_FREQ] = joint.susp[0];
         words[base + JOINT_SUSP_DAMPING] = joint.susp[1];
@@ -333,14 +331,12 @@ fn write_axis_config(
     code: usize,
     min: usize,
     max: usize,
-    config: crate::joint::AxisConfig,
+    config: crate::AxisConfig,
 ) {
     let (code_value, lo, hi) = match config {
-        crate::joint::AxisConfig::Free => (ornis_gpu_avbd::SIX_AXIS_FREE, 0.0, 0.0),
-        crate::joint::AxisConfig::Locked => (ornis_gpu_avbd::SIX_AXIS_LOCKED, 0.0, 0.0),
-        crate::joint::AxisConfig::Limited { min, max } => {
-            (ornis_gpu_avbd::SIX_AXIS_LIMITED, min, max)
-        }
+        crate::AxisConfig::Free => (ornis_gpu_avbd::SIX_AXIS_FREE, 0.0, 0.0),
+        crate::AxisConfig::Locked => (ornis_gpu_avbd::SIX_AXIS_LOCKED, 0.0, 0.0),
+        crate::AxisConfig::Limited { min, max } => (ornis_gpu_avbd::SIX_AXIS_LIMITED, min, max),
     };
     words[code] = code_value as f32;
     words[min] = lo;
@@ -393,8 +389,8 @@ impl GpuContactScene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::avbd_scene::POINT_WORDS;
-    use crate::gpu::{GpuContactPair, GpuContactScene, PAIR_WORDS};
+    use crate::avbd_scene::POINT_WORDS;
+    use crate::{GpuContactPair, GpuContactScene, PAIR_WORDS};
 
     fn pair() -> GpuContactPair {
         GpuContactPair {
@@ -411,7 +407,7 @@ mod tests {
         }
     }
 
-    use crate::gpu::avbd_scene::tests::point;
+    use crate::avbd_scene::tests::point;
 
     fn joint(kind: GpuJointKind) -> GpuJoint {
         GpuJoint {
@@ -430,25 +426,25 @@ mod tests {
             limit_dual: -7.0,
             spring_stiffness: 42.0,
             spring_damping: 3.0,
-            spring_model: crate::joint::MotorModel::ForceBased,
+            spring_model: crate::MotorModel::ForceBased,
             bx_a: [0.0, 0.0, 1.0],
             bx_b: [1.0, 0.0, 0.0],
             susp: [2.0, 0.5],
             six_lin: [
-                crate::joint::AxisConfig::Locked,
-                crate::joint::AxisConfig::Free,
-                crate::joint::AxisConfig::Limited {
+                crate::AxisConfig::Locked,
+                crate::AxisConfig::Free,
+                crate::AxisConfig::Limited {
                     min: -1.0,
                     max: 2.0,
                 },
             ],
             six_ang: [
-                crate::joint::AxisConfig::Free,
-                crate::joint::AxisConfig::Limited {
+                crate::AxisConfig::Free,
+                crate::AxisConfig::Limited {
                     min: -0.2,
                     max: 0.4,
                 },
-                crate::joint::AxisConfig::Locked,
+                crate::AxisConfig::Locked,
             ],
             sacc: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
             lam_l: [-1.0, -2.0, -3.0],

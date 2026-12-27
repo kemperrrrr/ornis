@@ -11,7 +11,7 @@ use super::GpuContactSceneError;
 use super::f32_index;
 
 /// Words per packed element record (`ornis_gpu_avbd::SCENE_ELEMENT_WORDS`).
-pub(crate) const ELEMENT_WORDS: usize = ornis_gpu_avbd::SCENE_ELEMENT_WORDS as usize;
+pub const ELEMENT_WORDS: usize = ornis_gpu_avbd::SCENE_ELEMENT_WORDS as usize;
 /// Offset of the element kind in an element record.
 pub(crate) const ELEMENT_KIND: usize = ornis_gpu_avbd::SCENE_ELEMENT_KIND as usize;
 /// Offset of the first vertex slot in an element record.

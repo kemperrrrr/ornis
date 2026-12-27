@@ -1,6 +1,6 @@
 use super::frame::{ContactFrame, dot3, vec3_at};
 use super::{FLAG_BIAS, LINEAR, Sweep};
-use crate::gpu::GpuAvbdPose;
+use crate::GpuAvbdPose;
 use ornis_gpu_avbd::{
     ALPHA, C_EPS, DUAL_BETA, MARGIN, PENALTY_MAX, SCENE_PAIR_DUAL_OWNER, SCENE_PAIR_WORDS,
     SCENE_POINT_LAM, SCENE_POINT_PEN, SCENE_POINT_STUCK, SCENE_POINT_WORDS, STICK_THRESH,

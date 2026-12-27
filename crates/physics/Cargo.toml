@@ -14,6 +14,7 @@ ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
 # Shared AVBD row math: the CPU deform sweep and the device kernel call the
 # same functions, so this is not gated behind `gpu`.
 ornis-gpu-avbd = { path = "../gpu-avbd", version = "0.1.0" }
+ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false }
 # The wide/scalar solvers call the same isotropic contact row the GPU kernel
 # (`cs_main_contact`) is translated from, so the row cannot live on the CPU
 # side: one arithmetic, two consumers (`ornis_gpu_si::row`).
@@ -34,7 +35,7 @@ rustc-hash = "2.1.4"
 
 [features]
 default = []
-gpu = ["dep:bytemuck", "dep:naga", "dep:ornis-wgpu-backend"]
+gpu = ["dep:bytemuck", "dep:naga", "dep:ornis-wgpu-backend", "ornis-physics-gpu-avbd/gpu"]
 # Shootout backend feature names kept for check-cfg + a later restore.
 # Optional `rapier3d` / `boxddd` deps are temporarily omitted: their lockfile
 # pull of nalgebra convert-glam030/031/032 makes `cargo outdated --workspace`
@@ -44,6 +45,7 @@ rapier = []
 box3d = []
 
 [dev-dependencies]
+ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false, features = ["test-util"] }
 # The GPU pose-route gate cross-checks its record layout against the IK pass's
 # `IkRagdollJoint` contract (test-only edge; the library keeps its layering).
 ornis-animation = { path = "../animation", version = "0.1.0" }

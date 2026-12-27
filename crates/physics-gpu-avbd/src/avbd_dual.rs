@@ -299,10 +299,8 @@ impl WgpuAvbdDualSolver {
     /// Download updated duals + active flags.
     ///
     /// # Errors
-    /// [`crate::gpu::GpuDispatchError`] on mapping/range failure.
-    pub fn try_download(
-        &self,
-    ) -> Result<(Vec<GpuAvbdDual>, Vec<f32>), crate::gpu::GpuDispatchError> {
+    /// [`crate::GpuDispatchError`] on mapping/range failure.
+    pub fn try_download(&self) -> Result<(Vec<GpuAvbdDual>, Vec<f32>), crate::GpuDispatchError> {
         let cap = self.max_items.next_power_of_two().max(MIN_BUFFER_CAP) as u64;
         let mut encoder = self
             .device

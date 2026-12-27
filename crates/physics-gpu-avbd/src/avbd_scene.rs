@@ -52,11 +52,11 @@ pub(crate) fn exact_u32(word: f32) -> Option<u32> {
 }
 
 /// Words per packed contact pair.
-pub(crate) const PAIR_WORDS: usize = ornis_gpu_avbd::SCENE_PAIR_WORDS as usize;
+pub const PAIR_WORDS: usize = ornis_gpu_avbd::SCENE_PAIR_WORDS as usize;
 /// Offset of body A's index.
-pub(crate) const PAIR_A: usize = ornis_gpu_avbd::SCENE_PAIR_A as usize;
+pub const PAIR_A: usize = ornis_gpu_avbd::SCENE_PAIR_A as usize;
 /// Offset of body B's index.
-pub(crate) const PAIR_B: usize = ornis_gpu_avbd::SCENE_PAIR_B as usize;
+pub const PAIR_B: usize = ornis_gpu_avbd::SCENE_PAIR_B as usize;
 /// Offset of the contact normal.
 pub(crate) const PAIR_N: usize = ornis_gpu_avbd::SCENE_PAIR_N as usize;
 /// Offset of the tangent-frame friction coefficients `[mu1, mu2]`.
@@ -95,8 +95,9 @@ mod element;
 mod error;
 mod side;
 
+pub use element::ELEMENT_WORDS;
 pub use element::GpuElement;
-pub(crate) use element::{ELEMENT_KIND, ELEMENT_V0, ELEMENT_VERTEX_COUNT, ELEMENT_WORDS};
+pub(crate) use element::{ELEMENT_KIND, ELEMENT_V0, ELEMENT_VERTEX_COUNT};
 pub use error::GpuContactSceneError;
 
 pub(crate) fn f32_index(value: usize, field: &'static str) -> Result<f32, GpuContactSceneError> {

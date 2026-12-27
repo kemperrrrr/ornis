@@ -12,61 +12,11 @@ use super::rows::{
     world_inertia, wrap_pi,
 };
 use super::*;
-use crate::constants::{DEGENERATE_LEN2, NEAR_ZERO};
+use crate::constants::NEAR_ZERO;
 use crate::engine::joints::{hinge_twist, quat_twist};
 use std::f32::consts::TAU;
 
-/// Dense LDL (no pivoting) for a 6x6 SPD system. Returns `None` on breakdown.
-///
-/// This is the exact per-body solve `AvbdEngine::solve_body` runs after
-/// assembling the inertial + contact-row Hessian; the GPU rung-1 diagonal
-/// solve (behind the `gpu` feature) cross-checks against it on diagonal
-/// systems (tolerance, never bit-identical by promise).
-pub fn solve_6x6(
-    lhs: [[f32; SPATIAL_DOF]; SPATIAL_DOF],
-    rhs: [f32; SPATIAL_DOF],
-) -> Option<[f32; SPATIAL_DOF]> {
-    let mut l = [[0.0f32; SPATIAL_DOF]; SPATIAL_DOF];
-    let mut d = [0.0f32; SPATIAL_DOF];
-    for i in 0..SPATIAL_DOF {
-        for j in 0..=i {
-            let mut s = lhs[i][j];
-            for k in 0..j {
-                s -= l[i][k] * d[k] * l[j][k];
-            }
-            if i == j {
-                if s <= DEGENERATE_LEN2 {
-                    return None;
-                }
-                d[i] = s;
-                l[i][i] = 1.0;
-            } else {
-                l[i][j] = s / d[j];
-            }
-        }
-    }
-    let mut y = [0.0f32; SPATIAL_DOF];
-    for i in 0..SPATIAL_DOF {
-        let mut s = rhs[i];
-        for k in 0..i {
-            s -= l[i][k] * y[k];
-        }
-        y[i] = s;
-    }
-    let mut z = [0.0f32; SPATIAL_DOF];
-    for i in 0..SPATIAL_DOF {
-        z[i] = y[i] / d[i];
-    }
-    let mut x = [0.0f32; SPATIAL_DOF];
-    for i in (0..SPATIAL_DOF).rev() {
-        let mut s = z[i];
-        for k in (i + 1)..SPATIAL_DOF {
-            s -= l[k][i] * x[k];
-        }
-        x[i] = s;
-    }
-    Some(x)
-}
+pub use ornis_physics_gpu_avbd::solve_6x6;
 
 impl AvbdEngine {
     /// Solve one body against all its pairs and joints (official primal).

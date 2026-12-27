@@ -2465,35 +2465,35 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-avbd"),
         Some("cs_main"),
-        "crates/physics/src/gpu/avbd_stub_generated.wgsl",
+        "crates/physics-gpu-avbd/src/avbd_stub_generated.wgsl",
         "cargo xtask build-shaders --check (AVBD rung-1 WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-avbd"),
         Some("cs_main_row"),
-        "crates/physics/src/gpu/avbd_row_generated.wgsl",
+        "crates/physics-gpu-avbd/src/avbd_row_generated.wgsl",
         "cargo xtask build-shaders --check (AVBD rung-2 WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-avbd"),
         Some("cs_main_multi"),
-        "crates/physics/src/gpu/avbd_multi_generated.wgsl",
+        "crates/physics-gpu-avbd/src/avbd_multi_generated.wgsl",
         "cargo xtask build-shaders --check (AVBD rung-3 multi-row WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-avbd"),
         Some("cs_main_dual"),
-        "crates/physics/src/gpu/avbd_dual_generated.wgsl",
+        "crates/physics-gpu-avbd/src/avbd_dual_generated.wgsl",
         "cargo xtask build-shaders --check (AVBD rung-3 scalar dual WGSL drift)",
     );
     check_shader_artifact(
         stages,
         Some("ornis-gpu-avbd"),
         Some("cs_main_scene_dual"),
-        "crates/physics/src/gpu/avbd_scene_dual_generated.wgsl",
+        "crates/physics-gpu-avbd/src/avbd_scene_dual_generated.wgsl",
         "cargo xtask build-shaders --check (AVBD rung-3 scene dual WGSL drift)",
     );
     check_shader_artifact(

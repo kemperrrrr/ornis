@@ -12,13 +12,13 @@ use super::{
     GpuAvbdColorInput, GpuAvbdPose, GpuAvbdSceneId, GpuDispatchError, GpuSweepProfile,
     MAX_COLOR_SLOTS, SceneMetadata, WgpuAvbdMultiSolver, multi_workgroups,
 };
-use crate::body::RigidBody;
-use crate::gpu::GpuContactScene;
+use crate::avbd_scene::GpuContactScene;
+use crate::types::{AvbdBodyMut, AvbdBodyRef};
 
 /// Host-side vertex data of one fused colour sweep.
-struct SweepRoster<'a, 'b> {
+struct SweepRoster<'a, 'b, B> {
     /// Rigid prefix of the vertex roster.
-    bodies: &'a mut [RigidBody],
+    bodies: &'a mut [B],
     /// Particle pose sink (`bodies.len()..count`), when the caller wants it.
     particles: Option<&'a mut [GpuAvbdPose]>,
     /// Live pose of every vertex.
@@ -36,9 +36,9 @@ struct SweepScene<'a> {
 
 impl WgpuAvbdMultiSolver {
     // qual:allow(dry, boilerplate) reason: "typed capacity errors name resource/needed/capacity explicitly; struct-update syntax would obscure the failing slot contract"
-    fn validate_color_inputs(
+    fn validate_color_inputs<B: AvbdBodyRef>(
         &self,
-        bodies: &[RigidBody],
+        bodies: &[B],
         active: &[bool],
         poses: &[GpuAvbdPose],
         colors: &[GpuAvbdColorInput<'_>],
@@ -197,9 +197,9 @@ impl WgpuAvbdMultiSolver {
     // The rigid-only entry is kept as the low-level API of the same loop; the
     // engine drives the vertex entry, the integration tests pin this one.
     #[allow(dead_code)]
-    pub fn sweep_color_iterations(
+    pub fn sweep_color_iterations<B: AvbdBodyMut>(
         &self,
-        bodies: &mut [RigidBody],
+        bodies: &mut [B],
         poses: &[GpuAvbdPose],
         colors: &[GpuAvbdColorInput<'_>],
         scene_id: GpuAvbdSceneId,
@@ -237,9 +237,9 @@ impl WgpuAvbdMultiSolver {
     /// [`GpuDispatchError::SceneSnapshotMismatch`].
     // qual:allow(srp, max_parameters=8) reason: "the vertex entry adds the particle pose sink to the loop inputs"
     #[allow(clippy::too_many_arguments)]
-    pub fn sweep_color_iterations_vertices(
+    pub fn sweep_color_iterations_vertices<B: AvbdBodyMut>(
         &self,
-        bodies: &mut [RigidBody],
+        bodies: &mut [B],
         particles: &mut [GpuAvbdPose],
         poses: &[GpuAvbdPose],
         colors: &[GpuAvbdColorInput<'_>],
@@ -269,9 +269,9 @@ impl WgpuAvbdMultiSolver {
     #[doc(hidden)]
     // qual:allow(srp, max_parameters=8) reason: "profiling twin takes the same vertex inputs plus the profile sink"
     #[allow(clippy::too_many_arguments)]
-    pub fn sweep_color_iterations_vertices_profiled(
+    pub fn sweep_color_iterations_vertices_profiled<B: AvbdBodyMut>(
         &self,
-        bodies: &mut [RigidBody],
+        bodies: &mut [B],
         particles: &mut [GpuAvbdPose],
         poses: &[GpuAvbdPose],
         colors: &[GpuAvbdColorInput<'_>],
@@ -300,9 +300,9 @@ impl WgpuAvbdMultiSolver {
     }
 
     // qual:allow(iosp) reason: "the fused sweep is the integration boundary: it sequences upload, submit and readback of exactly one submission"
-    fn sweep_colors_impl(
+    fn sweep_colors_impl<B: AvbdBodyMut>(
         &self,
-        roster: SweepRoster<'_, '_>,
+        roster: SweepRoster<'_, '_, B>,
         scene: SweepScene<'_>,
         iters: u32,
         mut profile: Option<&mut GpuSweepProfile>,
@@ -343,7 +343,7 @@ impl WgpuAvbdMultiSolver {
             });
         self.encode_color_iterations(&mut encoder, colors, metadata, iters)?;
         self.encode_dual_state_readback(&mut encoder, metadata)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         self.pose_readback_copies
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         encoder.copy_buffer_to_buffer(
@@ -357,7 +357,7 @@ impl WgpuAvbdMultiSolver {
         self.queue.submit([encoder.finish()]);
         super::super::wait_for_device(&self.device)?;
         let submitted = std::time::Instant::now();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if self
             .fail_after_submit
             .swap(false, std::sync::atomic::Ordering::Relaxed)

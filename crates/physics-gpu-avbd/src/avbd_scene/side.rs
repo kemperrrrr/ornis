@@ -103,11 +103,11 @@ impl GpuContactScene {
 mod tests {
     use super::*;
 
-    fn pair(a: u32, b: u32) -> crate::gpu::GpuContactPair {
+    fn pair(a: u32, b: u32) -> crate::GpuContactPair {
         super::super::tests::pair(a, b, 0, 1)
     }
 
-    fn point() -> crate::gpu::GpuContactPoint {
+    fn point() -> crate::GpuContactPoint {
         super::super::tests::point()
     }
 

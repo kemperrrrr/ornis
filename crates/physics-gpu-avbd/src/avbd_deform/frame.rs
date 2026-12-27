@@ -1,5 +1,5 @@
 use super::DOF;
-use crate::gpu::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
+use crate::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
 use ornis_gpu_avbd::{
     C_EPS, SCENE_PAIR_GAP, SCENE_PAIR_MU, SCENE_PAIR_N, SCENE_PAIR_SIDE_A, SCENE_PAIR_SIDE_A_COUNT,
     SCENE_PAIR_SIDE_B, SCENE_PAIR_SIDE_B_COUNT, SCENE_PAIR_T1, SCENE_POINT_RB, SCENE_POINT_WORDS,
@@ -162,7 +162,7 @@ pub struct AvbdDeformScene<'a> {
 }
 
 /// Material anchor `rb` of the point at `point_start` (#629).
-pub(super) fn point_rb_local(words: &[f32], points_off: usize, point_start: usize) -> [f32; 3] {
+pub fn point_rb_local(words: &[f32], points_off: usize, point_start: usize) -> [f32; 3] {
     vec3_at(
         words,
         points_off + point_start * SCENE_POINT_WORDS as usize + SCENE_POINT_RB as usize,

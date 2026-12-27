@@ -7,7 +7,7 @@
 
 use super::frame::h_add;
 use super::{DOF, LINEAR, Sweep};
-use crate::gpu::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
+use crate::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
 use ornis_gpu_avbd::{
     ELEMENT_KIND_BEND, ELEMENT_KIND_EDGE, ELEMENT_KIND_MEMBRANE, ELEMENT_KIND_TET,
     ELEMENT_PAYLOAD_WORDS, MAX_ELEMENT_VERTICES, SCENE_ELEMENT_KIND, SCENE_ELEMENT_LAM,
@@ -122,14 +122,14 @@ pub(super) fn element_ranges(
         if !system.is_particle() {
             continue;
         }
-        let start = crate::gpu::avbd_scene::exact_u32(system.row_start)? as usize;
-        let count = crate::gpu::avbd_scene::exact_u32(system.row_count)? as usize;
+        let start = crate::avbd_scene::exact_u32(system.row_start)? as usize;
+        let count = crate::avbd_scene::exact_u32(system.row_count)? as usize;
         let end = start
             .checked_add(count)
             .filter(|end| *end <= scene.element_incidence)?;
         for entry in start..end {
             let element =
-                crate::gpu::avbd_scene::exact_u32(scene.words[incidence_off + entry])? as usize;
+                crate::avbd_scene::exact_u32(scene.words[incidence_off + entry])? as usize;
             if element >= scene.elements {
                 return None;
             }
@@ -164,7 +164,7 @@ fn validate_element_records(systems: &[GpuAvbdMultiSystem], scene: &GpuContactSc
                 .words
                 .get(base + offset)
                 .copied()
-                .and_then(crate::gpu::avbd_scene::exact_u32)
+                .and_then(crate::avbd_scene::exact_u32)
         };
         let kind = exact(SCENE_ELEMENT_KIND as usize)?;
         if !ornis_gpu_avbd::element_kind_ported(kind) {

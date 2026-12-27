@@ -10,7 +10,6 @@
 use super::*;
 use crate::constants::{AXIS_REST_LEN2, DEGENERATE_LEN2, NEAR_ZERO};
 use crate::distance::box_box_signed_gap;
-use glam::Mat3;
 use rustc_hash::FxHashMap;
 use std::f32::consts::TAU;
 
@@ -89,16 +88,7 @@ pub(super) fn diagonalize(m: [[f32; 3]; 3]) -> Vec3 {
         Vec3::new(m[0][2], m[1][2], m[2][2]).length(),
     )
 }
-/// Hamilton product on raw components (row-major convention, matching the
-/// official demo's `maths.h` so the rotation helpers below are exact ports).
-fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [
-        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
-        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
-        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
-        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
-    ]
-}
+use ornis_physics_gpu_avbd::quat_mul;
 
 /// Rotation composition `exp(v/2) * q` for a rotation vector `v`
 /// (angle = `|v|` about `v/|v|`).
@@ -121,32 +111,7 @@ pub(crate) fn quat_integrate(q: Quat, v: Vec3) -> Quat {
     Quat::from_xyzw(dq[0], dq[1], dq[2], dq[3]).normalize()
 }
 
-/// Relative-rotation vector (official `quat - quat`): exact angle-axis
-/// recovery `2*asin(|xyz|)`, not the chord `2*xyz` (which under-reads by
-/// ~θ²/24 — 0.1%/step of BDF1 spin decay at 10 rad/s through warmstart
-/// feedback). Short-path convention via `w < 0` negation; identical to the
-/// chord for small angles up to fp error. Linear component differences
-/// under-report spin by ~2x and mishandle large angles; this is what their
-/// Jacobians expect.
-pub(crate) fn quat_diff_vec(a: Quat, b: Quat) -> Vec3 {
-    let qa = a.to_array();
-    let qb = b.to_array();
-    let r = quat_mul(qa, [-qb[0], -qb[1], -qb[2], qb[3]]);
-    // Exact angle-axis recovery `2*asin(|xyz|)`, not the chord `2*xyz`
-    // (which under-reads by ~θ²/24 — 0.1%/step of BDF1 spin decay at
-    // 10 rad/s through warmstart feedback). Short-path convention via
-    // `w < 0` negation; identical to the chord for small angles up to fp
-    // error, so Jacobian terms are unaffected.
-    let mut xyz = Vec3::new(r[0], r[1], r[2]);
-    if r[3] < 0.0 {
-        xyz = -xyz;
-    }
-    let s = xyz.length().min(1.0);
-    if s < NEAR_ZERO {
-        return Vec3::ZERO;
-    }
-    xyz * (2.0 * s.asin() / s)
-}
+pub(crate) use ornis_physics_gpu_avbd::quat_diff_vec;
 
 /// Wrap an angle to [-PI, PI] (official limit bookkeeping).
 pub(super) fn wrap_pi(x: f32) -> f32 {
@@ -221,21 +186,7 @@ pub(super) fn regularized_limit(value: f32, initial: f32, bound: f32, lower: boo
     value - bound - ALPHA * violation
 }
 
-/// World-space inertia tensor from a body-frame diagonal and orientation.
-pub(crate) fn world_inertia(inertia: Vec3, rot: Quat) -> [[f32; 3]; 3] {
-    let r = Mat3::from_quat(rot);
-    let cols = [r.x_axis, r.y_axis, r.z_axis];
-    let mut m = [[0.0f32; ANGULAR_OFFSET]; ANGULAR_OFFSET];
-    for a in 0..ANGULAR_OFFSET {
-        for b in 0..ANGULAR_OFFSET {
-            let ca = [cols[0][a], cols[1][a], cols[2][a]];
-            let cb = [cols[0][b], cols[1][b], cols[2][b]];
-            m[a][b] =
-                ca[0] * inertia.x * cb[0] + ca[1] * inertia.y * cb[1] + ca[2] * inertia.z * cb[2];
-        }
-    }
-    m
-}
+pub(crate) use ornis_physics_gpu_avbd::world_inertia;
 
 /// Analytic inverse of a symmetric 3x3 (torque path). Falls back to the
 /// guarded diagonal when near-singular.
