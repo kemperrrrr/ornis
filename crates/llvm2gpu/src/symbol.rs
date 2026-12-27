@@ -283,10 +283,11 @@ pub(crate) fn normalized_disambiguator_end(bytes: &[u8], at: usize) -> Option<us
 ///
 /// A v0 symbol is a sequence of productions and the identifier is one of them,
 /// each spelled as its decimal length followed by that many identifier chars
-/// (`29texture_sample_level_2d_f32x4`). The length makes the boundary exact
-/// without parsing the rest of the symbol, which is why this is not a
-/// demangler: only the tail is needed, and a name that is not mangled has no
-/// such production and is returned whole by the caller.
+/// (`29texture_sample_level_2d_f32x4`). The crate disambiguator is base-62, so
+/// it can contain a decimal run that happens to equal the length of the rest of
+/// the symbol (`CshEXr42qLEY2_` + 42 chars). Those digits are not a length
+/// prefix: a candidate whose digits sit inside `Cs<hash>_` is skipped, and the
+/// real trailing production is kept.
 fn segment(symbol: &str) -> Option<&str> {
     for length in (1..=symbol.len()).rev() {
         let start = symbol.len() - length;
@@ -306,11 +307,59 @@ fn segment(symbol: &str) -> Option<&str> {
             .into_iter()
             .rev()
             .collect();
-        if !digits.is_empty() && digits.parse::<usize>() == Ok(length) {
-            return Some(candidate);
+        if digits.is_empty() || digits.parse::<usize>() != Ok(length) {
+            continue;
         }
+        let digit_start = start - digits.len();
+        if length_prefix_in_disambiguator(symbol, digit_start) {
+            continue;
+        }
+        return Some(candidate);
     }
     None
+}
+
+/// Whether `digit_start` falls inside a v0 crate disambiguator.
+///
+/// The scan skips length-prefixed identifiers whole, so a `Cs` that is only
+/// part of an identifier is not treated as a hash.
+fn length_prefix_in_disambiguator(symbol: &str, digit_start: usize) -> bool {
+    let bytes = symbol.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_digit() {
+            let mut digits_end = at;
+            while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
+            }
+            let length = symbol[at..digits_end].parse::<usize>().unwrap_or(0);
+            let end = digits_end.saturating_add(length);
+            if length > 0
+                && end <= bytes.len()
+                && bytes[digits_end..end]
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                at = end;
+                continue;
+            }
+        }
+        if let Some(end) =
+            v0_disambiguator_end(bytes, at).or_else(|| normalized_disambiguator_end(bytes, at))
+        {
+            if digit_start >= at && digit_start < end {
+                return true;
+            }
+            at = end;
+            continue;
+        }
+        if let Some(end) = v0_disambiguator_tag_end(bytes, at) {
+            at = end;
+            continue;
+        }
+        at += 1;
+    }
+    false
 }
 
 /// Strip build-host hashes from every function, entry, constant and global name.
@@ -399,6 +448,22 @@ mod tests {
             imported("_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi21texture_load_2d_f32x4"),
             "texture_load_2d_f32x4",
             "a segment without the `import_` prefix is not an import name"
+        );
+    }
+
+    /// A crate hash is base-62, so it can hold a decimal run whose value equals
+    /// the length of the remaining symbol. Reading those digits as a length
+    /// prefix made `gpu_dot3_xyz` look like an unknown helper and broke every
+    /// shader that calls it.
+    #[test]
+    fn crate_hash_digits_are_not_a_length_prefix() {
+        assert_eq!(
+            imported("_RNvNtCshEXr42qLEY2_16ornis_gpu_shader3abi12gpu_dot3_xyz"),
+            "gpu_dot3_xyz"
+        );
+        assert_eq!(
+            imported("_RNvNtCshEXr42qLEY2_16ornis_gpu_shader3abi19import_vertex_index"),
+            "vertex_index"
         );
     }
 

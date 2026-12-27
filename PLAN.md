@@ -1524,10 +1524,10 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   **2026-12-25 (issue #350, M0–M4 и #628):** GPU-перенос деформируемых влит в
   `master` (PR #537/#547/#560/#574/#590): единый vertex roster, element-
   регион (membrane/bend/tet/edge), weighted self-collision и particle–rigid
-  coupling на устройстве; массово-пропорциональное демпфирование перенесено
+  coupling на устройстве (включая rigid-конец стороны B во взвешенном
+  контакте — #629); массово-пропорциональное демпфирование перенесено
   в #628 (слот `pad[1]` 40-word system-записи, общая `no_std` функция
-  `particle_damping_over_h`); non-penetration — M5, rigid-сторона во
-  взвешенных контактах — #629; путь opt-in и default off,
+  `particle_damping_over_h`); non-penetration — M5; путь opt-in и default off,
   подробности — в разделе «Выполнение 2026-09-30» (GPU AVBD rung 3).
   Сущности сейчас нет (поиск `soft|cloth|particle|deform` по крейтам
   пуст; `RigidBody` не подходит — частице не нужны кватернион/инерция).
@@ -1839,7 +1839,10 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   (#574) — Neo-Hookean тетраэдры (tet-cantilever parity, 10k device-шагов
   без NaN); M4 (#590) — weighted vertex–triangle/edge–edge soft rows,
   particle–rigid контакты, трение и warm start, per-colour compaction
-  индекс-листа, mixed pole parity gate. Демпфирование на устройство перенесено
+  индекс-листа, mixed pole parity gate; #629 добавляет 6-DOF rigid-сторону B
+  во взвешенных контактах (рычаг `rb`, 6×6 lever-строки и anchor residual на
+  устройстве, `b_count == 0` маркирует rigid-сторону без роста pair-записи).
+  Демпфирование на устройство перенесено
   (#628): `c/h` в диагональ top-left 3×3 и `c/h·(x − prev_x)` в residual из
   `pad[1]` записи частицы, `GpuDeformUnsupported::Damping` снят, parity с
   colour-ordered референсом и 180-шаговая смешанная сцена с 0 fallback'ов;

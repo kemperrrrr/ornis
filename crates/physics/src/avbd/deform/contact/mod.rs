@@ -41,6 +41,10 @@
 //!   the collision faces (cloth surface, tet boundary faces) with friction.
 //! - Particle-rigid: sphere-vs-shape through `shape_distance` with friction;
 //!   the particle side stamps the 3x3 block, the rigid side the 6x6 row.
+//!   `generate_particle_rigid` emits only a unit-weight single-particle
+//!   contact. Weighted vertex–triangle / edge–edge sides against a rigid
+//!   endpoint are solved when present, but the production narrowphase does
+//!   not generate them yet (follow-up of #349 / #350 after #629).
 //! - Not yet: edge-edge against rigid meshes, attachment joints, CCD, and
 //!   the DAT step-truncation guarantee (C5a/C5b). Contacts are
 //!   penalty/dual rows, so non-penetration is enforced to solver tolerance,
@@ -216,6 +220,41 @@ impl SoftContact {
     fn with_rigid(mut self, body: u32, anchor: Vec3) -> Self {
         self.rigid = Some(RigidEnd { body, anchor });
         self
+    }
+
+    /// Test-only weighted particle side A against a rigid endpoint on side B
+    /// (#629): `(deformable_body, particle, weight)` triples, a collision-free
+    /// sentinel key and production builders for everything else.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    // qual:allow(srp, max_parameters=7) reason: "test contact record mirrors production fields plus the deterministic warm-start key"
+    fn weighted_rigid_test(
+        key_id: u32,
+        a: &[(u32, u32, f32)],
+        rigid_body: u32,
+        anchor: Vec3,
+        n: Vec3,
+        target: f32,
+        mu: [f32; 2],
+    ) -> Self {
+        let entries: Vec<(ParticleRef, f32)> = a
+            .iter()
+            .map(|&(body, particle, w)| (ParticleRef { body, particle }, w))
+            .collect();
+        Self::new(
+            ContactKey::ParticleRigid(
+                ParticleRef {
+                    body: u32::MAX,
+                    particle: key_id,
+                },
+                rigid_body,
+            ),
+            n,
+            target,
+            mu,
+        )
+        .with_a(&entries)
+        .with_rigid(rigid_body, anchor)
     }
 
     /// Record the normal residual measured at creation (dedupe order).
