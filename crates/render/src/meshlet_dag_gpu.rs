@@ -329,46 +329,57 @@ fn demand_views(instances: &[InstanceData], eye: Vec3, pixels_per_unit: f32) -> 
         .collect()
 }
 
-/// The paged gate's fixture: the references one residency step needs.
-struct PagedPlanBench<'a> {
-    /// The queue cluster loads write through.
+/// The paged gate's fixture: the references and bands its steps need.
+struct PagedGate<'a> {
+    /// The test device.
+    device: &'a wgpu::Device,
+    /// The queue loads write through.
     queue: &'a wgpu::Queue,
+    /// The batch mesh (the three-level sphere).
+    mesh: &'a Mesh,
     /// The DAG under test.
     dag: &'a ClusterDag,
     /// The DAG's flattened index stream.
     flat: &'a [u32],
     /// The field instances the demand views are built for.
     instances: &'a [InstanceData],
+    /// The near band the phases stream.
+    demanded_near: &'a [u32],
+    /// The close band (the budget's band).
+    demanded_close: &'a [u32],
+    /// The far band.
+    demanded_far: &'a [u32],
+    /// The near phase's view-projection.
+    vp_near: Mat4,
+    /// The far phase's view-projection.
+    vp_far: Mat4,
+    /// The near eye (the reload phase's camera).
+    eye_near: Vec3,
 }
 
-/// Applies one residency step to `renderer` under `vp`/`eye`: demand,
+/// Applies one residency step's `demanded` clusters to `renderer`:
 /// tracker update, evict then load, and the pool-versus-tracker
 /// accounting check; returns the plan applied.
 fn apply_paged_plan(
     renderer: &Renderer3D,
-    bench: &PagedPlanBench<'_>,
-    vp: Mat4,
-    eye: Vec3,
+    gate: &PagedGate<'_>,
+    demanded: &[u32],
     tracker: &mut ResidencyTracker,
 ) -> ResidencyPlan {
-    let demanded = demand(
-        bench.dag,
-        &demand_views(bench.instances, eye, pixels_per_unit(vp)),
-    );
-    let total = total_payload_bytes(bench.dag);
-    let plan = tracker.update(bench.dag, &demanded);
+    let plan = tracker.update(gate.dag, demanded);
     assert!(
         plan.unmet.is_empty(),
-        "demand unmet {:?} (budget {}B of {total}B)",
+        "demand unmet {:?} (budget {}B of {}B)",
         plan.unmet,
-        tracker.budget_bytes()
+        tracker.budget_bytes(),
+        total_payload_bytes(gate.dag)
     );
     for &cluster in &plan.evict {
         renderer.evict_shared_cluster(cluster);
     }
     for &cluster in &plan.load {
         assert!(
-            renderer.load_shared_cluster(bench.queue, bench.flat, cluster),
+            renderer.load_shared_cluster(gate.queue, gate.flat, cluster),
             "cluster {cluster} loads"
         );
         assert!(
@@ -384,23 +395,113 @@ fn apply_paged_plan(
     plan
 }
 
+/// Draws `FRAMES` paged frames and one full frame under `vp`, asserting
+/// each paged frame draws meshlets and the last matches the full upload.
+fn assert_paged_parity(
+    gate: &PagedGate<'_>,
+    full: &Renderer3D,
+    paged: &Renderer3D,
+    vp: Mat4,
+    label: &str,
+) {
+    let gpu = (gate.device, gate.queue);
+    let mut pixels_paged = Vec::new();
+    for index in 0..FRAMES {
+        pixels_paged = frame_under(gpu, paged, (gate.mesh, gate.instances), vp);
+        assert_eq!(
+            paged.meshlet_draw_status(),
+            MeshletDrawStatus::Drawn,
+            "paged {label} frame {index}"
+        );
+    }
+    let pixels_full = frame_under(gpu, full, (gate.mesh, gate.instances), vp);
+    assert_eq!(
+        pixels_paged, pixels_full,
+        "the streamed subset draws the full {label} frame"
+    );
+}
+
+/// The evict transition: loads a spare non-resident cluster over
+/// verifiable victims bounded by near-minus-far (the close-only band
+/// stays demanded, so it cannot be evicted), checks the far frames
+/// still match, then reloads the near band into the freed slots and
+/// checks the near frames. Runs after the phase loop, whose last
+/// camera is the far one.
+fn evict_spare_and_reload(
+    gate: &PagedGate<'_>,
+    full: &Renderer3D,
+    paged: &Renderer3D,
+    tracker: &mut ResidencyTracker,
+) {
+    let near_far: u64 = gate
+        .demanded_near
+        .iter()
+        .filter(|c| !gate.demanded_far.contains(c))
+        .map(|&c| payload_bytes(gate.dag, c))
+        .sum();
+    let spare = (0..gate.dag.lods.len() as u32)
+        .find(|&c| !tracker.is_resident(c) && payload_bytes(gate.dag, c) > 0)
+        .expect("a cluster is non-resident under the close budget");
+    let spare_bytes = payload_bytes(gate.dag, spare);
+    let payload = |clusters: &[u32]| -> u64 {
+        clusters.iter().map(|&c| payload_bytes(gate.dag, c)).sum()
+    };
+    let need_gap = payload(gate.demanded_close) - payload(gate.demanded_near);
+    assert!(
+        spare_bytes <= near_far && spare_bytes <= need_gap,
+        "spare cluster {spare} ({spare_bytes}B) fits the slack          (near-far {near_far}B, band gap {need_gap}B)"
+    );
+    let mut evict_demand = gate.demanded_far.to_vec();
+    evict_demand.extend(
+        gate.demanded_close
+            .iter()
+            .copied()
+            .filter(|c| !gate.demanded_near.contains(c)),
+    );
+    evict_demand.push(spare);
+    let plan = apply_paged_plan(paged, gate, &evict_demand, tracker);
+    assert!(
+        !plan.evict.is_empty() && plan.load.contains(&spare),
+        "the spare load evicts verifiable victims ({} evict, {} load)",
+        plan.evict.len(),
+        plan.load.len()
+    );
+    assert_paged_parity(gate, full, paged, gate.vp_far, "far");
+
+    let mut reload_demand = gate.demanded_near.to_vec();
+    reload_demand.push(spare);
+    let plan = apply_paged_plan(paged, gate, &reload_demand, tracker);
+    assert!(
+        !plan.load.is_empty(),
+        "evicted near clusters reload ({} clusters load)",
+        plan.load.len()
+    );
+    for renderer in [full, paged] {
+        renderer.set_camera(
+            gate.queue,
+            &gate.vp_near.to_cols_array_2d(),
+            gate.eye_near.to_array(),
+        );
+    }
+    assert_paged_parity(gate, full, paged, gate.vp_near, "near");
+}
+
 /// Residency streaming (#385): under a pool budget below the DAG's
 /// whole payload, the demanded clusters — and only they — load, and
 /// the frames draw meshlets pixel-identical to the full upload: the
 /// demand from the CPU cut (widened) covers every pair the GPU culling
-/// keeps. The moves happen after frames have already drawn, so a
+/// keeps. The eye moves happen after frames have already drawn, so a
 /// load's `first_index` patch must reach the draws the culling
-/// dispatches through: moving the eye closer streams finer clusters
-/// in over the resident band, and moving it far afterwards evicts the
-/// fine clusters for the coarse band; every phase still matches the
-/// full upload.
+/// dispatches through. The demand bands nest along the path (far
+/// inside near inside close), so the evict transition is driven
+/// explicitly: a spare non-resident cluster loads over verifiable
+/// victims, which then reload — evicted pool slots reused correctly.
 #[test]
 fn paged_dag_streams_demand_and_matches_full_upload() {
     let name = "paged_dag_streams_demand_and_matches_full_upload";
     let Some((device, queue)) = bench_device(name) else {
         return;
     };
-    let gpu = (&device, &queue);
     let mesh = create_sphere_lods(&device, 1.0, &sphere_lod_chain((64, 48)));
     let dag = sphere_cluster_dag(1.0, 64, 48);
     let set = cluster_dag_meshlets(&dag, 3).expect("the DAG fits meshlets");
@@ -420,20 +521,30 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
     let vp_near = camera_vp();
     let vp_close = camera_vp_at(eye_close);
     let vp_far = camera_vp_at(eye_far);
-    let demanded =
-        |vp: Mat4, eye: Vec3| demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)));
+    let demanded = |vp: Mat4, eye: Vec3| {
+        demand(&dag, &demand_views(&instances, eye, pixels_per_unit(vp)))
+    };
     let need = |clusters: &[u32]| -> u64 { clusters.iter().map(|&c| payload_bytes(&dag, c)).sum() };
-    let need_near = need(&demanded(vp_near, eye_near));
-    let need_close = need(&demanded(vp_close, eye_close));
+    let demanded_near = demanded(vp_near, eye_near);
+    let demanded_close = demanded(vp_close, eye_close);
+    let demanded_far = demanded(vp_far, eye_far);
+    let need_near = need(&demanded_near);
+    let need_close = need(&demanded_close);
     // The budget holds the close band exactly: after the close move
-    // the resident set is that band alone (the near band is a subset
-    // of it or evicted around it), so the far move can only load its
-    // coarse clusters by evicting fine ones.
+    // the resident set is that band alone, so loading a spare cluster
+    // can only evict from it.
     let budget = need_close;
-    eprintln!("paged gate bands: near {need_near}B close {need_close}B total {total}B");
     assert!(
         need_near > 0 && need_close >= need_near && budget < total,
         "bands fit a streaming budget: near {need_near}B, close {need_close}B of {total}B"
+    );
+    assert!(
+        demanded_near.iter().all(|c| demanded_close.contains(c))
+            && demanded_far.iter().all(|c| demanded_near.contains(c)),
+        "bands nest: far {} inside near {} inside close {}",
+        demanded_far.len(),
+        demanded_near.len(),
+        demanded_close.len()
     );
 
     let full = lit_renderer(&device, &queue);
@@ -450,59 +561,40 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
         paged.set_shared_paged_cluster_dag(&device, &mesh, &dag, budget),
         "the paged DAG shares"
     );
-    let mut tracker = ResidencyTracker::new(budget);
-    let bench = PagedPlanBench {
+    let gate = PagedGate {
+        device: &device,
         queue: &queue,
+        mesh: &mesh,
         dag: &dag,
         flat: &flat,
         instances: &instances,
+        demanded_near: &demanded_near,
+        demanded_close: &demanded_close,
+        demanded_far: &demanded_far,
+        vp_near,
+        vp_far,
+        eye_near,
     };
+    let mut tracker = ResidencyTracker::new(budget);
 
-    let phases: [(Mat4, Vec3, &str); 3] = [
-        (vp_near, eye_near, "near"),
-        (vp_close, eye_close, "close"),
-        (vp_far, eye_far, "far"),
+    let phases: [(Mat4, Vec3, &str, &[u32]); 3] = [
+        (vp_near, eye_near, "near", &demanded_near),
+        (vp_close, eye_close, "close", &demanded_close),
+        (vp_far, eye_far, "far", &demanded_far),
     ];
-    for (step, (vp, eye, label)) in phases.iter().enumerate() {
+    for (step, (vp, eye, label, band)) in phases.iter().enumerate() {
         for renderer in [&full, &paged] {
             renderer.set_camera(&queue, &vp.to_cols_array_2d(), eye.to_array());
         }
-        let plan = apply_paged_plan(&paged, &bench, *vp, *eye, &mut tracker);
-        eprintln!(
-            "paged gate {label}: load {} evict {} resident {}B budget {}B",
-            plan.load.len(),
-            plan.evict.len(),
-            tracker.resident_bytes(),
-            tracker.budget_bytes()
-        );
-        if step > 0 {
+        let plan = apply_paged_plan(&paged, &gate, band, &mut tracker);
+        if step == 1 {
             assert!(
                 !plan.load.is_empty(),
                 "the {label} move loads after drawn frames ({} clusters load)",
                 plan.load.len()
             );
         }
-        if step == 2 {
-            assert!(
-                !plan.evict.is_empty(),
-                "the {label} move evicts for the coarse band ({} evict, {} load)",
-                plan.evict.len(),
-                plan.load.len()
-            );
-        }
-        let mut pixels_paged = Vec::new();
-        for index in 0..FRAMES {
-            pixels_paged = frame_under(gpu, &paged, (&mesh, &instances), *vp);
-            assert_eq!(
-                paged.meshlet_draw_status(),
-                MeshletDrawStatus::Drawn,
-                "paged {label} frame {index}"
-            );
-        }
-        let pixels_full = frame_under(gpu, &full, (&mesh, &instances), *vp);
-        assert_eq!(
-            pixels_paged, pixels_full,
-            "the streamed subset draws the full {label} frame"
-        );
+        assert_paged_parity(&gate, &full, &paged, *vp, label);
     }
+    evict_spare_and_reload(&gate, &full, &paged, &mut tracker);
 }
