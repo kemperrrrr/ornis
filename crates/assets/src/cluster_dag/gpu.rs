@@ -134,7 +134,6 @@ impl ClusterDag {
     /// posed clusters ([`Self::posed_lods`]), the links and widths
     /// unchanged. [`None`] when the pose inputs fail closed (the
     /// conditions of [`Self::posed_lods`]).
-    // qual:api — posed walk records; the renderer's posed upload of #385 consumes them.
     #[must_use]
     pub fn posed_gpu_bvh(
         &self,

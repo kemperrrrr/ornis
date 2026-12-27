@@ -235,12 +235,6 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
-      # TEMP-FINDINGS-DIAG (remove before merge): findings on the touched files.
-      - name: TEMP rustqual findings diag
-        if: always()
-        run: |
-          ./third_party/rustqual/target/release/rustqual --findings 2>/dev/null | grep -E "of_cluster_dag_posed|set_shared_cluster_dag_posed|refit/errors|meshlet_dag_posed|cluster_dag/gpu|meshlet_cull/dag|meshlet_draw/share|refit\.rs" | head -n 40 | sed 's/^/::error title=findings-diag::/' || true
-
       - name: Upload shard log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

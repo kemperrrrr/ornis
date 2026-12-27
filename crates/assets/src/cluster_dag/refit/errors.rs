@@ -244,7 +244,6 @@ impl ClusterDag {
     /// pose. [`None`] when the pose inputs fail closed (the
     /// conditions of [`Self::posed_spheres`]) or a group's posed
     /// distance is non-finite.
-    // qual:api — public posed records; the renderer's posed upload of #385 consumes them.
     #[must_use]
     pub fn posed_lods(
         &self,
