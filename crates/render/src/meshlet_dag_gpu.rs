@@ -329,23 +329,34 @@ fn demand_views(instances: &[InstanceData], eye: Vec3, pixels_per_unit: f32) -> 
         .collect()
 }
 
+/// The paged gate's fixture: the references one residency step needs.
+struct PagedPlanBench<'a> {
+    /// The queue cluster loads write through.
+    queue: &'a wgpu::Queue,
+    /// The DAG under test.
+    dag: &'a ClusterDag,
+    /// The DAG's flattened index stream.
+    flat: &'a [u32],
+    /// The field instances the demand views are built for.
+    instances: &'a [InstanceData],
+}
+
 /// Applies one residency step to `renderer` under `vp`/`eye`: demand,
 /// tracker update, evict then load, and the pool-versus-tracker
-/// accounting check; returns the plan applied. `total` is the DAG's
-/// whole payload, for the unmet message.
+/// accounting check; returns the plan applied.
 fn apply_paged_plan(
     renderer: &Renderer3D,
-    queue: &wgpu::Queue,
-    dag: &ClusterDag,
-    flat: &[u32],
-    instances: &[InstanceData],
-    total: u64,
+    bench: &PagedPlanBench<'_>,
     vp: Mat4,
     eye: Vec3,
     tracker: &mut ResidencyTracker,
 ) -> ResidencyPlan {
-    let demanded = demand(dag, &demand_views(instances, eye, pixels_per_unit(vp)));
-    let plan = tracker.update(dag, &demanded);
+    let demanded = demand(
+        bench.dag,
+        &demand_views(bench.instances, eye, pixels_per_unit(vp)),
+    );
+    let total = total_payload_bytes(bench.dag);
+    let plan = tracker.update(bench.dag, &demanded);
     assert!(
         plan.unmet.is_empty(),
         "demand unmet {:?} (budget {}B of {total}B)",
@@ -357,7 +368,7 @@ fn apply_paged_plan(
     }
     for &cluster in &plan.load {
         assert!(
-            renderer.load_shared_cluster(queue, flat, cluster),
+            renderer.load_shared_cluster(bench.queue, bench.flat, cluster),
             "cluster {cluster} loads"
         );
         assert!(
@@ -435,6 +446,12 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
         "the paged DAG shares"
     );
     let mut tracker = ResidencyTracker::new(budget);
+    let bench = PagedPlanBench {
+        queue: &queue,
+        dag: &dag,
+        flat: &flat,
+        instances: &instances,
+    };
 
     let phases: [(Mat4, Vec3, &str); 3] = [
         (vp_near, eye_near, "near"),
@@ -445,17 +462,7 @@ fn paged_dag_streams_demand_and_matches_full_upload() {
         for renderer in [&full, &paged] {
             renderer.set_camera(&queue, &vp.to_cols_array_2d(), eye.to_array());
         }
-        let plan = apply_paged_plan(
-            &paged,
-            &queue,
-            &dag,
-            &flat,
-            &instances,
-            total,
-            *vp,
-            *eye,
-            &mut tracker,
-        );
+        let plan = apply_paged_plan(&paged, &bench, *vp, *eye, &mut tracker);
         if step > 0 {
             assert!(
                 !plan.load.is_empty(),
