@@ -5,6 +5,8 @@
 //! Default scenes never construct a [`SkyEnvironment`]; the renderer stays
 //! on the black IBL placeholder and a black clear, bit-identical to master.
 
+use std::path::{Path, PathBuf};
+
 use ornis_core::units::{Color, UnitVec3};
 use ornis_texture::EquirectHdr;
 
@@ -31,8 +33,8 @@ pub enum SkyError {
     #[error("sky cube face size must be at least 1")]
     EmptyFace,
     /// The HDRI path could not be read.
-    #[error("sky HDRI file could not be read")]
-    Io,
+    #[error("sky HDRI file could not be read: {0}")]
+    Io(String),
 }
 
 /// Authored sky source. [`SkySource::Off`] is the master path.
@@ -149,12 +151,29 @@ impl SkyCache {
 
 /// Builds a [`SkySource`] from a scene [`ornis_assets::scene::SkyDesc`].
 ///
+/// A relative HDRI path is resolved against the scene file's directory when
+/// `scene_dir` is set and that file exists; otherwise the path is read as
+/// written. Hosts that already hold the bytes (wasm32) pass them in `bytes`.
+///
 /// # Errors
 ///
 /// [`SkyError`] when an HDRI path cannot be read or decoded.
 pub fn source_from_desc(desc: &ornis_assets::scene::SkyDesc) -> Result<SkySource, SkyError> {
+    source_from_desc_in(desc, None, None)
+}
+
+/// [`source_from_desc`] with an optional scene directory and preloaded bytes.
+///
+/// # Errors
+///
+/// [`SkyError`] when the HDRI cannot be read or decoded.
+pub fn source_from_desc_in(
+    desc: &ornis_assets::scene::SkyDesc,
+    scene_dir: Option<&Path>,
+    bytes: Option<&[u8]>,
+) -> Result<SkySource, SkyError> {
     match desc.mode.as_str() {
-        "hdri" => load_hdri_source(&desc.hdri),
+        "hdri" => load_hdri_source(&desc.hdri, scene_dir, bytes),
         "procedural" => Ok(SkySource::Procedural {
             turbidity: desc.turbidity,
             intensity: desc.intensity,
@@ -163,9 +182,59 @@ pub fn source_from_desc(desc: &ornis_assets::scene::SkyDesc) -> Result<SkySource
     }
 }
 
-fn load_hdri_source(path: &str) -> Result<SkySource, SkyError> {
-    let bytes = std::fs::read(path).map_err(|_| SkyError::Io)?;
-    Ok(SkySource::Hdri(ornis_texture::decode_environment(&bytes)?))
+/// Decodes an HDR environment already held in memory.
+///
+/// # Errors
+///
+/// [`SkyError`] when the bytes are not Radiance HDR or OpenEXR.
+pub fn hdri_from_bytes(bytes: &[u8]) -> Result<SkySource, SkyError> {
+    Ok(SkySource::Hdri(ornis_texture::decode_environment(bytes)?))
+}
+
+/// Resolves an HDRI path against the scene file directory.
+///
+/// Absolute paths stay absolute. A relative path joins `scene_dir` when that
+/// file exists; otherwise the path is left as written so a workspace-relative
+/// `assets/…` or `editor/…` path still loads from the process directory.
+#[must_use]
+pub fn resolve_hdri_path(path: &str, scene_dir: Option<&Path>) -> PathBuf {
+    let raw = Path::new(path);
+    if raw.is_absolute() {
+        return raw.to_path_buf();
+    }
+    if let Some(dir) = scene_dir {
+        let beside = dir.join(raw);
+        if beside.is_file() {
+            return beside;
+        }
+    }
+    raw.to_path_buf()
+}
+
+fn load_hdri_source(
+    path: &str,
+    scene_dir: Option<&Path>,
+    bytes: Option<&[u8]>,
+) -> Result<SkySource, SkyError> {
+    if let Some(bytes) = bytes {
+        return hdri_from_bytes(bytes);
+    }
+    let resolved = resolve_hdri_path(path, scene_dir);
+    let bytes = read_hdri_file(&resolved)?;
+    hdri_from_bytes(&bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_hdri_file(path: &Path) -> Result<Vec<u8>, SkyError> {
+    std::fs::read(path).map_err(|_| SkyError::Io(path.display().to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_hdri_file(path: &Path) -> Result<Vec<u8>, SkyError> {
+    Err(SkyError::Io(format!(
+        "{} (wasm32 loads HDRI bytes through the host)",
+        path.display()
+    )))
 }
 
 /// Converts an equirectangular HDR into a cube of `face_size`.
@@ -385,10 +454,146 @@ mod tests {
 
     #[test]
     fn equirect_seams_agree_across_faces() {
-        let cube = cube_from_equirect(&axis_equirect(), 16).expect("cube");
-        let seam = UnitVec3::new(glam::Vec3::new(1.0, 0.0, 1.0).normalize()).unwrap();
-        let sample = cube.sample(seam).to_linear_rgb().as_array();
-        assert!(sample[0] + sample[1] > 0.2, "{sample:?}");
+        let cube = cube_from_equirect(&smooth_equirect(), 16).expect("cube");
+        let size = cube.face_size();
+        for face in CubeFace::ALL {
+            for step in 0..size {
+                assert_edge_matches_neighbor(&cube, face, step, 0);
+                assert_edge_matches_neighbor(&cube, face, step, size - 1);
+                assert_edge_matches_neighbor(&cube, face, 0, step);
+                assert_edge_matches_neighbor(&cube, face, size - 1, step);
+            }
+        }
+    }
+
+    fn assert_edge_matches_neighbor(cube: &EnvironmentCube, face: CubeFace, x: u32, y: u32) {
+        let dir = texel_direction(face, cube.face_size(), x, y);
+        let (other, ox, oy) = nearest_other_edge(cube, face, dir);
+        assert_seam(cube, (face, x, y), (other, ox, oy));
+    }
+
+    fn nearest_other_edge(
+        cube: &EnvironmentCube,
+        face: CubeFace,
+        dir: glam::Vec3,
+    ) -> (CubeFace, u32, u32) {
+        let size = cube.face_size();
+        let mut best = (face, 0, 0);
+        let mut best_dot = -2.0;
+        for other in CubeFace::ALL {
+            if other == face {
+                continue;
+            }
+            for step in 0..size {
+                for (x, y) in [(step, 0), (step, size - 1), (0, step), (size - 1, step)] {
+                    let candidate = texel_direction(other, size, x, y);
+                    let dot = dir.normalize_or_zero().dot(candidate.normalize_or_zero());
+                    if dot > best_dot {
+                        best_dot = dot;
+                        best = (other, x, y);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn smooth_equirect() -> EquirectHdr {
+        let width = 64;
+        let height = 32;
+        let mut rgb = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let u = (x as f32 + 0.5) / width as f32;
+                let v = (y as f32 + 0.5) / height as f32;
+                let dir = equirect_direction(u, v);
+                rgb.extend_from_slice(&[dir.x * 0.5 + 0.5, dir.y * 0.5 + 0.5, dir.z * 0.5 + 0.5]);
+            }
+        }
+        EquirectHdr::from_rgb(width, height, rgb).expect("smooth")
+    }
+
+    fn assert_seam(
+        cube: &EnvironmentCube,
+        left: (CubeFace, u32, u32),
+        right: (CubeFace, u32, u32),
+    ) {
+        let a = cube
+            .texel(left.0, left.1, left.2)
+            .to_linear_rgb()
+            .as_array();
+        let b = cube
+            .texel(right.0, right.1, right.2)
+            .to_linear_rgb()
+            .as_array();
+        for channel in 0..3 {
+            assert!(
+                (a[channel] - b[channel]).abs() < 0.08,
+                "{:?}({},{}) {a:?} vs {:?}({},{}) {b:?}",
+                left.0,
+                left.1,
+                left.2,
+                right.0,
+                right.1,
+                right.2
+            );
+        }
+    }
+
+    #[test]
+    fn relative_hdri_path_resolves_beside_the_scene_file() {
+        let dir = std::env::temp_dir().join("ornis-sky-hdri-path");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("studio.hdr");
+        std::fs::write(&file, b"placeholder").expect("write");
+        let resolved = resolve_hdri_path("studio.hdr", Some(dir.as_path()));
+        assert_eq!(resolved, file);
+        let missing = resolve_hdri_path("assets/missing.hdr", Some(dir.as_path()));
+        assert_eq!(missing, PathBuf::from("assets/missing.hdr"));
+        let _ = std::fs::remove_file(&file);
+    }
+
+    fn sky_bytes_renderer() -> Option<crate::Renderer3D> {
+        let (device, _queue) = crate::try_headless_device()?;
+        let edge = 8;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: edge,
+            height: edge,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: Vec::new(),
+            desired_maximum_frame_latency: 1,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        Some(crate::Renderer3D::new(&device, &config, 1))
+    }
+
+    #[test]
+    fn registered_hdri_bytes_round_trip_on_the_renderer() {
+        let Some(mut renderer) = sky_bytes_renderer() else {
+            return;
+        };
+        renderer.set_sky_scene_dir(Some(std::env::temp_dir()));
+        assert_eq!(
+            renderer.sky_scene_dir(),
+            Some(std::env::temp_dir().as_path())
+        );
+        renderer.set_sky_hdri_bytes("studio.hdr", vec![1, 2, 3]);
+        assert_eq!(renderer.sky_hdri_bytes("studio.hdr"), Some(&[1, 2, 3][..]));
+        assert!(renderer.sky_hdri_bytes("other.hdr").is_none());
+    }
+
+    #[test]
+    fn hdri_bytes_win_over_a_missing_file() {
+        let desc = ornis_assets::scene::SkyDesc {
+            mode: "hdri".to_owned(),
+            hdri: "missing.hdr".to_owned(),
+            ..ornis_assets::scene::SkyDesc::default()
+        };
+        let err = source_from_desc_in(&desc, None, Some(b"not-an-hdri")).unwrap_err();
+        assert!(matches!(err, SkyError::Hdr(_)));
     }
 
     #[test]

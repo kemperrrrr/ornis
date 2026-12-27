@@ -2447,15 +2447,43 @@ fn apply_scene_sky(
     let desc = first_sky_desc(store);
     let sun = first_sun(lights);
     renderer.set_sky_face_size(desc.face_size);
+    if renderer.sky_scene_dir().is_none()
+        && let Some(dir) = default_sky_scene_dir()
+    {
+        renderer.set_sky_scene_dir(Some(dir));
+    }
     if renderer.sky_desc() == Some(&desc) {
-        let _ = renderer.sync_sky_sun(device, queue, sun);
+        if let Err(error) = renderer.sync_sky_sun(device, queue, sun) {
+            eprintln!("ornis: sky sun update failed: {error}");
+        }
         return;
     }
-    let Ok(source) = crate::sky::source_from_desc(&desc) else {
-        return;
+    let source = match crate::sky::source_from_desc_in(
+        &desc,
+        renderer.sky_scene_dir(),
+        renderer.sky_hdri_bytes(&desc.hdri),
+    ) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("ornis: sky load failed: {error}");
+            return;
+        }
     };
-    let _ = renderer.set_sky(device, queue, source, sun);
+    if let Err(error) = renderer.set_sky(device, queue, source, sun) {
+        eprintln!("ornis: sky bake failed: {error}");
+        return;
+    }
     renderer.remember_sky_desc(desc);
+}
+
+/// Scene directory used when the host has not set one: the parent of
+/// `editor/scene.ron` or `assets/scene.ron` when that file exists.
+fn default_sky_scene_dir() -> Option<std::path::PathBuf> {
+    ["editor/scene.ron", "assets/scene.ron"]
+        .into_iter()
+        .map(std::path::Path::new)
+        .find(|path| path.is_file())
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
 }
 
 fn first_sky_desc(store: &SmartStore) -> ornis_assets::scene::SkyDesc {

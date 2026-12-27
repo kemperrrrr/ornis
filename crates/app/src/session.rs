@@ -2436,6 +2436,9 @@ fn status_json(world: &EditorSession) -> String {
         // The extensions the engine can import: the frontend needs them to
         // tell an openable asset from an unknown file.
         "formats": world.world.assets().importers().extensions(),
+        // Absolute path of the loaded scene file, so the browser can resolve
+        // a relative HDRI beside that file. Absent until a file load.
+        "scene_path": world.loaded_path.as_ref().map(|path| path.display().to_string()),
     })
     .to_string()
 }

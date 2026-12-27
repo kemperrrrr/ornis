@@ -90,11 +90,20 @@ pub fn bake_ibl_gpu(
     radiance: &EnvironmentCube,
 ) -> Result<(EnvironmentCube, Vec<EnvironmentCube>), GpuBakeError> {
     let gpu = BakeGpu::new(device);
+    bake_ibl_on(device, queue, &gpu, radiance)
+}
+
+fn bake_ibl_on(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    gpu: &BakeGpu,
+    radiance: &EnvironmentCube,
+) -> Result<(EnvironmentCube, Vec<EnvironmentCube>), GpuBakeError> {
     let cube = upload_cube(device, queue, radiance);
     let irradiance = dispatch_cube(
         device,
         queue,
-        &gpu,
+        gpu,
         crate::sky_gpu_io::CubeJob {
             entry: CS_IRRADIANCE,
             cube: &cube.view,
@@ -102,7 +111,7 @@ pub fn bake_ibl_gpu(
             roughness: 0.0,
         },
     )?;
-    let prefilter = prefilter_chain(device, queue, &gpu, &cube.view, radiance.face_size())?;
+    let prefilter = prefilter_chain(device, queue, gpu, &cube.view, radiance.face_size())?;
     Ok((irradiance, prefilter))
 }
 
@@ -115,7 +124,7 @@ fn bake_hdri(
     let gpu = BakeGpu::new(device);
     let equirect = upload_equirect(device, queue, image);
     let radiance = dispatch_equirect(device, queue, &gpu, &equirect.view, face_size)?;
-    finish_ibl(device, queue, radiance)
+    finish_ibl(device, queue, &gpu, radiance)
 }
 
 fn bake_procedural(
@@ -125,7 +134,7 @@ fn bake_procedural(
 ) -> Result<GpuSkyBake, GpuBakeError> {
     let gpu = BakeGpu::new(device);
     let radiance = dispatch_procedural(device, queue, &gpu, sky)?;
-    finish_ibl(device, queue, radiance)
+    finish_ibl(device, queue, &gpu, radiance)
 }
 
 /// Procedural bake inputs packed so the dispatch stays within five arguments.
@@ -140,9 +149,10 @@ pub(crate) struct ProceduralBake {
 fn finish_ibl(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    gpu: &BakeGpu,
     radiance: EnvironmentCube,
 ) -> Result<GpuSkyBake, GpuBakeError> {
-    let (irradiance, prefilter) = bake_ibl_gpu(device, queue, &radiance)?;
+    let (irradiance, prefilter) = bake_ibl_on(device, queue, gpu, &radiance)?;
     Ok(GpuSkyBake {
         radiance,
         irradiance,
@@ -274,25 +284,60 @@ fn dummy_cube(device: &wgpu::Device) -> wgpu::TextureView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ibl::{convolve_irradiance, convolve_specular};
+    use crate::ibl::convolve_irradiance;
     use crate::sky::cube_from_equirect;
-    use ornis_core::units::{Clamped01, UnitVec3};
+    use ornis_core::units::UnitVec3;
 
-    fn white_equirect() -> EquirectHdr {
-        EquirectHdr::from_rgb(8, 4, vec![1.0; 8 * 4 * 3]).expect("white")
+    fn axis_equirect() -> EquirectHdr {
+        let width = 32;
+        let height = 16;
+        let mut rgb = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let u = (x as f32 + HALF) / width as f32;
+                let v = (y as f32 + HALF) / height as f32;
+                rgb.extend_from_slice(&face_tint(crate::sky::equirect_direction(u, v)));
+            }
+        }
+        EquirectHdr::from_rgb(width, height, rgb).expect("axis")
     }
+
+    fn face_tint(dir: glam::Vec3) -> [f32; 3] {
+        let axis = dir.abs();
+        if axis.x >= axis.y && axis.x >= axis.z {
+            if dir.x >= 0.0 { PLUS_X } else { MINUS_X }
+        } else if axis.y >= axis.z {
+            if dir.y >= 0.0 { PLUS_Y } else { MINUS_Y }
+        } else if dir.z >= 0.0 {
+            PLUS_Z
+        } else {
+            MINUS_Z
+        }
+    }
+
+    const HALF: f32 = 0.5;
+    const PLUS_X: [f32; 3] = [1.0, 0.2, 0.1];
+    const MINUS_X: [f32; 3] = [0.1, 0.8, 0.7];
+    const PLUS_Y: [f32; 3] = [0.9, 0.9, 0.4];
+    const MINUS_Y: [f32; 3] = [0.05, 0.05, 0.08];
+    const PLUS_Z: [f32; 3] = [0.1, 0.9, 0.2];
+    const MINUS_Z: [f32; 3] = [0.2, 0.15, 0.95];
 
     #[test]
     fn gpu_ibl_bake_tracks_the_cpu_reference() {
         let Some((device, queue)) = crate::try_headless_device() else {
             return;
         };
-        let radiance = cube_from_equirect(&white_equirect(), 8).expect("cube");
+        let radiance = cube_from_equirect(&axis_equirect(), 8).expect("cube");
         let (gpu_irr, gpu_pref) = bake_ibl_gpu(&device, &queue, &radiance).expect("gpu bake");
         let cpu_irr = convolve_irradiance(&radiance);
-        let cpu_pref = convolve_specular(&radiance, Clamped01::ZERO);
-        assert_cube_close(&gpu_irr, &cpu_irr, 0.15);
-        assert_cube_close(&gpu_pref[0], &cpu_pref, 0.15);
+        assert_cube_close(&gpu_irr, &cpu_irr, 0.2);
+        let levels = crate::ibl::mip_count(radiance.face_size());
+        assert_eq!(gpu_pref.len(), levels as usize);
+        for (index, mip) in gpu_pref.iter().enumerate() {
+            let expect = crate::ibl::prefilter_mip(&radiance, index as u32);
+            assert_cube_close(mip, &expect, 0.25);
+        }
     }
 
     #[test]
@@ -300,12 +345,13 @@ mod tests {
         let Some((device, queue)) = crate::try_headless_device() else {
             return;
         };
-        let image = white_equirect();
+        let image = axis_equirect();
         let cpu = cube_from_equirect(&image, 8).expect("cpu");
         let gpu = bake_sky_gpu(&device, &queue, &SkySource::Hdri(image), [0.0, 1.0, 0.0], 8)
             .expect("gpu")
             .expect("on");
-        assert_cube_close(&gpu.radiance, &cpu, 0.08);
+        assert_cube_close(&gpu.radiance, &cpu, 0.12);
+        assert_cube_close(&gpu.irradiance, &convolve_irradiance(&cpu), 0.2);
     }
 
     #[test]
@@ -337,11 +383,21 @@ mod tests {
     }
 
     fn assert_cube_close(got: &EnvironmentCube, expect: &EnvironmentCube, tol: f32) {
-        let dir = UnitVec3::Z;
-        let a = got.sample(dir).to_linear_rgb().as_array();
-        let b = expect.sample(dir).to_linear_rgb().as_array();
-        for i in 0..3 {
-            assert!((a[i] - b[i]).abs() < tol, "got {a:?} expect {b:?}");
+        assert_eq!(got.face_size(), expect.face_size());
+        let size = got.face_size();
+        for face in crate::ibl::CubeFace::ALL {
+            for y in 0..size {
+                for x in 0..size {
+                    let a = got.texel(face, x, y).to_linear_rgb().as_array();
+                    let b = expect.texel(face, x, y).to_linear_rgb().as_array();
+                    for i in 0..3 {
+                        assert!(
+                            (a[i] - b[i]).abs() < tol,
+                            "{face:?} ({x},{y}) got {a:?} expect {b:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

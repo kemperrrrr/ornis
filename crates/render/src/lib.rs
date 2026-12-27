@@ -417,8 +417,8 @@ pub use renderer::{
 };
 pub use sky::{
     DEFAULT_SKY_FACE, IBL_REBAKE_BUDGET_FRAMES, SUN_REBAKE_RADIANS, SkyCache, SkyEnvironment,
-    SkyError, SkySource, cube_from_equirect, cube_from_procedural, procedural_radiance,
-    source_from_desc,
+    SkyError, SkySource, cube_from_equirect, cube_from_procedural, hdri_from_bytes,
+    procedural_radiance, resolve_hdri_path, source_from_desc, source_from_desc_in,
 };
 // The IES profile upload report and atlas capacity (see `set_ies_profiles`).
 pub use renderer::{IesProfileStats, MAX_IES_PROFILES};

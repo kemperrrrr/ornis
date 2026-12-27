@@ -4737,11 +4737,13 @@ version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "glam",
+ "js-sys",
  "ornis-app",
  "ornis-assets",
  "ornis-core",
  "ornis-editor",
  "ornis-render",
+ "ornis-texture",
  "raw-window-handle",
  "serde",
  "serde_json",

@@ -14,6 +14,7 @@ use crate::shaders;
 use crate::sky::{SkyCache, SkyEnvironment, SkyError, SkySource};
 use ornis_core::units::{Color, UnitVec3};
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 /// Fullscreen quad vertex count.
 const SKY_QUAD_VERTS: u32 = 4;
@@ -40,6 +41,9 @@ pub(super) struct SkyState {
     cache: SkyCache,
     uploaded: u64,
     desc: Option<ornis_assets::scene::SkyDesc>,
+    scene_dir: Option<PathBuf>,
+    hdri_path: String,
+    hdri_bytes: Option<Vec<u8>>,
 }
 
 impl Default for SkyState {
@@ -51,6 +55,9 @@ impl Default for SkyState {
             cache: SkyCache::new(),
             uploaded: 0,
             desc: None,
+            scene_dir: None,
+            hdri_path: String::new(),
+            hdri_bytes: None,
         }
     }
 }
@@ -143,6 +150,31 @@ impl Renderer3D {
         self.sky_state.face_size = face_size.max(1);
     }
 
+    /// Directory of the loaded scene file. Relative HDRI paths resolve here.
+    pub fn set_sky_scene_dir(&mut self, dir: Option<PathBuf>) {
+        self.sky_state.scene_dir = dir;
+        self.sky_state.desc = None;
+    }
+
+    /// Scene directory used to resolve a relative HDRI path.
+    pub fn sky_scene_dir(&self) -> Option<&Path> {
+        self.sky_state.scene_dir.as_deref()
+    }
+
+    /// Supplies HDRI bytes for `path` so wasm32 can bind a sky without `std::fs`.
+    pub fn set_sky_hdri_bytes(&mut self, path: impl Into<String>, bytes: Vec<u8>) {
+        self.sky_state.hdri_path = path.into();
+        self.sky_state.hdri_bytes = Some(bytes);
+        self.sky_state.desc = None;
+    }
+
+    /// Bytes previously registered for `path`, if any.
+    pub fn sky_hdri_bytes(&self, path: &str) -> Option<&[u8]> {
+        (self.sky_state.hdri_path == path)
+            .then_some(self.sky_state.hdri_bytes.as_deref())
+            .flatten()
+    }
+
     /// Last scene `Sky` component applied by the submit path.
     pub(crate) fn sky_desc(&self) -> Option<&ornis_assets::scene::SkyDesc> {
         self.sky_state.desc.as_ref()
@@ -191,28 +223,14 @@ impl Renderer3D {
         if generation == self.sky_state.uploaded {
             return;
         }
-        let radiance = gpu_or_cpu_radiance(device, queue, sky);
-        self.replace_sky_cube(device, queue, &radiance);
-        self.upload_sky_ibl(device, queue, &radiance);
+        let baked = gpu_or_cpu_bake(device, queue, sky);
+        self.replace_sky_cube(device, queue, &baked.radiance);
+        self.ibl = crate::ibl::upload_baked(device, queue, &baked.irradiance, &baked.prefilter);
+        self.ibl_uploaded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.store_ibl_params(queue);
+        self.rebind_ibl_groups(device);
         self.sky_state.uploaded = generation;
-    }
-
-    fn upload_sky_ibl(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        radiance: &crate::ibl::EnvironmentCube,
-    ) {
-        match crate::sky_gpu::bake_ibl_gpu(device, queue, radiance) {
-            Ok((irradiance, prefilter)) => {
-                self.ibl = crate::ibl::upload_baked(device, queue, &irradiance, &prefilter);
-                self.ibl_uploaded
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                self.store_ibl_params(queue);
-                self.rebind_ibl_groups(device);
-            }
-            Err(_) => self.set_image_based_light(device, queue, Some(radiance)),
-        }
     }
 
     fn replace_sky_cube(
@@ -257,11 +275,11 @@ impl Renderer3D {
     }
 }
 
-fn gpu_or_cpu_radiance(
+fn gpu_or_cpu_bake(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     sky: &SkyEnvironment,
-) -> crate::ibl::EnvironmentCube {
+) -> crate::sky_gpu::GpuSkyBake {
     match crate::sky_gpu::bake_sky_gpu(
         device,
         queue,
@@ -269,7 +287,39 @@ fn gpu_or_cpu_radiance(
         sky.sun.get().to_array(),
         sky.cube.face_size(),
     ) {
-        Ok(Some(baked)) => baked.radiance,
-        _ => sky.cube.clone(),
+        Ok(Some(baked)) => baked,
+        Ok(None) => cpu_bake(&sky.cube),
+        Err(error) => {
+            eprintln!("ornis: sky GPU bake failed, using the CPU reference: {error}");
+            cpu_or_gpu_ibl(device, queue, &sky.cube)
+        }
+    }
+}
+
+fn cpu_or_gpu_ibl(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    radiance: &crate::ibl::EnvironmentCube,
+) -> crate::sky_gpu::GpuSkyBake {
+    match crate::sky_gpu::bake_ibl_gpu(device, queue, radiance) {
+        Ok((irradiance, prefilter)) => crate::sky_gpu::GpuSkyBake {
+            radiance: radiance.clone(),
+            irradiance,
+            prefilter,
+        },
+        Err(error) => {
+            eprintln!("ornis: sky IBL GPU bake failed, using the CPU reference: {error}");
+            cpu_bake(radiance)
+        }
+    }
+}
+
+fn cpu_bake(radiance: &crate::ibl::EnvironmentCube) -> crate::sky_gpu::GpuSkyBake {
+    crate::sky_gpu::GpuSkyBake {
+        radiance: radiance.clone(),
+        irradiance: crate::ibl::convolve_irradiance(radiance),
+        prefilter: crate::ibl::SpecularChain::from_environment(radiance)
+            .mips()
+            .to_vec(),
     }
 }

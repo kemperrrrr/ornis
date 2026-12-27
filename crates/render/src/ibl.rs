@@ -171,6 +171,13 @@ pub fn convolve_specular(env: &EnvironmentCube, roughness: Clamped01) -> Environ
     filtered_cube(env, env.face_size(), roughness.get())
 }
 
+/// One split-sum prefilter mip: level `index` is roughness `index / (mips-1)`
+/// at edge `face_size >> index`.
+#[cfg(test)]
+pub(crate) fn prefilter_mip(env: &EnvironmentCube, index: u32) -> EnvironmentCube {
+    prefilter_level(env, index)
+}
+
 /// Cosine-weighted irradiance cube. A constant environment of color `C`
 /// integrates to `C` (`∫ cos θ dω / π = 1`).
 pub fn convolve_irradiance(env: &EnvironmentCube) -> EnvironmentCube {

@@ -271,21 +271,45 @@ fn metal_sphere_reflects_the_sky() {
     renderer.set_lights(&queue, [0.0, 0.0, 0.0], &[]);
     let pixels = draw(&device, &queue, &renderer, &mesh, 1);
     let mid = center(&pixels);
-    let cpu = renderer
-        .sky_environment()
-        .expect("sky")
-        .cube
-        .sample(UnitVec3::Z)
-        .to_linear_rgb()
-        .as_array();
-    assert!(
-        cpu[1] > cpu[0] && cpu[1] > cpu[2],
-        "CPU cube +Z should be green {cpu:?}"
+    let sky = renderer.sky_environment().expect("sky");
+    let cpu = sky.cube.sample(UnitVec3::Z).to_linear_rgb().as_array();
+    let expected = display_metal_reflection(cpu);
+    for channel in 0..3 {
+        let delta = (f32::from(mid[channel]) - expected[channel]).abs();
+        assert!(
+            delta < 48.0,
+            "mirror sphere {mid:?} vs CPU display {expected:?} linear {cpu:?}"
+        );
+    }
+}
+
+fn display_metal_reflection(prefiltered: [f32; 3]) -> [f32; 3] {
+    let lut = ornis_render::integrate_brdf(
+        ornis_core::units::Clamped01::ONE,
+        ornis_core::units::Clamped01::ZERO,
     );
-    assert!(
-        mid[1] > mid[0] && mid[1] > mid[2],
-        "mirror sphere should match the CPU +Z sample {mid:?} cpu {cpu:?}"
-    );
+    let f0 = 0.9;
+    let mut out = [0.0; 3];
+    for channel in 0..3 {
+        let fresnel = f0 * lut.scale() + lut.bias();
+        let hdr = prefiltered[channel] * fresnel;
+        out[channel] = linear_to_srgb_byte(aces(hdr));
+    }
+    out
+}
+
+fn aces(x: f32) -> f32 {
+    let fitted = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    fitted.clamp(0.0, 1.0)
+}
+
+fn linear_to_srgb_byte(linear: f32) -> f32 {
+    let encoded = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    encoded.clamp(0.0, 1.0) * 255.0
 }
 
 #[test]

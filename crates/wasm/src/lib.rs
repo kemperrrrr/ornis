@@ -31,8 +31,9 @@ use ornis_editor::{
 };
 use ornis_render::{
     AntiAliasMode, CameraView, DetailCulling, FrameCulling, FrameUpload, OrbitCamera, PointerDpr,
-    RenderContext, RenderFrame3D, RenderLights, Renderer3D, Technique, camera_view_projection,
-    detail_culling_for, frame_culling_for, read_orbit_camera,
+    RenderContext, RenderFrame3D, RenderLights, Renderer3D, SkySource, Technique,
+    camera_view_projection, detail_culling_for, frame_culling_for, hdri_from_bytes,
+    read_orbit_camera,
 };
 
 // Public so the `qual:api` marker on the `set_editor_mode` wasm-bindgen
@@ -1224,6 +1225,8 @@ struct FrameState<'a> {
     instance_entities: Vec<Entity>,
     /// Flags last pushed to the render plan (idle frames skip the update).
     last_outline_flags: Vec<u32>,
+    /// Browser sky binding: authored desc, sun, and the HDRI fetch.
+    sky: WasmSky,
     /// Gizmo tool state, drag and one-step undo.
     gizmo: GizmoRuntime,
     /// Authoritative mode observed on the previous frame; the gizmo undo is
@@ -1309,6 +1312,13 @@ impl<'a> FrameState<'a> {
             .upload_instances(&self.device, &self.queue, &gpu.extracted.instances);
         self.renderer
             .set_lights(&self.queue, live.scene.ambient, &gpu.lights);
+        sync_scene_sky(
+            &mut self.renderer,
+            &self.device,
+            &self.queue,
+            &mut self.sky,
+            &live.scene,
+        );
         self.instance_count = gpu.extracted.instances.len() as u32;
         self.instance_entities = gpu.extracted.instance_entities.clone();
         applied_version.set(live.version);
@@ -1795,6 +1805,26 @@ struct LoopHandles {
     live_mode: bool,
     input: Rc<RefCell<InputState>>,
     socket: InputSocket,
+    sky: WasmSky,
+}
+
+/// Browser sky state: the authored description, the sun, and the HDRI fetch.
+struct WasmSky {
+    desc: ornis_assets::scene::SkyDesc,
+    sun: ornis_core::units::UnitVec3,
+    pending: Rc<RefCell<Option<Vec<u8>>>>,
+    fetch: Rc<Cell<bool>>,
+}
+
+impl WasmSky {
+    fn new(desc: ornis_assets::scene::SkyDesc, sun: ornis_core::units::UnitVec3) -> Self {
+        Self {
+            desc,
+            sun,
+            pending: Rc::new(RefCell::new(None)),
+            fetch: Rc::new(Cell::new(false)),
+        }
+    }
 }
 
 /// Installs the editor domain on the replica, the plane camera and the
@@ -1874,12 +1904,12 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
     // authoritative world: the serialized scene crosses the boundary once,
     // then the same `GameWorld` frame contract as native is used locally
     // through the `Replica` role.
+    let initial_sky = WasmSky::new(scene.environment().sky, sky_sun(&scene));
     let mut render_world = ReplicaGameWorld::from_scene_replica(&scene);
     // The active `Camera` component wins over the legacy root camera.
     render_world.spawn(OrbitCamera::from_desc(&scene.view_camera()));
     init_editor_replica(&mut render_world, &meta, &canvas);
     let gpu_scene = build_gpu_scene(&ctx.device, &render_world, &scene);
-
     let renderer = Renderer3D::new(&ctx.device, &ctx.config, 1);
     renderer.set_anti_alias(AntiAliasMode::Fxaa); // WASM has no hardware MSAA.
     let location = web_sys::window().map(|window| window.location());
@@ -1912,6 +1942,7 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
         live_mode,
         input,
         socket: InputSocket::connect(),
+        sky: initial_sky,
     };
 
     spawn_render_loop(
@@ -1952,6 +1983,7 @@ fn spawn_render_loop(
         live_mode,
         input,
         socket,
+        sky,
     } = handles;
 
     let mut frame = FrameState {
@@ -1967,6 +1999,7 @@ fn spawn_render_loop(
         instance_count: gpu_scene.extracted.instances.len() as u32,
         instance_entities: gpu_scene.extracted.instance_entities.clone(),
         last_outline_flags: Vec::new(),
+        sky,
         gizmo: GizmoRuntime::default(),
         last_mode: EditorMode::Edit,
         press: PressEdge::default(),
@@ -1974,6 +2007,14 @@ fn spawn_render_loop(
         poster: InputPoster::new(),
         socket,
     };
+    // The initial scene is already on the replica; bind its sky before the
+    // first frame. HDRI bytes arrive asynchronously and bind on a later frame.
+    bind_current_sky(
+        &mut frame.renderer,
+        &frame.device,
+        &frame.queue,
+        &mut frame.sky,
+    );
 
     let f: FrameCallback = Rc::new(RefCell::new(None));
     let f_clone = f.clone();
@@ -2024,6 +2065,12 @@ fn spawn_render_loop(
             frame.apply_live_scene(&live, &applied_version);
         }
 
+        apply_pending_hdri(
+            &mut frame.renderer,
+            &frame.device,
+            &frame.queue,
+            &mut frame.sky,
+        );
         frame.update_camera();
         // Refresh the overlay JSON now that `frame(DT)` has applied this
         // frame's pan/zoom — publishing it earlier left the grid one
@@ -2077,6 +2124,131 @@ fn spawn_render_loop(
 
 /// Fetch a URL and return its response body as a string, or `None` on any
 /// network / status / decoding failure.
+/// Binds the current sky description. HDRI mode starts a byte fetch.
+fn sync_scene_sky(
+    renderer: &mut Renderer3D,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sky: &mut WasmSky,
+    scene: &Scene,
+) {
+    sky.desc = scene.environment().sky;
+    sky.sun = sky_sun(scene);
+    bind_current_sky(renderer, device, queue, sky);
+}
+
+/// Applies the current sky. Missing HDRI bytes leave the previous sky until
+/// the fetch completes.
+fn bind_current_sky(
+    renderer: &mut Renderer3D,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sky: &mut WasmSky,
+) {
+    match sky.desc.mode.as_str() {
+        "procedural" => {
+            let source = SkySource::Procedural {
+                turbidity: sky.desc.turbidity,
+                intensity: sky.desc.intensity,
+            };
+            if let Err(error) = renderer.set_sky(device, queue, source, sky.sun) {
+                console::warn_1(&format!("[ornis-wasm] sky bake failed: {error}").into());
+            }
+        }
+        "hdri" => bind_hdri_sky(renderer, device, queue, sky),
+        _ => {
+            if let Err(error) = renderer.set_sky(device, queue, SkySource::Off, sky.sun) {
+                console::warn_1(&format!("[ornis-wasm] sky off failed: {error}").into());
+            }
+        }
+    }
+}
+
+fn bind_hdri_sky(
+    renderer: &mut Renderer3D,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sky: &mut WasmSky,
+) {
+    let decoded = renderer.sky_hdri_bytes(&sky.desc.hdri).map(hdri_from_bytes);
+    if let Some(decoded) = decoded {
+        match decoded {
+            Ok(source) => {
+                if let Err(error) = renderer.set_sky(device, queue, source, sky.sun) {
+                    console::warn_1(&format!("[ornis-wasm] sky bake failed: {error}").into());
+                }
+            }
+            Err(error) => {
+                console::warn_1(&format!("[ornis-wasm] HDRI decode failed: {error}").into());
+            }
+        }
+        return;
+    }
+    if sky.fetch.get() {
+        return;
+    }
+    sky.fetch.set(true);
+    let path = sky.desc.hdri.clone();
+    let pending = sky.pending.clone();
+    let in_flight = sky.fetch.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let url = format!("/api/asset?path={}", js_sys::encode_uri_component(&path));
+        match fetch_api_bytes(&url).await {
+            Some(bytes) => *pending.borrow_mut() = Some(bytes),
+            None => console::warn_1(&format!("[ornis-wasm] HDRI fetch failed: {path}").into()),
+        }
+        in_flight.set(false);
+    });
+}
+
+/// Registers fetched HDRI bytes and binds the sky.
+fn apply_pending_hdri(
+    renderer: &mut Renderer3D,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sky: &mut WasmSky,
+) {
+    let Some(bytes) = sky.pending.borrow_mut().take() else {
+        return;
+    };
+    renderer.set_sky_hdri_bytes(sky.desc.hdri.clone(), bytes);
+    bind_hdri_sky(renderer, device, queue, sky);
+}
+
+fn sky_sun(scene: &Scene) -> ornis_core::units::UnitVec3 {
+    scene
+        .environment()
+        .lights
+        .iter()
+        .find_map(|light| match light {
+            ornis_assets::scene::LightDesc::Directional { direction, .. } => Some(*direction),
+            _ => None,
+        })
+        .unwrap_or(ornis_core::units::UnitVec3::Y)
+}
+
+/// Fetch a URL and return its response body as bytes, or `None` on failure.
+async fn fetch_api_bytes(url: &str) -> Option<Vec<u8>> {
+    // Host tests compile this crate for the native target, where `web_sys`
+    // statics panic. The browser build continues into the fetch below.
+    if !cfg!(target_arch = "wasm32") {
+        let _ = url;
+        return None;
+    }
+    let window = web_sys::window()?;
+    let resp_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url))
+        .await
+        .ok()?;
+    let resp: web_sys::Response = resp_value.dyn_into().ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    let buffer = wasm_bindgen_futures::JsFuture::from(resp.array_buffer().ok()?)
+        .await
+        .ok()?;
+    Some(js_sys::Uint8Array::new(&buffer).to_vec())
+}
+
 async fn fetch_api_text(url: &str) -> Option<String> {
     let window = web_sys::window()?;
     let resp_value = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url))
@@ -3206,5 +3378,78 @@ mod integration_tests {
         assert_eq!(live.version, 5);
         assert_eq!(live.scene.entities.len(), 1);
         eprintln!("browser_pixel_e2e enabled with browser={browser}");
+    }
+
+    #[test]
+    fn sky_sun_reads_the_directional_light() {
+        let live = ornis_app::parse_scene_json(FULL_CONTRACT).expect("contract");
+        let sun = sky_sun(&live.scene);
+        let expect = glam::Vec3::new(1.0, 1.0, 1.0).normalize();
+        let got = sun.get();
+        assert!((got.x - expect.x).abs() < 1.0e-5);
+        assert!((got.y - expect.y).abs() < 1.0e-5);
+        assert!((got.z - expect.z).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn hdri_fetch_without_a_window_returns_no_bytes() {
+        let bytes = block_on(fetch_api_bytes("/api/asset?path=studio.hdr"));
+        assert!(bytes.is_none());
+    }
+
+    #[test]
+    fn browser_sky_bind_accepts_off_procedural_and_registered_hdri() {
+        let Some((device, queue, mut renderer)) = wasm_sky_renderer() else {
+            return;
+        };
+        let live = ornis_app::parse_scene_json(FULL_CONTRACT).expect("contract");
+        let mut sky = WasmSky::new(live.scene.environment().sky, sky_sun(&live.scene));
+        sync_scene_sky(&mut renderer, &device, &queue, &mut sky, &live.scene);
+        sky.desc.mode = "procedural".to_owned();
+        bind_current_sky(&mut renderer, &device, &queue, &mut sky);
+        sky.desc.mode = "hdri".to_owned();
+        sky.desc.hdri = "studio.hdr".to_owned();
+        sky.desc.face_size = 8;
+        let image = ornis_texture::EquirectHdr::from_rgb(4, 2, vec![0.4; 4 * 2 * 3]).expect("hdri");
+        let bytes = ornis_texture::encode_radiance(&image);
+        *sky.pending.borrow_mut() = Some(bytes.clone());
+        apply_pending_hdri(&mut renderer, &device, &queue, &mut sky);
+        assert_eq!(
+            renderer.sky_hdri_bytes("studio.hdr"),
+            Some(bytes.as_slice())
+        );
+        assert!(renderer.sky_environment().is_some());
+        sky.desc.mode = "off".to_owned();
+        bind_current_sky(&mut renderer, &device, &queue, &mut sky);
+    }
+
+    fn wasm_sky_renderer() -> Option<(wgpu::Device, wgpu::Queue, Renderer3D)> {
+        let (device, queue) = ornis_render::try_headless_device()?;
+        let edge = 8;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: edge,
+            height: edge,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: Vec::new(),
+            desired_maximum_frame_latency: 1,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let renderer = Renderer3D::new(&device, &config, 1);
+        Some((device, queue, renderer))
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
     }
 }

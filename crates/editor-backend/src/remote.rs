@@ -1334,6 +1334,9 @@ fn route_request(
         // One directory of the editor sandbox (`<workspace>/assets`,
         // `<workspace>/editor`): the Project panel's file seam.
         ("GET", "/api/files") => files_response(&url),
+        // Sandboxed asset bytes (HDRI and other scene-relative files) for
+        // the browser viewport, which cannot read the host filesystem.
+        ("GET", "/api/asset") => asset_response(&url, snapshots),
         ("GET", "/api/events") => {
             let cursor = event_cursor(&url);
             let records = buffer
@@ -1407,6 +1410,52 @@ fn files_response(url: &str) -> Response<Cursor<Vec<u8>>> {
         },
         Err(error) => error_response(HTTP_BAD_REQUEST, &error.to_string()),
     }
+}
+
+/// Answers `GET /api/asset?path=…` with the bytes of one sandboxed file.
+///
+/// A relative path is resolved beside the loaded scene file when that file
+/// exists; otherwise it is resolved as a workspace-relative sandbox path.
+fn asset_response(url: &str, snapshots: &Snapshots) -> Response<Cursor<Vec<u8>>> {
+    let requested = query_param(url, "path").unwrap_or_default();
+    let scene_path = scene_path_from_status(&snapshots.status);
+    match resolve_asset_path(&requested, scene_path.as_deref()) {
+        Some(path) => match fs::read(&path) {
+            Ok(bytes) => Response::from_data(bytes),
+            Err(_) => not_found(),
+        },
+        None => not_found(),
+    }
+}
+
+fn scene_path_from_status(status: &str) -> Option<PathBuf> {
+    let value: serde_json::Value = serde_json::from_str(status).ok()?;
+    let raw = value.get("scene_path")?.as_str()?;
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+fn resolve_asset_path(raw: &str, scene_path: Option<&Path>) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains("..") {
+        return None;
+    }
+    let roots = SceneRoots::workspace_defaults();
+    if !Path::new(raw).is_absolute()
+        && let Some(dir) = scene_path.and_then(Path::parent)
+    {
+        let beside = dir.join(raw);
+        if beside.is_file()
+            && let Ok(path) = ScenePath::resolve(&roots, &beside.display().to_string())
+        {
+            return Some(path.as_path().to_path_buf());
+        }
+    }
+    ScenePath::resolve(&roots, raw)
+        .ok()
+        .map(|path| path.as_path().to_path_buf())
 }
 
 /// One query parameter of the request URL, percent-decoded.
@@ -3090,6 +3139,23 @@ mod tests {
         // Unrelated commands are untouched by the sandbox.
         let other = serde_json::json!({"path": "../../secret.ron"});
         assert!(build_command("ping", Some(&other)).is_some());
+    }
+
+    #[test]
+    fn asset_path_rejects_escape_and_reads_the_scene_status() {
+        assert!(resolve_asset_path("", None).is_none());
+        assert!(resolve_asset_path("../secret.hdr", None).is_none());
+        assert!(resolve_asset_path("/etc/passwd", None).is_none());
+        let status = r#"{"scene_path":"assets/scene.ron"}"#;
+        assert_eq!(
+            scene_path_from_status(status).as_deref(),
+            Some(Path::new("assets/scene.ron"))
+        );
+        assert!(scene_path_from_status("{}").is_none());
+        assert_eq!(
+            query_param("/api/asset?path=studio.hdr", "path").as_deref(),
+            Some("studio.hdr")
+        );
     }
 
     // ── helpers ────────────────────────────────────────────────────────────
