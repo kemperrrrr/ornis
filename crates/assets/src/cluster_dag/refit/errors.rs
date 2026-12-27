@@ -103,28 +103,27 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
     dot(delta, delta).sqrt()
 }
 
-/// The distance from `point` to the closest point of segment `a..b`.
-fn segment_distance(point: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
-    let edge = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let to_point = [point[0] - a[0], point[1] - a[1], point[2] - a[2]];
-    let length_sq = dot(edge, edge);
-    let at = if length_sq > 0.0 {
-        (dot(to_point, edge) / length_sq).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let closest = [
-        a[0] + at * edge[0],
-        a[1] + at * edge[1],
-        a[2] + at * edge[2],
-    ];
-    apart(point, closest)
-}
-
 /// The distance from `point` to the triangle `a, b, c`: the
 /// perpendicular distance when the projection falls inside the
 /// triangle, else the closest edge.
 fn triangle_distance(point: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    // The distance from `point` to the closest point of a segment.
+    let segment_distance = |from: [f32; 3], to: [f32; 3]| {
+        let edge = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+        let to_point = [point[0] - from[0], point[1] - from[1], point[2] - from[2]];
+        let length_sq = dot(edge, edge);
+        let at = if length_sq > 0.0 {
+            (dot(to_point, edge) / length_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest = [
+            from[0] + at * edge[0],
+            from[1] + at * edge[1],
+            from[2] + at * edge[2],
+        ];
+        apart(point, closest)
+    };
     let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     let ap = [point[0] - a[0], point[1] - a[1], point[2] - a[2]];
@@ -141,9 +140,9 @@ fn triangle_distance(point: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> 
             return dot(ap, cross(ab, ac)).abs() / denom.sqrt();
         }
     }
-    segment_distance(point, a, b)
-        .min(segment_distance(point, b, c))
-        .min(segment_distance(point, c, a))
+    segment_distance(a, b)
+        .min(segment_distance(b, c))
+        .min(segment_distance(c, a))
 }
 
 /// The posed triangles of `cluster` (see [`skin_positions`]).
