@@ -11,6 +11,12 @@ use crate::shape::Shape;
 
 impl AvbdEngine {
     /// Particle-rigid contacts within the particle contact radius.
+    ///
+    /// Each generated contact is a single particle with weight `1` against a
+    /// rigid shape. Weighted vertex–triangle / edge–edge sides against a rigid
+    /// endpoint are not emitted here; the GPU solver can already take those
+    /// pairs, but production scenes only reach them after a later narrowphase
+    /// follow-up of #349 / #350 (see #629).
     // qual:allow(iosp) reason: "narrowphase: query the grid, classify the witness, probe containment, then build the contact record"
     pub(super) fn generate_particle_rigid(
         &self,

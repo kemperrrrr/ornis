@@ -10,6 +10,9 @@ use super::*;
 #[path = "tests/gpu.rs"]
 mod gpu;
 
+#[path = "tests/burst.rs"]
+mod burst;
+
 #[test]
 fn params_are_one_vec4_per_abi_column() {
     let columns = ornis_gpu_abi::particles::PARAM_COLUMNS;
@@ -1775,6 +1778,10 @@ fn particle_effect_round_trips_through_ron() {
                 emitter: ParticleEmitter {
                     spawn_rate: 120.0,
                     lifetime: [0.4, 1.2],
+                    burst: 5,
+                    burst_interval: 0.75,
+                    burst_delay: 0.25,
+                    burst_repeats: 3,
                     curve: vec![ParticleCurveKey {
                         time: 0.5,
                         size: 0.1,

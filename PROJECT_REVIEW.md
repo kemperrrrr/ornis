@@ -293,8 +293,9 @@ active-100k) и #112.
   (`tet_energy`, `tet_vertex` с clamp `J_MIN` и PSD-проекцией блока)
   живёт в `ornis_gpu_avbd` вместе с `det_3`/`invert_3`/`frobenius_sq`;
   её же зовёт CPU `Tet`, так что реализация одна. Payload тетра: `Dm^-1`
-  (9 слов), rest volume, `mu`, `lambda`, damping (зарезервирован нулём:
-  damping тела пока отклоняется проекцией). Ядро штампует четвёртый
+  (9 слов), rest volume, `mu`, `lambda`, per-element damping slot
+  (зарезервирован нулём: массово-пропорциональное демпфирование тела стейджится
+  один раз на частицу в `pad[1]` system-записи, см. #628 ниже). Ядро штампует четвёртый
   фильтрованный проход по CSR; projection/validation/reference
   принимают `Element::Tet`. Tet-cantilever parity-гейт (27 вершин,
   48 тетрэдров, **5 цветов**, позы после 1/3 итераций ≤ 1e-4,
@@ -330,6 +331,41 @@ active-100k) и #112.
   wall-clock неубедителен (два прогона: 128.7/292.6 мс и 195.4/183.2 мс).
   Остаток M4: attachments (в CPU-модели #349 их нет, S4). Self-collision/
   coupling (M4) закрыты; non-penetration (M5) остаётся.
+  **2026-12-25:** GPU-перенос массово-пропорционального демпфирования
+  деформируемых (#628, продолжение #350): типизированный отказ
+  `GpuDeformUnsupported::Damping` снят; ставка `c` пишется в свободное слово
+  39 (`pad[1]`) существующей 40-word system-записи частицы (размер staging и
+  число вершин на цвет не меняются; `prev_x` уже лежит в `pos0.xyz`), в
+  элементные payload-слова демпфирование не дублируется. Ядро `cs_main_multi`
+  штампует `c/h` в диагональ top-left 3×3 и `c/h·(x − prev_x)` в residual
+  через общую `no_std` функцию `ornis_gpu_avbd::stamp_particle_damping`
+  (`particle_damping_over_h` используется и CPU-свипом). Гейты: device↔CPU
+  colour-ordered референс (позы ≤ 1e-4 после 1 и 3 итераций) для демпфированной
+  ткани и тет-кантилевера; смешанная сцена (ткань 10×10 + тет-куб) 180
+  device-шагов с 0 fallback'ов, дрейф тетра ~1.1e-5 м, отрицательный контроль
+  против недемпфированного CPU (`vx` 0.0003 vs 2.0 м/с). GPU остаётся opt-in
+  и выключен по умолчанию.
+  **2026-12-26 (issue #629):** rigid-конец стороны B во взвешенном контакте
+  перенесён на устройство, типизированный отказ `GpuDeformUnsupported::
+  WeightedRigid` и CPU-фолбэк убраны. Размер pair- и point-записей не вырос:
+  маркер rigid-стороны — `b_count == 0` на взвешенной паре (проекция уже
+  отклоняет пустую частичную сторону B без rigid-конца), `pair.b` указывает
+  на вершину rigid-тела, `SCENE_POINT_RB` хранит материальный `anchor`.
+  Участник-rigid получает свою копию pair-записи и CSR-incidence наряду с
+  частицами стороны A, плюс вершина rigid входит в colour-клику пары.
+  В ядре `cs_main_multi` residual — разность взвешенной суммы стороны A и
+  точного смещения материального якоря rigid `(pos + q·anchor) −
+  (pos0 + q0·anchor)` (как CPU `SoftContact::residuals`); частицам идёт
+  `pen·(w·sign)² u uᵀ`, rigid-стороне B — 6×6 lever-строка с мировым рычагом
+  `q·anchor` и знаком `-1`. В `cs_main_scene_dual` взвешенный dual берёт ту
+  же разность по нормали и касательным. CPU colour-ordered референс
+  (`avbd_deform_reference_*`) дополнен rigid-стороной B.
+  Separated-демпфер rigid-стороны берёт ту же `rigid_inverse_mass`, что CPU
+  (`inv_m + n · ((I⁻¹ (r × n)) × r)`). Штатный narrowphase
+  (`generate_particle_rigid`) по-прежнему создаёт только одночастичный
+  контакт с весом 1; взвешенные rigid-контакты в тестах подставляются через
+  `extra_soft_contacts`. Генерация таких контактов в narrowphase — follow-up
+  #349 / #350 после #629.
 
 ## Актуализация 2026-09-20: SI-переименование, GameWorld, иерархия физики, xtask e2e
 

@@ -125,6 +125,13 @@ impl AvbdEngine {
             self.generate_edge_edges(&flat, &adjacent, max_radius, &mut fresh);
             self.generate_particle_rigid(&flat, &grid, max_radius, &mut fresh);
         }
+        // Production narrowphase still emits only unit-weight particle–rigid
+        // contacts (`generate_particle_rigid`). Weighted sides against a rigid
+        // endpoint currently enter the solver only through this test hook
+        // (#629); generating them is a follow-up of #349 / #350.
+        #[cfg(test)]
+        #[cfg(feature = "gpu")]
+        fresh.extend(self.extra_soft_contacts.iter().cloned());
         // Step-start residual, impact/rest classification and the initial
         // stiffness of every fresh row.
         for c in &mut fresh {
@@ -141,6 +148,73 @@ impl AvbdEngine {
         fresh.sort_by(|a, b| a.key.cmp(&b.key).then(a.gap.total_cmp(&b.gap)));
         fresh.dedup_by_key(|c| c.key);
         self.merge_soft_contacts(fresh);
+    }
+
+    /// Append a test-only weighted contact against a rigid endpoint, kept
+    /// across steps through `generate_soft_contacts` and warm-started by its
+    /// key (#629). `a` holds `(deformable_body, particle, weight)` triples.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    // qual:allow(srp, max_parameters=6) reason: "test fixture builder passes the weighted side, rigid body, anchor, normal, target and friction verbatim"
+    pub(crate) fn add_weighted_rigid_test_contact(
+        &mut self,
+        a: &[(u32, u32, f32)],
+        rigid_body: u32,
+        anchor: Vec3,
+        n: Vec3,
+        target: f32,
+        mu: [f32; 2],
+    ) {
+        let key_id = self.extra_soft_contacts.len() as u32 + 1;
+        self.extra_soft_contacts
+            .push(SoftContact::weighted_rigid_test(
+                key_id, a, rigid_body, anchor, n, target, mu,
+            ));
+    }
+
+    /// Snapshot rigid step-start poses and generate contacts without solving
+    /// (#629). Used by GPU tests that must stage a still-separated weighted
+    /// rigid damper: `generate_soft_contacts` reads `pos0`/`rot0`, which stay
+    /// empty until the first `step`.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    pub(crate) fn prepare_soft_contacts_for_test(&mut self) {
+        self.ensure_scratch();
+        self.snapshot_rigid_baselines_for_test();
+        self.snapshot_deform_prev_for_test();
+        self.generate_soft_contacts();
+    }
+
+    /// Copy live rigid poses into the step-start baselines used by contact `c0`.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    fn snapshot_rigid_baselines_for_test(&mut self) {
+        for h in 0..self.bodies.len() {
+            self.pos0[h] = self.bodies[h].position;
+            self.rot0[h] = self.bodies[h].orientation;
+        }
+    }
+
+    /// Copy live particle positions into the deformable step-start baselines.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    fn snapshot_deform_prev_for_test(&mut self) {
+        for body in &mut self.deformables {
+            let count = body.positions.len();
+            for i in 0..count {
+                body.prev_positions[i] = body.positions[i];
+            }
+        }
+    }
+
+    /// Material anchor of the first soft contact (test inspection, #629).
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    pub(crate) fn soft_contacts_anchor_for_test(&self) -> glam::Vec3 {
+        self.soft_contacts[0]
+            .rigid
+            .map(|r| r.anchor)
+            .unwrap_or(glam::Vec3::ZERO)
     }
 
     /// Warm-start `fresh` from the previous step's contacts by key, wake

@@ -54,9 +54,9 @@ impl Tet {
         payload[abi::ELEMENT_TET_REST_VOLUME as usize] = self.rest_volume;
         payload[abi::ELEMENT_TET_MU as usize] = self.mu;
         payload[abi::ELEMENT_TET_LAMBDA as usize] = self.lambda;
-        // Mass-proportional damping has no device scene record yet: the
-        // projection declines a damped body before staging, so the word is
-        // reserved zero (like the membrane/bending/edge payloads).
+        // Body mass-proportional damping is staged once per particle in the
+        // system record (`pad[1]`, #628), so the per-element slot stays zero
+        // (an element vertex would otherwise count it once per incident tet).
         payload[abi::ELEMENT_TET_DAMPING as usize] = 0.0;
         payload
     }

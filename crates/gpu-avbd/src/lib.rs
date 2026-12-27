@@ -138,6 +138,43 @@ pub fn hessian_lin(inv_mass: f32, dt: f32) -> f32 {
     h
 }
 
+/// Implicit mass-proportional (Rayleigh) damping rate `c/h` of a deformable
+/// particle: `damping / dt` for a positive rate, `0.0` otherwise.
+///
+/// Shared by the CPU deform sweep (`DeformableBody::solve_sweep_inner`),
+/// [`stamp_particle_damping`] and the colour-ordered reference so the sign and
+/// zero-rate rule cannot diverge between CPU and device.
+#[inline(always)]
+pub fn particle_damping_over_h(damping: f32, dt: f32) -> f32 {
+    if damping > 0.0 { damping / dt } else { 0.0 }
+}
+
+/// Stamp implicit mass-proportional damping of one particle into the top-left
+/// `3×3` of the assembled `6×6` (`h`) and the linear residual (`b`).
+///
+/// Mass-proportional damping is a property of the vertex's body, not of an
+/// element: it enters once per particle as `c/h` on the three linear diagonal
+/// entries and `c/h·(x − prev_x)` in the residual, where `prev_x` is the
+/// step-start position (`pos0` of the staged particle record). Constant
+/// indices keep `h` in registers for the backend.
+#[inline(always)]
+pub fn stamp_particle_damping(
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    damping: f32,
+    dt: f32,
+    pos: [f32; LINEAR],
+    prev_pos: [f32; LINEAR],
+) {
+    let damp_over_h = particle_damping_over_h(damping, dt);
+    h[0] += damp_over_h;
+    h[7] += damp_over_h;
+    h[14] += damp_over_h;
+    b[0] += damp_over_h * (pos[0] - prev_pos[0]);
+    b[1] += damp_over_h * (pos[1] - prev_pos[1]);
+    b[2] += damp_over_h * (pos[2] - prev_pos[2]);
+}
+
 /// Hessian entry `value/dt²` (one angular diagonal or world-block entry), or
 /// `0.0` for a degenerate `dt`.
 #[inline(always)]
@@ -530,6 +567,14 @@ pub const DOF_KIND_RIGID: u32 = 0;
 /// `dof_kind` of a deformable particle: 3 DOF, `3×3` linear solve and
 /// position-only integration (orientation stays identity).
 pub const DOF_KIND_PARTICLE: u32 = 1;
+/// Word of the particle mass-proportional damping rate inside a rung-3 system
+/// record (`pad[1]`).
+///
+/// The second trailing pad word of the 40-word record: `0.0` for rigid bodies
+/// (which already carry their own joint/drive damping), `c` in 1/s for a
+/// particle vertex. `pos0.xyz` of the same record is the particle's step-start
+/// position `prev_x`, so no extra position staging is needed.
+pub const MULTI_PARTICLE_DAMPING_WORD: u32 = 39;
 
 /// Words per packed element record (#350 scene ABI).
 ///
@@ -594,8 +639,9 @@ pub const ELEMENT_MEMBRANE_REST_AREA: u32 = 4;
 pub const ELEMENT_MEMBRANE_MU: u32 = 5;
 /// Membrane payload word: surface first Lamé parameter (N/m).
 pub const ELEMENT_MEMBRANE_LAMBDA: u32 = 6;
-/// Membrane payload word: damping rate (1/s, `0`: body damping is declined
-/// by the device projection).
+/// Membrane payload word: reserved per-element damping slot (`0` — body
+/// mass-proportional damping is staged per vertex in
+/// [`MULTI_PARTICLE_DAMPING_WORD`], not per incident element).
 pub const ELEMENT_MEMBRANE_DAMPING: u32 = 7;
 /// Last of the four membrane `Dm^-1` payload words (`dm_inv[1][1]`).
 pub const ELEMENT_MEMBRANE_DM_INV_LAST: u32 = ELEMENT_MEMBRANE_DM_INV + 3;
@@ -608,23 +654,25 @@ pub const ELEMENT_TET_REST_VOLUME: u32 = 9;
 pub const ELEMENT_TET_MU: u32 = 10;
 /// Tet payload word: first Lamé parameter.
 pub const ELEMENT_TET_LAMBDA: u32 = 11;
-/// Tet payload word: damping rate (1/s, `0`: body damping is declined by the
-/// device projection).
+/// Tet payload word: reserved per-element damping slot (`0` — body
+/// mass-proportional damping is staged per vertex in
+/// [`MULTI_PARTICLE_DAMPING_WORD`], not per incident tet).
 pub const ELEMENT_TET_DAMPING: u32 = 12;
 
 /// Bend payload word: rest dihedral angle (rad).
 pub const ELEMENT_BEND_REST_ANGLE: u32 = 0;
 /// Bend payload word: angular stiffness (N m/rad).
 pub const ELEMENT_BEND_STIFFNESS: u32 = 1;
-/// Bend payload word: damping rate (1/s, `0` in M2).
+/// Bend payload word: reserved per-element damping slot (`0` — body damping
+/// lives in [`MULTI_PARTICLE_DAMPING_WORD`]).
 pub const ELEMENT_BEND_DAMPING: u32 = 2;
 
 /// Edge payload word: rest length (m), relative to [`SCENE_ELEMENT_PAYLOAD`].
 pub const ELEMENT_EDGE_REST: u32 = 0;
 /// Edge payload word: penalty stiffness (N/m).
 pub const ELEMENT_EDGE_STIFFNESS: u32 = 1;
-/// Edge payload word: damping rate (1/s, `0` in M1: body damping is still
-/// declined before staging).
+/// Edge payload word: reserved per-element damping slot (`0` — body damping
+/// lives in [`MULTI_PARTICLE_DAMPING_WORD`]).
 pub const ELEMENT_EDGE_DAMPING: u32 = 2;
 
 // Contact scene layout: the host reuses these constants for packing.
@@ -814,7 +862,7 @@ fn quat_mul(
 
 /// Rotate `v` by unit quaternion `q`.
 #[inline(always)]
-fn quat_apply(q: [f32; ROT_LANES as usize], v: [f32; 3]) -> [f32; 3] {
+pub fn quat_apply(q: [f32; ROT_LANES as usize], v: [f32; 3]) -> [f32; 3] {
     // `v' = v + 2*q.xyz × (q.xyz × v + q.w*v)`
     let qv = [q[0], q[1], q[2]];
     let t = [
@@ -952,6 +1000,54 @@ fn world_inertia_apply(inertia: [f32; 3], rot: [f32; ROT_LANES as usize], v: [f3
         local[2] * inertia[2],
     ];
     quat_apply(rot, scaled)
+}
+
+/// Apply `I_world⁻¹` to a world vector: `R·(I⁻¹ ⊙ (Rᵀ·v))`.
+///
+/// A non-positive diagonal entry contributes `0` on that body axis, matching
+/// a static or degenerate inertia lane.
+#[inline(always)]
+fn world_inertia_inverse_apply(
+    inertia: [f32; 3],
+    rot: [f32; ROT_LANES as usize],
+    v: [f32; 3],
+) -> [f32; 3] {
+    let conj = [-rot[0], -rot[1], -rot[2], rot[3]];
+    let local = quat_apply(conj, v);
+    let mut scaled = [0.0f32; LINEAR_DOFS as usize];
+    if inertia[0] > 0.0 {
+        scaled[0] = local[0] / inertia[0];
+    }
+    if inertia[1] > 0.0 {
+        scaled[1] = local[1] / inertia[1];
+    }
+    if inertia[2] > 0.0 {
+        scaled[2] = local[2] / inertia[2];
+    }
+    quat_apply(rot, scaled)
+}
+
+/// Inverse effective mass of a rigid body along `n` at world lever `r`:
+/// `inv_m + n · ((I⁻¹ (r × n)) × r)`.
+///
+/// Shared by the device weighted separated damper and the CPU colour-ordered
+/// reference so both match `SoftContact::damper_penalty`. Static and kinematic
+/// bodies (`inv_mass <= 0`) are infinitely heavy and contribute `0`.
+#[inline(always)]
+pub fn rigid_inverse_mass(
+    inv_mass: f32,
+    inertia: [f32; 3],
+    rot: [f32; ROT_LANES as usize],
+    n: [f32; 3],
+    r: [f32; 3],
+) -> f32 {
+    if inv_mass <= 0.0 {
+        return 0.0;
+    }
+    let torque = cross3(r, n);
+    let angular = world_inertia_inverse_apply(inertia, rot, torque);
+    let spin = cross3(angular, r);
+    inv_mass + dot3(n[0], n[1], n[2], spin[0], spin[1], spin[2])
 }
 
 /// Stamp the angular inertial block `R·diag(I)·Rᵀ/dt²` into `h`.
@@ -1666,12 +1762,12 @@ fn separated_damper(contact: SeparatedContact, cn: f32) -> (bool, f32, f32) {
     (true, pen, force)
 }
 
-/// Axis displacement of one weighted contact side: `Σ w · u·(pos - pos0)` over
-/// its participant vertices (#350 M4).
+/// Axis displacement of one particle side of a weighted contact:
+/// `Σ w · u·(pos - pos0)` over its participant vertices (#350 M4).
 ///
-/// Mirrors the CPU `SoftContact::residuals` side sum for particles (zero
-/// lever, zero spin). Weighted contacts are particle-only, so no rigid lever
-/// term enters here; the staging refuses a rigid endpoint on a weighted pair.
+/// Mirrors the CPU `SoftContact::residuals` particle side sum (zero lever,
+/// zero spin). A rigid endpoint on side B is not listed in the side array; it
+/// has `b_count == 0` and enters through `weighted_side_b_delta` (#629).
 #[inline(always)]
 // qual:allow(srp, max_parameters=7) reason: "three shader resources plus the side range and axis"
 // qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
@@ -1801,13 +1897,16 @@ fn stamp_weighted_row(
 }
 
 /// One weighted contact pair as the kernel reads it: participant ranges, the
-/// single point it owns and the frozen normal frame (#350 M4).
+/// single point it owns and the frozen normal frame (#350 M4, #629).
 #[derive(Clone, Copy)]
 struct WeightedPair {
     a_start: u32,
     a_count: u32,
     b_start: u32,
     b_count: u32,
+    /// Vertex index of rigid body B when side B is a rigid endpoint
+    /// (`b_count == 0` on a weighted pair, #629).
+    b_body: u32,
     point_start: u32,
     point_count: u32,
     n: [f32; LINEAR],
@@ -1817,18 +1916,226 @@ struct WeightedPair {
     gap: f32,
 }
 
-/// Stamp the weighted contact rows of one participant (#350 M4).
+/// Axis displacement of a rigid body's material anchor along `u`:
+/// `u · ((pos + q·anchor) − (pos0 + q0·anchor))` (#629).
 ///
-/// The residual is the weighted side sum exactly like the CPU
-/// `SoftContact::residuals`; the participant's block gets
-/// `pen·(w·sign)² u uᵀ` and `f·w·sign·u` per live axis. Weighted contacts are
-/// particle-only (the host refuses a rigid endpoint), so the angular block is
-/// never touched.
+/// Same exact-anchor displacement as the CPU `SoftContact::residuals` rigid
+/// branch (`db = now − start`), not the rigid pair's first-order spin Taylor.
 #[inline(always)]
-// qual:allow(complexity, max_function_lines=113) reason: "one weighted contact stamp: weight lookup, residual, damper and three cone rows; splitting would duplicate the shared side sums"
+// qual:allow(test_quality, untested) reason: "shader helper; the device weighted-rigid parity tests run it through cs_main_multi and cs_main_scene_dual"
+fn rigid_anchor_axis_delta<A: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    body: u32,
+    rb_local: [f32; 3],
+    u: [f32; 3],
+) -> f32 {
+    let system = body * MULTI_SYSTEM_WORDS;
+    let pose = body * POSE_STRIDE;
+    let pos = load_vec3(poses, pose);
+    let q = load_quat(poses, pose + POSE_ROT_OFFSET);
+    let pos0 = load_vec3(systems, system + SYS_POS0_WORD);
+    let q0 = load_quat(systems, system + SYS_ROT0_WORD);
+    let ra_now = quat_apply(q, rb_local);
+    let ra0 = quat_apply(q0, rb_local);
+    let now = [pos[0] + ra_now[0], pos[1] + ra_now[1], pos[2] + ra_now[2]];
+    let start = [pos0[0] + ra0[0], pos0[1] + ra0[1], pos0[2] + ra0[2]];
+    dot3(
+        u[0],
+        u[1],
+        u[2],
+        now[0] - start[0],
+        now[1] - start[1],
+        now[2] - start[2],
+    )
+}
+
+/// Axis displacement of side B of a weighted pair: the particle side sum or,
+/// when `b_count == 0`, the rigid endpoint's material-anchor delta (#629).
+#[inline(always)]
+// qual:allow(srp, max_parameters=7) reason: "three shader resources, side range, pair context, rigid anchor and axis"
+// qual:allow(test_quality, untested) reason: "shader helper; the device weighted-rigid parity tests run it through cs_main_multi and cs_main_scene_dual"
+fn weighted_side_b_delta<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    sides_off: u32,
+    pair: WeightedPair,
+    rb_local: [f32; 3],
+    u: [f32; 3],
+) -> f32 {
+    if pair.b_count == 0 {
+        rigid_anchor_axis_delta(systems, poses, pair.b_body, rb_local, u)
+    } else {
+        side_axis_delta(
+            systems,
+            poses,
+            scene,
+            sides_off,
+            pair.b_start,
+            pair.b_count,
+            u,
+        )
+    }
+}
+
+/// Axis residual `(A − B)` along `u` of a weighted pair (#629).
+#[inline(always)]
+// qual:allow(srp, max_parameters=7) reason: "three shader resources, side range, pair context, rigid anchor and axis"
+// qual:allow(test_quality, untested) reason: "shader helper; the device weighted-rigid parity tests run it through cs_main_multi and cs_main_scene_dual"
+fn weighted_axis_sum<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    sides_off: u32,
+    pair: WeightedPair,
+    rb_local: [f32; 3],
+    u: [f32; 3],
+) -> f32 {
+    side_axis_delta(
+        systems,
+        poses,
+        scene,
+        sides_off,
+        pair.a_start,
+        pair.a_count,
+        u,
+    ) - weighted_side_b_delta(systems, poses, scene, sides_off, pair, rb_local, u)
+}
+
+/// Velocity of a rigid material anchor point `v + ω × r` (#629).
+#[inline(always)]
+fn rigid_point_velocity<A: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    body: u32,
+    rb_local: [f32; 3],
+) -> [f32; 3] {
+    let system = body * MULTI_SYSTEM_WORDS;
+    let q = load_quat(poses, body * POSE_STRIDE + POSE_ROT_OFFSET);
+    let lever = quat_apply(q, rb_local);
+    let velocity = load_vec3(systems, system + STATE_WORD);
+    let omega = load_vec3(systems, system + STATE_WORD + ANGULAR_WORD);
+    let spin = cross3(omega, lever);
+    [
+        velocity[0] + spin[0],
+        velocity[1] + spin[1],
+        velocity[2] + spin[2],
+    ]
+}
+
+/// Stamp one row of a weighted pair into the sweeping vertex: a 3×3 block for
+/// a particle participant (`w·sign`) or the 6×6 lever row for rigid side B (#629).
+#[inline(always)]
+// qual:allow(srp, max_parameters=9) reason: "row axis, force/penalty, participant weight/sign and the rigid lever triple"
+#[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader row stamper; the device weighted-rigid dual and sweep parity tests exercise it end-to-end"
+fn stamp_weighted_axis(
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    axis: [f32; 3],
+    pen: f32,
+    force: f32,
+    weight: f32,
+    sign: f32,
+    is_rigid: bool,
+    lever: [f32; 3],
+) {
+    if is_rigid {
+        stamp_contact_row(h, b, axis, lever, sign, pen, force);
+    } else {
+        stamp_weighted_row(h, b, axis, pen, force, weight, sign);
+    }
+}
+
+/// Separated-contact damper of a weighted pair (#350 M4, rigid side B in #629).
+///
+/// The reduced inverse mass is `Σ w² inv_mass` of the particle sides plus, when
+/// `b_count == 0`, [`rigid_inverse_mass`] of the rigid endpoint at the live
+/// material anchor. That matches the CPU `SoftContact::damper_penalty`.
+#[inline(always)]
+// qual:allow(srp, max_parameters=15) reason: "three shader resources, block/residual, pair/side context, normal residual, participant form and timestep"
+#[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader separated-row stamper; the device weighted-rigid parity tests exercise it end-to-end"
+fn stamp_weighted_separated<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, POSE_BINDING, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    pair: WeightedPair,
+    sides_off: u32,
+    rb_local: [f32; 3],
+    cn: f32,
+    weight: f32,
+    sign: f32,
+    is_rigid: bool,
+    lever: [f32; 3],
+    dt: f32,
+) {
+    let mut inv_mass_sum = side_inv_mass(systems, scene, sides_off, pair.a_start, pair.a_count)
+        + side_inv_mass(systems, scene, sides_off, pair.b_start, pair.b_count);
+    if pair.b_count == 0 {
+        // CPU `damper_penalty` uses `rigid_inverse_mass`: linear `inv_m` plus
+        // the lever inertia `n · ((I⁻¹ (r × n)) × r)`, not `inv_m` alone.
+        let body = pair.b_body;
+        let base = body * MULTI_SYSTEM_WORDS;
+        let q = load_quat(poses, body * POSE_STRIDE + POSE_ROT_OFFSET);
+        let r = quat_apply(q, rb_local);
+        inv_mass_sum += rigid_inverse_mass(
+            systems.load(base + INV_MASS_WORD),
+            [
+                systems.load(base),
+                systems.load(base + 1),
+                systems.load(base + 2),
+            ],
+            q,
+            pair.n,
+            r,
+        );
+    }
+    let va = side_velocity(systems, scene, sides_off, pair.a_start, pair.a_count);
+    let vb = if pair.b_count == 0 {
+        rigid_point_velocity(systems, poses, pair.b_body, rb_local)
+    } else {
+        side_velocity(systems, scene, sides_off, pair.b_start, pair.b_count)
+    };
+    let approach = dot3(
+        vb[0] - va[0],
+        vb[1] - va[1],
+        vb[2] - va[2],
+        pair.n[0],
+        pair.n[1],
+        pair.n[2],
+    )
+    .max(0.0);
+    if pair.gap - approach * dt <= 0.0 && abs(cn) >= C_EPS && inv_mass_sum > VEC_EPS {
+        let mut npts = pair.point_count as f32;
+        if npts < 1.0 {
+            npts = 1.0;
+        }
+        let mut pen_d = 2.0 * (1.0 / inv_mass_sum) / (dt * dt) / npts;
+        if pen_d > PENALTY_MAX {
+            pen_d = PENALTY_MAX;
+        }
+        let f_d = (pen_d * cn).min(0.0);
+        stamp_weighted_axis(h, b, pair.n, pen_d, f_d, weight, sign, is_rigid, lever);
+    }
+}
+
+/// Stamp the weighted contact rows of one participant (#350 M4, #629).
+///
+/// The residual is the weighted side sum minus side B (particle sum or rigid
+/// material-anchor delta), exactly like the CPU `SoftContact::residuals`. A
+/// particle participant gets `pen·(w·sign)² u uᵀ` and `f·w·sign·u` in its 3×3
+/// block; a rigid endpoint participant (`b_count == 0`, `index == b_body`) gets
+/// the 6×6 lever row with world lever `q·anchor` and sign `-1`, matching the CPU
+/// `stamp_soft_contact_rows`. In a weighted pair `b_count == 0` always means a
+/// rigid side B: the host projection refuses an empty particle side otherwise.
+#[inline(always)]
 // qual:allow(srp, max_parameters=10) reason: "three shader resources, the assembled block/residual, the pair context and the timestep"
 #[allow(clippy::too_many_arguments)]
-// qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole parity tests run it through cs_main_multi"
+// qual:allow(test_quality, untested) reason: "shader helper; the weighted rigid contact parity tests run it through cs_main_multi"
 fn stamp_weighted_contact<A: StorageAccess, S: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, 6, ReadWrite>,
@@ -1841,9 +2148,20 @@ fn stamp_weighted_contact<A: StorageAccess, S: StorageAccess>(
     dt: f32,
     points_off: u32,
 ) {
-    let mut weight = side_weight(scene, sides_off, pair.a_start, pair.a_count, index);
+    let is_rigid = pair.b_count == 0 && index == pair.b_body;
+    let mut weight = if is_rigid {
+        1.0
+    } else {
+        side_weight(scene, sides_off, pair.a_start, pair.a_count, index)
+    };
+    // Side B moves along `-n` (normal points from B toward A), #629. Written as
+    // statement `if` rather than an `if`-expression: statement form keeps LLVM
+    // `select` lowering off a path that inverted the force sign here.
     let mut sign = 1.0;
-    if weight == 0.0 {
+    if is_rigid {
+        sign = -1.0;
+    }
+    if !is_rigid && weight == 0.0 {
         weight = side_weight(scene, sides_off, pair.b_start, pair.b_count, index);
         sign = -1.0;
     }
@@ -1851,106 +2169,42 @@ fn stamp_weighted_contact<A: StorageAccess, S: StorageAccess>(
         return;
     }
     let point_base = points_off + pair.point_start * SCENE_POINT_WORDS;
+    let rb_local = load_vec3(scene, point_base + SCENE_POINT_RB);
+    let lever = quat_apply(
+        load_quat(poses, index * POSE_STRIDE + POSE_ROT_OFFSET),
+        rb_local,
+    );
     let lam = load_vec3(scene, point_base + SCENE_POINT_LAM);
     let pen = load_vec3(scene, point_base + SCENE_POINT_PEN);
     let n = pair.n;
-    let delta_n = side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.a_start,
-        pair.a_count,
-        n,
-    ) - side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.b_start,
-        pair.b_count,
-        n,
-    );
     let touching = pair.gap <= 0.0;
+    let delta_n = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, n);
     let cn = if touching {
         pair.gap * (1.0 - ALPHA) + delta_n
     } else {
         delta_n
     };
     if !touching {
-        let inv_mass_sum = side_inv_mass(systems, scene, sides_off, pair.a_start, pair.a_count)
-            + side_inv_mass(systems, scene, sides_off, pair.b_start, pair.b_count);
-        let va = side_velocity(systems, scene, sides_off, pair.a_start, pair.a_count);
-        let vb = side_velocity(systems, scene, sides_off, pair.b_start, pair.b_count);
-        let approach = dot3(
-            vb[0] - va[0],
-            vb[1] - va[1],
-            vb[2] - va[2],
-            n[0],
-            n[1],
-            n[2],
-        )
-        .max(0.0);
-        if pair.gap - approach * dt <= 0.0 && abs(cn) >= C_EPS && inv_mass_sum > VEC_EPS {
-            let mut npts = pair.point_count as f32;
-            if npts < 1.0 {
-                npts = 1.0;
-            }
-            let mut pen_d = 2.0 * (1.0 / inv_mass_sum) / (dt * dt) / npts;
-            if pen_d > PENALTY_MAX {
-                pen_d = PENALTY_MAX;
-            }
-            let f_d = (pen_d * cn).min(0.0);
-            stamp_weighted_row(h, b, n, pen_d, f_d, weight, sign);
-        }
+        stamp_weighted_separated(
+            systems, poses, scene, h, b, pair, sides_off, rb_local, cn, weight, sign, is_rigid,
+            lever, dt,
+        );
         return;
     }
     let basis = friction_basis(n, pair.t1);
     let t1 = basis[0];
     let t2 = basis[1];
-    let ct1 = side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.a_start,
-        pair.a_count,
-        t1,
-    ) - side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.b_start,
-        pair.b_count,
-        t1,
-    );
-    let ct2 = side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.a_start,
-        pair.a_count,
-        t2,
-    ) - side_axis_delta(
-        systems,
-        poses,
-        scene,
-        sides_off,
-        pair.b_start,
-        pair.b_count,
-        t2,
-    );
+    let ct1 = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, t1);
+    let ct2 = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, t2);
     let f = contact_force(cn, pen, lam, [ct1, ct2], pair.mu);
     if row_live(cn, f[0]) {
-        stamp_weighted_row(h, b, n, pen[0], f[0], weight, sign);
+        stamp_weighted_axis(h, b, n, pen[0], f[0], weight, sign, is_rigid, lever);
     }
     if row_live(ct1, f[1]) {
-        stamp_weighted_row(h, b, t1, pen[1], f[1], weight, sign);
+        stamp_weighted_axis(h, b, t1, pen[1], f[1], weight, sign, is_rigid, lever);
     }
     if row_live(ct2, f[2]) {
-        stamp_weighted_row(h, b, t2, pen[2], f[2], weight, sign);
+        stamp_weighted_axis(h, b, t2, pen[2], f[2], weight, sign, is_rigid, lever);
     }
 }
 
@@ -2189,12 +2443,13 @@ impl ContactDual {
         }
     }
 
-    /// Dual update of one weighted contact point (#350 M4): the same force
-    /// projection and cone commit, with the weighted side sums as its
-    /// residual. Weighted contacts carry no rolling/torsion rows.
+    /// Dual update of one weighted contact point (#350 M4, #629): the same
+    /// force projection and cone commit, with the weighted side sums (and the
+    /// rigid anchor delta when `b_count == 0`) as its residual. Weighted
+    /// contacts carry no rolling/torsion rows.
     #[inline(always)]
     // qual:allow(srp, max_parameters=6) reason: "the scene, systems, poses, side offset, pair context and point"
-    // qual:allow(test_quality, untested) reason: "shader helper; the device vertex-triangle and mixed pole dual parity tests run it through cs_main_scene_dual"
+    // qual:allow(test_quality, untested) reason: "shader helper; the weighted rigid contact dual tests run it through cs_main_scene_dual"
     #[allow(clippy::too_many_arguments)]
     fn update_weighted_point<A: StorageAccess>(
         &self,
@@ -2207,24 +2462,8 @@ impl ContactDual {
     ) {
         let mut lam = load_vec3(scene, point_base + SCENE_POINT_LAM);
         let mut pen = load_vec3(scene, point_base + SCENE_POINT_PEN);
-        let n = pair.n;
-        let delta_n = side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.a_start,
-            pair.a_count,
-            n,
-        ) - side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.b_start,
-            pair.b_count,
-            n,
-        );
+        let rb_local = load_vec3(scene, point_base + SCENE_POINT_RB);
+        let delta_n = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, pair.n);
         let cn = if pair.gap <= 0.0 {
             pair.gap * (1.0 - ALPHA) + delta_n
         } else {
@@ -2232,40 +2471,8 @@ impl ContactDual {
         };
         let t1 = self.basis[0];
         let t2 = self.basis[1];
-        let ct1 = side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.a_start,
-            pair.a_count,
-            t1,
-        ) - side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.b_start,
-            pair.b_count,
-            t1,
-        );
-        let ct2 = side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.a_start,
-            pair.a_count,
-            t2,
-        ) - side_axis_delta(
-            systems,
-            poses,
-            scene,
-            sides_off,
-            pair.b_start,
-            pair.b_count,
-            t2,
-        );
+        let ct1 = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, t1);
+        let ct2 = weighted_axis_sum(systems, poses, scene, sides_off, pair, rb_local, t2);
         commit_linear_point(
             scene,
             point_base,
@@ -2391,6 +2598,7 @@ fn contact_dual_lane<A: StorageAccess>(
         a_count: side_a_count,
         b_start: side_b_start,
         b_count: side_b_count,
+        b_body,
         point_start,
         point_count,
         n,
@@ -2420,6 +2628,31 @@ struct PairSweep {
     points_off: u32,
     /// Word offset of the weighted participant side list (#350 M4).
     sides_off: u32,
+}
+
+/// Load a weighted pair context from one packed pair record (#629).
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "generic Storage reader; the device weighted-rigid parity tests load pair records through it on the GPU"
+fn load_weighted_pair<S: StorageAccess>(
+    scene: &Storage<f32, 0, 7, S>,
+    pair_base: u32,
+) -> WeightedPair {
+    WeightedPair {
+        a_start: scene.load(pair_base + SCENE_PAIR_SIDE_A) as u32,
+        a_count: scene.load(pair_base + SCENE_PAIR_SIDE_A_COUNT) as u32,
+        b_start: scene.load(pair_base + SCENE_PAIR_SIDE_B) as u32,
+        b_count: scene.load(pair_base + SCENE_PAIR_SIDE_B_COUNT) as u32,
+        b_body: scene.load(pair_base + SCENE_PAIR_B) as u32,
+        point_start: scene.load(pair_base + SCENE_PAIR_POINT_START) as u32,
+        point_count: scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32,
+        n: load_vec3(scene, pair_base + SCENE_PAIR_N),
+        t1: load_vec3(scene, pair_base + SCENE_PAIR_T1),
+        mu: [
+            scene.load(pair_base + SCENE_PAIR_MU),
+            scene.load(pair_base + SCENE_PAIR_MU + 1),
+        ],
+        gap: scene.load(pair_base + SCENE_PAIR_GAP),
+    }
 }
 
 /// Stamp all contact rows for one body's CSR pair range from live poses.
@@ -2458,9 +2691,7 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
     let mut pair_index = 0u32;
     while pair_index < pair_count {
         let pair_base = (pair_start + pair_index) * SCENE_PAIR_WORDS;
-        let side_a_start = scene.load(pair_base + SCENE_PAIR_SIDE_A) as u32;
         let side_a_count = scene.load(pair_base + SCENE_PAIR_SIDE_A_COUNT) as u32;
-        let side_b_start = scene.load(pair_base + SCENE_PAIR_SIDE_B) as u32;
         let side_b_count = scene.load(pair_base + SCENE_PAIR_SIDE_B_COUNT) as u32;
         if side_a_count + side_b_count > 0 {
             // Weighted contact (#350 M4): the CPU soft-contact form with
@@ -2473,21 +2704,7 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
                 scene,
                 h,
                 b,
-                WeightedPair {
-                    a_start: side_a_start,
-                    a_count: side_a_count,
-                    b_start: side_b_start,
-                    b_count: side_b_count,
-                    point_start: scene.load(pair_base + SCENE_PAIR_POINT_START) as u32,
-                    point_count: scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32,
-                    n: load_vec3(scene, pair_base + SCENE_PAIR_N),
-                    t1: load_vec3(scene, pair_base + SCENE_PAIR_T1),
-                    mu: [
-                        scene.load(pair_base + SCENE_PAIR_MU),
-                        scene.load(pair_base + SCENE_PAIR_MU + 1),
-                    ],
-                    gap: scene.load(pair_base + SCENE_PAIR_GAP),
-                },
+                load_weighted_pair(scene, pair_base),
                 sides_off,
                 index,
                 dt,
@@ -4819,6 +5036,17 @@ pub fn cs_main_multi(
                 elements: count.field_u32::<5>(),
             },
         );
+        // Mass-proportional body damping (`c/h` diagonal, `c/h·(x − prev_x)`
+        // residual) stamps once per vertex after the element rows, matching
+        // `DeformableBody::solve_sweep_inner` on the CPU.
+        stamp_particle_damping(
+            &mut h,
+            &mut b,
+            systems.load(base + MULTI_PARTICLE_DAMPING_WORD),
+            dt,
+            pos,
+            load_vec3(&systems, base + SYS_POS0_WORD),
+        );
         solve_particle_lane(&h, &b, &poses, &delta, &ok_flags, index);
         return;
     }
@@ -5007,6 +5235,47 @@ mod tests {
         contact.inv_mass_sum = 0.0;
         let (live, _, _) = separated_damper(contact, -0.01);
         assert!(!live);
+    }
+
+    #[test]
+    fn rigid_inverse_mass_matches_the_cpu_lever_formula() {
+        let identity = [0.0f32, 0.0, 0.0, 1.0];
+        assert_eq!(
+            rigid_inverse_mass(
+                0.0,
+                [1.0, 1.0, 1.0],
+                identity,
+                [0.0, 1.0, 0.0],
+                [0.1, 0.0, 0.0]
+            ),
+            0.0,
+            "static bodies contribute no inverse mass"
+        );
+        // Sphere: I = diag(0.4 m r²) with m = 1.5, r = 0.09, inv_m = 1/1.5.
+        let mass = 1.5f32;
+        let radius = 0.09f32;
+        let inertia = [0.4 * mass * radius * radius; 3];
+        let inv_mass = 1.0 / mass;
+        let n = [0.0f32, 1.0, 0.0];
+        let r = [0.05f32, 0.0, 0.0];
+        let w = rigid_inverse_mass(inv_mass, inertia, identity, n, r);
+        // n · ((I⁻¹ (r × n)) × r) = |r × n|² / I for isotropic I, r ⟂ n.
+        let lever2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+        let expected = inv_mass + lever2 / inertia[0];
+        assert!(
+            (w - expected).abs() <= 1e-5,
+            "isotropic lever inverse mass {w} vs {expected}"
+        );
+        assert!(
+            w > inv_mass + 1e-4,
+            "the inertia lever term must increase the inverse mass, got {w} vs inv_m {inv_mass}"
+        );
+        // A centred contact has r × n = 0, so only the linear inverse mass remains.
+        let centred = rigid_inverse_mass(inv_mass, inertia, identity, n, [0.0, 0.09, 0.0]);
+        assert!(
+            (centred - inv_mass).abs() <= 1e-6,
+            "centred contact inverse mass {centred} vs {inv_mass}"
+        );
     }
 
     #[test]
@@ -5334,5 +5603,32 @@ mod tests {
         );
         assert_eq!(grad, [0.0; 3]);
         assert_eq!(hess, [[0.0; 3]; 3]);
+    }
+
+    #[test]
+    fn particle_damping_stamps_diagonal_and_prev_position_residual() {
+        assert_eq!(particle_damping_over_h(3.0, 0.5), 6.0);
+        assert_eq!(particle_damping_over_h(0.0, 0.5), 0.0);
+        assert_eq!(particle_damping_over_h(-2.0, 0.5), 0.0);
+
+        let mut h = [0.0f32; MATRIX_ELEMS];
+        let mut b = [0.0f32; DOF];
+        h[7] = 10.0;
+        b[3] = 4.0;
+        stamp_particle_damping(&mut h, &mut b, 3.0, 0.5, [1.0, 3.0, -2.0], [0.0, 1.0, 0.5]);
+        assert_eq!(h[0], 6.0);
+        assert_eq!(h[7], 16.0);
+        assert_eq!(h[14], 6.0);
+        assert_eq!(h[1], 0.0, "off-diagonal stays untouched");
+        assert_eq!(b[0], 6.0);
+        assert_eq!(b[1], 12.0);
+        assert_eq!(b[2], -15.0);
+        assert_eq!(b[3], 4.0, "angular residual stays untouched");
+
+        // Zero or negative rate is an exact identity on the assembled system.
+        let (h0, b0) = (h, b);
+        stamp_particle_damping(&mut h, &mut b, 0.0, 0.5, [9.0; 3], [1.0; 3]);
+        assert_eq!(h, h0);
+        assert_eq!(b, b0);
     }
 }

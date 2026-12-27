@@ -340,7 +340,10 @@ pub struct GpuAvbdMultiSystem {
     pub joint_start: f32,
     /// Number of joints incident to this body.
     pub joint_count: f32,
-    /// Trailing padding to the kernel's 40-word record.
+    /// Two reinterpreted tail words of the 40-word record: word 0 is
+    /// `dof_kind` (`ornis_gpu_avbd::MULTI_DOF_KIND_WORD`), word 1 is the
+    /// particle mass-proportional damping rate (`0.0` for rigid bodies,
+    /// `ornis_gpu_avbd::MULTI_PARTICLE_DAMPING_WORD`).
     pub pad: [f32; 2],
 }
 
@@ -447,6 +450,15 @@ impl GpuAvbdMultiSystem {
     /// Whether this record is a deformable particle vertex.
     pub fn is_particle(&self) -> bool {
         self.pad[0] as u32 == ornis_gpu_avbd::DOF_KIND_PARTICLE
+    }
+
+    /// Attach the body's mass-proportional damping rate (`1/s`) to a particle
+    /// record (`pad[1]`, #628). The kernel adds `c/dt` to the `3×3` diagonal
+    /// and `c/dt·(x − pos0)` to the linear residual.
+    #[must_use]
+    pub fn with_particle_damping(mut self, damping: f32) -> Self {
+        self.pad[1] = damping;
+        self
     }
 
     /// Pack a deformable particle vertex (#350 M0).

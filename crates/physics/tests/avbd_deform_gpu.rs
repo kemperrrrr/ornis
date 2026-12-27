@@ -406,6 +406,118 @@ fn tet_cube_runs_ten_thousand_device_steps_without_fallback() {
     }
 }
 
+/// Damped cloth and a damped tet cube (#628): step on the device with zero
+/// fallbacks, track the CPU on the first step and over 180 steps, keep pins
+/// exact, and actually damp relative motion (negative control against an
+/// undamped CPU run, so a silently dropped damping term cannot pass).
+#[test]
+fn damped_cloth_and_tet_run_on_device_with_long_trajectory() {
+    let Some((device, queue)) =
+        device_or_skip("damped_cloth_and_tet_run_on_device_with_long_trajectory")
+    else {
+        return;
+    };
+    let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    // Free hanging cloth + free tet cube (no floor contacts), so the tet's
+    // undamped horizontal velocity is pure ballistic motion (`vx = 2 m/s`).
+    let mut cloth_desc = ClothDesc::new(Vec3::new(-0.4, 2.0, 0.0), 10, 10);
+    cloth_desc.spacing = 0.1;
+    cloth_desc.bending = 0.05;
+    cloth_desc.pin = ClothPin::TopRow;
+    let mut cloth = DeformableBody::cloth_grid(cloth_desc);
+    cloth.damping = 2.5;
+    for particle in 0..cloth.particle_count() {
+        cloth.set_velocity(particle, Vec3::new(0.8, 0.0, 0.2));
+    }
+    let cloth_handle = cpu.add_deformable(cloth);
+
+    let tet_desc = TetDesc::new(Vec3::new(1.2, 0.4, 0.0), 0.4, 2);
+    let mut tet = DeformableBody::tet_cube(tet_desc);
+    tet.damping = 3.0;
+    for particle in 0..tet.particle_count() {
+        tet.set_velocity(particle, Vec3::new(2.0, 0.0, 0.0));
+    }
+    let tet_handle = cpu.add_deformable(tet);
+
+    // Undamped control twin: proves damping terms execute on the device path.
+    let mut undamped_cpu = cpu.clone();
+    undamped_cpu
+        .deformable_mut(tet_handle)
+        .expect("tet body")
+        .damping = 0.0;
+
+    let mut gpu = cpu.clone();
+    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(
+        WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 1024, 64, 400_000)
+            .expect("multi solver"),
+    )));
+    for step in 0..180 {
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+        if step < 60 {
+            undamped_cpu.step(1.0 / 60.0);
+        }
+        if step == 0 {
+            assert_particles_track(&cpu, &gpu, cloth_handle, 0.01);
+            assert_particles_track(&cpu, &gpu, tet_handle, 0.01);
+        }
+    }
+    assert_eq!(
+        gpu.gpu_fallback_steps(),
+        0,
+        "damped cloth and tet must stay on device, fell back with {:?}",
+        gpu.gpu_last_fallback_reason()
+    );
+    for handle in [cloth_handle, tet_handle] {
+        let c = cpu.deformable(handle).expect("cpu body");
+        let g = gpu.deformable(handle).expect("gpu body");
+        assert!(
+            g.positions().iter().all(|p| p.is_finite())
+                && g.velocities().iter().all(|v| v.is_finite()),
+            "device damped body went non-finite"
+        );
+        let (c_pos, g_pos) = (c.positions(), g.positions());
+        let drift = c_pos
+            .iter()
+            .zip(&g_pos)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0f32, f32::max);
+        eprintln!("damped body {handle:?}: max drift over 180 steps = {drift} m");
+        // Cloth Gauss-Seidel order differs between colour and CPU sweeps, so
+        // 0.25 m is a blow-up guard (measured 0.082 m on Metal). The free tet
+        // matches tightly and gets a 0.005 m bound (measured ~1e-5 m).
+        let limit = if handle == cloth_handle { 0.25 } else { 0.005 };
+        assert!(drift < limit, "damped body drifted {drift} m from CPU");
+    }
+    // Negative control on the free-falling (unpinned) tet: after 3 s its
+    // horizontal motion must be strongly damped relative to the undamped CPU
+    // control on BOTH paths.
+    let mean_vx = |engine: &AvbdEngine| {
+        engine
+            .deformable(tet_handle)
+            .expect("tet body")
+            .velocities()
+            .iter()
+            .map(|v| v.x)
+            .sum::<f32>()
+            / engine
+                .deformable(tet_handle)
+                .expect("tet body")
+                .velocities()
+                .len() as f32
+    };
+    let (vx_cpu, vx_gpu, vx_undamped) = (mean_vx(&cpu), mean_vx(&gpu), mean_vx(&undamped_cpu));
+    eprintln!("tet mean vx after 180 steps: cpu {vx_cpu}, gpu {vx_gpu}, undamped {vx_undamped}");
+    assert!(
+        vx_undamped > 1.8,
+        "undamped ballistic control keeps vx near 2 m/s, got {vx_undamped}"
+    );
+    assert!(
+        vx_cpu.abs() < 0.05 * vx_undamped && vx_gpu.abs() < 0.05 * vx_undamped,
+        "mass-proportional damping must bleed horizontal velocity well below the undamped control: cpu {vx_cpu} gpu {vx_gpu} vs undamped {vx_undamped}"
+    );
+}
+
 #[test]
 fn rigid_joint_and_particles_share_the_device_roster() {
     let Some((device, queue)) = device_or_skip("rigid_joint_and_particles_share_the_device_roster")

@@ -81,6 +81,8 @@ impl AvbdEngine {
                             membrane.rest_area;
                         payload[ornis_gpu_avbd::ELEMENT_MEMBRANE_MU as usize] = membrane.mu;
                         payload[ornis_gpu_avbd::ELEMENT_MEMBRANE_LAMBDA as usize] = membrane.lambda;
+                        // Body damping is per particle (`pad[1]` of the system
+                        // record), never duplicated into each incident element.
                         payload[ornis_gpu_avbd::ELEMENT_MEMBRANE_DAMPING as usize] = 0.0;
                         (ornis_gpu_avbd::ELEMENT_KIND_MEMBRANE, MEMBRANE_VERTS)
                     }
