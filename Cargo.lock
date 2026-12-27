@@ -4601,6 +4601,7 @@ dependencies = [
  "ornis-physics-core",
  "ornis-physics-gpu-avbd",
  "ornis-physics-query",
+ "ornis-physics-si",
  "ornis-physics-xpbd",
  "ornis-schedule",
  "ornis-wgpu-backend",
@@ -4675,6 +4676,29 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "ornis-physics-core",
+]
+
+[[package]]
+name = "ornis-physics-si"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "dashmap",
+ "glam",
+ "naga",
+ "ornis-gpu-abi",
+ "ornis-gpu-si",
+ "ornis-macros",
+ "ornis-physics-core",
+ "ornis-physics-gpu-avbd",
+ "ornis-physics-query",
+ "ornis-schedule",
+ "ornis-wgpu-backend",
+ "pollster",
+ "rayon",
+ "rustc-hash 2.1.5",
+ "thiserror 2.0.24",
+ "wgpu",
 ]
 
 [[package]]

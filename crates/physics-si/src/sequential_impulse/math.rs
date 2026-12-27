@@ -268,9 +268,14 @@ pub(crate) fn apply_angular_impulse(bodies: &mut [RigidBody], i: usize, j: usize
 
 /// Rotate a body by a small positional (pseudo) rotation vector, leaving
 /// velocities untouched (NGS-style, cf. apply_positional_impulse).
+#[inline]
+fn rotate_orientation(orientation: Quat, d: Vec3) -> Quat {
+    Quat::from_scaled_axis(d).mul_quat(orientation).normalize()
+}
+
 pub(crate) fn apply_positional_rotation(body: &mut RigidBody, d: Vec3) {
-    if d != Vec3::ZERO {
-        body.orientation = (Quat::from_scaled_axis(d) * body.orientation).normalize();
+    if d.ne(&Vec3::ZERO) {
+        body.orientation = rotate_orientation(body.orientation, d);
     }
 }
 
@@ -290,6 +295,35 @@ pub(crate) fn make_soft(k: f32, cfm: f32) -> f32 {
 
 /// Apply a positional (pseudo) impulse to the body pair: moves positions and
 /// orientations WITHOUT touching real velocities (split impulse / NGS).
+pub(super) fn pair_bodies_mut(
+    bodies: &mut [RigidBody],
+    i: usize,
+    j: usize,
+) -> (&mut RigidBody, &mut RigidBody) {
+    debug_assert!(i != j);
+    let (lo, hi, swapped) = if i < j { (i, j, false) } else { (j, i, true) };
+    let (head, tail) = bodies.split_at_mut(hi);
+    if swapped {
+        (&mut tail[0], &mut head[lo])
+    } else {
+        (&mut head[lo], &mut tail[0])
+    }
+}
+
+fn translate_body_position(body: &mut RigidBody, jp_signed: Vec3) {
+    body.position += jp_signed * body.inv_mass;
+}
+
+fn positional_angular_impulse(body: &RigidBody, jp_signed: Vec3, r: Vec3) -> Vec3 {
+    mul_inv_inertia(body.inertia, body.orientation, r.cross(jp_signed))
+}
+
+fn apply_body_positional_impulse(body: &mut RigidBody, jp_signed: Vec3, r: Vec3) {
+    translate_body_position(body, jp_signed);
+    let d = positional_angular_impulse(body, jp_signed, r);
+    apply_positional_rotation(body, d);
+}
+
 pub(crate) fn apply_positional_impulse(
     bodies: &mut [RigidBody],
     i: usize,
@@ -298,27 +332,9 @@ pub(crate) fn apply_positional_impulse(
     ra: Vec3,
     rb: Vec3,
 ) {
-    debug_assert!(i != j);
-    let (lo, hi, swapped) = if i < j { (i, j, false) } else { (j, i, true) };
-    let (head, tail) = bodies.split_at_mut(hi);
-    let (a, b) = if swapped {
-        (&mut tail[0], &mut head[lo])
-    } else {
-        (&mut head[lo], &mut tail[0])
-    };
-    // `a` is body i, `b` is body j.
-    let (ia, oa) = (a.inertia, a.orientation);
-    let (ib, ob) = (b.inertia, b.orientation);
-    a.position -= jp * a.inv_mass;
-    b.position += jp * b.inv_mass;
-    let da = mul_inv_inertia(ia, oa, ra.cross(-jp));
-    let db = mul_inv_inertia(ib, ob, rb.cross(jp));
-    if da != Vec3::ZERO {
-        a.orientation = (Quat::from_scaled_axis(da) * a.orientation).normalize();
-    }
-    if db != Vec3::ZERO {
-        b.orientation = (Quat::from_scaled_axis(db) * b.orientation).normalize();
-    }
+    let (a, b) = pair_bodies_mut(bodies, i, j);
+    apply_body_positional_impulse(a, -jp, ra);
+    apply_body_positional_impulse(b, jp, rb);
 }
 
 /// Projected block solve for a multi-point normal manifold: commits the

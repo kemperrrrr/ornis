@@ -78,24 +78,39 @@ impl SequentialImpulseEngine {
     /// wake, so teleport overlaps resolved in place keep the old wakefulness
     /// floor, and still needs two steps, so step-one-active pins hold.
     pub(super) fn update_sleep(&mut self, dt: f32) {
-        // Age the post-wake grace first: a wake armed during this step's
-        // substep loop still counts this step as graced.
+        self.age_island_grace();
+        let (quiet, frozen, disturbed) = Self::collect_sleep_flags(self);
+        let island_size = Self::collect_island_sizes(self);
+        let to_sleep = self.advance_sleep_timers(dt, (&quiet, &frozen, &disturbed), &island_size);
+        self.freeze_sleeping_islands(to_sleep);
+    }
+
+    fn age_island_grace(&mut self) {
         for g in self.island_grace.values_mut() {
             *g = g.saturating_sub(1);
         }
         self.island_grace.retain(|_, &mut g| g > 0);
-        let (quiet, frozen, disturbed) = Self::collect_sleep_flags(self);
-        let island_size = Self::collect_island_sizes(self);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn advance_sleep_timers(
+        &mut self,
+        dt: f32,
+        flags: (
+            &FxHashMap<u32, bool>,
+            &FxHashMap<u32, bool>,
+            &FxHashMap<u32, bool>,
+        ),
+        island_size: &FxHashMap<u32, usize>,
+    ) -> Vec<u32> {
+        let (quiet, frozen, disturbed) = flags;
         let mut to_sleep: Vec<u32> = Vec::new();
-        for (root, q) in quiet {
-            let sleep_time =
-                Self::sleep_time_for_size(island_size.get(&root).copied().unwrap_or(1));
+        for (&root, &q) in quiet {
+            let size = island_size.get(&root).copied().unwrap_or(1);
+            let sleep_time = (Self::SLEEP_TIME_BASE + Self::SLEEP_TIME_PER_BODY * size as f32)
+                .clamp(Self::SLEEP_TIME_BASE, Self::SLEEP_TIME_MAX);
             let timer = self.island_timers.entry(root).or_insert(0.0);
             if q {
-                // Frozen islands converge 6x faster; the size scaling is
-                // kept (large islands still need more frozen steps). Only
-                // pristine islands (nothing ever moved) with expired grace
-                // qualify — everything else keeps the legacy rate.
                 let fast = frozen.get(&root).copied().unwrap_or(false)
                     && !disturbed.get(&root).copied().unwrap_or(false)
                     && !self.island_grace.contains_key(&root);
@@ -107,22 +122,17 @@ impl SequentialImpulseEngine {
                 *timer = 0.0;
             }
         }
+        to_sleep
+    }
+
+    fn freeze_sleeping_islands(&mut self, to_sleep: Vec<u32>) {
         if to_sleep.is_empty() {
             return;
         }
-        // Single pass over bodies (was: one full scan per sleeping island —
-        // the 100k settled transition showed a 6.9 s spike there). Same set
-        // of bodies freezes; only the loop shape changed.
         let to_sleep: FxHashSet<u32> = to_sleep.into_iter().collect();
         for h in 0..self.bodies.len() {
             if to_sleep.contains(&self.island[h]) {
                 self.asleep[h] = true;
-                // A sleeping body is STATIC for the solver (Jolt
-                // semantics): zero inverse mass/inertia makes every
-                // impulse and effective-mass computation treat it as
-                // immovable, so a resting contact with an awake body
-                // can never accumulate invisible velocity in the
-                // sleeper and detonate it on wake. Restored on wake.
                 self.bodies[h].sleep_staticify();
             }
         }
@@ -168,29 +178,6 @@ impl SequentialImpulseEngine {
     /// Upper clamp on size-scaled sleep dwell (s).
     const SLEEP_TIME_MAX: f32 = 0.6;
 
-    fn sleep_time_for_size(size: usize) -> f32 {
-        (Self::SLEEP_TIME_BASE + Self::SLEEP_TIME_PER_BODY * size as f32)
-            .clamp(Self::SLEEP_TIME_BASE, Self::SLEEP_TIME_MAX)
-    }
-
-    fn is_body_slow(b: &RigidBody) -> bool {
-        const LIN_SLEEP: f32 = 0.15;
-        const ANG_SLEEP: f32 = 0.15;
-        b.velocity.length() < LIN_SLEEP && b.angular_velocity.length() < ANG_SLEEP
-    }
-
-    /// Numerically stationary: the solver has converged to a fixed point
-    /// (tiled-rest residues sit at ~1e-8 for both axes). The gate alone
-    /// does not protect settling scenes — a fast-settling box still drifts
-    /// ~1e-4 after converging below it, which would move the frozen point —
-    /// so the fast track additionally requires a pristine island (see
-    /// `body_moved`): anything that ever moved keeps the legacy timers
-    /// bit-exactly.
-    fn is_body_frozen(b: &RigidBody) -> bool {
-        const FROZEN_EPS: f32 = 1e-5;
-        b.velocity.length() < FROZEN_EPS && b.angular_velocity.length() < FROZEN_EPS
-    }
-
     /// Per-island quiet, frozen and disturbed flags. `quiet`/`frozen` are
     /// ANDs over the members (see [`Self::is_body_slow`] and
     /// [`Self::is_body_frozen`]); `disturbed` is the OR over the monotonic
@@ -206,29 +193,32 @@ impl SequentialImpulseEngine {
         FxHashMap<u32, bool>,
         FxHashMap<u32, bool>,
     ) {
+        const LIN_SLEEP: f32 = 0.15;
+        const ANG_SLEEP: f32 = 0.15;
+        const FROZEN_EPS: f32 = 1e-5;
         let mut quiet: FxHashMap<u32, bool> = FxHashMap::default();
         let mut frozen: FxHashMap<u32, bool> = FxHashMap::default();
         let mut disturbed: FxHashMap<u32, bool> = FxHashMap::default();
         for h in 0..engine.bodies.len() {
-            if engine.island[h] == u32::MAX || engine.asleep[h] {
+            let root = engine.island[h];
+            if root == u32::MAX || engine.asleep[h] {
                 continue;
             }
-            let still = Self::is_body_frozen(&engine.bodies[h]);
+            let v_len = engine.bodies[h].velocity.length();
+            let w_len = engine.bodies[h].angular_velocity.length();
+            let still = v_len < FROZEN_EPS && w_len < FROZEN_EPS;
             if !still {
                 engine.body_moved[h] = true;
             }
-            let slow = still || Self::is_body_slow(&engine.bodies[h]);
-            quiet
-                .entry(engine.island[h])
-                .and_modify(|q| *q &= slow)
-                .or_insert(slow);
+            let slow = still || (v_len < LIN_SLEEP && w_len < ANG_SLEEP);
+            let moved = engine.body_moved[h];
+            quiet.entry(root).and_modify(|q| *q &= slow).or_insert(slow);
             frozen
-                .entry(engine.island[h])
+                .entry(root)
                 .and_modify(|q| *q &= still)
                 .or_insert(still);
-            let moved = engine.body_moved[h];
             disturbed
-                .entry(engine.island[h])
+                .entry(root)
                 .and_modify(|q| *q |= moved)
                 .or_insert(moved);
         }
@@ -373,79 +363,50 @@ impl SequentialImpulseEngine {
 
     /// Dispatch the island velocity solves (via the scheduler when wide
     /// enough), scatter bodies back, and merge warm caches.
-    pub(super) fn dispatch_islands_velocity(
-        &mut self,
-        islands: &mut [IslandWork],
-        gate: RestitutionGate,
-        sub_dt: f32,
-        dt: f32,
-    ) {
+    fn island_dispatch_mode(islands: &[IslandWork]) -> Dispatch {
         const PAR_MIN_ISLANDS: usize = 2;
         const PAR_MIN_MANIFOLDS: usize = 24;
-        if islands.is_empty() {
-            return;
-        }
-        let mode = Dispatch::from(
+        Dispatch::from(
             islands.len() >= PAR_MIN_ISLANDS
                 && islands.iter().map(|i| i.manifolds.len()).sum::<usize>() >= PAR_MIN_MANIFOLDS,
-        );
-        let warm_in = &self.warm_impulses;
-        let base_iters = self.velocity_iterations;
-        // Overrides force the scalar solver; a no-op hook keeps `wide_solver`.
-        let path = velocity_solve_path(self.wide_solver, islands);
-        // per-island adaptive iters: precompute outside the dispatched closure
-        // so we don't borrow `self` inside it (borrow checker). Tall-stack
-        // islands never scale below the full base budget (the resting
-        // downscale starves O(depth) support propagation) plus one sweep
-        // per chain level above the gate, capped — see `stack_velocity_iters`.
-        // High mass ratios additionally scale the budget with the ratio: GS
-        // moves the heavy side by only m_light/m_heavy per sweep, so the
-        // base count cannot rebuild the chain load (see `HARD_RATIO_MIN`).
-        let iters_per_island: Vec<u32> = islands
+        )
+    }
+
+    fn island_velocity_iters(&self, isl: &IslandWork, dt: f32, base_iters: u32) -> u32 {
+        let max_speed = isl
+            .bodies
             .iter()
-            .map(|isl| {
-                let max_speed = isl
-                    .bodies
-                    .iter()
-                    .filter(|b| b.body_type == BodyType::Dynamic)
-                    .map(|b| b.velocity.length().max(b.angular_velocity.length()))
-                    .fold(0.0f32, f32::max);
-                let max_pen = isl
-                    .manifolds
-                    .iter()
-                    .flat_map(|m| m.points[..m.point_count].iter().map(|p| p.penetration))
-                    .fold(0.0f32, f32::max);
-                let adaptive =
-                    self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters);
-                let ratio = super::contacts::island_mass_ratio(&isl.bodies);
-                let mut iters = adaptive;
-                if super::contacts::stack_path_for_island(isl.manifolds.len()) {
-                    iters = iters.max(super::contacts::stack_velocity_iters(
-                        base_iters,
-                        isl.manifolds.len(),
-                    ));
-                }
-                iters.max(super::contacts::ratio_velocity_iters(base_iters, ratio))
-            })
-            .collect();
-        Self::dispatch_islands(islands, mode, |idx, isl| {
-            let iters = iters_per_island[idx];
-            let (states, warm) = Self::solve_island_velocity(
-                &mut isl.bodies,
-                &isl.manifolds,
-                &isl.keys,
-                warm_in,
-                iters,
-                gate,
-                sub_dt,
-                path,
-                &isl.hook,
-            );
-            isl.states = states;
-            isl.warm = warm;
-        });
+            .filter(|b| b.body_type == BodyType::Dynamic)
+            .map(|b| b.velocity.length().max(b.angular_velocity.length()))
+            .fold(0.0f32, f32::max);
+        let max_pen = isl
+            .manifolds
+            .iter()
+            .flat_map(|m| m.points[..m.point_count].iter().map(|p| p.penetration))
+            .fold(0.0f32, f32::max);
+        let adaptive = self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters);
+        let ratio = super::contacts::island_mass_ratio(&isl.bodies);
+        let stack_iters = if super::contacts::stack_path_for_island(isl.manifolds.len()) {
+            super::contacts::stack_velocity_iters(base_iters, isl.manifolds.len())
+        } else {
+            0
+        };
+        adaptive
+            .max(stack_iters)
+            .max(super::contacts::ratio_velocity_iters(base_iters, ratio))
+    }
+
+    fn compute_island_iters_list(&self, islands: &[IslandWork], dt: f32) -> Vec<u32> {
+        let base_iters = self.velocity_iterations;
+        islands
+            .iter()
+            .map(|isl| self.island_velocity_iters(isl, dt, base_iters))
+            .collect()
+    }
+
+    fn scatter_island_velocities(&mut self, islands: &[IslandWork]) {
         let mut next: WarmCache = FxHashMap::default();
-        for isl in islands.iter() {
+        for isl in islands {
             for (l, &g) in isl.body_idx.iter().enumerate() {
                 if self.bodies[g].body_type == BodyType::Dynamic {
                     self.bodies[g] = isl.bodies[l].clone();
@@ -454,6 +415,35 @@ impl SequentialImpulseEngine {
             next.extend(isl.warm.iter().map(|(k, v)| (*k, *v)));
         }
         self.warm_impulses = next;
+    }
+
+    pub(super) fn dispatch_islands_velocity(
+        &mut self,
+        islands: &mut [IslandWork],
+        gate: RestitutionGate,
+        sub_dt: f32,
+        dt: f32,
+    ) {
+        let mode = Self::island_dispatch_mode(islands);
+        let path = velocity_solve_path(self.wide_solver, islands);
+        let iters_per_island = self.compute_island_iters_list(islands, dt);
+        let warm_in = &self.warm_impulses;
+        Self::dispatch_islands(islands, mode, |idx, isl| {
+            let (states, warm) = Self::solve_island_velocity(
+                &mut isl.bodies,
+                &isl.manifolds,
+                &isl.keys,
+                warm_in,
+                iters_per_island[idx],
+                gate,
+                sub_dt,
+                path,
+                &isl.hook,
+            );
+            isl.states = states;
+            isl.warm = warm;
+        });
+        self.scatter_island_velocities(islands);
     }
 }
 

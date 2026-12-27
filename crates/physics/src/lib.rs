@@ -87,18 +87,18 @@ pub mod particle_colliders;
 pub mod planar;
 /// Rapier-style read-only scene queries (ray / point / AABB / shape casts).
 pub mod query_pipeline;
-/// Sequential-impulse solver internals (Genesis-style `solvers/rigid/` box).
-pub mod sequential_impulse;
 /// Collision shapes with AABB projection and inertia tensors.
 pub use collision::shape;
 /// Trigger overlap event types emitted by the sequential-impulse physics engine.
 pub use ornis_physics_core::trigger;
+/// Sequential-impulse solver internals (Genesis-style `solvers/rigid/` box).
+pub use ornis_physics_si::sequential_impulse;
+/// SIMD-wide solver for single-point contact batches.
+pub use ornis_physics_si::wide;
 /// Deformable bodies (PLAN B2/D1): particles and distance topologies.
 pub use ornis_physics_xpbd::soft;
 /// Render-only tube soup for rope/chain soft bodies (PLAN B2/D1 leftover #3).
 pub use ornis_physics_xpbd::soft_render;
-/// SIMD-wide solver for single-point contact batches.
-pub mod wide;
 /// XPBD rigid-body engine: standalone [`engine::PhysicsEngine`]
 /// implementation (Small-Steps substepping over compliant constraints).
 pub use ornis_physics_xpbd::xpbd;
@@ -107,7 +107,7 @@ use migration::{JointSnapshot, SceneSnapshot};
 use split::{SplitBody, SplitJoint, SplitOwner, SplitState};
 // Internal paths kept stable after the `collision/` move: `broadphase` and
 // `broadphase_tree` were (and stay) crate-private, reachable as before.
-pub(crate) use collision::{broadphase, broadphase_tree};
+pub(crate) use collision::broadphase;
 
 pub use articulated::{BaseJoint, FeatherstoneEngine};
 pub use avbd::AvbdEngine;
@@ -1019,7 +1019,7 @@ impl Engine {
                 detail: "world snapshots need SolverKind::SequentialImpulse in v1".to_string(),
             });
         };
-        let mut snap = e.capture_world_snapshot()?;
+        let mut snap = crate::snapshot::capture_si_world_snapshot(e)?;
         // Stash first, then the inner queues the engine capture already
         // cloned (empty post-step by invariant): the same order the
         // `drain_*` methods serve.
@@ -1095,7 +1095,9 @@ impl Engine {
         let mut inner_snap = snap.clone();
         inner_snap.soft_bodies.clear();
         match &mut next.inner {
-            EngineInner::SequentialImpulse(e) => e.restore_world(&inner_snap)?,
+            EngineInner::SequentialImpulse(e) => {
+                crate::snapshot::restore_si_world_snapshot(e, &inner_snap)?
+            }
             EngineInner::Avbd(_) | EngineInner::Xpbd(_) => unreachable!("just built SI"),
         }
         next.contact_events = snap.pending_contacts.iter().map(|e| e.to_event()).collect();

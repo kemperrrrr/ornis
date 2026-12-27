@@ -43,13 +43,13 @@ const MAX_ROT_PER_CCD_SLICE: f32 = std::f32::consts::FRAC_PI_6;
 const MAX_CCD_SLICES: usize = 16;
 /// Default sweep budget (Rapier `max_ccd_substeps` analog): matches the
 /// legacy fixed 32-iteration CA loop, so default scenes are bit-identical.
-pub(crate) const DEFAULT_MAX_CCD_SUBSTEPS: usize = 32;
+pub const DEFAULT_MAX_CCD_SUBSTEPS: usize = 32;
 /// Explicit BVH walk stack for mesh raycasts (same depth as distance).
 /// Midpoint / half-span scale for CCD and heightfield grid math.
 const HALF: f32 = 0.5;
 
 /// P5 compat: compound raycast — minimum over children, each queried in
-pub(crate) use ornis_physics_core::collision::raycast::{raycast_body_hit, raycast_shape_hit};
+pub use ornis_physics_core::collision::raycast::{raycast_body_hit, raycast_shape_hit};
 
 /// Candidate returned by the linear or angular continuous collision query.
 pub struct ContinuousHit {
@@ -74,7 +74,7 @@ impl ContinuousHit {
     }
 }
 
-pub(crate) fn shape_min_dimension(shape: &Shape) -> f32 {
+fn primitive_min_dimension(shape: &Shape) -> f32 {
     match shape {
         Shape::Sphere { radius } => *radius,
         Shape::Box { half_extents } => half_extents.min_element(),
@@ -83,7 +83,6 @@ pub(crate) fn shape_min_dimension(shape: &Shape) -> f32 {
             radius,
             half_height,
         } => radius.min(*half_height),
-        // The apex is a point: arm CCD early (half the box rule).
         Shape::Cone {
             radius,
             half_height,
@@ -91,23 +90,34 @@ pub(crate) fn shape_min_dimension(shape: &Shape) -> f32 {
         Shape::ConvexHull(hull) => HALF * hull.min_extent(),
         Shape::Heightfield(hf) => HALF * hf.cell(),
         Shape::TriMesh(mesh) => HALF * mesh.min_feature(),
-        // P5 compat: thinnest child wins (empty unions never sweep); the
-        // rounded gate is the tighter of the inner gate and the skin
-        // diameter (conservative: extra sweeps, never tunneling);
-        // half-spaces are static-only and never sweep as movers.
-        Shape::Compound { shapes } => shapes
-            .iter()
-            .map(|(child, _)| shape_min_dimension(child))
-            .fold(f32::INFINITY, f32::min),
-        Shape::Round {
-            inner,
-            border_radius,
-        } => shape_min_dimension(inner).min(border_radius.max(0.0) * 2.0),
-        Shape::HalfSpace { .. } => f32::INFINITY,
+        Shape::HalfSpace { .. } | Shape::Compound { .. } | Shape::Round { .. } => f32::INFINITY,
     }
 }
 
-fn shape_max_radius(shape: &Shape) -> f32 {
+fn round_min_dimension(inner_dim: f32, border_radius: f32) -> f32 {
+    inner_dim.min(border_radius.max(0.0) * 2.0)
+}
+
+fn compound_min_dimension(shapes: &[(Shape, crate::shape::Pose)]) -> f32 {
+    let mut best = f32::INFINITY;
+    for (child, _) in shapes {
+        best = best.min(shape_min_dimension(child));
+    }
+    best
+}
+
+pub fn shape_min_dimension(shape: &Shape) -> f32 {
+    match shape {
+        Shape::Compound { shapes } => compound_min_dimension(shapes),
+        Shape::Round {
+            inner,
+            border_radius,
+        } => round_min_dimension(shape_min_dimension(inner), *border_radius),
+        _ => primitive_min_dimension(shape),
+    }
+}
+
+fn primitive_max_radius(shape: &Shape) -> f32 {
     match shape {
         Shape::Sphere { radius } => *radius,
         Shape::Box { half_extents } => half_extents.length(),
@@ -118,8 +128,8 @@ fn shape_max_radius(shape: &Shape) -> f32 {
         Shape::Cylinder {
             radius,
             half_height,
-        } => (radius * radius + half_height * half_height).sqrt(),
-        Shape::Cone {
+        }
+        | Shape::Cone {
             radius,
             half_height,
         } => (radius * radius + half_height * half_height).sqrt(),
@@ -130,23 +140,38 @@ fn shape_max_radius(shape: &Shape) -> f32 {
             .fold(0.0f32, f32::max),
         Shape::Heightfield(hf) => hf.local_extents().length() + hf.local_center().length(),
         Shape::TriMesh(mesh) => mesh.bound_radius(),
-        // P5 compat: worst child radius plus its offset (empty unions span
-        // nothing); rounded shapes grow by the skin. Half-spaces use a
-        // large FINITE stand-in (not infinity: the angular CCD bound
-        // multiplies by the angle, and `inf * 0.0` is NaN — the travel
-        // gates still always skip them, see `shape_min_dimension`).
-        Shape::Compound { shapes } => {
-            let mut bound = 0.0f32;
-            for (child, pose) in shapes {
-                bound = bound.max(shape_max_radius(child) + pose.position.length());
-            }
-            bound
-        }
+        Shape::HalfSpace { .. } => f32::MAX,
+        Shape::Compound { .. } | Shape::Round { .. } => 0.0,
+    }
+}
+
+fn compound_child_radius(child_r: f32, pos: Vec3) -> f32 {
+    child_r + pos.length()
+}
+
+fn compound_max_radius(shapes: &[(Shape, crate::shape::Pose)]) -> f32 {
+    let mut best = 0.0f32;
+    for (child, pose) in shapes {
+        best = best.max(compound_child_radius(
+            shape_max_radius(child),
+            pose.position,
+        ));
+    }
+    best
+}
+
+fn round_max_radius(inner_r: f32, border_radius: f32) -> f32 {
+    inner_r + border_radius.max(0.0)
+}
+
+fn shape_max_radius(shape: &Shape) -> f32 {
+    match shape {
+        Shape::Compound { shapes } => compound_max_radius(shapes),
         Shape::Round {
             inner,
             border_radius,
-        } => shape_max_radius(inner) + border_radius.max(0.0),
-        Shape::HalfSpace { .. } => f32::MAX,
+        } => round_max_radius(shape_max_radius(inner), *border_radius),
+        _ => primitive_max_radius(shape),
     }
 }
 
@@ -155,12 +180,15 @@ fn shape_rotation_sensitive(shape: &Shape) -> bool {
 }
 
 /// Orientation at a fraction of the current substep's angular motion.
-pub(crate) fn swept_orientation(body: &RigidBody, sub_dt: f32, fraction: f32) -> Quat {
-    (Quat::from_scaled_axis(body.angular_velocity * (sub_dt * fraction)) * body.orientation)
-        .normalize()
+fn swept_spin(omega: Vec3, sub_dt: f32, fraction: f32) -> Vec3 {
+    omega * (sub_dt * fraction)
 }
 
-/// Exact shape distance at a pose on the combined linear/angular sweep.
+pub fn swept_orientation(body: &RigidBody, sub_dt: f32, fraction: f32) -> Quat {
+    let dq = Quat::from_scaled_axis(swept_spin(body.angular_velocity, sub_dt, fraction));
+    dq.mul_quat(body.orientation).normalize()
+}
+
 fn swept_distance(
     body: &RigidBody,
     target: distance::ShapeRef<'_>,
@@ -171,26 +199,15 @@ fn swept_distance(
     distance::shape_distance(
         distance::ShapeRef {
             shape: &body.shape,
-            pos: body.position + displacement * fraction,
+            pos: swept_position(body, displacement, fraction),
             rot: swept_orientation(body, sub_dt, fraction),
         },
         target,
     )
 }
 
-/// Conservative overlap predicate for a swept pose. OBB pairs use SAT because
-/// the generic OBB distance oracle is unsigned while overlapping boxes need a
-/// signed contact decision; the other pairs use their analytic signed distance.
-fn swept_shape_overlaps(
-    body: &RigidBody,
-    target: distance::ShapeRef<'_>,
-    displacement: Vec3,
-    sub_dt: f32,
-    fraction: f32,
-) -> bool {
-    let position = body.position + displacement * fraction;
-    let orientation = swept_orientation(body, sub_dt, fraction);
-    match (&body.shape, target.shape) {
+fn shapes_overlap_at_pose(mover: distance::ShapeRef<'_>, target: distance::ShapeRef<'_>) -> bool {
+    match (mover.shape, target.shape) {
         (
             Shape::Box {
                 half_extents: half_a,
@@ -199,27 +216,32 @@ fn swept_shape_overlaps(
                 half_extents: half_b,
             },
         ) => obb_sat(
-            position,
+            mover.pos,
             *half_a,
-            orientation,
+            mover.rot,
             target.pos,
             *half_b,
             target.rot,
             OVERLAP_EPS,
         )
         .is_some(),
-        _ => {
-            let distance = distance::shape_distance(
-                distance::ShapeRef {
-                    shape: &body.shape,
-                    pos: position,
-                    rot: orientation,
-                },
-                target,
-            );
-            distance.dist <= OVERLAP_EPS
-        }
+        _ => distance::shape_distance(mover, target).dist <= OVERLAP_EPS,
     }
+}
+
+fn swept_shape_overlaps(
+    body: &RigidBody,
+    target: distance::ShapeRef<'_>,
+    displacement: Vec3,
+    sub_dt: f32,
+    fraction: f32,
+) -> bool {
+    let mover = distance::ShapeRef {
+        shape: &body.shape,
+        pos: swept_position(body, displacement, fraction),
+        rot: swept_orientation(body, sub_dt, fraction),
+    };
+    shapes_overlap_at_pose(mover, target)
 }
 
 /// Signed separation between a mover at `mover_pos` (frozen orientation
@@ -408,7 +430,7 @@ pub fn remove_angular_approach(
 /// zero. Two awake dynamics share `J = -bounce * vn / (inv_m + inv_t)`
 /// with `vn = (v_mover - v_target) · normal`, so the pair's momentum is
 /// unchanged. Kinematic velocity is not folded into the static-path `vn`.
-pub(crate) fn linear_ccd_deltas(
+pub fn linear_ccd_deltas(
     mover: (Vec3, f32),
     target: (Vec3, f32),
     normal: Vec3,
@@ -477,20 +499,29 @@ pub fn ccd_impact_velocity(
     (new_velocity, new_omega)
 }
 
-fn find_linear_continuous_hit(
-    bodies: &[RigidBody],
-    mover_index: usize,
+fn linear_ccd_gated_length(
+    body: &RigidBody,
     displacement: Vec3,
-) -> Option<ContinuousHit> {
-    let body = &bodies[mover_index];
+    min_dimension: f32,
+) -> Option<f32> {
     if body.is_trigger {
         return None;
     }
     let length = displacement.length();
-    let min_dimension = shape_min_dimension(&body.shape);
     if length <= CCD_TRAVEL_GATE_FRACTION * min_dimension {
-        return None;
+        None
+    } else {
+        Some(length)
     }
+}
+
+fn cast_linear_against_bodies(
+    bodies: &[RigidBody],
+    mover_index: usize,
+    displacement: Vec3,
+    length: f32,
+) -> Option<ContinuousHit> {
+    let body = &bodies[mover_index];
     let mover_layer = body.collision_layer;
     let mover_mask = body.collision_mask;
     let mover = distance::ShapeRef {
@@ -524,6 +555,16 @@ fn find_linear_continuous_hit(
         kind: HitKind::Linear,
         contact: None,
     })
+}
+
+fn find_linear_continuous_hit(
+    bodies: &[RigidBody],
+    mover_index: usize,
+    displacement: Vec3,
+) -> Option<ContinuousHit> {
+    let min_dimension = shape_min_dimension(&bodies[mover_index].shape);
+    let length = linear_ccd_gated_length(&bodies[mover_index], displacement, min_dimension)?;
+    cast_linear_against_bodies(bodies, mover_index, displacement, length)
 }
 
 /// Outcome of one budgeted angular sweep against one target.
@@ -567,6 +608,222 @@ enum AngularSweep {
 /// single-slice path is bit-identical to it. The binary refine stays as
 /// the fallback precision stage inside the bracketing slice. `max_iters`
 /// of `0` disables the sweep (explicit off, never counted as a cap).
+struct AngularSweepCtx<'a> {
+    body: &'a RigidBody,
+    target: distance::ShapeRef<'a>,
+    displacement: Vec3,
+    sub_dt: f32,
+    span: f32,
+}
+
+fn compute_angular_sweep_params(
+    body: &RigidBody,
+    displacement: Vec3,
+    sub_dt: f32,
+    max_iters: usize,
+    max_radius: f32,
+) -> Option<(f32, usize)> {
+    let angle = (body.angular_velocity * sub_dt).length();
+    let span = displacement.length() + max_radius * angle;
+    if span < MIN_SEGMENT_LENGTH || max_iters == 0 {
+        return None;
+    }
+    let slices = ((angle / MAX_ROT_PER_CCD_SLICE).ceil() as usize)
+        .clamp(1, MAX_CCD_SLICES)
+        .min(max_iters);
+    Some((span, slices))
+}
+
+fn angular_sweep_params(
+    body: &RigidBody,
+    displacement: Vec3,
+    sub_dt: f32,
+    max_iters: usize,
+) -> Option<(f32, usize)> {
+    let max_radius = shape_max_radius(&body.shape);
+    compute_angular_sweep_params(body, displacement, sub_dt, max_iters, max_radius)
+}
+
+fn bracket_midpoint(low: f32, high: f32) -> f32 {
+    (low + high) * HALF
+}
+
+fn update_angular_bracket(overlaps: bool, mid: f32, low: &mut f32, high: &mut f32) {
+    if overlaps {
+        *high = mid;
+    } else {
+        *low = mid;
+    }
+}
+
+fn refine_angular_bracket(ctx: &AngularSweepCtx<'_>, mut low: f32, mut high: f32) -> f32 {
+    for _ in 0..BINARY_REFINE_ITERS {
+        let mid = bracket_midpoint(low, high);
+        let overlaps =
+            swept_shape_overlaps(ctx.body, ctx.target, ctx.displacement, ctx.sub_dt, mid);
+        update_angular_bracket(overlaps, mid, &mut low, &mut high);
+    }
+    high
+}
+
+fn is_gap_clear(dist: f32, span: f32, f: f32, slice_end: f32) -> bool {
+    let gap = dist - ANGULAR_CCD_TOUCH * HALF;
+    gap > span * (slice_end - f)
+}
+
+fn slice_head_is_clear(ctx: &AngularSweepCtx<'_>, f: f32, slice_end: f32) -> bool {
+    let d = swept_distance(ctx.body, ctx.target, ctx.displacement, ctx.sub_dt, f);
+    is_gap_clear(d.dist, ctx.span, f, slice_end)
+}
+
+enum ProbeStep {
+    Advance(f32),
+    TouchProbe(f32),
+    Miss,
+}
+
+fn classify_probe_distance(dist: f32, span: f32, f: f32, slice_end: f32) -> ProbeStep {
+    let gap = dist - ANGULAR_CCD_TOUCH * HALF;
+    if gap <= 0.0 {
+        return ProbeStep::TouchProbe((f + CA_FRACTION_EPS).min(slice_end));
+    }
+    let room = slice_end - f;
+    let step = (gap / span).clamp(CA_FRACTION_EPS, room.max(CA_FRACTION_EPS));
+    let next_f = f + step;
+    if next_f <= f {
+        ProbeStep::Miss
+    } else {
+        ProbeStep::Advance(next_f)
+    }
+}
+
+fn resolve_overlap_at_probe(ctx: &AngularSweepCtx<'_>, f: f32, prev_f: f32) -> AngularSweep {
+    if f <= 0.0 {
+        AngularSweep::Miss
+    } else {
+        AngularSweep::Hit(refine_angular_bracket(ctx, prev_f, f))
+    }
+}
+
+fn resolve_touch_probe(ctx: &AngularSweepCtx<'_>, next: f32) -> AngularSweep {
+    if swept_shape_overlaps(ctx.body, ctx.target, ctx.displacement, ctx.sub_dt, next) {
+        AngularSweep::Hit(next)
+    } else {
+        AngularSweep::Miss
+    }
+}
+
+fn step_angular_probe(
+    ctx: &AngularSweepCtx<'_>,
+    f: f32,
+    prev_f: f32,
+    slice_end: f32,
+) -> Result<f32, AngularSweep> {
+    if swept_shape_overlaps(ctx.body, ctx.target, ctx.displacement, ctx.sub_dt, f) {
+        return Err(resolve_overlap_at_probe(ctx, f, prev_f));
+    }
+    let d = swept_distance(ctx.body, ctx.target, ctx.displacement, ctx.sub_dt, f);
+    match classify_probe_distance(d.dist, ctx.span, f, slice_end) {
+        ProbeStep::Advance(next_f) => Ok(next_f),
+        ProbeStep::TouchProbe(next) => Err(resolve_touch_probe(ctx, next)),
+        ProbeStep::Miss => Err(AngularSweep::Miss),
+    }
+}
+
+fn capped_sweep_outcome(f: f32) -> AngularSweep {
+    AngularSweep::Capped(f.clamp(CA_FRACTION_EPS, 1.0))
+}
+
+fn check_slice_head(
+    ctx: &AngularSweepCtx<'_>,
+    slice_end: f32,
+    f: &mut f32,
+    prev_f: &mut f32,
+    remaining: usize,
+) -> Option<Result<(), AngularSweep>> {
+    if *f >= slice_end {
+        return Some(Ok(()));
+    }
+    if remaining == 0 {
+        return Some(Err(capped_sweep_outcome(*f)));
+    }
+    if slice_head_is_clear(ctx, *f, slice_end) {
+        *prev_f = *f;
+        *f = slice_end;
+        return Some(Ok(()));
+    }
+    None
+}
+
+fn advance_slice_cursor(next_f: f32, f: &mut f32, prev_f: &mut f32, remaining: &mut usize) {
+    *remaining -= 1;
+    *prev_f = *f;
+    *f = next_f;
+}
+
+fn sweep_angular_slice(
+    ctx: &AngularSweepCtx<'_>,
+    s: usize,
+    slices: usize,
+    f: &mut f32,
+    prev_f: &mut f32,
+    remaining: &mut usize,
+) -> Option<AngularSweep> {
+    let slice_end = slice_end_fraction(s, slices);
+    if let Some(res) = check_slice_head(ctx, slice_end, f, prev_f, *remaining) {
+        return res.err();
+    }
+    while *f < slice_end {
+        if *remaining == 0 {
+            return Some(capped_sweep_outcome(*f));
+        }
+        match step_angular_probe(ctx, *f, *prev_f, slice_end) {
+            Ok(next_f) => advance_slice_cursor(next_f, f, prev_f, remaining),
+            Err(outcome) => return Some(outcome),
+        }
+    }
+    *prev_f = *f;
+    None
+}
+
+fn slice_end_fraction(s: usize, slices: usize) -> f32 {
+    (s as f32 + 1.0) / slices as f32
+}
+
+fn run_angular_slices(ctx: &AngularSweepCtx<'_>, slices: usize, max_iters: usize) -> AngularSweep {
+    let mut remaining = max_iters;
+    let mut f = 0.0f32;
+    let mut prev_f = 0.0f32;
+    for s in 0..slices {
+        if let Some(outcome) =
+            sweep_angular_slice(ctx, s, slices, &mut f, &mut prev_f, &mut remaining)
+        {
+            return outcome;
+        }
+    }
+    AngularSweep::Miss
+}
+
+fn run_budgeted_angular_sweep(
+    body: &RigidBody,
+    target: distance::ShapeRef<'_>,
+    displacement: Vec3,
+    sub_dt: f32,
+    max_iters: usize,
+) -> AngularSweep {
+    let Some((span, slices)) = angular_sweep_params(body, displacement, sub_dt, max_iters) else {
+        return AngularSweep::Miss;
+    };
+    let ctx = AngularSweepCtx {
+        body,
+        target,
+        displacement,
+        sub_dt,
+        span,
+    };
+    run_angular_slices(&ctx, slices, max_iters)
+}
+
 fn first_angular_overlap_fraction_budgeted(
     body: &RigidBody,
     target: distance::ShapeRef<'_>,
@@ -577,97 +834,7 @@ fn first_angular_overlap_fraction_budgeted(
     if swept_shape_overlaps(body, target, displacement, sub_dt, 0.0) {
         return AngularSweep::Miss;
     }
-    let angle = (body.angular_velocity * sub_dt).length();
-    let span = displacement.length() + shape_max_radius(&body.shape) * angle;
-    if span < MIN_SEGMENT_LENGTH || max_iters == 0 {
-        return AngularSweep::Miss;
-    }
-    // Adaptive slice count from the substep rotation: one slice for slow
-    // spins (bit-identical to the legacy single-range loop), more for fast
-    // ones so the per-slice bound stays tight. Never more slices than the
-    // iteration budget (each slice costs at least one oracle call).
-    let slices = ((angle / MAX_ROT_PER_CCD_SLICE).ceil() as usize)
-        .clamp(1, MAX_CCD_SLICES)
-        .min(max_iters);
-    let mut remaining = max_iters;
-    let mut f = 0.0f32;
-    let mut prev_f = 0.0f32;
-    for s in 0..slices {
-        let slice_end = (s as f32 + 1.0) / slices as f32;
-        // Sound skip-ahead over a provably empty slice head: the gap is
-        // `span`-Lipschitz in the fraction (rigid mover, frozen target), so
-        // `gap(f) > span*(slice_end - f)` means no touch is possible before
-        // the slice end. Skips never consume the iteration budget (at most
-        // `MAX_CCD_SLICES` of them, statically bounded); the budget guards
-        // the unbounded CA loop below.
-        // (The slice width must NOT be used as a stepping divisor instead:
-        // it bounds the total variation over the slice, not the rate — a
-        // `gap/local` step could jump over the surface.)
-        if f < slice_end {
-            if remaining == 0 {
-                return AngularSweep::Capped(f.clamp(CA_FRACTION_EPS, 1.0));
-            }
-            let d = swept_distance(body, target, displacement, sub_dt, f);
-            let gap = d.dist - ANGULAR_CCD_TOUCH * HALF;
-            if gap > span * (slice_end - f) {
-                prev_f = f;
-                f = slice_end;
-                continue;
-            }
-        }
-        loop {
-            if f >= slice_end {
-                break;
-            }
-            if remaining == 0 {
-                return AngularSweep::Capped(f.clamp(CA_FRACTION_EPS, 1.0));
-            }
-            if swept_shape_overlaps(body, target, displacement, sub_dt, f) {
-                if f <= 0.0 {
-                    return AngularSweep::Miss;
-                }
-                // Binary refine the bracket [prev_f, f] for sub-sample precision.
-                let mut low = prev_f;
-                let mut high = f;
-                for _ in 0..BINARY_REFINE_ITERS {
-                    let mid = (low + high) * HALF;
-                    if swept_shape_overlaps(body, target, displacement, sub_dt, mid) {
-                        high = mid;
-                    } else {
-                        low = mid;
-                    }
-                }
-                return AngularSweep::Hit(high);
-            }
-            let d = swept_distance(body, target, displacement, sub_dt, f);
-            // `d.dist` is the exact surface gap (positive = separated). Advance
-            // by at most the gap over the worst-case point speed.
-            let gap = d.dist - ANGULAR_CCD_TOUCH * HALF;
-            if gap <= 0.0 {
-                // Numerically touching — treat as overlap at next fraction.
-                let next = (f + CA_FRACTION_EPS).min(slice_end);
-                if swept_shape_overlaps(body, target, displacement, sub_dt, next) {
-                    return AngularSweep::Hit(next);
-                }
-                return AngularSweep::Miss;
-            }
-            // `room.max(EPS)`: advancing past the slice end by < EPS only
-            // moves the next probe onto the boundary (the bracket stays
-            // valid); without the floor `clamp` would panic on `min > max`
-            // a hair before any range end — including 1.0 in the legacy
-            // single-slice loop.
-            let room = slice_end - f;
-            let step = (gap / span).clamp(CA_FRACTION_EPS, room.max(CA_FRACTION_EPS));
-            remaining -= 1;
-            prev_f = f;
-            f += step;
-            if f <= prev_f {
-                return AngularSweep::Miss;
-            }
-        }
-        prev_f = f;
-    }
-    AngularSweep::Miss
+    run_budgeted_angular_sweep(body, target, displacement, sub_dt, max_iters)
 }
 
 /// Fully analytic angular CCD: conservative advancement along the screw
@@ -698,88 +865,169 @@ pub fn find_angular_continuous_hit(
 /// pair — clamp without the TOI precision guarantee). A capped rival that
 /// loses to an earlier clean hit is NOT reported: the applied clamp is
 /// proven then.
-pub(crate) fn find_angular_continuous_hit_with_budget(
+fn check_angular_ccd_gate(
+    body: &RigidBody,
+    displacement: Vec3,
+    sub_dt: f32,
+    max_radius: f32,
+    min_dim: f32,
+) -> bool {
+    let angle = (body.angular_velocity * sub_dt).length();
+    if !body.ccd_enabled && max_radius * angle <= CCD_TRAVEL_GATE_FRACTION * min_dim {
+        return false;
+    }
+    displacement.length() + max_radius * angle >= MIN_SEGMENT_LENGTH
+}
+
+fn is_angular_ccd_candidate(body: &RigidBody) -> bool {
+    !body.is_trigger && shape_rotation_sensitive(&body.shape)
+}
+
+fn should_run_angular_ccd(body: &RigidBody, displacement: Vec3, sub_dt: f32) -> bool {
+    if !is_angular_ccd_candidate(body) {
+        return false;
+    }
+    let max_radius = shape_max_radius(&body.shape);
+    let min_dim = shape_min_dimension(&body.shape);
+    check_angular_ccd_gate(body, displacement, sub_dt, max_radius, min_dim)
+}
+
+fn angular_target_eligible(
+    mover: &RigidBody,
+    mover_index: usize,
+    handle: usize,
+    target: &RigidBody,
+) -> bool {
+    handle != mover_index
+        && !target.is_trigger
+        && (mover.collision_mask & target.collision_layer) != 0
+        && (target.collision_mask & mover.collision_layer) != 0
+}
+
+fn swept_position(body: &RigidBody, displacement: Vec3, fraction: f32) -> Vec3 {
+    body.position + displacement * fraction
+}
+
+fn angular_hit_from_distance(
+    d: distance::Distance,
+    position: Vec3,
+    target_pos: Vec3,
+    handle: usize,
+    fraction: f32,
+) -> ContinuousHit {
+    let fallback = (position - target_pos).normalize_or(Vec3::Y);
+    let normal = (d.point_a - d.point_b).normalize_or(fallback);
+    ContinuousHit {
+        fraction,
+        normal,
+        handle: crate::body::BodyHandle::from(handle),
+        kind: HitKind::Angular,
+        contact: Some(d.point_a),
+    }
+}
+
+fn build_angular_hit(
+    body: &RigidBody,
+    target: &RigidBody,
+    handle: usize,
+    (displacement, sub_dt, fraction): (Vec3, f32, f32),
+) -> ContinuousHit {
+    let target_ref = distance::ShapeRef {
+        shape: &target.shape,
+        pos: target.position,
+        rot: target.orientation,
+    };
+    let d = swept_distance(body, target_ref, displacement, sub_dt, fraction);
+    let position = swept_position(body, displacement, fraction);
+    angular_hit_from_distance(d, position, target.position, handle, fraction)
+}
+
+fn accept_angular_sweep(outcome: AngularSweep, best_fraction: f32) -> Option<(f32, bool)> {
+    let (fraction, capped) = match outcome {
+        AngularSweep::Miss => return None,
+        AngularSweep::Hit(f) => (f, false),
+        AngularSweep::Capped(f) => (f, true),
+    };
+    if fraction >= best_fraction {
+        None
+    } else {
+        Some((fraction, capped))
+    }
+}
+
+fn test_angular_target(
+    body: &RigidBody,
+    target: &RigidBody,
+    handle: usize,
+    (displacement, sub_dt, max_iters): (Vec3, f32, usize),
+    best_fraction: f32,
+) -> Option<(ContinuousHit, bool)> {
+    let target_ref = distance::ShapeRef {
+        shape: &target.shape,
+        pos: target.position,
+        rot: target.orientation,
+    };
+    let outcome =
+        first_angular_overlap_fraction_budgeted(body, target_ref, displacement, sub_dt, max_iters);
+    let (fraction, capped) = accept_angular_sweep(outcome, best_fraction)?;
+    let hit = build_angular_hit(body, target, handle, (displacement, sub_dt, fraction));
+    Some((hit, capped))
+}
+
+fn current_best_fraction(best: &Option<ContinuousHit>) -> f32 {
+    best.as_ref().map_or(f32::INFINITY, |b| b.fraction)
+}
+
+fn step_angular_candidate(
+    body: &RigidBody,
+    mover_index: usize,
+    (handle, target): (usize, &RigidBody),
+    params: (Vec3, f32, usize),
+    best: &mut Option<ContinuousHit>,
+    best_capped: &mut bool,
+) {
+    if !angular_target_eligible(body, mover_index, handle, target) {
+        return;
+    }
+    let limit = current_best_fraction(best);
+    if let Some((hit, capped)) = test_angular_target(body, target, handle, params, limit) {
+        *best = Some(hit);
+        *best_capped = capped;
+    }
+}
+
+fn scan_angular_targets(
+    bodies: &[RigidBody],
+    mover_index: usize,
+    params: (Vec3, f32, usize),
+) -> (Option<ContinuousHit>, bool) {
+    let body = &bodies[mover_index];
+    let mut best: Option<ContinuousHit> = None;
+    let mut best_capped = false;
+    for (handle, target) in bodies.iter().enumerate() {
+        step_angular_candidate(
+            body,
+            mover_index,
+            (handle, target),
+            params,
+            &mut best,
+            &mut best_capped,
+        );
+    }
+    (best, best_capped)
+}
+
+pub fn find_angular_continuous_hit_with_budget(
     bodies: &[RigidBody],
     mover_index: usize,
     displacement: Vec3,
     sub_dt: f32,
     max_iters: usize,
 ) -> (Option<ContinuousHit>, bool) {
-    let body = &bodies[mover_index];
-    if body.is_trigger || !shape_rotation_sensitive(&body.shape) {
+    if !should_run_angular_ccd(&bodies[mover_index], displacement, sub_dt) {
         return (None, false);
     }
-    // Travel gate, mirror of the linear one (`0.5 * min_dimension` on
-    // displacement): rotation alone cannot defeat the discrete phase unless
-    // its fastest surface point moves more than half the thinnest feature
-    // within the substep. Thin bodies arm CCD at small angles (they tunnel
-    // easily); chunky bodies only at large ones — cheaper than a flat angle
-    // for cubes, stricter than one for blades. Bullets bypass the gate and
-    // always sweep (Rapier `ccd_enabled` parity).
-    let angle = (body.angular_velocity * sub_dt).length();
-    if !body.ccd_enabled
-        && shape_max_radius(&body.shape) * angle
-            <= CCD_TRAVEL_GATE_FRACTION * shape_min_dimension(&body.shape)
-    {
-        return (None, false);
-    }
-    let bound = displacement.length() + shape_max_radius(&body.shape) * angle;
-    if bound < MIN_SEGMENT_LENGTH {
-        return (None, false);
-    }
-    let mover_layer = body.collision_layer;
-    let mover_mask = body.collision_mask;
-    let mut best: Option<ContinuousHit> = None;
-    let mut best_capped = false;
-
-    for (handle, target) in bodies.iter().enumerate() {
-        if handle == mover_index
-            || target.is_trigger
-            || mover_mask & target.collision_layer == 0
-            || target.collision_mask & mover_layer == 0
-        {
-            continue;
-        }
-        let target_ref = distance::ShapeRef {
-            shape: &target.shape,
-            pos: target.position,
-            rot: target.orientation,
-        };
-        let (fraction, capped) = match first_angular_overlap_fraction_budgeted(
-            body,
-            target_ref,
-            displacement,
-            sub_dt,
-            max_iters,
-        ) {
-            AngularSweep::Miss => continue,
-            AngularSweep::Hit(f) => (f, false),
-            AngularSweep::Capped(f) => (f, true),
-        };
-        // Earliest fraction wins regardless of proof status (a capped bound
-        // is still a safe lower bound: no crossing happened before it, so
-        // accepting it can only stop early, never tunnel).
-        let earliest = match &best {
-            None => true,
-            Some(b) => fraction < b.fraction,
-        };
-        if !earliest {
-            continue;
-        }
-        let distance = swept_distance(body, target_ref, displacement, sub_dt, fraction);
-        let position = body.position + displacement * fraction;
-        let fallback = (position - target.position).normalize_or(Vec3::Y);
-        let normal = (distance.point_a - distance.point_b).normalize_or(fallback);
-        best = Some(ContinuousHit {
-            fraction,
-            normal,
-            handle: crate::body::BodyHandle::from(handle),
-            kind: HitKind::Angular,
-            contact: Some(distance.point_a),
-        });
-        best_capped = capped;
-    }
-    (best, best_capped)
+    scan_angular_targets(bodies, mover_index, (displacement, sub_dt, max_iters))
 }
 
 fn choose_continuous_hit(
@@ -803,7 +1051,20 @@ fn choose_continuous_hit(
 /// [`find_angular_continuous_hit_with_budget`]). The linear sweep is
 /// unbudgeted (fixed 24-iteration loop, unchanged); a capped angular rival
 /// that loses to an earlier linear hit is not reported.
-pub(crate) fn find_continuous_hit_with_budget(
+fn angular_cap_applies(
+    angular_capped: bool,
+    linear: &Option<ContinuousHit>,
+    angular: &Option<ContinuousHit>,
+) -> bool {
+    angular_capped
+        && match (linear, angular) {
+            (Some(l), Some(a)) => a.fraction < l.fraction,
+            (None, Some(_)) => true,
+            _ => false,
+        }
+}
+
+pub fn find_continuous_hit_with_budget(
     bodies: &[RigidBody],
     mover_index: usize,
     displacement: Vec3,
@@ -818,21 +1079,14 @@ pub(crate) fn find_continuous_hit_with_budget(
         sub_dt,
         max_iters,
     );
-    // The cap flag belongs to the angular candidate: it counts only when
-    // the angular clamp is the one applied (earlier than any linear hit).
-    let capped = angular_capped
-        && match (&linear, &angular) {
-            (Some(l), Some(a)) => a.fraction < l.fraction,
-            (None, Some(_)) => true,
-            _ => false,
-        };
+    let capped = angular_cap_applies(angular_capped, &linear, &angular);
     let hit = choose_continuous_hit(linear, angular);
     (hit, capped)
 }
 
 /// Ray/sphere intersection in the shape's local frame. The returned normal is
 impl SequentialImpulseEngine {
-    pub(crate) fn raycast_body(
+    pub fn raycast_body(
         &self,
         ray: &Ray,
         handle: crate::body::BodyHandle,

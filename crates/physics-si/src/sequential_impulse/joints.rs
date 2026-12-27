@@ -161,11 +161,6 @@ impl SequentialImpulseEngine {
     /// Position stage of the joint solver (split impulse: positions only).
     /// Runs after `integrate_positions`, like Box3D's joint position pass.
     pub(super) fn solve_joints_position(&mut self) {
-        if self.joints.is_empty() {
-            return;
-        }
-        const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
-
         let Self {
             bodies,
             joints,
@@ -173,50 +168,8 @@ impl SequentialImpulseEngine {
             position_iterations,
             ..
         } = self;
-
         for joint in joints.iter_mut() {
-            let (a, b) = (joint.body_a.index(), joint.body_b.index());
-            // Gears are velocity-only (Baumgarte-stabilized, no position
-            // pass — same standing as the velocity-only hinge/slide limits).
-            if matches!(joint.kind, JointKind::Gear { .. }) {
-                continue;
-            }
-            if asleep[a] && asleep[b] {
-                continue;
-            }
-            if !matches!(
-                joint.kind,
-                JointKind::Ball { .. } | JointKind::Revolute { .. } | JointKind::Prismatic { .. }
-            ) {
-                solve_new_joint_position(bodies, joint, a, b, *position_iterations);
-                continue;
-            }
-            let (la, lb) = joint.local_anchors();
-            let align_axes = alignment_axes(&joint.kind);
-            let prism_axis_a = joint.prismatic_axes().map(|(axis_a, _)| axis_a);
-
-            for _ in 0..*position_iterations {
-                let ra = bodies[a].orientation * la;
-                let rb = bodies[b].orientation * lb;
-                let c = (bodies[b].position + rb) - (bodies[a].position + ra);
-                if let Some(axis_a) = prism_axis_a {
-                    // Prismatic: anchor coincidence only across the slide
-                    // (the slide direction is free by design).
-                    let wa = (bodies[a].orientation * axis_a).normalize_or(Vec3::Z);
-                    let t1 = crate::math::tangent_basis(wa).0;
-                    let t2 = wa.cross(t1).normalize_or_zero();
-                    for dir in [t1, t2] {
-                        joint_linear_position_step(bodies, a, b, ra, rb, c.dot(dir), dir);
-                    }
-                } else {
-                    for dir in AXES {
-                        joint_linear_position_step(bodies, a, b, ra, rb, c.dot(dir), dir);
-                    }
-                }
-                if let Some((axis_a, axis_b)) = align_axes {
-                    joint_angular_position_pass(bodies, a, b, axis_a, axis_b);
-                }
-            }
+            solve_single_joint_position(bodies, joint, asleep, *position_iterations);
         }
     }
 
@@ -601,6 +554,20 @@ fn joint_linear_position_step(
 
 /// Angular position correction for a revolute joint: align the two hinge
 /// axes with an inertia-weighted split pseudo-rotation.
+fn hinge_alignment_error_and_basis(
+    qa: Quat,
+    qb: Quat,
+    axis_a: Vec3,
+    axis_b: Vec3,
+) -> (Vec3, [Vec3; 2]) {
+    let wa = (qa * axis_a).normalize_or(Vec3::Z);
+    let wb = (qb * axis_b).normalize_or(Vec3::Z);
+    let e = wa.cross(wb);
+    let t1 = crate::math::tangent_basis(wa).0;
+    let t2 = wa.cross(t1).normalize_or_zero();
+    (e, [t1, t2])
+}
+
 fn joint_angular_position_pass(
     bodies: &mut [RigidBody],
     a: usize,
@@ -608,45 +575,13 @@ fn joint_angular_position_pass(
     axis_a: Vec3,
     axis_b: Vec3,
 ) {
-    // Baumgarte-style, same β/cap policy as contacts.
-    const BETA: f32 = 0.2;
-    const MAX_ANG_CORRECTION: f32 = 0.5;
-    let wa = (bodies[a].orientation * axis_a).normalize_or(Vec3::Z);
-    let wb = (bodies[b].orientation * axis_b).normalize_or(Vec3::Z);
-    // Small-angle misalignment. Rotation aligning wb with wa is δ = −(wa × wb)
-    // (triple product: (wa×wb)×wb = wb·cosθ − wa, i.e. +e would PUSH wb away —
-    // sign matters, a flipped sign turns the correction into an exponential
-    // pump). The error lives in the plane ⟂ wa.
-    let e = wa.cross(wb);
-    let t1 = crate::math::tangent_basis(wa).0;
-    let t2 = wa.cross(t1).normalize_or_zero();
-    for t in [t1, t2] {
-        let err = e.dot(t).clamp(-MAX_ANG_CORRECTION, MAX_ANG_CORRECTION);
-        if err.abs() < POS_CORRECTION_EPS {
-            continue;
-        }
-        let (ba, bb) = (&bodies[a], &bodies[b]);
-        let k_eff = mul_inv_inertia(ba.inertia, ba.orientation, t).dot(t)
-            + mul_inv_inertia(bb.inertia, bb.orientation, t).dot(t);
-        if k_eff < MIN_EFFECTIVE_MASS {
-            continue;
-        }
-        let lambda = -BETA * err / k_eff;
-        // Inertia-weighted split: b rotates toward alignment, a rotates
-        // against it (a static body has I⁻¹ = 0).
-        let da = mul_inv_inertia(ba.inertia, ba.orientation, t * -lambda);
-        let db = mul_inv_inertia(bb.inertia, bb.orientation, t * lambda);
-        // Reborrow mutably after the shared reads above.
-        let (lo, hi, swapped) = if a < b { (a, b, false) } else { (b, a, true) };
-        let (head, tail) = bodies.split_at_mut(hi);
-        let (ma, mb) = if swapped {
-            (&mut tail[0], &mut head[lo])
-        } else {
-            (&mut head[lo], &mut tail[0])
-        };
-        apply_positional_rotation(ma, da);
-        apply_positional_rotation(mb, db);
-    }
+    let (e, axes) = hinge_alignment_error_and_basis(
+        bodies[a].orientation,
+        bodies[b].orientation,
+        axis_a,
+        axis_b,
+    );
+    apply_angular_error_axes(bodies, (a, b), e, &axes);
 }
 
 /// Gear-compatible coordinate of one joint, measured from its assembly
@@ -801,6 +736,206 @@ fn joint_angular_lock_warm_start(
 /// `(qa^-1 * qb) * reference^-1` in the world frame; each lock axis
 /// corrects its own component (Baumgarte-style, same β/cap as the hinge
 /// pass). `axes` selects the locked directions (all three = fixed joint).
+fn apply_angular_positional_pair(bodies: &mut [RigidBody], a: usize, b: usize, da: Vec3, db: Vec3) {
+    let (ma, mb) = super::math::pair_bodies_mut(bodies, a, b);
+    apply_positional_rotation(ma, da);
+    apply_positional_rotation(mb, db);
+}
+
+fn angular_axis_deltas(
+    ba: &RigidBody,
+    bb: &RigidBody,
+    t: Vec3,
+    raw_err: f32,
+) -> Option<(Vec3, Vec3)> {
+    const BETA: f32 = 0.2;
+    const MAX_ANG_CORRECTION: f32 = 0.5;
+    let err = raw_err.clamp(-MAX_ANG_CORRECTION, MAX_ANG_CORRECTION);
+    if err.abs() < POS_CORRECTION_EPS {
+        return None;
+    }
+    let k_eff = mul_inv_inertia(ba.inertia, ba.orientation, t).dot(t)
+        + mul_inv_inertia(bb.inertia, bb.orientation, t).dot(t);
+    if k_eff < MIN_EFFECTIVE_MASS {
+        return None;
+    }
+    let lambda = -BETA * err / k_eff;
+    let da = mul_inv_inertia(ba.inertia, ba.orientation, t * -lambda);
+    let db = mul_inv_inertia(bb.inertia, bb.orientation, t * lambda);
+    Some((da, db))
+}
+
+fn apply_one_angular_error_axis(
+    bodies: &mut [RigidBody],
+    (a, b): (usize, usize),
+    e: Vec3,
+    t: Vec3,
+) {
+    if let Some((da, db)) = angular_axis_deltas(&bodies[a], &bodies[b], t, e.dot(t)) {
+        apply_angular_positional_pair(bodies, a, b, da, db);
+    }
+}
+
+fn apply_angular_error_axes(
+    bodies: &mut [RigidBody],
+    pair: (usize, usize),
+    e: Vec3,
+    axes: &[Vec3],
+) {
+    for &t in axes {
+        apply_one_angular_error_axis(bodies, pair, e, t);
+    }
+}
+
+fn joint_world_levers_and_error(
+    bodies: &[RigidBody],
+    (a, b): (usize, usize),
+    (la, lb): (Vec3, Vec3),
+) -> (Vec3, Vec3, Vec3) {
+    let ra = bodies[a].orientation * la;
+    let rb = bodies[b].orientation * lb;
+    let c = (bodies[b].position + rb) - (bodies[a].position + ra);
+    (ra, rb, c)
+}
+
+fn joint_linear_axes_position_pass(
+    bodies: &mut [RigidBody],
+    (a, b): (usize, usize),
+    (ra, rb): (Vec3, Vec3),
+    e: Vec3,
+    dirs: &[Vec3],
+) {
+    for &dir in dirs {
+        joint_linear_position_step(bodies, a, b, ra, rb, e.dot(dir), dir);
+    }
+}
+
+fn prismatic_position_dirs(qa: Quat, axis_a: Vec3) -> [Vec3; 2] {
+    let wa = (qa * axis_a).normalize_or(Vec3::Z);
+    let t1 = crate::math::tangent_basis(wa).0;
+    let t2 = wa.cross(t1).normalize_or_zero();
+    [t1, t2]
+}
+
+fn solve_classic_linear_step(
+    bodies: &mut [RigidBody],
+    (a, b): (usize, usize),
+    levers: (Vec3, Vec3),
+    c: Vec3,
+    prism_axis_a: Option<Vec3>,
+) {
+    const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
+    match prism_axis_a {
+        Some(axis_a) => {
+            let dirs = prismatic_position_dirs(bodies[a].orientation, axis_a);
+            joint_linear_axes_position_pass(bodies, (a, b), levers, c, &dirs);
+        }
+        None => {
+            joint_linear_axes_position_pass(bodies, (a, b), levers, c, &AXES);
+        }
+    }
+}
+
+fn solve_classic_angular_step(
+    bodies: &mut [RigidBody],
+    (a, b): (usize, usize),
+    align_axes: Option<(Vec3, Vec3)>,
+) {
+    if let Some((axis_a, axis_b)) = align_axes {
+        joint_angular_position_pass(bodies, a, b, axis_a, axis_b);
+    }
+}
+
+fn solve_classic_joint_position_iter(
+    bodies: &mut [RigidBody],
+    pair: (usize, usize),
+    anchors: (Vec3, Vec3),
+    prism_axis_a: Option<Vec3>,
+    align_axes: Option<(Vec3, Vec3)>,
+) {
+    let (ra, rb, c) = joint_world_levers_and_error(bodies, pair, anchors);
+    solve_classic_linear_step(bodies, pair, (ra, rb), c, prism_axis_a);
+    solve_classic_angular_step(bodies, pair, align_axes);
+}
+
+fn solve_classic_joint_position(
+    bodies: &mut [RigidBody],
+    joint: &Joint,
+    pair: (usize, usize),
+    iterations: u32,
+) {
+    let anchors = joint.local_anchors();
+    let align_axes = alignment_axes(&joint.kind);
+    let prism_axis_a = joint.prismatic_axes().map(|(axis_a, _)| axis_a);
+    for _ in 0..iterations {
+        solve_classic_joint_position_iter(bodies, pair, anchors, prism_axis_a, align_axes);
+    }
+}
+
+enum JointPosDispatch {
+    Skip,
+    Classic(usize, usize),
+    Extended(usize, usize),
+}
+
+fn classify_joint_position(joint: &Joint, asleep: &[bool]) -> JointPosDispatch {
+    if matches!(joint.kind, JointKind::Gear { .. }) {
+        return JointPosDispatch::Skip;
+    }
+    let (a, b) = (joint.body_a.index(), joint.body_b.index());
+    if asleep[a] && asleep[b] {
+        return JointPosDispatch::Skip;
+    }
+    if matches!(
+        joint.kind,
+        JointKind::Ball { .. } | JointKind::Revolute { .. } | JointKind::Prismatic { .. }
+    ) {
+        JointPosDispatch::Classic(a, b)
+    } else {
+        JointPosDispatch::Extended(a, b)
+    }
+}
+
+fn solve_single_joint_position(
+    bodies: &mut [RigidBody],
+    joint: &mut Joint,
+    asleep: &[bool],
+    iterations: u32,
+) {
+    match classify_joint_position(joint, asleep) {
+        JointPosDispatch::Skip => {}
+        JointPosDispatch::Classic(a, b) => {
+            solve_classic_joint_position(bodies, joint, (a, b), iterations);
+        }
+        JointPosDispatch::Extended(a, b) => {
+            solve_new_joint_position(bodies, joint, a, b, iterations);
+        }
+    }
+}
+
+fn angular_lock_error_vec(qa: Quat, qb: Quat, reference: Quat) -> Option<Vec3> {
+    let mut q_err = (qa.conjugate() * qb) * reference.conjugate();
+    if q_err.w < 0.0 {
+        q_err = -q_err;
+    }
+    let angle = 2.0 * q_err.xyz().length().atan2(q_err.w);
+    if angle < POS_CORRECTION_EPS {
+        return None;
+    }
+    Some((qa * q_err.xyz()).normalize_or(Vec3::X) * angle)
+}
+
+fn apply_angular_error_axes_opt(
+    bodies: &mut [RigidBody],
+    pair: (usize, usize),
+    e_opt: Option<Vec3>,
+    axes: &[Vec3],
+) {
+    if let Some(e) = e_opt {
+        apply_angular_error_axes(bodies, pair, e, axes);
+    }
+}
+
 fn joint_angular_lock_position_pass(
     bodies: &mut [RigidBody],
     a: usize,
@@ -808,44 +943,8 @@ fn joint_angular_lock_position_pass(
     reference: Quat,
     axes: &[Vec3],
 ) {
-    const BETA: f32 = 0.2;
-    const MAX_ANG_CORRECTION: f32 = 0.5;
-    let (qa, qb) = (bodies[a].orientation, bodies[b].orientation);
-    let mut q_err = (qa.conjugate() * qb) * reference.conjugate();
-    if q_err.w < 0.0 {
-        q_err = -q_err;
-    }
-    let angle = 2.0 * q_err.xyz().length().atan2(q_err.w);
-    if angle < POS_CORRECTION_EPS {
-        return;
-    }
-    // Vector part lives in A's frame; the error lever is needed in world.
-    let e = (qa * q_err.xyz()).normalize_or(Vec3::X) * angle;
-    for t in axes {
-        let err = e.dot(*t).clamp(-MAX_ANG_CORRECTION, MAX_ANG_CORRECTION);
-        if err.abs() < POS_CORRECTION_EPS {
-            continue;
-        }
-        let (ba, bb) = (&bodies[a], &bodies[b]);
-        let k_eff = mul_inv_inertia(ba.inertia, ba.orientation, *t).dot(*t)
-            + mul_inv_inertia(bb.inertia, bb.orientation, *t).dot(*t);
-        if k_eff < MIN_EFFECTIVE_MASS {
-            continue;
-        }
-        let lambda = -BETA * err / k_eff;
-        let da = mul_inv_inertia(ba.inertia, ba.orientation, *t * -lambda);
-        let db = mul_inv_inertia(bb.inertia, bb.orientation, *t * lambda);
-        // Reborrow mutably after the shared reads above.
-        let (lo, hi, swapped) = if a < b { (a, b, false) } else { (b, a, true) };
-        let (head, tail) = bodies.split_at_mut(hi);
-        let (ma, mb) = if swapped {
-            (&mut tail[0], &mut head[lo])
-        } else {
-            (&mut head[lo], &mut tail[0])
-        };
-        apply_positional_rotation(ma, da);
-        apply_positional_rotation(mb, db);
-    }
+    let e_opt = angular_lock_error_vec(bodies[a].orientation, bodies[b].orientation, reference);
+    apply_angular_error_axes_opt(bodies, (a, b), e_opt, axes);
 }
 
 /// Distance-rod velocity iteration: keeps the anchor separation rate at
@@ -1027,71 +1126,88 @@ fn joint_motor_velocity_iteration(
 /// pure velocity drive and skips entirely (no pose memory). A static side
 /// takes none of the correction; an all-infinite-mass pair skips (never
 /// divides by dust).
-fn joint_motor_position_correction(bodies: &mut [RigidBody], joint: &Joint, a: usize, b: usize) {
+fn motor_linear_correction_step(
+    bodies: &mut [RigidBody],
+    joint: &Joint,
+    (a, b): (usize, usize),
+    c: f32,
+) {
     const MAX_LIN_CORRECTION: f32 = 0.25;
-    const MAX_ANG_CORRECTION: f32 = 0.5;
-    let Some(drive) = joint.kind.motor_drive() else {
-        return;
-    };
-    let c = drive.correction.clamp(0.0, 1.0);
-    if c <= 0.0 {
-        return;
-    }
-    // Linear: assembly separation error in the world frame.
     let e = (bodies[b].position - bodies[a].position)
         - bodies[a].orientation * joint.reference_anchor_delta;
     let pull = e * c;
-    if pull.length_squared() >= POS_CORRECTION_EPS * POS_CORRECTION_EPS {
-        let pull = if pull.length() > MAX_LIN_CORRECTION {
-            pull / pull.length() * MAX_LIN_CORRECTION
+    if pull.length_squared() < POS_CORRECTION_EPS * POS_CORRECTION_EPS {
+        return;
+    }
+    let len = pull.length();
+    let pull = if len > MAX_LIN_CORRECTION {
+        pull / len * MAX_LIN_CORRECTION
+    } else {
+        pull
+    };
+    let (ima, imb) = (bodies[a].inv_mass.max(0.0), bodies[b].inv_mass.max(0.0));
+    let sum = ima + imb;
+    if sum > 0.0 {
+        let (lo, hi, swapped) = if a < b { (a, b, false) } else { (b, a, true) };
+        let (head, tail) = bodies.split_at_mut(hi);
+        let (ma, mb) = if swapped {
+            (&mut tail[0], &mut head[lo])
         } else {
-            pull
+            (&mut head[lo], &mut tail[0])
         };
-        let (ima, imb) = (bodies[a].inv_mass.max(0.0), bodies[b].inv_mass.max(0.0));
-        let sum = ima + imb;
-        if sum > 0.0 {
-            // Reborrow mutably after the shared reads above.
-            let (lo, hi, swapped) = if a < b { (a, b, false) } else { (b, a, true) };
-            let (head, tail) = bodies.split_at_mut(hi);
-            let (ma, mb) = if swapped {
-                (&mut tail[0], &mut head[lo])
-            } else {
-                (&mut head[lo], &mut tail[0])
-            };
-            ma.position += pull * (ima / sum);
-            mb.position -= pull * (imb / sum);
-        }
+        ma.position += pull * (ima / sum);
+        mb.position -= pull * (imb / sum);
     }
-    // Angular: assembly orientation error as a world rotation vector.
-    let (qa, qb) = (bodies[a].orientation, bodies[b].orientation);
-    let mut q_err = (qa.conjugate() * qb) * joint.reference_quat.conjugate();
-    if q_err.w < 0.0 {
-        q_err = -q_err;
+}
+
+fn compute_motor_angular_deltas(
+    ba: &RigidBody,
+    bb: &RigidBody,
+    reference: Quat,
+    c: f32,
+) -> Option<(Vec3, Vec3)> {
+    const MAX_ANG_CORRECTION: f32 = 0.5;
+    let raw = angular_lock_error_vec(ba.orientation, bb.orientation, reference)?;
+    let scaled = raw * c;
+    let len = scaled.length();
+    let e = if len > MAX_ANG_CORRECTION {
+        scaled / len * MAX_ANG_CORRECTION
+    } else {
+        scaled
+    };
+    let da = mul_inv_inertia(ba.inertia, ba.orientation, -e);
+    let db = mul_inv_inertia(bb.inertia, bb.orientation, e);
+    if da.length_squared() > 0.0 || db.length_squared() > 0.0 {
+        Some((da, db))
+    } else {
+        None
     }
-    let angle = 2.0 * q_err.xyz().length().atan2(q_err.w);
-    if angle >= POS_CORRECTION_EPS {
-        let e = (qa * q_err.xyz()).normalize_or(Vec3::X) * angle * c;
-        let e = if e.length() > MAX_ANG_CORRECTION {
-            e / e.length() * MAX_ANG_CORRECTION
-        } else {
-            e
-        };
-        let (ba, bb) = (&bodies[a], &bodies[b]);
-        let da = mul_inv_inertia(ba.inertia, ba.orientation, -e);
-        let db = mul_inv_inertia(bb.inertia, bb.orientation, e);
-        if da.length_squared() > 0.0 || db.length_squared() > 0.0 {
-            // Reborrow mutably after the shared reads above.
-            let (lo, hi, swapped) = if a < b { (a, b, false) } else { (b, a, true) };
-            let (head, tail) = bodies.split_at_mut(hi);
-            let (ma, mb) = if swapped {
-                (&mut tail[0], &mut head[lo])
-            } else {
-                (&mut head[lo], &mut tail[0])
-            };
-            apply_positional_rotation(ma, da);
-            apply_positional_rotation(mb, db);
-        }
+}
+
+fn motor_correction_factor(joint: &Joint) -> Option<f32> {
+    let c = joint.kind.motor_drive()?.correction.clamp(0.0, 1.0);
+    (c > 0.0).then_some(c)
+}
+
+fn apply_motor_angular_correction(
+    bodies: &mut [RigidBody],
+    a: usize,
+    b: usize,
+    reference_quat: Quat,
+    c: f32,
+) {
+    if let Some((da, db)) = compute_motor_angular_deltas(&bodies[a], &bodies[b], reference_quat, c)
+    {
+        apply_angular_positional_pair(bodies, a, b, da, db);
     }
+}
+
+fn joint_motor_position_correction(bodies: &mut [RigidBody], joint: &Joint, a: usize, b: usize) {
+    let Some(c) = motor_correction_factor(joint) else {
+        return;
+    };
+    motor_linear_correction_step(bodies, joint, (a, b), c);
+    apply_motor_angular_correction(bodies, a, b, joint.reference_quat, c);
 }
 
 /// Wheel suspension spring (semi-implicit Euler in generalized
@@ -1450,6 +1566,187 @@ fn solve_new_joint_velocity(
 /// Position stage for the fixed/distance/rope/wheel/six-DOF joints (split
 /// impulse, positions only). Locked axes get Baumgarte steps; limited axes
 /// and gears are velocity-only (same standing as the hinge/slide limits).
+fn joint_anchor_offset_error(
+    bodies: &[RigidBody],
+    a: usize,
+    c: Vec3,
+    ref_anchor_delta: Vec3,
+) -> Vec3 {
+    c - bodies[a].orientation * ref_anchor_delta
+}
+
+fn solve_fixed_joint_position_iter(
+    bodies: &mut [RigidBody],
+    joint: &Joint,
+    (a, b): (usize, usize),
+    anchors: (Vec3, Vec3),
+) {
+    const AXES: [Vec3; SPATIAL_AXES] = [Vec3::X, Vec3::Y, Vec3::Z];
+    let (ra, rb, c) = joint_world_levers_and_error(bodies, (a, b), anchors);
+    let e = joint_anchor_offset_error(bodies, a, c, joint.reference_anchor_delta);
+    joint_linear_axes_position_pass(bodies, (a, b), (ra, rb), e, &AXES);
+    joint_angular_lock_position_pass(bodies, a, b, joint.reference_quat, &AXES);
+}
+
+fn solve_fixed_joint_position(
+    bodies: &mut [RigidBody],
+    joint: &Joint,
+    pair: (usize, usize),
+    iterations: u32,
+) {
+    let anchors = joint.local_anchors();
+    for _ in 0..iterations {
+        solve_fixed_joint_position_iter(bodies, joint, pair, anchors);
+    }
+}
+
+fn distance_step_args(
+    bodies: &[RigidBody],
+    (a, b): (usize, usize),
+    anchors: (Vec3, Vec3),
+    target_dist: f32,
+    one_sided: bool,
+) -> Option<(Vec3, Vec3, f32, Vec3)> {
+    let (ra, rb, delta) = joint_world_levers_and_error(bodies, (a, b), anchors);
+    let len = delta.length();
+    if len < MIN_SEGMENT_LENGTH || (one_sided && len <= target_dist) {
+        return None;
+    }
+    Some((ra, rb, len - target_dist, delta / len))
+}
+
+fn solve_distance_or_rope_position(
+    bodies: &mut [RigidBody],
+    (a, b): (usize, usize),
+    anchors: (Vec3, Vec3),
+    (target_dist, one_sided): (f32, bool),
+    iterations: u32,
+) {
+    for _ in 0..iterations {
+        if let Some((ra, rb, err, dir)) =
+            distance_step_args(bodies, (a, b), anchors, target_dist, one_sided)
+        {
+            joint_linear_position_step(bodies, a, b, ra, rb, err, dir);
+        }
+    }
+}
+
+fn wheel_position_frames(qa: Quat, susp_a: Vec3, axle_a: Vec3) -> ([Vec3; 2], [Vec3; 2]) {
+    let ws = (qa * susp_a).normalize_or(Vec3::Y);
+    let wx = (qa * axle_a).normalize_or(Vec3::Z);
+    let t1 = crate::math::tangent_basis(ws).0;
+    let t2 = ws.cross(t1).normalize_or_zero();
+    let third = ws.cross(wx).normalize_or(t1);
+    ([t1, t2], [ws, third])
+}
+
+fn solve_wheel_joint_position_iter(
+    bodies: &mut [RigidBody],
+    joint: &Joint,
+    (a, b): (usize, usize),
+    anchors: (Vec3, Vec3),
+    (susp_a, axle_a): (Vec3, Vec3),
+) {
+    let (ra, rb, c) = joint_world_levers_and_error(bodies, (a, b), anchors);
+    let e = joint_anchor_offset_error(bodies, a, c, joint.reference_anchor_delta);
+    let (lin_dirs, lock) = wheel_position_frames(bodies[a].orientation, susp_a, axle_a);
+    joint_linear_axes_position_pass(bodies, (a, b), (ra, rb), e, &lin_dirs);
+    joint_angular_lock_position_pass(bodies, a, b, joint.reference_quat, &lock);
+}
+
+fn solve_wheel_joint_position(
+    bodies: &mut [RigidBody],
+    joint: &Joint,
+    pair: (usize, usize),
+    iterations: u32,
+) {
+    let Some((susp_a, axle_a, _, _)) = joint.wheel_drive() else {
+        return;
+    };
+    let anchors = joint.local_anchors();
+    for _ in 0..iterations {
+        solve_wheel_joint_position_iter(bodies, joint, pair, anchors, (susp_a, axle_a));
+    }
+}
+
+const SPATIAL_AXES: usize = 3;
+
+fn collect_locked_world_axes(
+    qa: Quat,
+    config: &[AxisConfig; SPATIAL_AXES],
+) -> ([Vec3; SPATIAL_AXES], usize) {
+    const FRAME: [Vec3; SPATIAL_AXES] = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut dirs = [Vec3::ZERO; SPATIAL_AXES];
+    let mut count = 0;
+    for (i, &axis) in FRAME.iter().enumerate() {
+        if config[i] == AxisConfig::Locked {
+            dirs[count] = (qa * axis).normalize_or(axis);
+            count += 1;
+        }
+    }
+    (dirs, count)
+}
+
+fn sixdof_swing_pair(ref_quat: Quat, k: usize) -> (Vec3, Vec3) {
+    const FRAME: [Vec3; SPATIAL_AXES] = [Vec3::X, Vec3::Y, Vec3::Z];
+    (FRAME[k], ref_quat.conjugate() * FRAME[k])
+}
+
+fn maybe_sixdof_angular_lock(
+    bodies: &mut [RigidBody],
+    (a, b): (usize, usize),
+    ref_quat: Quat,
+    lock: &[Vec3],
+) {
+    if !lock.is_empty() {
+        joint_angular_lock_position_pass(bodies, a, b, ref_quat, lock);
+    }
+}
+
+fn solve_sixdof_angular_step(
+    bodies: &mut [RigidBody],
+    joint: &Joint,
+    (a, b): (usize, usize),
+    angular: &[AxisConfig; SPATIAL_AXES],
+) {
+    if let Some(k) = crate::joint::sixdof_swing_axis(angular) {
+        let (axis_a, axis_b) = sixdof_swing_pair(joint.reference_quat, k);
+        joint_angular_position_pass(bodies, a, b, axis_a, axis_b);
+        return;
+    }
+    let (lock, n_lock) = collect_locked_world_axes(bodies[a].orientation, angular);
+    maybe_sixdof_angular_lock(bodies, (a, b), joint.reference_quat, &lock[..n_lock]);
+}
+
+fn solve_sixdof_joint_position_iter(
+    bodies: &mut [RigidBody],
+    joint: &Joint,
+    (a, b): (usize, usize),
+    anchors: (Vec3, Vec3),
+    (linear, angular): (&[AxisConfig; SPATIAL_AXES], &[AxisConfig; SPATIAL_AXES]),
+) {
+    let (ra, rb, c) = joint_world_levers_and_error(bodies, (a, b), anchors);
+    let e = joint_anchor_offset_error(bodies, a, c, joint.reference_anchor_delta);
+    let (lin_dirs, n_lin) = collect_locked_world_axes(bodies[a].orientation, linear);
+    joint_linear_axes_position_pass(bodies, (a, b), (ra, rb), e, &lin_dirs[..n_lin]);
+    solve_sixdof_angular_step(bodies, joint, (a, b), angular);
+}
+
+fn solve_sixdof_joint_position(
+    bodies: &mut [RigidBody],
+    joint: &Joint,
+    pair: (usize, usize),
+    iterations: u32,
+) {
+    let Some((linear, angular)) = joint.sixdof_config() else {
+        return;
+    };
+    let anchors = joint.local_anchors();
+    for _ in 0..iterations {
+        solve_sixdof_joint_position_iter(bodies, joint, pair, anchors, (&linear, &angular));
+    }
+}
+
 fn solve_new_joint_position(
     bodies: &mut [RigidBody],
     joint: &mut Joint,
@@ -1457,144 +1754,28 @@ fn solve_new_joint_position(
     b: usize,
     iterations: u32,
 ) {
-    const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
-    const FRAME: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
-    let (la, lb) = joint.local_anchors();
+    let anchors = joint.local_anchors();
     match joint.kind {
-        JointKind::Fixed { .. } => {
-            for _ in 0..iterations {
-                let ra = bodies[a].orientation * la;
-                let rb = bodies[b].orientation * lb;
-                let c = (bodies[b].position + rb) - (bodies[a].position + ra);
-                // Assembly-relative error: offset welds hold their offset.
-                let e = c - bodies[a].orientation * joint.reference_anchor_delta;
-                for dir in AXES {
-                    joint_linear_position_step(bodies, a, b, ra, rb, e.dot(dir), dir);
-                }
-                joint_angular_lock_position_pass(bodies, a, b, joint.reference_quat, &AXES);
-            }
-        }
-        JointKind::Distance { .. } => {
-            for _ in 0..iterations {
-                let ra = bodies[a].orientation * la;
-                let rb = bodies[b].orientation * lb;
-                let delta = (bodies[b].position + rb) - (bodies[a].position + ra);
-                let len = delta.length();
-                if len < MIN_SEGMENT_LENGTH {
-                    continue;
-                }
-                joint_linear_position_step(
-                    bodies,
-                    a,
-                    b,
-                    ra,
-                    rb,
-                    len - joint.reference_distance,
-                    delta / len,
-                );
-            }
-        }
-        JointKind::Rope { max_distance, .. } => {
-            // One-sided position projection: only a stretched rope
-            // corrects (slack never pushes — the position twin of the
-            // one-sided velocity row).
-            for _ in 0..iterations {
-                let ra = bodies[a].orientation * la;
-                let rb = bodies[b].orientation * lb;
-                let delta = (bodies[b].position + rb) - (bodies[a].position + ra);
-                let len = delta.length();
-                if len < MIN_SEGMENT_LENGTH || len <= max_distance {
-                    continue;
-                }
-                joint_linear_position_step(bodies, a, b, ra, rb, len - max_distance, delta / len);
-            }
-        }
-        JointKind::Wheel { .. } => {
-            let Some((susp_a, axle_a, _, _)) = joint.wheel_drive() else {
-                return;
-            };
-            for _ in 0..iterations {
-                let ra = bodies[a].orientation * la;
-                let rb = bodies[b].orientation * lb;
-                let c = (bodies[b].position + rb) - (bodies[a].position + ra);
-                let e = c - bodies[a].orientation * joint.reference_anchor_delta;
-                let qa = bodies[a].orientation;
-                let ws = (qa * susp_a).normalize_or(Vec3::Y);
-                let wx = (qa * axle_a).normalize_or(Vec3::Z);
-                let third = ws.cross(wx).normalize_or(crate::math::tangent_basis(ws).0);
-                let t1 = crate::math::tangent_basis(ws).0;
-                let t2 = ws.cross(t1).normalize_or_zero();
-                for dir in [t1, t2] {
-                    joint_linear_position_step(bodies, a, b, ra, rb, e.dot(dir), dir);
-                }
-                let lock = [ws, third];
-                joint_angular_lock_position_pass(bodies, a, b, joint.reference_quat, &lock);
-            }
-        }
-        JointKind::SixDof { .. } => {
-            let Some((linear, angular)) = joint.sixdof_config() else {
-                return;
-            };
-            // Locked angular subset, X/Y/Z order (same order as velocity).
-            let mut lock = [Vec3::ZERO; FRAME.len()];
-            for _ in 0..iterations {
-                let ra = bodies[a].orientation * la;
-                let rb = bodies[b].orientation * lb;
-                let c = (bodies[b].position + rb) - (bodies[a].position + ra);
-                let e = c - bodies[a].orientation * joint.reference_anchor_delta;
-                let qa = bodies[a].orientation;
-                for (i, e_) in FRAME.iter().enumerate() {
-                    if linear[i] == AxisConfig::Locked {
-                        let dir = (qa * *e_).normalize_or(*e_);
-                        joint_linear_position_step(bodies, a, b, ra, rb, e.dot(dir), dir);
-                    }
-                }
-                if let Some(k) = crate::joint::sixdof_swing_axis(&angular) {
-                    // Two locked + one free/limited angular axis: hold the swing
-                    // (alignment of the free axis, twist-independent) instead of
-                    // projecting the full error rotation vector, whose direction turns
-                    // by half the free-axis travel and diverges near a half turn.
-                    joint_angular_position_pass(
-                        bodies,
-                        a,
-                        b,
-                        FRAME[k],
-                        joint.reference_quat.conjugate() * FRAME[k],
-                    );
-                    continue;
-                }
-                // Locked world dirs from the current orientation (same
-                // X/Y/Z order as the velocity stage).
-                let mut n_lock = 0;
-                for (i, e) in FRAME.iter().enumerate() {
-                    if angular[i] == AxisConfig::Locked {
-                        lock[n_lock] = (bodies[a].orientation * *e).normalize_or(*e);
-                        n_lock += 1;
-                    }
-                }
-                if n_lock > 0 {
-                    joint_angular_lock_position_pass(
-                        bodies,
-                        a,
-                        b,
-                        joint.reference_quat,
-                        &lock[..n_lock],
-                    );
-                }
-            }
-        }
-        // Springs are velocity-only (the spring drive converges the length;
-        // a position projection would fight the compliance — the same
-        // standing as the wheel suspension, which carries no slide position
-        // row either). Legacy kinds and gears never reach here (dispatched
-        // by the caller).
-        JointKind::Spring { .. } => {}
-        JointKind::Motor { .. } => {
-            // Weak assembly-pose pull, once per substep (see
-            // `joint_motor_position_correction` — never per iteration).
-            joint_motor_position_correction(bodies, joint, a, b);
-        }
-        JointKind::Ball { .. }
+        JointKind::Fixed { .. } => solve_fixed_joint_position(bodies, joint, (a, b), iterations),
+        JointKind::Distance { .. } => solve_distance_or_rope_position(
+            bodies,
+            (a, b),
+            anchors,
+            (joint.reference_distance, false),
+            iterations,
+        ),
+        JointKind::Rope { max_distance, .. } => solve_distance_or_rope_position(
+            bodies,
+            (a, b),
+            anchors,
+            (max_distance, true),
+            iterations,
+        ),
+        JointKind::Wheel { .. } => solve_wheel_joint_position(bodies, joint, (a, b), iterations),
+        JointKind::SixDof { .. } => solve_sixdof_joint_position(bodies, joint, (a, b), iterations),
+        JointKind::Motor { .. } => joint_motor_position_correction(bodies, joint, a, b),
+        JointKind::Spring { .. }
+        | JointKind::Ball { .. }
         | JointKind::Revolute { .. }
         | JointKind::Prismatic { .. }
         | JointKind::Gear { .. } => {}

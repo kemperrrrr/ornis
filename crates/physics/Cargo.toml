@@ -20,6 +20,7 @@ ornis-physics-xpbd = { path = "../physics-xpbd", version = "0.1.0" }
 ornis-physics-query = { path = "../physics-query", version = "0.1.0" }
 ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false }
 ornis-physics-avbd = { path = "../physics-avbd", version = "0.1.0", default-features = false }
+ornis-physics-si = { path = "../physics-si", version = "0.1.0", default-features = false }
 # The wide/scalar solvers call the same isotropic contact row the GPU kernel
 # (`cs_main_contact`) is translated from, so the row cannot live on the CPU
 # side: one arithmetic, two consumers (`ornis_gpu_si::row`).
@@ -40,7 +41,7 @@ rustc-hash = "2.1.4"
 
 [features]
 default = []
-gpu = ["dep:bytemuck", "dep:naga", "dep:ornis-wgpu-backend", "ornis-physics-gpu-avbd/gpu", "ornis-physics-articulated/gpu", "ornis-physics-avbd/gpu"]
+gpu = ["dep:bytemuck", "dep:naga", "dep:ornis-wgpu-backend", "ornis-physics-gpu-avbd/gpu", "ornis-physics-articulated/gpu", "ornis-physics-avbd/gpu", "ornis-physics-si/gpu"]
 # Shootout backend feature names kept for check-cfg + a later restore.
 # Optional `rapier3d` / `boxddd` deps are temporarily omitted: their lockfile
 # pull of nalgebra convert-glam030/031/032 makes `cargo outdated --workspace`

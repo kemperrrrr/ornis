@@ -204,6 +204,7 @@ impl WideBatch {
     }
 
     #[inline]
+    #[allow(dead_code)]
     fn matvec(m: &[Vec3; SPATIAL_AXES], v: Vec3) -> Vec3 {
         Vec3::new(m[0].dot(v), m[1].dot(v), m[2].dot(v))
     }
@@ -211,10 +212,8 @@ impl WideBatch {
     /// Build a wide batch from 1..=4 single-point manifolds with disjoint
     /// body sets. `items` = (state index, manifold, state) triples.
     /// Lanes beyond `count` are masked to body 0 (a static placeholder).
-    pub fn build(items: &[(usize, &Manifold, &ManifoldState)], bodies: &[RigidBody]) -> Self {
-        let count = items.len();
-        debug_assert!((1..=WIDE_LANES).contains(&count));
-        let mut b = WideBatch {
+    fn empty(count: usize) -> Self {
+        WideBatch {
             count,
             state_idx: [0; WIDE_LANES],
             idx_a: [0; WIDE_LANES],
@@ -255,25 +254,35 @@ impl WideBatch {
             vb: Vec3x4::zero(),
             wa: Vec3x4::zero(),
             wb: Vec3x4::zero(),
-        };
+        }
+    }
 
+    fn mask_inactive_lanes(&mut self, count: usize) {
+        for l in count..WIDE_LANES {
+            self.idx_a[l] = 0;
+            self.idx_b[l] = 0;
+        }
+    }
+
+    pub fn build(items: &[(usize, &Manifold, &ManifoldState)], bodies: &[RigidBody]) -> Self {
+        let count = items.len();
+        debug_assert!((1..=WIDE_LANES).contains(&count));
+        let mut b = Self::empty(count);
         for (l, item) in items.iter().enumerate() {
             b.fill_lane(l, *item, bodies);
         }
-
-        // Mask inactive lanes to body 0 — a static with inv_mass 0, so all
-        // deltas and writes are zero. Body-set disjointness is preserved by
-        // construction (build_solver_steps).
-        for l in count..WIDE_LANES {
-            b.idx_a[l] = 0;
-            b.idx_b[l] = 0;
-        }
+        b.mask_inactive_lanes(count);
         b
     }
 
     /// Fill one lane from a single-point manifold (state index, manifold,
     /// state) and its two bodies. All per-lane constant factors are
     /// precomputed here so the hot iteration loop stays branch-light.
+    #[inline]
+    fn contact_levers(p: Vec3, a: &RigidBody, bb: &RigidBody) -> (Vec3, Vec3) {
+        (p - a.position, p - bb.position)
+    }
+
     fn fill_lane(
         &mut self,
         l: usize,
@@ -281,15 +290,32 @@ impl WideBatch {
         bodies: &[RigidBody],
     ) {
         debug_assert_eq!(st.count, 1, "wide batch takes single-point manifolds only");
-        let (i, j) = (st.i, st.j);
-        let p = m.points[0].world_point;
-        let ra = p - bodies[i].position;
-        let rb = p - bodies[j].position;
-        let n = m.normal;
+        let (a, bb) = (&bodies[st.i], &bodies[st.j]);
+        let levers = Self::contact_levers(m.points[0].world_point, a, bb);
+        self.fill_lane_contact_data(l, (si, m.normal, st), (a, bb), levers);
+        let wa = Self::world_inertia(a.orientation, a.inertia);
+        let wb = Self::world_inertia(bb.orientation, bb.inertia);
+        self.wa_mat[l] = wa;
+        self.wb_mat[l] = wb;
+        self.fill_lane_linear_masses(
+            l,
+            (m.normal, st, levers.0, levers.1),
+            (a.inv_mass, bb.inv_mass),
+            (&wa, &wb),
+        );
+        self.fill_lane_rolling_masses(l, (m.normal, st.t1, st.t2), (a, bb), (&wa, &wb));
+    }
 
+    fn fill_lane_contact_data(
+        &mut self,
+        l: usize,
+        (si, n, st): (usize, Vec3, &ManifoldState),
+        (a, bb): (&RigidBody, &RigidBody),
+        (ra, rb): (Vec3, Vec3),
+    ) {
         self.state_idx[l] = si;
-        self.idx_a[l] = i;
-        self.idx_b[l] = j;
+        self.idx_a[l] = st.i;
+        self.idx_b[l] = st.j;
         self.n.set_lane(l, n);
         self.ra.set_lane(l, ra);
         self.rb.set_lane(l, rb);
@@ -299,103 +325,84 @@ impl WideBatch {
         self.mu.set_lane(l, st.mu);
         self.mu2.set_lane(l, st.mu2);
         self.acc.set_lane(l, st.acc[0]);
-
-        let (a, bb) = (&bodies[i], &bodies[j]);
         self.inv_ma.set_lane(l, a.inv_mass);
         self.inv_mb.set_lane(l, bb.inv_mass);
         self.va.set_lane(l, a.velocity);
         self.vb.set_lane(l, bb.velocity);
         self.wa.set_lane(l, a.angular_velocity);
         self.wb.set_lane(l, bb.angular_velocity);
+    }
 
-        // --- Precompute the constant factors ---
+    fn inv_angular_axis_mass(
+        axis: Vec3,
+        mu: f32,
+        (wa, wb): (&[Vec3; SPATIAL_AXES], &[Vec3; SPATIAL_AXES]),
+    ) -> f32 {
+        let k = axis.dot(Vec3::new(wa[0].dot(axis), wa[1].dot(axis), wa[2].dot(axis)))
+            + axis.dot(Vec3::new(wb[0].dot(axis), wb[1].dot(axis), wb[2].dot(axis)));
+        if mu > 0.0 && k >= MIN_EFFECTIVE_MASS {
+            1.0 / k
+        } else {
+            0.0
+        }
+    }
+
+    fn fill_lane_linear_masses(
+        &mut self,
+        l: usize,
+        (n, st, ra, rb): (Vec3, &ManifoldState, Vec3, Vec3),
+        (inv_ma, inv_mb): (f32, f32),
+        (wa, wb): (&[Vec3; SPATIAL_AXES], &[Vec3; SPATIAL_AXES]),
+    ) {
         let ra_n = ra.cross(n);
         let rb_n = rb.cross(n);
+        let total_inv = inv_ma + inv_mb;
+        let inv_k = |axis: Vec3| {
+            let ca = ra.cross(axis);
+            let cb = rb.cross(axis);
+            let k = total_inv
+                + ca.dot(Vec3::new(wa[0].dot(ca), wa[1].dot(ca), wa[2].dot(ca)))
+                + cb.dot(Vec3::new(wb[0].dot(cb), wb[1].dot(cb), wb[2].dot(cb)));
+            if k >= MIN_EFFECTIVE_MASS {
+                1.0 / k
+            } else {
+                0.0
+            }
+        };
         self.ra_n.set_lane(l, ra_n);
         self.rb_n.set_lane(l, rb_n);
-
-        let wa = Self::world_inertia(a.orientation, a.inertia);
-        let wb = Self::world_inertia(bb.orientation, bb.inertia);
-        self.wa_mat[l] = wa;
-        self.wb_mat[l] = wb;
-
-        let total_inv = a.inv_mass + bb.inv_mass;
-        let k_n = total_inv + ra_n.dot(Self::matvec(&wa, ra_n)) + rb_n.dot(Self::matvec(&wb, rb_n));
-        let ra_t1 = ra.cross(st.t1);
-        let rb_t1 = rb.cross(st.t1);
-        let ra_t2 = ra.cross(st.t2);
-        let rb_t2 = rb.cross(st.t2);
-        let k_t1 =
-            total_inv + ra_t1.dot(Self::matvec(&wa, ra_t1)) + rb_t1.dot(Self::matvec(&wb, rb_t1));
-        let k_t2 =
-            total_inv + ra_t2.dot(Self::matvec(&wa, ra_t2)) + rb_t2.dot(Self::matvec(&wb, rb_t2));
-        self.inv_k_n.set_lane(
+        self.inv_k_n.set_lane(l, inv_k(n));
+        self.inv_k_t1.set_lane(l, inv_k(st.t1));
+        self.inv_k_t2.set_lane(l, inv_k(st.t2));
+        self.apply_n_a.set_lane(l, n * inv_ma);
+        self.apply_n_b.set_lane(l, n * inv_mb);
+        self.apply_w_a.set_lane(
             l,
-            if k_n >= MIN_EFFECTIVE_MASS {
-                1.0 / k_n
-            } else {
-                0.0
-            },
+            Vec3::new(wa[0].dot(ra_n), wa[1].dot(ra_n), wa[2].dot(ra_n)),
         );
-        self.inv_k_t1.set_lane(
+        self.apply_w_b.set_lane(
             l,
-            if k_t1 >= MIN_EFFECTIVE_MASS {
-                1.0 / k_t1
-            } else {
-                0.0
-            },
+            Vec3::new(wb[0].dot(rb_n), wb[1].dot(rb_n), wb[2].dot(rb_n)),
         );
-        self.inv_k_t2.set_lane(
-            l,
-            if k_t2 >= MIN_EFFECTIVE_MASS {
-                1.0 / k_t2
-            } else {
-                0.0
-            },
-        );
+    }
 
-        self.apply_n_a.set_lane(l, n * a.inv_mass);
-        self.apply_n_b.set_lane(l, n * bb.inv_mass);
-        self.apply_w_a.set_lane(l, Self::matvec(&wa, ra_n));
-        self.apply_w_b.set_lane(l, Self::matvec(&wb, rb_n));
-
-        // Rolling / torsional lanes (MuJoCo parity): pure-angular effective
-        // masses about t1/t2/n, active only when the pair carries the
-        // coefficient — otherwise the inverse stays 0 and the iteration
-        // skips the lane exactly like a degenerate friction axis.
+    fn fill_lane_rolling_masses(
+        &mut self,
+        l: usize,
+        (n, t1, t2): (Vec3, Vec3, Vec3),
+        (a, bb): (&RigidBody, &RigidBody),
+        (wa, wb): (&[Vec3; SPATIAL_AXES], &[Vec3; SPATIAL_AXES]),
+    ) {
         let mu_r = a.rolling_friction.max(bb.rolling_friction);
         let mu_s = a.torsion_friction.max(bb.torsion_friction);
         self.mu_r.set_lane(l, mu_r);
         self.mu_s.set_lane(l, mu_s);
-        let k_ang =
-            |axis: Vec3| axis.dot(Self::matvec(&wa, axis)) + axis.dot(Self::matvec(&wb, axis));
-        let k_r1 = k_ang(st.t1);
-        let k_r2 = k_ang(st.t2);
-        let k_s = k_ang(n);
-        self.inv_k_r1.set_lane(
-            l,
-            if mu_r > 0.0 && k_r1 >= MIN_EFFECTIVE_MASS {
-                1.0 / k_r1
-            } else {
-                0.0
-            },
-        );
-        self.inv_k_r2.set_lane(
-            l,
-            if mu_r > 0.0 && k_r2 >= MIN_EFFECTIVE_MASS {
-                1.0 / k_r2
-            } else {
-                0.0
-            },
-        );
-        self.inv_k_s.set_lane(
-            l,
-            if mu_s > 0.0 && k_s >= MIN_EFFECTIVE_MASS {
-                1.0 / k_s
-            } else {
-                0.0
-            },
-        );
+        self.inv_k_r1
+            .set_lane(l, Self::inv_angular_axis_mass(t1, mu_r, (wa, wb)));
+        self.inv_k_r2
+            .set_lane(l, Self::inv_angular_axis_mass(t2, mu_r, (wa, wb)));
+        self.inv_k_s
+            .set_lane(l, Self::inv_angular_axis_mass(n, mu_s, (wa, wb)));
     }
 
     /// Refresh velocities from the body array (called at the start of every
@@ -439,32 +446,38 @@ impl WideBatch {
     /// `solve_island_velocity`, lane by lane, with the precomputed factors.
     pub fn solve_iteration(&mut self) {
         for l in 0..self.count {
-            let max_friction = self.mu.lane(l) * self.acc.lane(l);
-            self.solve_lane_normal(l);
-            // Friction (Coulomb) along the fixed tangent basis. The relative
-            // velocity is re-measured AFTER the normal impulse, exactly like
-            // the scalar solver.
-            let f_imp = self.solve_lane_friction(l, max_friction);
-            if f_imp.length_squared() > FRICTION_IMPULSE_DUST {
-                let inv_ma = self.inv_ma.lane(l);
-                let inv_mb = self.inv_mb.lane(l);
-                let ra = self.ra.lane(l);
-                let rb = self.rb.lane(l);
-                self.va.set_lane(l, self.va.lane(l) - f_imp * inv_ma);
-                self.vb.set_lane(l, self.vb.lane(l) + f_imp * inv_mb);
-                self.wa.set_lane(
-                    l,
-                    self.wa.lane(l) - Self::matvec(&self.wa_mat[l], ra.cross(f_imp)),
-                );
-                self.wb.set_lane(
-                    l,
-                    self.wb.lane(l) + Self::matvec(&self.wb_mat[l], rb.cross(f_imp)),
-                );
-            }
-            // Rolling / torsional resistance after slide friction, on the
-            // fresh spin — same stage order as the scalar solver.
-            self.solve_lane_rolling(l);
+            self.solve_lane(l);
         }
+    }
+
+    fn lane_max_friction(&self, l: usize) -> f32 {
+        self.mu.lane(l) * self.acc.lane(l)
+    }
+
+    fn solve_lane(&mut self, l: usize) {
+        let max_friction = self.lane_max_friction(l);
+        self.solve_lane_normal(l);
+        let f_imp = self.solve_lane_friction(l, max_friction);
+        self.apply_lane_friction_impulse(l, f_imp);
+        self.solve_lane_rolling(l);
+    }
+
+    fn apply_lane_friction_impulse(&mut self, l: usize, f_imp: Vec3) {
+        if f_imp.length_squared() <= FRICTION_IMPULSE_DUST {
+            return;
+        }
+        let inv_ma = self.inv_ma.lane(l);
+        let inv_mb = self.inv_mb.lane(l);
+        let ta = self.ra.lane(l).cross(f_imp);
+        let tb = self.rb.lane(l).cross(f_imp);
+        let ma = &self.wa_mat[l];
+        let mb = &self.wb_mat[l];
+        let dwa = Vec3::new(ma[0].dot(ta), ma[1].dot(ta), ma[2].dot(ta));
+        let dwb = Vec3::new(mb[0].dot(tb), mb[1].dot(tb), mb[2].dot(tb));
+        self.va.set_lane(l, self.va.lane(l) - f_imp * inv_ma);
+        self.vb.set_lane(l, self.vb.lane(l) + f_imp * inv_mb);
+        self.wa.set_lane(l, self.wa.lane(l) - dwa);
+        self.wb.set_lane(l, self.wb.lane(l) + dwb);
     }
 
     /// Normal-direction projected Gauss-Seidel update for one lane using the
@@ -580,55 +593,62 @@ impl WideBatch {
     /// Rolling / torsional resistance for one lane (MuJoCo parity): pure
     /// couples about t1/t2 (rolling) and n (spin), capped by the lane
     /// coefficient × normal impulse. Zero inverse masses skip silently.
-    fn solve_lane_rolling(&mut self, l: usize) {
-        let acc = self.acc.lane(l);
-        // (axis, inv_k, accum, mu): 0/1 rolling, 2 spin.
-        let axes = [
-            (
-                self.t1.lane(l),
-                self.inv_k_r1.lane(l),
-                self.acc_r1.lane(l),
-                self.mu_r.lane(l),
-                0u8,
-            ),
-            (
-                self.t2.lane(l),
-                self.inv_k_r2.lane(l),
-                self.acc_r2.lane(l),
-                self.mu_r.lane(l),
-                1u8,
-            ),
-            (
-                self.n.lane(l),
-                self.inv_k_s.lane(l),
-                self.acc_s.lane(l),
-                self.mu_s.lane(l),
-                2u8,
-            ),
-        ];
-        for (axis, inv_k, cur, mu_axis, slot) in axes {
-            if inv_k == 0.0 {
-                continue;
-            }
-            // Live spin: the t1 couple changes ω·t2 when the inertia axes
-            // are not the contact frame. A wrel captured above the loop
-            // would apply that leftover to the next axis.
-            let wrel = self.wb.lane(l) - self.wa.lane(l);
-            let cap = mu_axis * acc;
-            let new = (cur + (-wrel.dot(axis) * inv_k)).clamp(-cap, cap);
-            let delta = new - cur;
-            if delta != 0.0 {
-                let da = Self::matvec(&self.wa_mat[l], axis);
-                let db = Self::matvec(&self.wb_mat[l], axis);
-                self.wa.set_lane(l, self.wa.lane(l) - da * delta);
-                self.wb.set_lane(l, self.wb.lane(l) + db * delta);
-                match slot {
-                    0 => self.acc_r1.set_lane(l, new),
-                    1 => self.acc_r2.set_lane(l, new),
-                    _ => self.acc_s.set_lane(l, new),
-                }
-            }
+    fn solve_lane_rolling_axis(
+        &mut self,
+        l: usize,
+        axis: Vec3,
+        inv_k: f32,
+        cur: f32,
+        cap: f32,
+    ) -> f32 {
+        if inv_k == 0.0 {
+            return cur;
         }
+        let wrel = self.wb.lane(l) - self.wa.lane(l);
+        let new = (cur + (-wrel.dot(axis) * inv_k)).clamp(-cap, cap);
+        let delta = new - cur;
+        if delta != 0.0 {
+            let ma = &self.wa_mat[l];
+            let mb = &self.wb_mat[l];
+            let da = Vec3::new(ma[0].dot(axis), ma[1].dot(axis), ma[2].dot(axis));
+            let db = Vec3::new(mb[0].dot(axis), mb[1].dot(axis), mb[2].dot(axis));
+            self.wa.set_lane(l, self.wa.lane(l) - da * delta);
+            self.wb.set_lane(l, self.wb.lane(l) + db * delta);
+        }
+        new
+    }
+
+    fn lane_rolling_caps(&self, l: usize) -> (f32, f32) {
+        let acc = self.acc.lane(l);
+        (self.mu_r.lane(l) * acc, self.mu_s.lane(l) * acc)
+    }
+
+    fn solve_lane_rolling(&mut self, l: usize) {
+        let (cap_r, cap_s) = self.lane_rolling_caps(l);
+        let r1 = self.solve_lane_rolling_axis(
+            l,
+            self.t1.lane(l),
+            self.inv_k_r1.lane(l),
+            self.acc_r1.lane(l),
+            cap_r,
+        );
+        self.acc_r1.set_lane(l, r1);
+        let r2 = self.solve_lane_rolling_axis(
+            l,
+            self.t2.lane(l),
+            self.inv_k_r2.lane(l),
+            self.acc_r2.lane(l),
+            cap_r,
+        );
+        self.acc_r2.set_lane(l, r2);
+        let s = self.solve_lane_rolling_axis(
+            l,
+            self.n.lane(l),
+            self.inv_k_s.lane(l),
+            self.acc_s.lane(l),
+            cap_s,
+        );
+        self.acc_s.set_lane(l, s);
     }
 }
 

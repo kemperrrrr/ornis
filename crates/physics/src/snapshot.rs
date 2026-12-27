@@ -855,7 +855,7 @@ impl WorldSnapshot {
             });
         }
         let mut engine = crate::SequentialImpulseEngine::new(vec3(self.gravity));
-        engine.restore_world(self)?;
+        restore_si_world_snapshot(&mut engine, self)?;
         Ok(engine)
     }
 }
@@ -1880,6 +1880,312 @@ pub(crate) fn check_joint_motor(motor: &JointMotor) -> Result<(), SnapshotError>
     crate::migration::validate_motor(motor).map_err(|e| SnapshotError::InvalidData {
         detail: format!("joint motor rejected: {e}"),
     })
+}
+
+/// Captures a versioned WorldSnapshot from a SequentialImpulseEngine.
+pub(crate) fn capture_si_world_snapshot(
+    engine: &crate::SequentialImpulseEngine,
+) -> Result<WorldSnapshot, SnapshotError> {
+    let raw = engine.export_raw_snapshot()?;
+    Ok(WorldSnapshot {
+        version: WORLD_SNAPSHOT_VERSION,
+        gravity: raw.gravity.to_array(),
+        tuning: TuningSnapshot {
+            substeps: raw.tuning.substeps,
+            velocity_iterations: raw.tuning.velocity_iterations,
+            position_iterations: raw.tuning.position_iterations,
+            contact_softness: raw.tuning.contact_softness,
+            step_budget: raw
+                .tuning
+                .step_budget
+                .map(|b| (b.max_pair_substeps, b.min_substeps)),
+            max_ccd_substeps: raw.tuning.max_ccd_substeps,
+            broadphase: match raw.tuning.broadphase {
+                crate::BroadPhaseKind::SweepAndPrune => BroadPhaseSnapshot::SweepAndPrune,
+                crate::BroadPhaseKind::UniformGrid => BroadPhaseSnapshot::UniformGrid,
+                crate::BroadPhaseKind::DynamicAabbTree => BroadPhaseSnapshot::DynamicAabbTree,
+                crate::BroadPhaseKind::Auto => BroadPhaseSnapshot::Auto,
+            },
+            wide_solver: raw.tuning.wide_solver,
+        },
+        bodies: raw.bodies.iter().map(BodySnapshot::from_body).collect(),
+        asleep: raw.asleep,
+        moved: raw.moved,
+        islands: raw.islands,
+        island_timers: raw.island_timers,
+        island_grace: raw.island_grace,
+        prev: raw
+            .prev_pose
+            .iter()
+            .map(|p| PoseSnapshot::from_parts(p.pos, p.rot))
+            .collect(),
+        event_contacts: raw.event_contacts,
+        event_triggers: raw.event_triggers,
+        pending_contacts: raw
+            .pending_contacts
+            .iter()
+            .map(ContactEventSnapshot::from_event)
+            .collect(),
+        pending_triggers: raw
+            .pending_triggers
+            .iter()
+            .map(TriggerEventSnapshot::from_event)
+            .collect(),
+        pending_forces: raw
+            .pending_forces
+            .iter()
+            .map(ContactForceEventSnapshot::from_event)
+            .collect(),
+        warm: raw
+            .warm
+            .iter()
+            .map(|(pair, pts)| WarmPairSnapshot {
+                pair: *pair,
+                points: pts.iter().map(WarmPointSnapshot::from_point).collect(),
+            })
+            .collect(),
+        joints: raw
+            .joints
+            .iter()
+            .map(|j| JointSnapshot {
+                a: j.body_a.as_u32(),
+                b: j.body_b.as_u32(),
+                spec: JointKindSnapshot::from_spec(j.kind),
+                reference: JointReferenceSnapshot {
+                    angle: j.reference_angle,
+                    length: j.reference_length,
+                    distance: j.reference_distance,
+                    rotation: [
+                        j.reference_quat.x,
+                        j.reference_quat.y,
+                        j.reference_quat.z,
+                        j.reference_quat.w,
+                    ],
+                    anchor_delta: j.reference_anchor_delta.to_array(),
+                },
+                servo: j.servo.map(JointMotorSnapshot::from_motor),
+                acc_lin: j.acc_lin,
+                acc_ang: j.acc_ang,
+                acc_limit: j.acc_limit,
+                acc_dist: j.acc_dist,
+                acc_rope: j.acc_rope,
+                acc_gear: j.acc_gear,
+                gear_mem: j.gear_mem,
+                acc_6dof: j.acc_6dof,
+            })
+            .collect(),
+        soft_bodies: Vec::new(),
+        soft_touch: Vec::new(),
+        soft_friction: None,
+        soft_contact_events: Vec::new(),
+        fracture_events: Vec::new(),
+    })
+}
+
+fn validate_si_snapshot_lengths(snap: &WorldSnapshot) -> Result<(), SnapshotError> {
+    let n = snap.bodies.len();
+    for (name, len) in [
+        ("asleep", snap.asleep.len()),
+        ("moved", snap.moved.len()),
+        ("islands", snap.islands.len()),
+        ("prev", snap.prev.len()),
+    ] {
+        if len != n {
+            return Err(SnapshotError::InvalidData {
+                detail: format!("'{}' length {} != bodies {}", name, len, n),
+            });
+        }
+    }
+    if !snap.soft_bodies.is_empty() {
+        return Err(SnapshotError::Unsupported {
+            detail: "snapshot holds soft bodies: restore through Engine::restore_world_snapshot"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_si_snapshot_joints(snap: &WorldSnapshot) -> Result<(), SnapshotError> {
+    let bad = |detail: &str| SnapshotError::InvalidData {
+        detail: detail.to_string(),
+    };
+    let n = snap.bodies.len();
+    for (i, j) in snap.joints.iter().enumerate() {
+        let spec = j.spec.to_spec();
+        check_joint_spec(&spec, j.a as usize, j.b as usize, n, i)?;
+        if let crate::joint::JointKind::Gear {
+            joint_a, joint_b, ..
+        } = spec
+        {
+            for r in [joint_a, joint_b] {
+                if !matches!(
+                    snap.joints[r.index()].spec,
+                    JointKindSnapshot::Revolute { .. } | JointKindSnapshot::Prismatic { .. }
+                ) {
+                    return Err(bad("gear coordinates a non-hinge/slider joint"));
+                }
+            }
+        }
+        if let Some(m) = j.servo {
+            check_joint_motor(&m.to_motor())?;
+        }
+        for (name, v) in [
+            ("reference.angle", j.reference.angle),
+            ("reference.length", j.reference.length),
+            ("reference.distance", j.reference.distance),
+        ] {
+            if !v.is_finite() {
+                return Err(bad(&format!("non-finite joint '{}'", name)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_si_snapshot_refs(snap: &WorldSnapshot) -> Result<(), SnapshotError> {
+    let bad = |detail: &str| SnapshotError::InvalidData {
+        detail: detail.to_string(),
+    };
+    let n = snap.bodies.len();
+    for &(a, b) in snap.event_contacts.iter().chain(snap.event_triggers.iter()) {
+        if a as usize >= n || b as usize >= n {
+            return Err(bad("event baseline references out-of-range bodies"));
+        }
+    }
+    for e in &snap.pending_contacts {
+        if e.a as usize >= n || e.b as usize >= n {
+            return Err(bad("pending contact references out-of-range bodies"));
+        }
+    }
+    for e in snap
+        .pending_triggers
+        .iter()
+        .map(|e| (e.a, e.b))
+        .chain(snap.pending_forces.iter().map(|e| (e.a, e.b)))
+    {
+        if e.0 as usize >= n || e.1 as usize >= n {
+            return Err(bad("pending event references out-of-range bodies"));
+        }
+    }
+    for f in &snap.pending_forces {
+        if !(f.force.is_finite() && f.force >= 0.0) {
+            return Err(bad("pending force event is not finite non-negative"));
+        }
+    }
+    for w in &snap.warm {
+        if w.pair.0 >= n || w.pair.1 >= n {
+            return Err(bad("warm cache references out-of-range bodies"));
+        }
+        if w.points.is_empty() || w.points.len() > crate::sequential_impulse::MAX_MANIFOLD_POINTS {
+            return Err(bad("warm cache point count outside 1..=4"));
+        }
+    }
+    for (root, _) in snap
+        .island_timers
+        .iter()
+        .map(|&(r, t)| (r, t))
+        .chain(snap.island_grace.iter().map(|&(r, g)| (r, g as f32)))
+    {
+        if root as usize >= n {
+            return Err(bad("sleep map references out-of-range island root"));
+        }
+    }
+    Ok(())
+}
+
+fn build_si_raw_snapshot(
+    snap: &WorldSnapshot,
+    bodies: Vec<crate::RigidBody>,
+) -> ornis_physics_si::SiRawSnapshot {
+    ornis_physics_si::SiRawSnapshot {
+        gravity: vec3(snap.gravity),
+        tuning: ornis_physics_si::SiRawTuning {
+            substeps: snap.tuning.substeps,
+            velocity_iterations: snap.tuning.velocity_iterations,
+            position_iterations: snap.tuning.position_iterations,
+            contact_softness: snap.tuning.contact_softness,
+            step_budget: snap
+                .tuning
+                .step_budget
+                .map(|(max_pair_substeps, min_substeps)| crate::StepBudget {
+                    max_pair_substeps,
+                    min_substeps,
+                }),
+            max_ccd_substeps: snap.tuning.max_ccd_substeps,
+            broadphase: match snap.tuning.broadphase {
+                BroadPhaseSnapshot::SweepAndPrune => crate::BroadPhaseKind::SweepAndPrune,
+                BroadPhaseSnapshot::UniformGrid => crate::BroadPhaseKind::UniformGrid,
+                BroadPhaseSnapshot::DynamicAabbTree => crate::BroadPhaseKind::DynamicAabbTree,
+                BroadPhaseSnapshot::Auto => crate::BroadPhaseKind::Auto,
+            },
+            wide_solver: snap.tuning.wide_solver,
+        },
+        bodies,
+        asleep: snap.asleep.clone(),
+        moved: snap.moved.clone(),
+        islands: snap.islands.clone(),
+        island_timers: snap.island_timers.clone(),
+        island_grace: snap.island_grace.clone(),
+        prev_pose: snap
+            .prev
+            .iter()
+            .map(|p| crate::broadphase::PrevPose {
+                pos: vec3(p.position),
+                rot: quat(p.rotation),
+            })
+            .collect(),
+        event_contacts: snap.event_contacts.clone(),
+        event_triggers: snap.event_triggers.clone(),
+        pending_contacts: snap.pending_contacts.iter().map(|e| e.to_event()).collect(),
+        pending_triggers: snap.pending_triggers.iter().map(|e| e.to_event()).collect(),
+        pending_forces: snap.pending_forces.iter().map(|e| e.to_event()).collect(),
+        warm: snap
+            .warm
+            .iter()
+            .map(|w| (w.pair, w.points.iter().map(|p| p.to_point()).collect()))
+            .collect(),
+        joints: snap
+            .joints
+            .iter()
+            .map(|j| ornis_physics_si::SiRawJoint {
+                body_a: crate::BodyHandle::from(j.a as usize),
+                body_b: crate::BodyHandle::from(j.b as usize),
+                kind: j.spec.to_spec(),
+                acc_lin: j.acc_lin,
+                acc_ang: j.acc_ang,
+                reference_angle: j.reference.angle,
+                reference_length: j.reference.length,
+                reference_distance: j.reference.distance,
+                reference_quat: quat(j.reference.rotation),
+                reference_anchor_delta: vec3(j.reference.anchor_delta),
+                acc_limit: j.acc_limit,
+                acc_dist: j.acc_dist,
+                acc_rope: j.acc_rope,
+                servo: j.servo.map(JointMotorSnapshot::to_motor),
+                acc_gear: j.acc_gear,
+                gear_mem: j.gear_mem,
+                acc_6dof: j.acc_6dof,
+            })
+            .collect(),
+    }
+}
+
+/// Validates and restores a WorldSnapshot into a SequentialImpulseEngine.
+pub(crate) fn restore_si_world_snapshot(
+    engine: &mut crate::SequentialImpulseEngine,
+    snap: &WorldSnapshot,
+) -> Result<(), SnapshotError> {
+    validate_si_snapshot_lengths(snap)?;
+    let bodies = snap
+        .bodies
+        .iter()
+        .map(BodySnapshot::to_body)
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_si_snapshot_joints(snap)?;
+    validate_si_snapshot_refs(snap)?;
+    let raw = build_si_raw_snapshot(snap, bodies);
+    engine.restore_raw_snapshot(&raw);
+    Ok(())
 }
 
 #[cfg(test)]

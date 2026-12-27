@@ -21,31 +21,31 @@ use super::*;
 /// Cached contact point for warm starting (G2b): world-space point plus the
 /// accumulated normal impulse from the previous substep.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct WarmPoint {
+pub struct WarmPoint {
     /// Body-frame anchors of the contact point on both bodies. Unlike the
     /// world position, these are stable while the same surface feature stays
     /// in contact (Jolt persists contacts by feature id the same way).
-    pub(crate) la: Vec3,
-    pub(crate) lb: Vec3,
+    pub la: Vec3,
+    pub lb: Vec3,
     /// Contact normal at cache time: a corner rolling from one face to the
     /// next is a DIFFERENT feature and must not inherit the impulse.
-    pub(crate) normal: Vec3,
-    pub(crate) impulse: f32,
+    pub normal: Vec3,
+    pub impulse: f32,
     /// Observation-only (`docs/ragdoll-design.md` §10.4 readback): the
     /// full solved impulse of the point (normal + both friction tangents)
     /// delivered to the pair-key's first body, world frame. Written at
     /// cache build, never read by the warm-start solve — the baseline
     /// path stays bit-identical. Zeroed on snapshot restore (the warm
     /// input never needs it; the next substep's build rewrites it).
-    pub(crate) impulse_world: Vec3,
+    pub impulse_world: Vec3,
     /// Observation-only (§10.4): contact point in world space at solve
     /// time, paired with [`Self::impulse_world`].
-    pub(crate) point_world: Vec3,
+    pub point_world: Vec3,
 }
 
 impl WarmPoint {
     /// Empty cache slot filler.
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             la: Vec3::ZERO,
             lb: Vec3::ZERO,
@@ -87,7 +87,7 @@ impl WarmPoint {
 }
 
 /// Warm-start cache: per body pair, up to MAX_MANIFOLD_POINTS matched contact points.
-pub(crate) type WarmCache = FxHashMap<(usize, usize), ([WarmPoint; MAX_MANIFOLD_POINTS], usize)>;
+pub type WarmCache = FxHashMap<(usize, usize), ([WarmPoint; MAX_MANIFOLD_POINTS], usize)>;
 
 /// Per-manifold solver state shared between the velocity and position stages
 /// of a substep (G6 stage split: velocities solve BEFORE positions move, so
@@ -337,36 +337,48 @@ impl SequentialImpulseEngine {
     /// Free spin also gains the gyroscopic correction
     /// ([`apply_gyroscopic`]): without it anisotropic bodies cannot precess,
     /// and spin about the intermediate inertia axis stays (wrongly) stable.
+    fn apply_body_gravity_and_torque(
+        body: &mut RigidBody,
+        asleep: bool,
+        gravity: Vec3,
+        dt: f32,
+    ) -> f32 {
+        if body.body_type != BodyType::Dynamic || asleep {
+            return 0.0;
+        }
+        body.velocity += gravity * dt;
+        if body.torque != Vec3::ZERO {
+            let torque_delta = body.torque * dt;
+            debug_assert!(
+                vec3_finite(torque_delta),
+                "torque*dt overflowed: torque={:?} dt={dt}",
+                body.torque
+            );
+            body.angular_velocity += mul_inv_inertia(body.inertia, body.orientation, torque_delta);
+            body.torque = Vec3::ZERO;
+        }
+        dt
+    }
+
+    fn integrate_body_velocity(body: &mut RigidBody, asleep: bool, gravity: Vec3, dt: f32) {
+        let gyro_dt = Self::apply_body_gravity_and_torque(body, asleep, gravity, dt);
+        Self::apply_gyroscopic(
+            body.inertia,
+            body.orientation,
+            &mut body.angular_velocity,
+            gyro_dt,
+        );
+    }
+
     pub(crate) fn integrate_velocities(&mut self, dt: f32) {
         debug_assert!(
             dt.is_finite() && dt > 0.0,
             "dt must be positive finite, got {dt}"
         );
+        let gravity = self.gravity;
         for (h, body) in self.bodies.iter_mut().enumerate() {
-            if body.body_type != BodyType::Dynamic || self.asleep.get(h).copied().unwrap_or(false) {
-                continue;
-            }
-            body.velocity += self.gravity * dt;
-
-            // Angular integrate from applied torque.
-            if body.torque != Vec3::ZERO {
-                let torque_delta = body.torque * dt;
-                debug_assert!(
-                    vec3_finite(torque_delta),
-                    "torque*dt overflowed: torque={:?} dt={dt}",
-                    body.torque
-                );
-                body.angular_velocity +=
-                    mul_inv_inertia(body.inertia, body.orientation, torque_delta);
-                body.torque = Vec3::ZERO;
-            }
-            // Gyroscopic correction, torque or not: free spinners need it.
-            Self::apply_gyroscopic(
-                body.inertia,
-                body.orientation,
-                &mut body.angular_velocity,
-                dt,
-            );
+            let asleep = self.asleep.get(h).copied().unwrap_or(false);
+            Self::integrate_body_velocity(body, asleep, gravity, dt);
         }
     }
 
@@ -444,22 +456,24 @@ impl SequentialImpulseEngine {
     /// bodies along the solver-adjusted velocities. Bodies flagged in `skip`
     /// were already clamped to their time of impact by the continuous pass
     /// and must not move again this substep.
+    fn advance_body_linear(body: &mut RigidBody, asleep: bool, skipped: bool, dt: f32) -> Vec3 {
+        if body.body_type != BodyType::Dynamic || asleep || skipped {
+            return Vec3::ZERO;
+        }
+        body.position += body.velocity * dt;
+        body.angular_velocity * dt
+    }
+
+    fn integrate_single_position(body: &mut RigidBody, asleep: bool, skipped: bool, dt: f32) {
+        let delta_spin = Self::advance_body_linear(body, asleep, skipped, dt);
+        apply_positional_rotation(body, delta_spin);
+    }
+
     pub(crate) fn integrate_positions(&mut self, dt: f32, skip: &[bool]) {
         for (h, body) in self.bodies.iter_mut().enumerate() {
-            if body.body_type != BodyType::Dynamic || self.asleep.get(h).copied().unwrap_or(false) {
-                continue;
-            }
-            if skip.get(h).copied().unwrap_or(false) {
-                continue;
-            }
-            // Linear integrate (semi-implicit, post-solve velocities).
-            body.position += body.velocity * dt;
-
-            // Rotation: exact small-step quaternion update (exp of angular velocity * dt).
-            if body.angular_velocity != Vec3::ZERO {
-                let dwq = Quat::from_scaled_axis(body.angular_velocity * dt);
-                body.orientation = (dwq * body.orientation).normalize();
-            }
+            let asleep = self.asleep.get(h).copied().unwrap_or(false);
+            let skipped = skip.get(h).copied().unwrap_or(false);
+            Self::integrate_single_position(body, asleep, skipped, dt);
         }
     }
 
@@ -516,39 +530,70 @@ impl SequentialImpulseEngine {
     /// Below-gate teleports keep their fields (positional settle, Box2D
     /// parity: a small nudge imparts no momentum); disciplined drivers whose
     /// per-step segment sits below the gate see bit-identical behavior.
+    fn compute_driver_spin(orientation: Quat, prev_rot: Quat, fallback: Vec3, dt: f32) -> Vec3 {
+        let dq = orientation * prev_rot.conjugate();
+        if dq.w < 1.0 - POS_CORRECTION_EPS {
+            let angle = 2.0 * dq.w.clamp(-1.0, 1.0).acos();
+            let axis = dq.xyz() / (1.0 - dq.w * dq.w).sqrt().max(NEAR_ZERO);
+            if axis.is_finite() {
+                return axis * (angle / dt);
+            }
+        }
+        fallback
+    }
+
+    fn kinematic_prev_pose(
+        bodies: &[RigidBody],
+        prev_pose: &[PrevPose],
+        h: usize,
+        skip_trigger: bool,
+    ) -> Option<PrevPose> {
+        let b = &bodies[h];
+        if b.body_type != BodyType::Kinematic || (skip_trigger && b.is_trigger) {
+            return None;
+        }
+        prev_pose.get(h).copied()
+    }
+
+    fn gated_displacement(body: &RigidBody, prev_pos: Vec3, min_dim: f32) -> Option<Vec3> {
+        let displacement = body.position - prev_pos;
+        if displacement.length() <= CCD_TRAVEL_GATE_FRACTION * min_dim {
+            None
+        } else {
+            Some(displacement)
+        }
+    }
+
+    fn install_driver_vel(&mut self, h: usize, displacement: Vec3, spin: Vec3, dt: f32) {
+        let b = &self.bodies[h];
+        self.saved_driver_vel
+            .push((h, b.velocity, b.angular_velocity));
+        let m = &mut self.bodies[h];
+        m.velocity = displacement / dt;
+        m.angular_velocity = spin;
+    }
+
+    fn apply_one_driver_velocity(&mut self, h: usize, dt: f32) {
+        let Some(prev) = Self::kinematic_prev_pose(&self.bodies, &self.prev_pose, h, false) else {
+            return;
+        };
+        let min_dim = shape_min_dimension(&self.bodies[h].shape);
+        let Some(displacement) = Self::gated_displacement(&self.bodies[h], prev.pos, min_dim)
+        else {
+            return;
+        };
+        let b = &self.bodies[h];
+        let spin = Self::compute_driver_spin(b.orientation, prev.rot, b.angular_velocity, dt);
+        self.install_driver_vel(h, displacement, spin, dt);
+    }
+
     pub(crate) fn apply_driver_velocity(&mut self, dt: f32) {
         self.saved_driver_vel.clear();
         if dt <= 0.0 {
             return;
         }
         for h in 0..self.bodies.len() {
-            let b = &self.bodies[h];
-            if b.body_type != BodyType::Kinematic {
-                continue;
-            }
-            let Some(prev) = self.prev_pose.get(h) else {
-                continue;
-            };
-            let displacement = b.position - prev.pos;
-            // Same travel gate as the sweep: the discrete phase owns short
-            // segments, the implied motion owns long ones.
-            if displacement.length() <= CCD_TRAVEL_GATE_FRACTION * shape_min_dimension(&b.shape) {
-                continue;
-            }
-            let dq = b.orientation * prev.rot.conjugate();
-            let mut spin = b.angular_velocity;
-            if dq.w < 1.0 - POS_CORRECTION_EPS {
-                let angle = 2.0 * dq.w.clamp(-1.0, 1.0).acos();
-                let axis = dq.xyz() / (1.0 - dq.w * dq.w).sqrt().max(NEAR_ZERO);
-                if axis.is_finite() {
-                    spin = axis * (angle / dt);
-                }
-            }
-            self.saved_driver_vel
-                .push((h, b.velocity, b.angular_velocity));
-            let m = &mut self.bodies[h];
-            m.velocity = displacement / dt;
-            m.angular_velocity = spin;
+            self.apply_one_driver_velocity(h, dt);
         }
     }
 
@@ -565,6 +610,112 @@ impl SequentialImpulseEngine {
         }
     }
 
+    fn cast_kinematic_against_dynamics(
+        bodies: &[RigidBody],
+        mover_idx: usize,
+        prev_pos: Vec3,
+        displacement: Vec3,
+    ) -> Option<(Vec3, usize)> {
+        let mover = &bodies[mover_idx];
+        let mover_layer = mover.collision_layer;
+        let mover_mask = mover.collision_mask;
+        let mut best: Option<(f32, Vec3, usize)> = None;
+        for (t, target) in bodies.iter().enumerate() {
+            if t == mover_idx
+                || target.is_trigger
+                || target.body_type != BodyType::Dynamic
+                || mover_mask & target.collision_layer == 0
+                || target.collision_mask & mover_layer == 0
+            {
+                continue;
+            }
+            let target_ref = distance::ShapeRef {
+                shape: &target.shape,
+                pos: target.position,
+                rot: target.orientation,
+            };
+            if let Some((dist, normal)) = kinematic_cast(
+                &mover.shape,
+                mover.orientation,
+                prev_pos,
+                displacement,
+                target_ref,
+            ) && best.is_none_or(|(b, _, _)| dist < b)
+            {
+                best = Some((dist, normal, t));
+            }
+        }
+        best.map(|(_, normal, t)| (normal, t))
+    }
+
+    fn build_sweep_hit(
+        mover: &RigidBody,
+        target: &RigidBody,
+        t: usize,
+        normal: Vec3,
+        displacement: Vec3,
+        dt: f32,
+    ) -> (usize, Vec3, Vec3, f32) {
+        let driver_vel = if dt > 0.0 {
+            displacement / dt
+        } else {
+            mover.velocity
+        };
+        (
+            t,
+            normal,
+            driver_vel,
+            mover.restitution.min(target.restitution),
+        )
+    }
+
+    fn collect_kinematic_sweep_hit(
+        bodies: &[RigidBody],
+        prev_pose: &[PrevPose],
+        h: usize,
+        dt: f32,
+    ) -> Option<(usize, Vec3, Vec3, f32)> {
+        let prev = Self::kinematic_prev_pose(bodies, prev_pose, h, true)?;
+        let mover = &bodies[h];
+        let min_dim = shape_min_dimension(&mover.shape);
+        let displacement = Self::gated_displacement(mover, prev.pos, min_dim)?;
+        let (normal, t) = Self::cast_kinematic_against_dynamics(bodies, h, prev.pos, displacement)?;
+        Some(Self::build_sweep_hit(
+            mover,
+            &bodies[t],
+            t,
+            normal,
+            displacement,
+            dt,
+        ))
+    }
+
+    fn apply_kinematic_sweep_response(
+        body: &mut RigidBody,
+        normal: Vec3,
+        driver_vel: Vec3,
+        restitution: f32,
+    ) {
+        let u = (body.velocity - driver_vel).dot(normal);
+        if u > 0.0 {
+            let bounce = if u > 1.0 { 1.0 + restitution } else { 1.0 };
+            body.velocity -= normal * (bounce * u);
+        }
+    }
+
+    fn apply_kinematic_sweep_hit(
+        &mut self,
+        (target, normal, driver_vel, restitution): (usize, Vec3, Vec3, f32),
+    ) {
+        self.wake_island(target);
+        Self::apply_kinematic_sweep_response(
+            &mut self.bodies[target],
+            normal,
+            driver_vel,
+            restitution,
+        );
+    }
+
     /// Kinematic sweep (teleport CCD): each kinematic body whose step
     /// displacement outruns the linear travel gate casts it against the
     /// dynamic bodies via conservative advancement. A hit wakes the victim
@@ -577,91 +728,11 @@ impl SequentialImpulseEngine {
     /// swept (linear cast only): a spinning driver must still carry a
     /// matching `angular_velocity` field, same contract as before.
     pub(crate) fn solve_kinematic_sweep(&mut self, dt: f32) {
-        struct SweepHit {
-            target: usize,
-            normal: Vec3,
-            driver_vel: Vec3,
-            restitution: f32,
-        }
-        let mut hits: Vec<SweepHit> = Vec::new();
-        {
-            let bodies = &self.bodies;
-            for (h, mover) in bodies.iter().enumerate() {
-                if mover.body_type != BodyType::Kinematic || mover.is_trigger {
-                    continue;
-                }
-                let Some(prev) = self.prev_pose.get(h) else {
-                    continue;
-                };
-                let displacement = mover.position - prev.pos;
-                // Travel gate, mirror of the linear CCD one: below half the
-                // thinnest feature the discrete phase + speculative margin
-                // own the contact, no sweep needed.
-                if displacement.length()
-                    <= CCD_TRAVEL_GATE_FRACTION * shape_min_dimension(&mover.shape)
-                {
-                    continue;
-                }
-                let mover_layer = mover.collision_layer;
-                let mover_mask = mover.collision_mask;
-                // Earliest hit across all dynamic targets (linear-CCD order:
-                // nearest wins, deterministic by body index on ties).
-                let mut best: Option<(f32, Vec3, usize)> = None;
-                for (t, target) in bodies.iter().enumerate() {
-                    if t == h
-                        || target.is_trigger
-                        || target.body_type != BodyType::Dynamic
-                        || mover_mask & target.collision_layer == 0
-                        || target.collision_mask & mover_layer == 0
-                    {
-                        continue;
-                    }
-                    let target_ref = distance::ShapeRef {
-                        shape: &target.shape,
-                        pos: target.position,
-                        rot: target.orientation,
-                    };
-                    if let Some((dist, normal)) = kinematic_cast(
-                        &mover.shape,
-                        mover.orientation,
-                        prev.pos,
-                        displacement,
-                        target_ref,
-                    ) && best.is_none_or(|(b, _, _)| dist < b)
-                    {
-                        best = Some((dist, normal, t));
-                    }
-                }
-                // No end-overlap guard: the discrete phase reads the same
-                // implied velocity (installed by `apply_driver_velocity`),
-                // so sweep and discrete responses agree — like the linear
-                // CCD clamp coexisting with the discrete contact solve.
-                if let Some((_, normal, t)) = best {
-                    let driver_vel = if dt > 0.0 {
-                        displacement / dt
-                    } else {
-                        mover.velocity
-                    };
-                    hits.push(SweepHit {
-                        target: t,
-                        normal,
-                        driver_vel,
-                        restitution: mover.restitution.min(bodies[t].restitution),
-                    });
-                }
-            }
-        }
+        let hits: Vec<_> = (0..self.bodies.len())
+            .filter_map(|h| Self::collect_kinematic_sweep_hit(&self.bodies, &self.prev_pose, h, dt))
+            .collect();
         for hit in hits {
-            self.wake_island(hit.target);
-            let t = &mut self.bodies[hit.target];
-            // Mirror image of the linear CCD response (which acts on the
-            // mover): here the mover is immovable, so the victim absorbs
-            // the approach. `u > 0` means closing along the sweep normal.
-            let u = (t.velocity - hit.driver_vel).dot(hit.normal);
-            if u > 0.0 {
-                let bounce = if u > 1.0 { 1.0 + hit.restitution } else { 1.0 };
-                t.velocity -= hit.normal * (bounce * u);
-            }
+            self.apply_kinematic_sweep_hit(hit);
         }
     }
 
@@ -675,6 +746,92 @@ impl SequentialImpulseEngine {
     // The loop indexes bodies/asleep/skip in parallel; a range loop is the
     // clearest form here (same policy as the solver loops above).
     #[allow(clippy::needless_range_loop)]
+    fn advance_body_to_ccd_hit(
+        body: &mut RigidBody,
+        disp: Vec3,
+        hit: &ContinuousHit,
+        orientation: Quat,
+    ) {
+        body.position += disp * hit.fraction + hit.normal * SHAPE_TOUCH;
+        body.orientation = orientation;
+    }
+
+    fn apply_ccd_velocity_response(&mut self, h: usize, hit: &ContinuousHit, e: f32) {
+        Self::apply_angular_ccd_response(&mut self.bodies[h], hit, e);
+        self.apply_linear_ccd_response(h, hit, e);
+    }
+
+    fn apply_ccd_hit(
+        &mut self,
+        h: usize,
+        disp: Vec3,
+        sub_dt: f32,
+        hit: ContinuousHit,
+        skip: &mut [bool],
+    ) {
+        let orientation = swept_orientation(&self.bodies[h], sub_dt, hit.fraction);
+        let e = self.bodies[h]
+            .restitution
+            .min(self.bodies[hit.handle.index()].restitution);
+        Self::advance_body_to_ccd_hit(&mut self.bodies[h], disp, &hit, orientation);
+        skip[h] = true;
+        self.apply_ccd_velocity_response(h, &hit, e);
+    }
+
+    fn apply_angular_ccd_response(b: &mut RigidBody, hit: &ContinuousHit, e: f32) {
+        if !hit.kind.is_angular() {
+            return;
+        }
+        let lever = hit.contact.map(|c| c - b.position).unwrap_or(Vec3::ZERO);
+        let (v, w) = ccd_impact_velocity(
+            b.velocity,
+            b.angular_velocity,
+            b.inv_mass,
+            b.inertia,
+            b.orientation,
+            lever,
+            hit.normal,
+            e,
+        );
+        b.velocity = v;
+        b.angular_velocity = w;
+    }
+
+    fn apply_linear_ccd_response(&mut self, h: usize, hit: &ContinuousHit, e: f32) {
+        if hit.kind.is_angular() {
+            return;
+        }
+        let target = hit.handle.index();
+        let target_dynamic = self.bodies[target].body_type == BodyType::Dynamic
+            && self.bodies[target].inv_mass > 0.0;
+        let (dv_m, dv_t) = linear_ccd_deltas(
+            (self.bodies[h].velocity, self.bodies[h].inv_mass),
+            (self.bodies[target].velocity, self.bodies[target].inv_mass),
+            hit.normal,
+            e,
+            target_dynamic,
+        );
+        self.bodies[h].velocity += dv_m;
+        if target_dynamic {
+            self.bodies[target].velocity += dv_t;
+        }
+    }
+
+    fn solve_continuous_body(&mut self, h: usize, sub_dt: f32, budget: usize, skip: &mut [bool]) {
+        if self.bodies[h].body_type != BodyType::Dynamic || self.asleep[h] {
+            return;
+        }
+        let disp = self.bodies[h].velocity * sub_dt;
+        debug_assert!(vec3_finite(disp), "velocity*sub_dt overflowed for body {h}");
+        let (hit, capped) = find_continuous_hit_with_budget(&self.bodies, h, disp, sub_dt, budget);
+        if capped {
+            self.last_ccd_caps = self.last_ccd_caps.saturating_add(1);
+        }
+        if let Some(hit) = hit {
+            self.apply_ccd_hit(h, disp, sub_dt, hit, skip);
+        }
+    }
+
     pub(crate) fn solve_continuous(&mut self, sub_dt: f32, skip: &mut [bool]) {
         debug_assert!(
             sub_dt.is_finite() && sub_dt > 0.0,
@@ -682,67 +839,7 @@ impl SequentialImpulseEngine {
         );
         let budget = self.max_ccd_substeps;
         for h in 0..self.bodies.len() {
-            if self.bodies[h].body_type != BodyType::Dynamic || self.asleep[h] {
-                continue;
-            }
-            let disp = self.bodies[h].velocity * sub_dt;
-            debug_assert!(vec3_finite(disp), "velocity*sub_dt overflowed for body {h}");
-            let (hit, capped) =
-                find_continuous_hit_with_budget(&self.bodies, h, disp, sub_dt, budget);
-            if capped {
-                // Cap fallback applied below: best-effort clamp without the
-                // tunnel-free TOI proof (observable via `last_ccd_caps`).
-                self.last_ccd_caps = self.last_ccd_caps.saturating_add(1);
-            }
-            let Some(hit) = hit else {
-                continue;
-            };
-            let orientation = swept_orientation(&self.bodies[h], sub_dt, hit.fraction);
-            let e = self.bodies[h]
-                .restitution
-                .min(self.bodies[hit.handle.index()].restitution);
-            let b = &mut self.bodies[h];
-            // Back off a hair so the discrete narrow phase sees a clean
-            // touching contact next substep, not a zero-gap flicker.
-            b.position += disp * hit.fraction + hit.normal * SHAPE_TOUCH;
-            b.orientation = orientation;
-            skip[h] = true;
-            if hit.kind.is_angular() {
-                // Unified contact impulse: contact-point speed (spin counts),
-                // restitution-aware, tangential preserved. Subsumes the old
-                // split linear-bounce + spin-kill for angular hits.
-                let lever = hit.contact.map(|c| c - b.position).unwrap_or(Vec3::ZERO);
-                let (v, w) = ccd_impact_velocity(
-                    b.velocity,
-                    b.angular_velocity,
-                    b.inv_mass,
-                    b.inertia,
-                    b.orientation,
-                    lever,
-                    hit.normal,
-                    e,
-                );
-                b.velocity = v;
-                b.angular_velocity = w;
-            } else {
-                // Two dynamics share the impact. A static or sleeping
-                // target stays on the historical mover-only update, which
-                // does not read the target velocity.
-                let target = hit.handle.index();
-                let target_dynamic = self.bodies[target].body_type == BodyType::Dynamic
-                    && self.bodies[target].inv_mass > 0.0;
-                let (dv_m, dv_t) = linear_ccd_deltas(
-                    (self.bodies[h].velocity, self.bodies[h].inv_mass),
-                    (self.bodies[target].velocity, self.bodies[target].inv_mass),
-                    hit.normal,
-                    e,
-                    target_dynamic,
-                );
-                self.bodies[h].velocity += dv_m;
-                if target_dynamic {
-                    self.bodies[target].velocity += dv_t;
-                }
-            }
+            self.solve_continuous_body(h, sub_dt, budget, skip);
         }
     }
 }

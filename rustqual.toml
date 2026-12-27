@@ -142,7 +142,7 @@ paths = [
     "crates/physics-query/**",       # Read-only scene query pipeline
     "crates/physics-gpu-avbd/**",   # AVBD GPU compute kernels & WGSL
     "crates/physics-avbd/**",       # AVBD rigid-body & deformable solver
-    "crates/physics-avbd/**",
+    "crates/physics-si/**",         # Sequential-impulse rigid-body solver
     "crates/physics/**",
     "crates/render/**",
     "crates/audio/**",
@@ -224,6 +224,7 @@ ornis_physics_xpbd = "domain"
 ornis_physics_query = "domain"
 ornis_physics_gpu_avbd = "domain"
 ornis_physics_avbd = "domain"
+ornis_physics_si = "domain"
 ornis_physics = "domain"
 ornis_render = "domain"
 ornis_audio = "domain"
@@ -249,8 +250,8 @@ ornis_wasm = "adapters"
 # with probe imports (see trajectory 2026-09-23).
 [[architecture.pattern]]
 name = "solver_isolation_si"
-forbid_path_prefix = ["crate::avbd"]
-forbidden_in = ["crates/physics/src/sequential_impulse/**"]
+forbid_path_prefix = ["crate::avbd", "ornis_physics_avbd::"]
+forbidden_in = ["crates/physics-si/**"]
 reason = "Solvers meet only at Engine/split/contact_math seams, never directly"
 
 [[architecture.pattern]]

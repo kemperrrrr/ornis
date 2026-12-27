@@ -156,14 +156,14 @@ fn compute_restitution_bias(
 /// levels per sweep; 6-box towers already scatter on the downscaled path)
 /// get the budget they need. The tiled 10k probe routes through the flat
 /// singleton path, never through here.
-pub(crate) const STACK_PATH_MIN_MANIFOLDS: usize = 6;
+pub const STACK_PATH_MIN_MANIFOLDS: usize = 6;
 
 /// Tall-stack path predicate: true for islands whose constraint chain is
 /// deep enough that per-island iteration downscaling starves support
 /// propagation. Kept in one place so the velocity, warm-start and position
 /// stages gate identically.
 #[inline]
-pub(crate) fn stack_path_for_island(manifold_count: usize) -> bool {
+pub fn stack_path_for_island(manifold_count: usize) -> bool {
     manifold_count >= STACK_PATH_MIN_MANIFOLDS
 }
 
@@ -179,7 +179,7 @@ const STACK_ITERS_CAP_MUL: u32 = 3;
 /// body-count small, and an unbounded count would let one pathological
 /// island eat the frame.
 #[inline]
-pub(crate) fn stack_velocity_iters(base_iters: u32, manifold_count: usize) -> u32 {
+pub fn stack_velocity_iters(base_iters: u32, manifold_count: usize) -> u32 {
     let extra = manifold_count.saturating_sub(STACK_PATH_MIN_MANIFOLDS) as u32 / 2;
     base_iters.saturating_add(extra).min(
         base_iters
@@ -195,7 +195,7 @@ pub(crate) fn stack_velocity_iters(base_iters: u32, manifold_count: usize) -> u3
 /// to propagate through. An island with fewer than two movable bodies has
 /// ratio 1.
 #[inline]
-pub(crate) fn island_mass_ratio(bodies: &[crate::body::RigidBody]) -> f32 {
+pub fn island_mass_ratio(bodies: &[crate::body::RigidBody]) -> f32 {
     let mut lightest = f32::INFINITY;
     let mut heaviest = 0.0f32;
     for b in bodies {
@@ -222,13 +222,13 @@ pub(crate) fn island_mass_ratio(bodies: &[crate::body::RigidBody]) -> f32 {
 /// chain load; measured on the 200:1 heavy-cylinder-on-light-box scene, 8
 /// sweeps hold 4 % of the load while 32 hold the stack. Scenes at ordinary
 /// ratios stay on the downscaled resting path bit-exactly.
-pub(crate) const HARD_RATIO_MIN: f32 = 50.0;
+pub const HARD_RATIO_MIN: f32 = 50.0;
 
 /// Hard-contact path predicate: the tall-stack criterion OR a dynamic mass
 /// ratio at/above [`HARD_RATIO_MIN`]. Kept in one place so the velocity,
 /// warm-start and position stages gate identically.
 #[inline]
-pub(crate) fn hard_path_for_island(manifold_count: usize, mass_ratio: f32) -> bool {
+pub fn hard_path_for_island(manifold_count: usize, mass_ratio: f32) -> bool {
     stack_path_for_island(manifold_count) || mass_ratio >= HARD_RATIO_MIN
 }
 
@@ -242,7 +242,7 @@ const RATIO_ITERS_CAP_MUL: u32 = 8;
 /// `ratio / 25`, capped at 8× base. Returns 0 below [`HARD_RATIO_MIN`] so the
 /// ordinary path keeps its exact downscaled budget.
 #[inline]
-pub(crate) fn ratio_velocity_iters(base_iters: u32, mass_ratio: f32) -> u32 {
+pub fn ratio_velocity_iters(base_iters: u32, mass_ratio: f32) -> u32 {
     if mass_ratio < HARD_RATIO_MIN {
         return 0;
     }
@@ -477,9 +477,83 @@ impl SequentialImpulseEngine {
     /// islands. The GPU sweep is wave-ordered block Gauss-Seidel, not
     /// bit-identical to the CPU path.
     #[cfg(feature = "gpu")]
-    // Warm-point packing indexes parallel per-point arrays; a range loop is
-    // the clearest form here (same style as the scalar solver).
-    #[allow(clippy::needless_range_loop)]
+    fn split_single_multi_manifolds(
+        active: &[usize],
+        manifolds: &[Manifold],
+    ) -> (Vec<usize>, Vec<usize>) {
+        let mut single_mi = Vec::new();
+        let mut multi_mi = Vec::new();
+        for &mi in active {
+            if manifolds[mi].point_count == 1 {
+                single_mi.push(mi);
+            } else {
+                multi_mi.push(mi);
+            }
+        }
+        (single_mi, multi_mi)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn build_one_single_point_state(
+        &mut self,
+        mi: usize,
+        m: &Manifold,
+        full_support: bool,
+        gate: RestitutionGate,
+        sub_dt: f32,
+    ) -> Option<ManifoldState> {
+        let (i, j) = (m.body_a.index(), m.body_b.index());
+        let key = (i.min(j), i.max(j));
+        let mut ctx = ManifoldCtx {
+            bodies: &mut self.bodies,
+            warm_in: &self.warm_impulses,
+            gate,
+            sub_dt,
+            mi,
+            i,
+            j,
+        };
+        Self::build_manifold_state(&mut ctx, m, key, full_support)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn build_single_point_states(
+        &mut self,
+        single_mi: &[usize],
+        manifolds: &[Manifold],
+        gate: RestitutionGate,
+        sub_dt: f32,
+    ) -> Vec<ManifoldState> {
+        let full_support = contact_full_support(&self.bodies, manifolds, single_mi);
+        let mut global_states = Vec::with_capacity(single_mi.len());
+        for (k, &mi) in single_mi.iter().enumerate() {
+            if let Some(st) =
+                self.build_one_single_point_state(mi, &manifolds[mi], full_support[k], gate, sub_dt)
+            {
+                global_states.push(st);
+            }
+        }
+        global_states
+    }
+
+    #[cfg(feature = "gpu")]
+    fn solve_multi_point_islands(
+        &mut self,
+        multi_mi: &[usize],
+        manifolds: &[Manifold],
+        gate: RestitutionGate,
+        sub_dt: f32,
+        dt: f32,
+    ) -> Vec<IslandWork> {
+        if multi_mi.is_empty() {
+            return Vec::new();
+        }
+        let mut islands = self.partition_into_islands(multi_mi, manifolds, &[]);
+        self.dispatch_islands_velocity(&mut islands, gate, sub_dt, dt);
+        islands
+    }
+
+    #[cfg(feature = "gpu")]
     pub(super) fn solve_contacts_velocity_gpu(
         &mut self,
         active: Vec<usize>,
@@ -488,58 +562,12 @@ impl SequentialImpulseEngine {
         sub_dt: f32,
         dt: f32,
     ) -> Vec<IslandWork> {
-        // Split first: single-point → GPU, multi-point → CPU islands. The
-        // islands below prepare (and warm-start) their own states, so
-        // preparing multi-point states here would apply warm start twice.
-        let mut single_mi: Vec<usize> = Vec::new();
-        let mut multi_mi: Vec<usize> = Vec::new();
-        for &mi in &active {
-            if manifolds[mi].point_count == 1 {
-                single_mi.push(mi);
-            } else {
-                multi_mi.push(mi);
-            }
-        }
-
-        // Tall-stack warm-start policy per contact component, mirroring the
-        // CPU island preamble: a component is a union-find group over the
-        // dynamic bodies the single-point contacts join.
-        let full_support = contact_full_support(&self.bodies, manifolds, &single_mi);
-        let mut global_states: Vec<ManifoldState> = Vec::with_capacity(single_mi.len());
-        for (k, &mi) in single_mi.iter().enumerate() {
-            let m = &manifolds[mi];
-            let (i, j) = (m.body_a.index(), m.body_b.index());
-            let key = (i.min(j), i.max(j));
-            let mut ctx = ManifoldCtx {
-                bodies: &mut self.bodies,
-                warm_in: &self.warm_impulses,
-                gate,
-                sub_dt,
-                mi,
-                i,
-                j,
-            };
-            if let Some(st) = Self::build_manifold_state(&mut ctx, m, key, full_support[k]) {
-                global_states.push(st);
-            }
-        }
-
-        // GPU solve single-point contacts. Waves are dispatched in order and
-        // each wave is disjoint over bodies, so no two workgroups race.
+        let (single_mi, multi_mi) = Self::split_single_multi_manifolds(&active, manifolds);
+        let mut global_states = self.build_single_point_states(&single_mi, manifolds, gate, sub_dt);
         let mut gpu_warm: WarmCache = FxHashMap::default();
         let gpu_position =
             self.solve_single_point_gpu(manifolds, &mut global_states, gate, &mut gpu_warm);
-
-        // CPU islands for multi-point manifolds. The island dispatch replaces
-        // `warm_impulses` with the multi-point cache, so the GPU entries are
-        // merged back in afterwards.
-        let islands = if multi_mi.is_empty() {
-            Vec::new()
-        } else {
-            let mut islands = self.partition_into_islands(&multi_mi, manifolds, &[]);
-            self.dispatch_islands_velocity(&mut islands, gate, sub_dt, dt);
-            islands
-        };
+        let islands = self.solve_multi_point_islands(&multi_mi, manifolds, gate, sub_dt, dt);
         self.warm_impulses.extend(gpu_warm);
         self.gpu_position = gpu_position;
         islands
@@ -597,6 +625,28 @@ impl SequentialImpulseEngine {
     /// concurrent solves are race-free and bit-identical for any thread
     /// count (Strong Confluence). Returns the island work items; the position
     /// stage reuses them (states + remapped manifolds) after integration.
+    fn filter_hook_active_manifolds(
+        &self,
+        active: Vec<usize>,
+        manifolds: &[Manifold],
+    ) -> Vec<usize> {
+        if self.contact_hooks.is_none() {
+            return active;
+        }
+        let read_only = &self.hook_read_only;
+        active
+            .into_iter()
+            .filter(|&mi| {
+                let m = &manifolds[mi];
+                if !m.has_valid_count() {
+                    return false;
+                }
+                let (a, b) = (m.body_a.index(), m.body_b.index());
+                !read_only.contains(&(a.min(b), a.max(b)))
+            })
+            .collect()
+    }
+
     pub(super) fn solve_contacts_velocity(
         &mut self,
         manifolds: &mut [Manifold],
@@ -604,8 +654,6 @@ impl SequentialImpulseEngine {
         sub_dt: f32,
         dt: f32,
     ) -> Vec<IslandWork> {
-        // The GPU position item belongs to exactly one substep: drop any
-        // leftover explicitly before this substep can produce a new one.
         #[cfg(feature = "gpu")]
         {
             self.gpu_position = None;
@@ -615,135 +663,30 @@ impl SequentialImpulseEngine {
             self.warm_impulses.clear();
             return Vec::new();
         }
-
-        // --- GPU single-point path (G7) ---
-        // When a GPU solver is attached, the whole velocity solve for
-        // single-point manifolds moves to the GPU (`solve_contacts_velocity_gpu`),
-        // and multi-point manifolds keep the CPU island path. The GPU solves
-        // waves in order (disjoint contacts per wave), and the CPU islands run
-        // after it per substep: a block Gauss-Seidel sweep that is physically
-        // correct but not bit-identical to the pure CPU path (see PLAN.md).
-        // The position stage still corrects the GPU-solved contacts (see
-        // `gpu_position`).
-        // Contact hooks stay on the CPU island path, which alone implements
-        // overrides (see the `hooks` module docs).
         #[cfg(feature = "gpu")]
         if self.gpu_solver.is_some() && !self.has_contact_hooks() {
             return self.solve_contacts_velocity_gpu(active, manifolds, gate, sub_dt, dt);
         }
-
-        // --- H2 contact-hooks pre-solve (sequential, manifold order) ---
-        // Runs after the sleep/wake pre-pass, before island partitioning,
-        // so the call order is deterministic and the overrides travel with
-        // the manifolds into the islands.
         let overrides = self.apply_hook_modify(manifolds, &active, sub_dt);
-
-        // --- H1 solver flags + H2 reduction (hooks attached only) ---
-        // `READ_ONLY` pairs keep their manifolds and the events recorded
-        // above, but never enter the islands (zero impulses); manifolds a
-        // hook fully cleared (`point_count == 0`) carry nothing to solve.
-        // Without hooks every manifold is valid and the list passes
-        // through untouched.
-        let active: Vec<usize> = if self.contact_hooks.is_some() {
-            let read_only = &self.hook_read_only;
-            active
-                .into_iter()
-                .filter(|&mi| {
-                    let m = &manifolds[mi];
-                    if !m.has_valid_count() {
-                        return false;
-                    }
-                    let (a, b) = (m.body_a.index(), m.body_b.index());
-                    !read_only.contains(&(a.min(b), a.max(b)))
-                })
-                .collect()
-        } else {
-            active
-        };
+        let active = self.filter_hook_active_manifolds(active, manifolds);
         if active.is_empty() {
             self.warm_impulses.clear();
             return Vec::new();
         }
-
-        // --- Partition into islands + dispatch (G7) ---
-        // Islands are disjoint over dynamic bodies by construction, so
-        // concurrent solves are race-free and bit-identical for any thread
-        // count (Strong Confluence).
         let mut islands = self.partition_into_islands(&active, manifolds, &overrides);
         self.dispatch_islands_velocity(&mut islands, gate, sub_dt, dt);
         islands
     }
 
-    /// Position stage (G3 split impulse, G6 order, G7 island dispatch): runs
-    /// AFTER positions are integrated. Iterated NGS per island;
-    /// pseudo-motion only — real velocities are never touched. Each iteration
-    /// re-measures the LIVE separation at the stored body-frame anchors, so
-    /// corrections distribute evenly across the manifold set instead of
-    /// one-shot rigid pushes. β is kept low (0.2): stronger pseudo-correction
-    /// resonates with the velocity solve on rocking contacts.
-    pub(super) fn solve_contacts_position(&mut self, islands: &mut [IslandWork], dt: f32) {
-        const PAR_MIN_ISLANDS: usize = 2;
-        const PAR_MIN_MANIFOLDS: usize = 24;
-        // GPU-solved single-point contacts first, sequentially: the GPU
-        // velocity path leaves no island for them. Running before the island
-        // dispatch means the islands below re-gather the corrected poses; it
-        // is also why they may not run concurrently with it (they can share
-        // bodies, and only islands are disjoint by construction).
-        #[cfg(feature = "gpu")]
-        self.solve_gpu_position(dt);
-        if islands.is_empty() {
-            return;
-        }
-        // Re-gather: integration, TOI clamps and the joint velocity pass all
-        // moved the main array since the velocity stage ran.
+    fn regather_islands(&self, islands: &mut [IslandWork]) {
         for isl in islands.iter_mut() {
             for (l, &g) in isl.body_idx.iter().enumerate() {
                 isl.bodies[l] = self.bodies[g].clone();
             }
         }
-        let base_iters = self.position_iterations;
-        let softness = self.contact_softness;
-        let total_manifolds: usize = islands.iter().map(|i| i.manifolds.len()).sum();
-        let iters_per_island: Vec<u32> = islands
-            .iter()
-            .map(|isl| {
-                let max_speed = isl
-                    .bodies
-                    .iter()
-                    .filter(|b| b.body_type == BodyType::Dynamic)
-                    .map(|b| b.velocity.length().max(b.angular_velocity.length()))
-                    .fold(0.0f32, f32::max);
-                let max_pen = isl
-                    .manifolds
-                    .iter()
-                    .flat_map(|m| m.points[..m.point_count].iter().map(|p| p.penetration))
-                    .fold(0.0f32, f32::max);
-                let adaptive =
-                    self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters);
-                // High mass ratios: NGS splits each correction by inverse
-                // mass, so the heavy side only sees 1/ratio of it. Keep the
-                // full base budget instead of the resting downscale; the
-                // light side is bounded by the ground contact anyway.
-                if island_mass_ratio(&isl.bodies) >= HARD_RATIO_MIN {
-                    adaptive.max(base_iters)
-                } else {
-                    adaptive
-                }
-            })
-            .collect();
-        let mode = Dispatch::from(
-            islands.len() >= PAR_MIN_ISLANDS && total_manifolds >= PAR_MIN_MANIFOLDS,
-        );
-        Self::dispatch_islands(islands, mode, |idx, isl| {
-            let iters = iters_per_island[idx];
-            Self::solve_island_position(
-                &mut isl.bodies,
-                &isl.manifolds,
-                &isl.states,
-                iters,
-                softness,
-            );
-        });
+    }
+
+    fn scatter_islands_back(&mut self, islands: &[IslandWork]) {
         for isl in islands.iter() {
             for (l, &g) in isl.body_idx.iter().enumerate() {
                 if self.bodies[g].body_type == BodyType::Dynamic {
@@ -751,6 +694,87 @@ impl SequentialImpulseEngine {
                 }
             }
         }
+    }
+
+    fn position_iters_for_island(&self, isl: &IslandWork, dt: f32, base_iters: u32) -> u32 {
+        let max_speed = isl
+            .bodies
+            .iter()
+            .filter(|b| b.body_type == BodyType::Dynamic)
+            .map(|b| b.velocity.length().max(b.angular_velocity.length()))
+            .fold(0.0f32, f32::max);
+        let max_pen = isl
+            .manifolds
+            .iter()
+            .flat_map(|m| m.points[..m.point_count].iter().map(|p| p.penetration))
+            .fold(0.0f32, f32::max);
+        let adaptive = self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters);
+        if island_mass_ratio(&isl.bodies) >= HARD_RATIO_MIN {
+            adaptive.max(base_iters)
+        } else {
+            adaptive
+        }
+    }
+
+    fn dispatch_mode_for_islands(
+        islands: &[IslandWork],
+        min_islands: usize,
+        min_manifolds: usize,
+    ) -> Dispatch {
+        let total_manifolds: usize = islands.iter().map(|i| i.manifolds.len()).sum();
+        Dispatch::from(islands.len() >= min_islands && total_manifolds >= min_manifolds)
+    }
+
+    fn compute_all_position_iters(
+        &self,
+        islands: &[IslandWork],
+        dt: f32,
+        base_iters: u32,
+    ) -> Vec<u32> {
+        islands
+            .iter()
+            .map(|isl| self.position_iters_for_island(isl, dt, base_iters))
+            .collect()
+    }
+
+    fn dispatch_position_islands(
+        islands: &mut [IslandWork],
+        mode: Dispatch,
+        iters_per_island: &[u32],
+        softness: f32,
+    ) {
+        Self::dispatch_islands(islands, mode, |idx, isl| {
+            Self::solve_island_position(
+                &mut isl.bodies,
+                &isl.manifolds,
+                &isl.states,
+                iters_per_island[idx],
+                softness,
+            );
+        });
+    }
+
+    fn solve_nonempty_contacts_position(&mut self, islands: &mut [IslandWork], dt: f32) {
+        const PAR_MIN_ISLANDS: usize = 2;
+        const PAR_MIN_MANIFOLDS: usize = 24;
+        self.regather_islands(islands);
+        let iters_per_island =
+            self.compute_all_position_iters(islands, dt, self.position_iterations);
+        let mode = Self::dispatch_mode_for_islands(islands, PAR_MIN_ISLANDS, PAR_MIN_MANIFOLDS);
+        Self::dispatch_position_islands(islands, mode, &iters_per_island, self.contact_softness);
+        self.scatter_islands_back(islands);
+    }
+
+    fn solve_islands_position(&mut self, islands: &mut [IslandWork], dt: f32) {
+        if !islands.is_empty() {
+            self.solve_nonempty_contacts_position(islands, dt);
+        }
+    }
+
+    pub(super) fn solve_contacts_position(&mut self, islands: &mut [IslandWork], dt: f32) {
+        #[cfg(feature = "gpu")]
+        self.solve_gpu_position(dt);
+        self.solve_islands_position(islands, dt);
     }
 
     /// NGS position pass over the contacts the GPU velocity path solved (see
@@ -932,6 +956,43 @@ impl SequentialImpulseEngine {
     /// in SIMD-wide batches (G7); multi-point (block LCP) stays scalar.
     // The 9th parameter (`path`, G7) tips this over clippy's default
     // 7-argument limit; packing them into a struct would only add churn.
+    fn write_back_wide_steps(steps: &[SolverStep], states: &mut [ManifoldState], path: SolvePath) {
+        if !path.use_wide() {
+            return;
+        }
+        for step in steps {
+            if let SolverStep::Wide(b) = step {
+                b.write_back_acc(states);
+            }
+        }
+    }
+
+    fn maybe_build_solver_steps(
+        bodies: &[RigidBody],
+        manifolds: &[Manifold],
+        states: &[ManifoldState],
+        path: SolvePath,
+    ) -> Vec<SolverStep> {
+        if path.use_wide() {
+            build_solver_steps(bodies, manifolds, states)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn maybe_run_restitution_stage(
+        bodies: &mut [RigidBody],
+        manifolds: &[Manifold],
+        states: &[ManifoldState],
+        steps: &mut [SolverStep],
+        gate: RestitutionGate,
+        path: SolvePath,
+    ) {
+        if gate.is_enabled() {
+            run_restitution_stage(bodies, manifolds, states, steps, path);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn solve_island_velocity(
         bodies: &mut [RigidBody],
@@ -946,17 +1007,7 @@ impl SequentialImpulseEngine {
     ) -> (Vec<ManifoldState>, WarmCache) {
         let mut states =
             prepare_island_states(bodies, manifolds, keys, warm_in, gate, sub_dt, hook);
-        // --- Velocity solve: Gauss-Seidel iterations over ALL manifolds ---
-        // G7: single-point manifolds are packed into SIMD-wide batches
-        // (disjoint body sets, original GS order preserved — every contact
-        // stays in its place in the sequence); multi-point manifolds keep
-        // the scalar block-LCP path. Steps run in manifold order, so the
-        // computation is the same sequence either way.
-        let mut steps = if path.use_wide() {
-            build_solver_steps(bodies, manifolds, &states)
-        } else {
-            Vec::new()
-        };
+        let mut steps = Self::maybe_build_solver_steps(bodies, manifolds, &states, path);
         run_velocity_iterations(
             bodies,
             manifolds,
@@ -965,82 +1016,74 @@ impl SequentialImpulseEngine {
             velocity_iterations,
             path,
         );
-        // Wide batches own the accumulated impulses of their lanes during
-        // the iterations; write them back so the cache persist below sees
-        // the final values.
-        if path.use_wide() {
-            for step in &steps {
-                if let SolverStep::Wide(b) = step {
-                    b.write_back_acc(&mut states);
-                }
-            }
-        }
-        // --- Restitution stage (Box3D b3SolverStage_Restitution analog) ---
-        // One-shot per step: push the normal point velocity up to the stored
-        // bounce target. NOT accumulated, NOT warm-started — this is what
-        // keeps spinning bodies from pumping energy through the bounce.
-        if gate.is_enabled() {
-            run_restitution_stage(bodies, manifolds, &states, &mut steps, path);
-        }
+        Self::write_back_wide_steps(&steps, &mut states, path);
+        Self::maybe_run_restitution_stage(bodies, manifolds, &states, &mut steps, gate, path);
         let next = persist_warm_cache(manifolds, keys, &states);
         (states, next)
     }
 
-    /// One scalar Gauss-Seidel velocity step for a single manifold: the
-    /// block-LCP normal solve (multi-point) or the projected scalar solve
-    /// (single-point), then Coulomb friction along the fixed tangent basis.
-    /// Extracted from the iteration loop so the G7 step sequence (wide
-    /// batches interleaved with scalar manifolds) reuses the exact same code.
-    // Solver loops index several parallel per-point arrays; range loops are
-    // the clearest form here.
     #[allow(clippy::needless_range_loop)]
+    fn solve_normal_multi_point(bodies: &mut [RigidBody], m: &Manifold, st: &mut ManifoldState) {
+        if st.count < 2 {
+            return;
+        }
+        let mut pts = [Vec3::ZERO; MAX_MANIFOLD_POINTS];
+        for k in 0..st.count {
+            pts[k] = m.points[k].world_point;
+        }
+        solve_normal_block(
+            bodies,
+            st.i,
+            st.j,
+            m.normal,
+            &pts,
+            &mut st.acc,
+            &st.target,
+            st.count,
+        );
+    }
+
+    fn solve_normal_single_point(bodies: &mut [RigidBody], m: &Manifold, st: &mut ManifoldState) {
+        if st.count >= 2 {
+            return;
+        }
+        let (i, j) = (st.i, st.j);
+        let n = m.normal;
+        let p = m.points[0].world_point;
+        let ra = p - bodies[i].position;
+        let rb = p - bodies[j].position;
+        let k_eff = effective_mass(bodies, i, j, n, ra, rb);
+        if k_eff < MIN_EFFECTIVE_MASS {
+            return;
+        }
+        let rel = point_velocity(&bodies[j], rb) - point_velocity(&bodies[i], ra);
+        let vn = rel.dot(n);
+        let new_acc = contact_normal_step(vn, st.target[0], 1.0 / k_eff, st.acc[0]);
+        let delta = new_acc - st.acc[0];
+        st.acc[0] = new_acc;
+        if delta.abs() > DEGENERATE_LEN2 {
+            apply_impulse(bodies, i, j, n * delta, ra, rb);
+        }
+    }
+
+    fn solve_normal_step(bodies: &mut [RigidBody], m: &Manifold, st: &mut ManifoldState) {
+        Self::solve_normal_multi_point(bodies, m, st);
+        Self::solve_normal_single_point(bodies, m, st);
+    }
+
+    fn pair_total_inv_mass(bodies: &[RigidBody], i: usize, j: usize) -> f32 {
+        bodies[i].inv_mass + bodies[j].inv_mass
+    }
+
     pub(crate) fn solve_scalar_velocity_step(
         bodies: &mut [RigidBody],
         manifolds: &[Manifold],
         st: &mut ManifoldState,
     ) {
         let m = &manifolds[st.mi];
-        let (i, j) = (st.i, st.j);
-        let n = m.normal;
-        let total_inv = bodies[i].inv_mass + bodies[j].inv_mass;
-
-        // ---- Normal direction ----
-        // G4: multi-point manifolds are solved as an exact LCP block
-        // (scalar per-point GS oscillates between coupled points of one
-        // manifold — the rocking pump); single points keep the scalar
-        // projected update.
-        if st.count >= 2 {
-            let mut pts = [Vec3::ZERO; MAX_MANIFOLD_POINTS];
-            for k in 0..st.count {
-                pts[k] = m.points[k].world_point;
-            }
-            solve_normal_block(bodies, i, j, n, &pts, &mut st.acc, &st.target, st.count);
-        } else {
-            let k = 0;
-            let p = m.points[k].world_point;
-            let ra = p - bodies[i].position;
-            let rb = p - bodies[j].position;
-            let k_eff = effective_mass(bodies, i, j, n, ra, rb);
-            if k_eff >= MIN_EFFECTIVE_MASS {
-                let rel = point_velocity(&bodies[j], rb) - point_velocity(&bodies[i], ra);
-                let vn = rel.dot(n);
-                // Inelastic contact: restitution is a separate one-shot stage
-                // (below), never accumulated. G6: the target is the
-                // speculative approach limit (0 when touching), not
-                // necessarily a full stop. Shared isotropic row
-                // (row::contact_normal_step): the reciprocal folds the division into
-                // the kernel's multiply form.
-                let new_acc = contact_normal_step(vn, st.target[k], 1.0 / k_eff, st.acc[k]);
-                let delta = new_acc - st.acc[k];
-                st.acc[k] = new_acc;
-                if delta.abs() > DEGENERATE_LEN2 {
-                    apply_impulse(bodies, i, j, n * delta, ra, rb);
-                }
-            }
-        }
-
-        // Friction (Coulomb) along the FIXED tangent basis (extracted helper).
-        Self::solve_scalar_friction(bodies, i, j, st, m, total_inv);
+        Self::solve_normal_step(bodies, m, st);
+        let total_inv = Self::pair_total_inv_mass(bodies, st.i, st.j);
+        Self::solve_scalar_friction(bodies, st.i, st.j, st, m, total_inv);
     }
 
     /// One-shot restitution step for a single manifold. The wide velocity
@@ -1092,7 +1135,171 @@ impl SequentialImpulseEngine {
     /// is isotropic (legacy circular cone, verbatim) while `mu == mu2`;
     /// anisotropic pairs take the elliptical-cone projection instead.
     /// Rolling/torsional resistance follows in the same pass.
-    #[allow(clippy::needless_range_loop)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_isotropic_friction_point(
+        bodies: &mut [RigidBody],
+        (i, j): (usize, usize),
+        st: &mut ManifoldState,
+        k: usize,
+        (ra, rb): (Vec3, Vec3),
+        rel: Vec3,
+        total_inv: f32,
+    ) {
+        if st.mu != st.mu2 {
+            return;
+        }
+        let max_friction = st.mu * st.acc[k];
+        let mut f_imp = Vec3::ZERO;
+        for axis in 0..2 {
+            let t = if axis == 0 { st.t1 } else { st.t2 };
+            let k_t = total_inv + tangent_effective_mass(bodies, i, j, ra, rb, t);
+            if k_t < MIN_EFFECTIVE_MASS {
+                continue;
+            }
+            let vt = rel.dot(t);
+            let lambda_t = -vt / k_t;
+            let (cur, other) = if axis == 0 {
+                (st.acc_friction[k], st.acc_friction2[k])
+            } else {
+                (st.acc_friction2[k], st.acc_friction[k])
+            };
+            let new_t = clamp_friction_impulse(cur + lambda_t, other, max_friction);
+            debug_assert!(new_t.is_finite(), "friction impulse overflowed");
+            if axis == 0 {
+                f_imp += t * (new_t - st.acc_friction[k]);
+                st.acc_friction[k] = new_t;
+            } else {
+                f_imp += t * (new_t - st.acc_friction2[k]);
+                st.acc_friction2[k] = new_t;
+            }
+        }
+        if f_imp.length_squared() > FRICTION_IMPULSE_DUST {
+            apply_impulse(bodies, i, j, f_imp, ra, rb);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_anisotropic_friction_point(
+        bodies: &mut [RigidBody],
+        (i, j): (usize, usize),
+        st: &mut ManifoldState,
+        k: usize,
+        (ra, rb): (Vec3, Vec3),
+        rel: Vec3,
+        total_inv: f32,
+    ) {
+        if st.mu == st.mu2 {
+            return;
+        }
+        let k_t1 = total_inv + tangent_effective_mass(bodies, i, j, ra, rb, st.t1);
+        let k_t2 = total_inv + tangent_effective_mass(bodies, i, j, ra, rb, st.t2);
+        let lam1 = if k_t1 >= MIN_EFFECTIVE_MASS {
+            -rel.dot(st.t1) / k_t1
+        } else {
+            0.0
+        };
+        let lam2 = if k_t2 >= MIN_EFFECTIVE_MASS {
+            -rel.dot(st.t2) / k_t2
+        } else {
+            0.0
+        };
+        let mut u1 = st.acc_friction[k] + lam1;
+        let mut u2 = st.acc_friction2[k] + lam2;
+        if st.mu <= 0.0 {
+            u1 = 0.0;
+        }
+        if st.mu2 <= 0.0 {
+            u2 = 0.0;
+        }
+        let r1 = if st.mu > 0.0 { u1 / st.mu } else { 0.0 };
+        let r2 = if st.mu2 > 0.0 { u2 / st.mu2 } else { 0.0 };
+        let r_len = r1.hypot(r2);
+        let cap = st.acc[k];
+        if r_len > cap && r_len > DEGENERATE_LEN2 {
+            let s = cap / r_len;
+            u1 *= s;
+            u2 *= s;
+        }
+        debug_assert!(u1.is_finite() && u2.is_finite(), "aniso impulse overflowed");
+        let f_imp = st.t1 * (u1 - st.acc_friction[k]) + st.t2 * (u2 - st.acc_friction2[k]);
+        st.acc_friction[k] = u1;
+        st.acc_friction2[k] = u2;
+        if f_imp.length_squared() > FRICTION_IMPULSE_DUST {
+            apply_impulse(bodies, i, j, f_imp, ra, rb);
+        }
+    }
+
+    fn friction_point_kinematics(
+        bodies: &[RigidBody],
+        (i, j): (usize, usize),
+        p: Vec3,
+        surface_velocity: Vec3,
+    ) -> (Vec3, Vec3, Vec3) {
+        let ra = p - bodies[i].position;
+        let rb = p - bodies[j].position;
+        let rel = point_velocity(&bodies[j], rb) - point_velocity(&bodies[i], ra);
+        let rel = if surface_velocity == Vec3::ZERO {
+            rel
+        } else {
+            rel - surface_velocity
+        };
+        (ra, rb, rel)
+    }
+
+    fn solve_rolling_point(
+        bodies: &mut [RigidBody],
+        (i, j): (usize, usize),
+        st: &mut ManifoldState,
+        k: usize,
+        normal: Vec3,
+    ) {
+        Self::solve_scalar_rolling(bodies, i, j, st, k, st.t1, st.mu_roll, RollAxis::RollU);
+        Self::solve_scalar_rolling(bodies, i, j, st, k, st.t2, st.mu_roll, RollAxis::RollV);
+        Self::solve_scalar_rolling(bodies, i, j, st, k, normal, st.mu_spin, RollAxis::Spin);
+    }
+
+    fn assert_friction_state_valid(st: &ManifoldState, k: usize) {
+        debug_assert!(st.acc[k].is_finite(), "acc must be finite");
+        debug_assert!(
+            st.mu.is_finite() && st.mu >= 0.0,
+            "mu must be non-negative, got {}",
+            st.mu
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_slide_friction_point(
+        bodies: &mut [RigidBody],
+        pair: (usize, usize),
+        st: &mut ManifoldState,
+        k: usize,
+        levers: (Vec3, Vec3),
+        rel: Vec3,
+        total_inv: f32,
+    ) {
+        Self::solve_isotropic_friction_point(bodies, pair, st, k, levers, rel, total_inv);
+        Self::solve_anisotropic_friction_point(bodies, pair, st, k, levers, rel, total_inv);
+    }
+
+    fn solve_scalar_friction_point(
+        bodies: &mut [RigidBody],
+        pair: (usize, usize),
+        st: &mut ManifoldState,
+        m: &Manifold,
+        k: usize,
+        total_inv: f32,
+    ) {
+        Self::assert_friction_state_valid(st, k);
+        let (ra, rb, rel) = Self::friction_point_kinematics(
+            bodies,
+            pair,
+            m.points[k].world_point,
+            st.surface_velocity,
+        );
+        Self::solve_slide_friction_point(bodies, pair, st, k, (ra, rb), rel, total_inv);
+        Self::solve_rolling_point(bodies, pair, st, k, m.normal);
+    }
+
     pub(super) fn solve_scalar_friction(
         bodies: &mut [RigidBody],
         i: usize,
@@ -1102,119 +1309,7 @@ impl SequentialImpulseEngine {
         total_inv: f32,
     ) {
         for k in 0..st.count {
-            debug_assert!(st.acc[k].is_finite(), "acc must be finite");
-            debug_assert!(
-                st.mu.is_finite() && st.mu >= 0.0,
-                "mu must be non-negative, got {}",
-                st.mu
-            );
-            let p = m.points[k].world_point;
-            let ra = p - bodies[i].position;
-            let rb = p - bodies[j].position;
-            let rel = point_velocity(&bodies[j], rb) - point_velocity(&bodies[i], ra);
-            // Conveyor hook: friction drives the slip toward the belt
-            // velocity instead of zero. The zero branch keeps the legacy
-            // rows bit-exact (no subtract is issued at all without hooks).
-            let rel = if st.surface_velocity == Vec3::ZERO {
-                rel
-            } else {
-                rel - st.surface_velocity
-            };
-            if st.mu == st.mu2 {
-                // Legacy circular-cone path (isotropic): sequential
-                // per-axis clamp, bit-identical to the pre-anisotropy code.
-                let max_friction = st.mu * st.acc[k];
-                let mut f_imp = Vec3::ZERO;
-                for axis in 0..2 {
-                    let t = if axis == 0 { st.t1 } else { st.t2 };
-                    let k_t = total_inv + tangent_effective_mass(bodies, i, j, ra, rb, t);
-                    if k_t < MIN_EFFECTIVE_MASS {
-                        continue;
-                    }
-                    let vt = rel.dot(t);
-                    let lambda_t = -vt / k_t;
-                    let (cur, other) = if axis == 0 {
-                        (st.acc_friction[k], st.acc_friction2[k])
-                    } else {
-                        (st.acc_friction2[k], st.acc_friction[k])
-                    };
-                    let new_t = clamp_friction_impulse(cur + lambda_t, other, max_friction);
-                    debug_assert!(new_t.is_finite(), "friction impulse overflowed");
-                    if axis == 0 {
-                        f_imp += t * (new_t - st.acc_friction[k]);
-                        st.acc_friction[k] = new_t;
-                    } else {
-                        f_imp += t * (new_t - st.acc_friction2[k]);
-                        st.acc_friction2[k] = new_t;
-                    }
-                }
-                if f_imp.length_squared() > FRICTION_IMPULSE_DUST {
-                    apply_impulse(bodies, i, j, f_imp, ra, rb);
-                }
-            } else {
-                // Elliptical cone: joint projection of both axes in the
-                // normalized constraint space (T1/mu1, T2/mu2), capped by
-                // the normal impulse. Deliberate deviation from the ODE
-                // friction pyramid (independent per-axis box clamps): the
-                // ellipse is the exact Coulomb generalization.
-                let k_t1 = total_inv + tangent_effective_mass(bodies, i, j, ra, rb, st.t1);
-                let k_t2 = total_inv + tangent_effective_mass(bodies, i, j, ra, rb, st.t2);
-                let lam1 = if k_t1 >= MIN_EFFECTIVE_MASS {
-                    -rel.dot(st.t1) / k_t1
-                } else {
-                    0.0
-                };
-                let lam2 = if k_t2 >= MIN_EFFECTIVE_MASS {
-                    -rel.dot(st.t2) / k_t2
-                } else {
-                    0.0
-                };
-                let mut u1 = st.acc_friction[k] + lam1;
-                let mut u2 = st.acc_friction2[k] + lam2;
-                // A zero coefficient carries nothing along its axis.
-                if st.mu <= 0.0 {
-                    u1 = 0.0;
-                }
-                if st.mu2 <= 0.0 {
-                    u2 = 0.0;
-                }
-                let r1 = if st.mu > 0.0 { u1 / st.mu } else { 0.0 };
-                let r2 = if st.mu2 > 0.0 { u2 / st.mu2 } else { 0.0 };
-                let r_len = r1.hypot(r2);
-                let cap = st.acc[k];
-                if r_len > cap && r_len > DEGENERATE_LEN2 {
-                    let s = cap / r_len;
-                    u1 *= s;
-                    u2 *= s;
-                }
-                debug_assert!(u1.is_finite() && u2.is_finite(), "aniso impulse overflowed");
-                let f_imp = st.t1 * (u1 - st.acc_friction[k]) + st.t2 * (u2 - st.acc_friction2[k]);
-                st.acc_friction[k] = u1;
-                st.acc_friction2[k] = u2;
-                if f_imp.length_squared() > FRICTION_IMPULSE_DUST {
-                    apply_impulse(bodies, i, j, f_imp, ra, rb);
-                }
-            }
-            // Rolling + torsional resistance (MuJoCo slide/torsion/rolling
-            // triple parity): pure couples opposing relative spin, capped
-            // by mu × normal impulse. Zero coefficients skip everything.
-            if st.mu_roll > 0.0 || st.mu_spin > 0.0 {
-                // Each axis re-reads ω. An impulse about t1 changes ω·t2
-                // when inertia is not aligned with the contact frame, so a
-                // wrel captured once couples the two tangents and the normal.
-                Self::solve_scalar_rolling(bodies, i, j, st, k, st.t1, st.mu_roll, RollAxis::RollU);
-                Self::solve_scalar_rolling(bodies, i, j, st, k, st.t2, st.mu_roll, RollAxis::RollV);
-                Self::solve_scalar_rolling(
-                    bodies,
-                    i,
-                    j,
-                    st,
-                    k,
-                    m.normal,
-                    st.mu_spin,
-                    RollAxis::Spin,
-                );
-            }
+            Self::solve_scalar_friction_point(bodies, (i, j), st, m, k, total_inv);
         }
     }
 
@@ -1373,6 +1468,63 @@ fn prepare_island_states(
 /// Gauss-Seidel iterations over ALL manifolds: wide batches interleaved with
 /// scalar manifolds when `path` is wide, plain scalar sequence otherwise. Both
 /// orders visit the contacts in manifold order, so results are identical.
+fn run_wide_step(
+    bodies: &mut [RigidBody],
+    manifolds: &[Manifold],
+    states: &mut [ManifoldState],
+    step: &mut SolverStep,
+) {
+    match step {
+        SolverStep::Wide(b) => {
+            b.gather(bodies);
+            b.solve_iteration();
+            b.scatter(bodies);
+        }
+        SolverStep::Scalar(si) => {
+            SequentialImpulseEngine::solve_scalar_velocity_step(
+                bodies,
+                manifolds,
+                &mut states[*si],
+            );
+        }
+    }
+}
+
+fn run_wide_velocity_iteration(
+    bodies: &mut [RigidBody],
+    manifolds: &[Manifold],
+    states: &mut [ManifoldState],
+    steps: &mut [SolverStep],
+) {
+    for step in steps.iter_mut() {
+        run_wide_step(bodies, manifolds, states, step);
+    }
+}
+
+fn run_scalar_velocity_iteration(
+    bodies: &mut [RigidBody],
+    manifolds: &[Manifold],
+    states: &mut [ManifoldState],
+) {
+    for st in states.iter_mut() {
+        SequentialImpulseEngine::solve_scalar_velocity_step(bodies, manifolds, st);
+    }
+}
+
+fn run_one_velocity_iteration(
+    bodies: &mut [RigidBody],
+    manifolds: &[Manifold],
+    states: &mut [ManifoldState],
+    steps: &mut [SolverStep],
+    path: SolvePath,
+) {
+    if path.use_wide() {
+        run_wide_velocity_iteration(bodies, manifolds, states, steps);
+    } else {
+        run_scalar_velocity_iteration(bodies, manifolds, states);
+    }
+}
+
 fn run_velocity_iterations(
     bodies: &mut [RigidBody],
     manifolds: &[Manifold],
@@ -1382,28 +1534,7 @@ fn run_velocity_iterations(
     path: SolvePath,
 ) {
     for _ in 0..velocity_iterations {
-        if path.use_wide() {
-            for step in steps.iter_mut() {
-                match step {
-                    SolverStep::Wide(b) => {
-                        b.gather(bodies);
-                        b.solve_iteration();
-                        b.scatter(bodies);
-                    }
-                    SolverStep::Scalar(si) => {
-                        SequentialImpulseEngine::solve_scalar_velocity_step(
-                            bodies,
-                            manifolds,
-                            &mut states[*si],
-                        );
-                    }
-                }
-            }
-        } else {
-            for st in states.iter_mut() {
-                SequentialImpulseEngine::solve_scalar_velocity_step(bodies, manifolds, st);
-            }
-        }
+        run_one_velocity_iteration(bodies, manifolds, states, steps, path);
     }
 }
 
@@ -1590,6 +1721,60 @@ impl SequentialImpulseEngine {
     /// island path), and the warm cache is keyed per disjoint pair — so
     /// cross-manifold order never affects the result (Strong Confluence).
     /// `shards_out` persists across the substep for the position stage.
+    fn scatter_flat_shards_and_warm(&mut self, shards: &[IslandWork], active_len: usize) {
+        let mut next: WarmCache = FxHashMap::default();
+        next.reserve(active_len);
+        for shard in shards.iter() {
+            for (l, &g) in shard.body_idx.iter().enumerate() {
+                if self.bodies[g].body_type == BodyType::Dynamic {
+                    self.bodies[g] = shard.bodies[l].clone();
+                }
+            }
+            next.extend(shard.warm.iter().map(|(k, v)| (*k, *v)));
+        }
+        self.warm_impulses = next;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_flat_velocity(
+        &self,
+        shards: &mut [IslandWork],
+        mode: Dispatch,
+        base_iters: u32,
+        gate: RestitutionGate,
+        sub_dt: f32,
+        dt: f32,
+        path: SolvePath,
+    ) {
+        let warm_in = &self.warm_impulses;
+        Self::dispatch_islands(shards, mode, |_, shard| {
+            self.solve_one_flat_shard(shard, warm_in, base_iters, gate, sub_dt, dt, path);
+        });
+    }
+
+    fn solve_nonempty_flat_velocity(
+        &mut self,
+        active: &[usize],
+        manifolds: &[Manifold],
+        gate: RestitutionGate,
+        sub_dt: f32,
+        dt: f32,
+        shards_out: &mut Vec<IslandWork>,
+    ) {
+        shards_out.extend(self.build_flat_shards(active, manifolds));
+        let mode = Self::dispatch_mode_for_islands(shards_out, 2, PARALLEL_MIN_MANIFOLDS);
+        self.dispatch_flat_velocity(
+            shards_out,
+            mode,
+            self.velocity_iterations,
+            gate,
+            sub_dt,
+            dt,
+            self.wide_solver,
+        );
+        self.scatter_flat_shards_and_warm(shards_out, active.len());
+    }
+
     pub(super) fn solve_flat_velocity(
         &mut self,
         manifolds: &[Manifold],
@@ -1602,39 +1787,128 @@ impl SequentialImpulseEngine {
         let active = self.collect_active_manifolds(manifolds);
         if active.is_empty() {
             self.warm_impulses.clear();
-            return;
+        } else {
+            self.solve_nonempty_flat_velocity(&active, manifolds, gate, sub_dt, dt, shards_out);
         }
-        shards_out.extend(self.build_flat_shards(&active, manifolds));
-        let base_iters = self.velocity_iterations;
-        let path = self.wide_solver;
-        let total_manifolds: usize = shards_out.iter().map(|s| s.manifolds.len()).sum();
-        let mode =
-            Dispatch::from(shards_out.len() >= 2 && total_manifolds >= PARALLEL_MIN_MANIFOLDS);
-        let this = &*self;
-        let warm_in = &this.warm_impulses;
-        Self::dispatch_islands(shards_out, mode, |_, shard| {
-            this.solve_one_flat_shard(shard, warm_in, base_iters, gate, sub_dt, dt, path);
-        });
-        // Scatter dynamics back + merge warm caches (reserved upfront; the
-        // island path regrows its map by repeated per-island extend).
-        let mut next: WarmCache = FxHashMap::default();
-        next.reserve(active.len());
-        for shard in shards_out.iter() {
-            for (l, &g) in shard.body_idx.iter().enumerate() {
-                if self.bodies[g].body_type == BodyType::Dynamic {
-                    self.bodies[g] = shard.bodies[l].clone();
-                }
-            }
-            next.extend(shard.warm.iter().map(|(k, v)| (*k, *v)));
-        }
-        self.warm_impulses = next;
     }
 
-    /// One flat shard's velocity solve: per-manifold adaptive iteration
-    /// counts (the same penetration-aware heuristic as the island
-    /// dispatch), stable-bucketed to amortize the step-sequence build.
-    /// States persist on the shard for the position stage.
+    fn flat_manifold_iters(
+        &self,
+        bodies: &[RigidBody],
+        m: &Manifold,
+        dt: f32,
+        base_iters: u32,
+    ) -> u32 {
+        let (a, b) = (m.body_a.index(), m.body_b.index());
+        let max_speed = [a, b]
+            .into_iter()
+            .filter(|&h| bodies[h].body_type == BodyType::Dynamic)
+            .map(|h| {
+                bodies[h]
+                    .velocity
+                    .length()
+                    .max(bodies[h].angular_velocity.length())
+            })
+            .fold(0.0f32, f32::max);
+        let max_pen = m.points[..m.point_count]
+            .iter()
+            .map(|p| p.penetration)
+            .fold(0.0f32, f32::max);
+        self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters)
+    }
+
+    fn bucket_flat_manifolds(
+        &self,
+        shard: &IslandWork,
+        dt: f32,
+        base_iters: u32,
+    ) -> Vec<Vec<usize>> {
+        let mut buckets: Vec<Vec<usize>> = Vec::new();
+        buckets.resize_with(base_iters as usize + 1, Vec::new);
+        for (li, m) in shard.manifolds.iter().enumerate() {
+            let iters = self.flat_manifold_iters(&shard.bodies, m, dt, base_iters);
+            buckets[iters as usize].push(li);
+        }
+        buckets
+    }
+
+    fn prepare_flat_bucket_states(
+        shard: &mut IslandWork,
+        bucket: &[usize],
+        warm_in: &WarmCache,
+        gate: RestitutionGate,
+        sub_dt: f32,
+    ) -> Option<usize> {
+        let base = shard.states.len();
+        for &li in bucket {
+            let key = shard.keys[li];
+            let (bodies, manifolds) = (&mut shard.bodies, &shard.manifolds);
+            if let Some(st) = prepare_manifold_state(
+                bodies,
+                &manifolds[li],
+                key,
+                warm_in,
+                gate,
+                sub_dt,
+                li,
+                false,
+                None,
+            ) {
+                shard.states.push(st);
+            }
+        }
+        (shard.states.len() > base).then_some(base)
+    }
+
     #[allow(clippy::needless_range_loop)]
+    fn persist_flat_bucket_warm(shard: &mut IslandWork, base: usize) {
+        for st in &shard.states[base..] {
+            let m = &shard.manifolds[st.mi];
+            let mut pts = [WarmPoint::empty(); MAX_MANIFOLD_POINTS];
+            for k in 0..st.count {
+                pts[k] = WarmPoint::observed(st, m, k, shard.keys[st.mi]);
+            }
+            shard.warm.insert(shard.keys[st.mi], (pts, st.count));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_flat_bucket(
+        shard: &mut IslandWork,
+        bucket: &[usize],
+        iters: u32,
+        warm_in: &WarmCache,
+        gate: RestitutionGate,
+        sub_dt: f32,
+        path: SolvePath,
+    ) {
+        let Some(base) = Self::prepare_flat_bucket_states(shard, bucket, warm_in, gate, sub_dt)
+        else {
+            return;
+        };
+        let (states, manifolds) = (&mut shard.states, &shard.manifolds);
+        let states = &mut states[base..];
+        let mut steps = build_solver_steps(&shard.bodies, manifolds, states);
+        run_velocity_iterations(
+            &mut shard.bodies,
+            manifolds,
+            states,
+            &mut steps,
+            iters,
+            path,
+        );
+        Self::write_back_wide_steps(&steps, states, path);
+        Self::maybe_run_restitution_stage(
+            &mut shard.bodies,
+            manifolds,
+            states,
+            &mut steps,
+            gate,
+            path,
+        );
+        Self::persist_flat_bucket_warm(shard, base);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn solve_one_flat_shard(
         &self,
@@ -1649,142 +1923,73 @@ impl SequentialImpulseEngine {
         shard.states.clear();
         shard.warm.clear();
         shard.warm.reserve(shard.manifolds.len());
-        let mut buckets: Vec<Vec<usize>> = Vec::new();
-        buckets.resize_with(base_iters as usize + 1, Vec::new);
-        for (li, m) in shard.manifolds.iter().enumerate() {
-            let (a, b) = (m.body_a.index(), m.body_b.index());
-            let max_speed = [a, b]
-                .into_iter()
-                .filter(|&h| shard.bodies[h].body_type == BodyType::Dynamic)
-                .map(|h| {
-                    shard.bodies[h]
-                        .velocity
-                        .length()
-                        .max(shard.bodies[h].angular_velocity.length())
-                })
-                .fold(0.0f32, f32::max);
-            let max_pen = m.points[..m.point_count]
-                .iter()
-                .map(|p| p.penetration)
-                .fold(0.0f32, f32::max);
-            let iters = self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters);
-            buckets[iters as usize].push(li);
-        }
+        let buckets = self.bucket_flat_manifolds(shard, dt, base_iters);
         for (iters, bucket) in buckets.iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
-            }
-            let base = shard.states.len();
-            for &li in bucket {
-                let key = shard.keys[li];
-                // Split the shard borrow: the manifold/key are read-only,
-                // the bodies are solved in place (disjoint fields).
-                let (bodies, manifolds) = (&mut shard.bodies, &shard.manifolds);
-                if let Some(st) = prepare_manifold_state(
-                    bodies,
-                    &manifolds[li],
-                    key,
-                    warm_in,
-                    gate,
-                    sub_dt,
-                    li,
-                    false,
-                    None,
-                ) {
-                    shard.states.push(st);
-                }
-            }
-            if shard.states.len() == base {
-                continue;
-            }
-            // Split again: states grow while manifolds stay read-only.
-            let (states, manifolds) = (&mut shard.states, &shard.manifolds);
-            let states = &mut states[base..];
-            let mut steps = build_solver_steps(&shard.bodies, manifolds, states);
-            run_velocity_iterations(
-                &mut shard.bodies,
-                manifolds,
-                states,
-                &mut steps,
-                iters as u32,
-                path,
-            );
-            if path.use_wide() {
-                for step in &steps {
-                    if let SolverStep::Wide(b) = step {
-                        b.write_back_acc(states);
-                    }
-                }
-            }
-            if gate.is_enabled() {
-                run_restitution_stage(&mut shard.bodies, manifolds, states, &mut steps, path);
-            }
-            for st in states.iter() {
-                let m = &manifolds[st.mi];
-                let mut pts = [WarmPoint::empty(); MAX_MANIFOLD_POINTS];
-                for k in 0..st.count {
-                    pts[k] = WarmPoint::observed(st, m, k, shard.keys[st.mi]);
-                }
-                shard.warm.insert(shard.keys[st.mi], (pts, st.count));
-            }
+            Self::solve_flat_bucket(shard, bucket, iters as u32, warm_in, gate, sub_dt, path);
         }
     }
 
-    /// Flat singleton position (NGS) solve: re-gathers the shards from the
-    /// integrated bodies (like [`SequentialImpulseEngine::solve_contacts_position`]),
-    /// then per-manifold iteration counts from the same heuristic,
-    /// dispatched in parallel and scattered back. Same disjointness
-    /// argument as [`SequentialImpulseEngine::solve_flat_velocity`].
-    pub(super) fn solve_flat_position(&mut self, shards: &mut [IslandWork], dt: f32) {
-        if shards.is_empty() {
-            return;
+    fn solve_one_flat_manifold_position(
+        &self,
+        bodies: &mut [RigidBody],
+        manifolds: &[Manifold],
+        st: &ManifoldState,
+        dt: f32,
+        base_iters: u32,
+        softness: f32,
+    ) {
+        let iters = self.flat_manifold_iters(bodies, &manifolds[st.mi], dt, base_iters);
+        Self::solve_island_position(bodies, manifolds, std::slice::from_ref(st), iters, softness);
+    }
+
+    fn solve_flat_shard_position(
+        &self,
+        shard: &mut IslandWork,
+        dt: f32,
+        base_iters: u32,
+        softness: f32,
+    ) {
+        for st in shard.states.iter() {
+            self.solve_one_flat_manifold_position(
+                &mut shard.bodies,
+                &shard.manifolds,
+                st,
+                dt,
+                base_iters,
+                softness,
+            );
         }
-        // Re-gather: integration moved the main array since the velocity
-        // stage ran (same discipline as the island position stage).
-        for shard in shards.iter_mut() {
-            for (l, &g) in shard.body_idx.iter().enumerate() {
-                shard.bodies[l] = self.bodies[g].clone();
-            }
-        }
-        let base_iters = self.position_iterations;
-        let softness = self.contact_softness;
-        let total_manifolds: usize = shards.iter().map(|s| s.manifolds.len()).sum();
-        let mode = Dispatch::from(shards.len() >= 2 && total_manifolds >= PARALLEL_MIN_MANIFOLDS);
-        let this = &*self;
+    }
+
+    fn dispatch_flat_position(
+        &self,
+        shards: &mut [IslandWork],
+        mode: Dispatch,
+        dt: f32,
+        base_iters: u32,
+        softness: f32,
+    ) {
         Self::dispatch_islands(shards, mode, |_, shard| {
-            for st in shard.states.iter() {
-                let m = &shard.manifolds[st.mi];
-                let max_speed = [st.i, st.j]
-                    .into_iter()
-                    .filter(|&h| shard.bodies[h].body_type == BodyType::Dynamic)
-                    .map(|h| {
-                        shard.bodies[h]
-                            .velocity
-                            .length()
-                            .max(shard.bodies[h].angular_velocity.length())
-                    })
-                    .fold(0.0f32, f32::max);
-                let max_pen = m.points[..m.point_count]
-                    .iter()
-                    .map(|p| p.penetration)
-                    .fold(0.0f32, f32::max);
-                let iters =
-                    this.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters);
-                Self::solve_island_position(
-                    &mut shard.bodies,
-                    &shard.manifolds,
-                    std::slice::from_ref(st),
-                    iters,
-                    softness,
-                );
-            }
+            self.solve_flat_shard_position(shard, dt, base_iters, softness);
         });
-        for shard in shards.iter() {
-            for (l, &g) in shard.body_idx.iter().enumerate() {
-                if self.bodies[g].body_type == BodyType::Dynamic {
-                    self.bodies[g] = shard.bodies[l].clone();
-                }
-            }
+    }
+
+    fn solve_nonempty_flat_position(&mut self, shards: &mut [IslandWork], dt: f32) {
+        self.regather_islands(shards);
+        let mode = Self::dispatch_mode_for_islands(shards, 2, PARALLEL_MIN_MANIFOLDS);
+        self.dispatch_flat_position(
+            shards,
+            mode,
+            dt,
+            self.position_iterations,
+            self.contact_softness,
+        );
+        self.scatter_islands_back(shards);
+    }
+
+    pub(super) fn solve_flat_position(&mut self, shards: &mut [IslandWork], dt: f32) {
+        if !shards.is_empty() {
+            self.solve_nonempty_flat_position(shards, dt);
         }
     }
 }
