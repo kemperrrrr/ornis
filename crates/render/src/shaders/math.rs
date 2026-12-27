@@ -93,11 +93,7 @@ pub fn luminance(c: glam::Vec3) -> f32 {
     c.dot(glam::Vec3::new(REC709_LUMA_R, REC709_LUMA_G, REC709_LUMA_B))
 }
 
-/// ACES filmic tone-mapping curve (Narkowicz approximation), HDR -> LDR.
-pub fn aces_tonemap(color: glam::Vec3) -> glam::Vec3 {
-    color * (ACES_FIT_A * color + ACES_FIT_B)
-        / (color * (ACES_FIT_C * color + ACES_FIT_D) + ACES_FIT_E)
-}
+pub use ornis_render_core::aces_tonemap;
 
 /// Normal-incidence Fresnel reflectance F0 from an index of refraction.
 pub fn fresnel0_from_ior(ior: f32) -> f32 {

@@ -1,24 +1,31 @@
-//! Shared foundational render types, shader resource descriptors, and
-//! headless GPU-test bootstrap used across the `ornis-render` crate family.
+//! Shared foundational render types, shader resource descriptors, pass
+//! profiler, and headless GPU-test bootstrap used across the `ornis-render`
+//! crate family.
 //!
 //! Keeping these leaf definitions in a small dependency-free crate breaks
 //! cyclic dependencies so vertical subcrates (particles, sky/IBL, post-FX,
-//! etc.) compile in parallel with the rest of `ornis-render`.
+//! recording, etc.) compile in parallel with the rest of `ornis-render`.
 
 #![warn(missing_docs)]
 
+pub mod frame_buffers;
 #[cfg(any(test, feature = "test-util"))]
 pub mod gpu_test;
 pub mod material_idx;
 pub mod mesh_slice;
+pub mod pass_profiler;
 pub mod shader_resource;
+pub mod tonemap;
 
+pub use frame_buffers::FrameCommandBuffers;
 pub use material_idx::MaterialIdx;
 pub use mesh_slice::{MeshSlice, Vertex};
+pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use shader_resource::{
     Resource, ResourceKind, bgl_entry, bgl_entry_for_samples, bind_group_entries, compute_pipeline,
     resource_stays_multisampled,
 };
+pub use tonemap::aces_tonemap;
 
 /// Sample count used when MSAA is enabled.
 pub const MSAA_SAMPLE_COUNT: u32 = 4;

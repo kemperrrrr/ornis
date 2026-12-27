@@ -5,10 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Shared foundational render types, shader resource tables, and GPU test bootstrap"
+description = "Shared foundational render types, shader resource tables, pass profiler, and GPU test bootstrap"
 
 [dependencies]
 wgpu = "31"
+glam = "0.34"
 bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }

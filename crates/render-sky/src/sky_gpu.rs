@@ -8,10 +8,10 @@
 use ornis_texture::EquirectHdr;
 
 use crate::ibl::EnvironmentCube;
-use crate::shaders::sky_bake_generated::{
+use crate::sky::SkySource;
+use crate::sky_bake_generated::{
     BAKE_RESOURCES, CS_EQUIRECT, CS_IRRADIANCE, CS_PREFILTER, CS_PROCEDURAL, wgsl_source,
 };
-use crate::sky::SkySource;
 use crate::sky_gpu_io::{dispatch_cube, dispatch_equirect, dispatch_procedural, prefilter_chain};
 use crate::sky_gpu_upload::{upload_cube, upload_equirect};
 
@@ -208,7 +208,7 @@ pub(crate) struct UploadedTex {
 fn bake_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let entries: Vec<_> = BAKE_RESOURCES
         .iter()
-        .map(|resource| crate::shaders::bgl_entry(resource, false))
+        .map(|resource| ornis_render_core::bgl_entry(resource, false))
         .collect();
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("sky bake layout"),
@@ -222,7 +222,7 @@ fn bake_pipeline(
     module: &wgpu::ShaderModule,
     entry: &str,
 ) -> wgpu::ComputePipeline {
-    crate::auto_exposure::compute_pipeline(device, entry, layout, module, entry)
+    ornis_render_core::compute_pipeline(device, entry, layout, module, entry)
 }
 
 fn bake_sampler(device: &wgpu::Device) -> wgpu::Sampler {
@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn gpu_ibl_bake_tracks_the_cpu_reference() {
-        let Some((device, queue)) = crate::try_headless_device() else {
+        let Some((device, queue)) = ornis_render_core::gpu_test::try_headless_device() else {
             return;
         };
         let radiance = cube_from_equirect(&axis_equirect(), 8).expect("cube");
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn gpu_equirect_cube_tracks_the_cpu_reference() {
-        let Some((device, queue)) = crate::try_headless_device() else {
+        let Some((device, queue)) = ornis_render_core::gpu_test::try_headless_device() else {
             return;
         };
         let image = axis_equirect();
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn gpu_procedural_zenith_is_brighter_than_the_ground() {
-        let Some((device, queue)) = crate::try_headless_device() else {
+        let Some((device, queue)) = ornis_render_core::gpu_test::try_headless_device() else {
             return;
         };
         let source = SkySource::Procedural {

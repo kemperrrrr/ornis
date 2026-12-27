@@ -298,7 +298,7 @@ fn readback_wait_stops_on_queue_empty_without_progress() {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn capture_reads_the_final_texture_without_stalling_the_render_loop() {
-    let Some((device, queue)) = crate::try_headless_device() else {
+    let Some((device, queue)) = ornis_render_core::gpu_test::try_headless_device() else {
         return;
     };
     let (width, height) = (32, 16);
@@ -354,7 +354,7 @@ fn capture_reads_the_final_texture_without_stalling_the_render_loop() {
     );
     let mut recorder = VideoRecorder::start_with_sink(settings, Box::new(sink)).expect("recorder");
     assert!(recorder.is_active());
-    let buffers = crate::gpu_resources::FrameCommandBuffers::default();
+    let buffers = ornis_render_core::FrameCommandBuffers::default();
     for _ in 0..3 {
         recorder.record_frame(&device, &buffers, &texture);
         buffers.flush(&queue);
@@ -395,7 +395,7 @@ mod h264 {
     use openh264::formats::YUVSource;
 
     use super::*;
-    use crate::recording::h264::H264Mp4Sink;
+    use crate::h264::H264Mp4Sink;
 
     /// Recording file removed when the test ends.
     struct TempVideo(PathBuf);

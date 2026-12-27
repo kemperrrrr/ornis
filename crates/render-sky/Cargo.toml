@@ -1,0 +1,28 @@
+[package]
+name = "ornis-render-sky"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sky, procedural Preetham atmosphere, HDRI environment maps, and GPU-baked split-sum IBL"
+
+[dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0" }
+ornis-assets = { path = "../assets", version = "0.1.0" }
+ornis-core = { path = "../core", version = "0.1.0" }
+ornis-texture = { path = "../texture", version = "0.1.0" }
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.34"
+thiserror = "2.0"
+wgpu = "31"
+
+[features]
+test-util = ["ornis-render-core/test-util"]
+
+[dev-dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0", features = ["test-util"] }
+naga = { version = "31", features = ["wgsl-out"] }
+
+[lints]
+workspace = true

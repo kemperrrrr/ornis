@@ -2601,7 +2601,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-sky-bake"),
         Some("all"),
-        "crates/render/src/shaders/sky_bake_generated.wgsl",
+        "crates/render-sky/src/sky_bake_generated.wgsl",
         "cargo xtask build-shaders --check (sky bake WGSL drift)",
     );
     check_shader_artifact(
@@ -2622,7 +2622,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-histogram"),
         Some("cs_main"),
-        "crates/render/src/shaders/histogram_generated.wgsl",
+        "crates/render-postfx/src/shaders/histogram_generated.wgsl",
         "cargo xtask build-shaders --check (histogram WGSL drift)",
     );
     check_shader_artifact(
@@ -2720,7 +2720,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-adapt"),
         Some("cs_main"),
-        "crates/render/src/shaders/adapt_generated.wgsl",
+        "crates/render-postfx/src/shaders/adapt_generated.wgsl",
         "cargo xtask build-shaders --check (adapt WGSL drift)",
     );
     check_shader_artifact(

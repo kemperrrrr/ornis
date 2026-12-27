@@ -4,7 +4,7 @@
 //! RGB into a storage buffer the host copies into cube faces.
 //! `xtask build-shaders --check` keeps the artifact in step with the kernels.
 
-use super::{Resource, ResourceKind};
+use ornis_render_core::{Resource, ResourceKind};
 
 /// Equirect → cube entry.
 pub const CS_EQUIRECT: &str = "cs_main_equirect";

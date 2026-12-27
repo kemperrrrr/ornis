@@ -38,26 +38,23 @@ struct Slot {
 /// Dropped on unwind before [`RecordingArm::commit`], it marks the flag
 /// abandoned so the next reap frees the slot. [`MapTicket`] takes over
 /// once the callback is registered.
-pub(crate) struct RecordingArm {
+pub struct RecordingArm {
     flag: Option<Arc<AtomicU8>>,
 }
 
 impl RecordingArm {
-    pub(crate) fn pending(flag: Arc<AtomicU8>) -> Self {
+    /// Creates a pending recording arm backed by `flag`.
+    pub fn pending(flag: Arc<AtomicU8>) -> Self {
         Self { flag: Some(flag) }
     }
 
     /// Hands the flag to the submit callback. Drop after this is a no-op.
-    pub(crate) fn take_flag(mut self) -> Option<Arc<AtomicU8>> {
+    pub fn take_flag(mut self) -> Option<Arc<AtomicU8>> {
         self.flag.take()
     }
 
-    pub(crate) fn commit(
-        self,
-        encoder: &mut wgpu::CommandEncoder,
-        buffer: &wgpu::Buffer,
-        bytes: u64,
-    ) {
+    /// Arms the readback map callback on `encoder` for `buffer`.
+    pub fn commit(self, encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, bytes: u64) {
         if let Some(flag) = self.take_flag() {
             schedule_readback(encoder, buffer, bytes, &flag);
         }
@@ -78,8 +75,10 @@ impl Drop for RecordingArm {
 }
 
 /// A reserved ring slot plus the guard that abandons it if recording panics.
-pub(crate) struct ArmedProfile {
+pub struct ArmedProfile {
+    /// Ring slot index reserved for this frame.
     pub index: usize,
+    /// Armed readback handle to commit before submission.
     pub arm: RecordingArm,
 }
 
@@ -107,7 +106,7 @@ impl Drop for MapTicket {
 /// Constructed by [`PassProfiler::new`]. Unsupported devices keep an empty
 /// ring: [`PassProfiler::begin`] returns `None` and no queries are created.
 #[derive(Debug)]
-pub(crate) struct PassProfiler {
+pub struct PassProfiler {
     supported: bool,
     period_ns: f32,
     slots: Vec<Slot>,
@@ -122,7 +121,7 @@ pub(crate) struct PassProfiler {
 
 impl PassProfiler {
     /// Allocates the ring when `device` can timestamp outside passes.
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let supported = device.features().contains(timestamp_features());
         let slots = if supported {
             (0..RING_FRAMES).map(|_| make_slot(device)).collect()
@@ -147,21 +146,22 @@ impl PassProfiler {
     }
 
     /// How many enabled frames were not timed.
-    pub(crate) fn skipped_frames(&self) -> u64 {
+    pub fn skipped_frames(&self) -> u64 {
         self.skipped
     }
 
-    pub(crate) fn is_supported(&self) -> bool {
+    /// Returns true when the device supports encoder timestamp queries.
+    pub fn is_supported(&self) -> bool {
         self.supported
     }
 
     /// Most recent frame whose readback has landed, if any.
-    pub(crate) fn latest(&self) -> Option<&FrameGpuTimes> {
+    pub fn latest(&self) -> Option<&FrameGpuTimes> {
         self.latest.as_ref()
     }
 
     /// Query set for a slot [`Self::begin`] just reserved.
-    pub(crate) fn view(&self, index: usize) -> StampView<'_> {
+    pub fn view(&self, index: usize) -> StampView<'_> {
         let slot = &self.slots[index];
         if !matches!(slot.state, SlotState::Mapping(_)) {
             unreachable!("profiled slot is reserved before it is viewed");
@@ -178,7 +178,7 @@ impl PassProfiler {
     /// timestamps are unavailable, `names` is empty or longer than the
     /// pass cap, or every slot is still in flight. The returned guard
     /// abandons the slot if recording unwinds before the map is armed.
-    pub(crate) fn begin(&mut self, names: Vec<String>) -> Option<ArmedProfile> {
+    pub fn begin(&mut self, names: Vec<String>) -> Option<ArmedProfile> {
         if !self.supported || names.is_empty() {
             return None;
         }
@@ -204,7 +204,7 @@ impl PassProfiler {
     }
 
     /// Reads callbacks that have already run. Does not map and does not poll.
-    pub(crate) fn poll(&mut self) {
+    pub fn poll(&mut self) {
         if !self.supported {
             return;
         }

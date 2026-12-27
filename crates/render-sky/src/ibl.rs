@@ -124,7 +124,8 @@ impl EnvironmentCube {
         sample_face(self.face_colors(hit.face), self.size, hit.u, hit.v)
     }
 
-    pub(crate) fn face_colors(&self, face: CubeFace) -> &[Color] {
+    /// Linear colours of one cube face in row-major order.
+    pub fn face_colors(&self, face: CubeFace) -> &[Color] {
         &self.faces[face.index() as usize]
     }
 }
@@ -174,7 +175,7 @@ pub fn convolve_specular(env: &EnvironmentCube, roughness: Clamped01) -> Environ
 /// One split-sum prefilter mip: level `index` is roughness `index / (mips-1)`
 /// at edge `face_size >> index`.
 #[cfg(test)]
-pub(crate) fn prefilter_mip(env: &EnvironmentCube, index: u32) -> EnvironmentCube {
+pub fn prefilter_mip(env: &EnvironmentCube, index: u32) -> EnvironmentCube {
     prefilter_level(env, index)
 }
 
@@ -185,23 +186,25 @@ pub fn convolve_irradiance(env: &EnvironmentCube) -> EnvironmentCube {
 }
 
 /// Mip chain of [`convolve_specular`], mip 0 at roughness 0.
-pub(crate) struct SpecularChain {
+pub struct SpecularChain {
     mips: Vec<EnvironmentCube>,
 }
 
 impl SpecularChain {
-    pub(crate) fn from_environment(env: &EnvironmentCube) -> Self {
+    /// Builds a specular prefilter mip chain from `env`.
+    pub fn from_environment(env: &EnvironmentCube) -> Self {
         Self {
             mips: collect_mips(env),
         }
     }
 
-    pub(crate) fn mips(&self) -> &[EnvironmentCube] {
+    /// Prefiltered mip cubes from finest to coarsest.
+    pub fn mips(&self) -> &[EnvironmentCube] {
         &self.mips
     }
 
     /// Highest mip index (`0` when the chain is a single level).
-    pub(crate) fn max_mip(&self) -> f32 {
+    pub fn max_mip(&self) -> f32 {
         max_mip_from_count(self.mips.len() as u32)
     }
 }
@@ -273,12 +276,12 @@ const fn face_row_stride() -> u32 {
 }
 
 /// Byte length of the baked BRDF LUT in the initial staging buffer.
-pub(crate) const fn lut_staging_bytes() -> u64 {
+pub const fn lut_staging_bytes() -> u64 {
     lut_row_stride() as u64 * LUT_SIDE as u64
 }
 
 /// Byte length of one 1×1 black cube face in the staging buffer.
-pub(crate) const fn black_face_bytes() -> u64 {
+pub const fn black_face_bytes() -> u64 {
     face_row_stride() as u64
 }
 
@@ -627,7 +630,8 @@ fn collect_mips(env: &EnvironmentCube) -> Vec<EnvironmentCube> {
     mips
 }
 
-pub(crate) fn mip_count(size: u32) -> u32 {
+/// Number of mip levels for a square cube face of `size` texels.
+pub fn mip_count(size: u32) -> u32 {
     let mut count = 1u32;
     let mut side = size.max(1);
     while side > 1 {
@@ -646,11 +650,13 @@ fn prefilter_level(env: &EnvironmentCube, index: u32) -> EnvironmentCube {
     )
 }
 
-pub(crate) fn level_size(base: u32, index: u32) -> u32 {
+/// Edge length in texels of mip level `index` starting from `base`.
+pub fn level_size(base: u32, index: u32) -> u32 {
     (base >> index).max(1)
 }
 
-pub(crate) fn level_roughness(index: u32, levels: u32) -> f32 {
+/// GGX roughness mapped to mip level `index` out of `levels`.
+pub fn level_roughness(index: u32, levels: u32) -> f32 {
     if levels <= 1 {
         0.0
     } else {
@@ -706,7 +712,8 @@ fn filter_texel(
     color_from_vec(filter_direction(env, dir, roughness))
 }
 
-pub(crate) fn texel_direction(face: CubeFace, size: u32, x: u32, y: u32) -> glam::Vec3 {
+/// Unit direction of texel `(x, y)` on `face` of a `size`-edge cube.
+pub fn texel_direction(face: CubeFace, size: u32, x: u32, y: u32) -> glam::Vec3 {
     face_direction(face, axis_coord(x, size), axis_coord(y, size))
 }
 
@@ -889,14 +896,14 @@ fn reduce_irradiance(samples: &[glam::Vec3]) -> glam::Vec3 {
 }
 
 /// RGBA16F bytes for one cube face, rows padded to the copy alignment.
-pub(crate) fn face_bytes(colors: &[Color], size: u32) -> Vec<u8> {
+pub fn face_bytes(colors: &[Color], size: u32) -> Vec<u8> {
     let mut bytes = zero_bytes(face_byte_len(size));
     fill_face(&mut bytes, colors, size);
     bytes
 }
 
 /// RGBA16F bytes for the BRDF LUT (R = scale, G = bias).
-pub(crate) fn lut_bytes(lut: &BrdfLut) -> Vec<u8> {
+pub fn lut_bytes(lut: &BrdfLut) -> Vec<u8> {
     let mut bytes = zero_bytes(lut_byte_len(lut.side()));
     fill_lut(&mut bytes, lut);
     bytes
@@ -1011,7 +1018,7 @@ fn copy_packed(bytes: &mut [u8], offset: usize, packed: [u8; PACKED_RGBA]) {
 }
 
 /// Round a finite `f32` to IEEE binary16 (1.0 → `0x3C00`).
-pub(crate) fn f32_to_f16(value: f32) -> u16 {
+pub fn f32_to_f16(value: f32) -> u16 {
     pack_f16(value.to_bits())
 }
 
@@ -1095,15 +1102,22 @@ fn normal_bits(sign: u16, bits: u32) -> u16 {
 }
 
 /// GPU images for one IBL set: prefiltered specular, irradiance, BRDF LUT.
-pub(crate) struct IblTargets {
+pub struct IblTargets {
+    /// Prefiltered specular environment cubemap.
     pub prefilter: wgpu::Texture,
+    /// Cube texture view of [`Self::prefilter`].
     pub prefilter_view: wgpu::TextureView,
+    /// Diffuse cosine-convolved irradiance cubemap.
     pub irradiance: wgpu::Texture,
+    /// Cube texture view of [`Self::irradiance`].
     pub irradiance_view: wgpu::TextureView,
+    /// Split-sum GGX BRDF integration LUT texture.
     pub lut: wgpu::Texture,
+    /// 2D texture view of [`Self::lut`].
     pub lut_view: wgpu::TextureView,
+    /// Linear clamp sampler shared by the IBL textures.
     pub sampler: wgpu::Sampler,
-    /// Weight written into [`crate::renderer::LightingUniform`].
+    /// Weight written into [`LightingUniform`].
     pub weight: f32,
     /// Highest prefilter mip, written next to `weight`.
     pub max_mip: f32,
@@ -1111,7 +1125,7 @@ pub(crate) struct IblTargets {
 
 impl IblTargets {
     /// Bind one of the IBL resource names, or `None` for anything else.
-    pub(crate) fn binding(&self, name: &str) -> Option<wgpu::BindingResource<'_>> {
+    pub fn binding(&self, name: &str) -> Option<wgpu::BindingResource<'_>> {
         match name {
             "prefilter_cube" => Some(wgpu::BindingResource::TextureView(&self.prefilter_view)),
             "irradiance_cube" => Some(wgpu::BindingResource::TextureView(&self.irradiance_view)),
@@ -1126,7 +1140,8 @@ impl IblTargets {
 /// when building views. Views are created by these helpers from the
 /// textures after they exist — see [`IblTargets::attach_views`].
 impl IblTargets {
-    pub(crate) fn attach_views(mut self) -> Self {
+    /// Rebuilds the cached texture views from the owned textures.
+    pub fn attach_views(mut self) -> Self {
         self.prefilter_view = self.prefilter.create_view(&cube_view_desc());
         self.irradiance_view = self.irradiance.create_view(&cube_view_desc());
         self.lut_view = self
@@ -1137,7 +1152,7 @@ impl IblTargets {
 }
 
 /// Replace the placeholder views. `black` builds textures first.
-pub(crate) fn black_targets(device: &wgpu::Device) -> IblTargets {
+pub fn black_targets(device: &wgpu::Device) -> IblTargets {
     IblTargets {
         prefilter: create_cube(device, "ibl prefilter", 1, 1),
         prefilter_view: placeholder_view(device),
@@ -1157,7 +1172,7 @@ fn placeholder_view(device: &wgpu::Device) -> wgpu::TextureView {
 }
 
 /// Upload `env` (or black, when `None`) and return textures the shader can sample.
-pub(crate) fn upload_targets(
+pub fn upload_targets(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     env: Option<&EnvironmentCube>,
@@ -1169,7 +1184,7 @@ pub(crate) fn upload_targets(
 }
 
 /// Upload a pre-baked split-sum pair. The BRDF LUT stays the CPU bake.
-pub(crate) fn upload_baked(
+pub fn upload_baked(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     irradiance: &EnvironmentCube,
@@ -1392,7 +1407,7 @@ fn lut_extent() -> wgpu::Extent3d {
 }
 
 /// Initial staging bytes: the real LUT, then six 1×1 black faces.
-pub(crate) fn initial_staging_bytes() -> Vec<u8> {
+pub fn initial_staging_bytes() -> Vec<u8> {
     let mut bytes = lut_bytes(&bake_brdf_lut(LUT_SIDE));
     append_black_faces(&mut bytes);
     bytes
@@ -1408,7 +1423,7 @@ fn append_black_faces(bytes: &mut Vec<u8>) {
 }
 
 /// Record copies that fill the black IBL textures from [`initial_staging_bytes`].
-pub(crate) fn encode_initial_upload(
+pub fn encode_initial_upload(
     encoder: &mut wgpu::CommandEncoder,
     staging: &wgpu::Buffer,
     targets: &IblTargets,

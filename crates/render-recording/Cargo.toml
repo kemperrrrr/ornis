@@ -1,0 +1,27 @@
+[package]
+name = "ornis-render-recording"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Video recording of presented frames: GPU readback ring, frame pacer, and H.264/MP4 sink"
+
+[dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0" }
+wgpu = "31"
+thiserror = "2.0"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+openh264 = "0.9"
+mp4 = "0.14"
+bytes = "1"
+
+[features]
+test-util = ["ornis-render-core/test-util"]
+
+[dev-dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0", features = ["test-util"] }
+
+[lints]
+workspace = true

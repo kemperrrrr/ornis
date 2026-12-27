@@ -14,13 +14,13 @@ mod wasm2gpu_parity;
 /// Adapter handle, or `None` on headless hosts without a GPU (the skip is
 /// logged, never silent).
 ///
-/// Shared bootstrap [`crate::try_headless_device`]: when
-/// [`crate::gpu_required`] holds (`ORNIS_REQUIRE_GPU` — non-empty, not
+/// Shared bootstrap [`ornis_render_core::gpu_test::try_headless_device`]: when
+/// [`ornis_render_core::gpu_test::gpu_required`] holds (`ORNIS_REQUIRE_GPU` — non-empty, not
 /// `"0"`; the CI `test` shard sets `=1`) a missing adapter panics instead
 /// of skipping, so a missing device can never turn a GPU gate into a pass.
 /// The shared bootstrap logs the skip itself.
 fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    crate::try_headless_device()
+    ornis_render_core::gpu_test::try_headless_device()
 }
 
 #[test]
@@ -453,7 +453,7 @@ fn read_histogram(
 }
 
 /// Copies `size` bytes from the start of `src` and reads them back —
-/// the shared [`crate::read_bytes_back`] bootstrap, the same readback
+/// the shared [`ornis_render_core::gpu_test::read_bytes_back`] bootstrap, the same readback
 /// every GPU-gated test and bench uses.
 fn read_buffer(
     device: &wgpu::Device,
@@ -461,7 +461,8 @@ fn read_buffer(
     src: &wgpu::Buffer,
     size: u64,
 ) -> Vec<u8> {
-    crate::read_bytes_back(device, queue, src, size).expect("auto-exposure readback succeeds")
+    ornis_render_core::gpu_test::read_bytes_back(device, queue, src, size)
+        .expect("auto-exposure readback succeeds")
 }
 
 /// One auto-exposure update: the two HDR layers, the shader mix mode, the

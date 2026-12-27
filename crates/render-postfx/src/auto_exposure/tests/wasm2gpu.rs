@@ -45,7 +45,7 @@ fn wasm_guest_matches_production_histogram_and_exposure_for_scene_modes() {
     // requirement explicit at this parity test's skip boundary as well.
     let Some((device, queue)) = try_device() else {
         assert!(
-            !crate::gpu_required(),
+            !ornis_render_core::gpu_test::gpu_required(),
             "ORNIS_REQUIRE_GPU is set but auto-exposure parity has no wgpu device"
         );
         return;

@@ -6,9 +6,7 @@
 use wgpu::util::DeviceExt;
 
 use crate::ibl::{EnvironmentCube, level_roughness, level_size, mip_count};
-use crate::shaders::sky_bake_generated::{
-    BAKE_RESOURCES, CS_EQUIRECT, CS_PREFILTER, CS_PROCEDURAL,
-};
+use crate::sky_bake_generated::{BAKE_RESOURCES, CS_EQUIRECT, CS_PREFILTER, CS_PROCEDURAL};
 use crate::sky_gpu::{BakeGpu, CUBE_FACES, GpuBakeError, ProceduralBake, WORKGROUP};
 use crate::sky_gpu_read::{read_cube, rgb_bytes};
 
@@ -217,7 +215,7 @@ struct BakeBind<'a> {
 
 fn bake_bind_group(device: &wgpu::Device, gpu: &BakeGpu, bind: BakeBind<'_>) -> wgpu::BindGroup {
     let entries =
-        crate::shaders::bind_group_entries(&BAKE_RESOURCES, |resource| match resource.name {
+        ornis_render_core::bind_group_entries(&BAKE_RESOURCES, |resource| match resource.name {
             "equirect_tex" => Some(wgpu::BindingResource::TextureView(bind.equirect)),
             "bake_sampler" => Some(wgpu::BindingResource::Sampler(&gpu.sampler)),
             "bake_params" => Some(bind.bake.as_entire_binding()),

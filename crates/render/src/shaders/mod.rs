@@ -22,7 +22,7 @@ pub mod outline_generated;
 pub mod particles_generated;
 pub mod pbr_generated;
 pub mod quad_vertex_generated;
-pub mod sky_bake_generated;
+pub use ornis_render_sky::sky_bake_generated;
 pub mod sky_generated;
 pub mod texture_3d_generated;
 

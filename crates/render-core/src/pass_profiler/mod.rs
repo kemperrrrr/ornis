@@ -14,7 +14,7 @@
 //! the callback, and the slot returns to the ring on the next reap.
 
 mod ring;
-pub(crate) use ring::{ArmedProfile, PassProfiler, RecordingArm};
+pub use ring::{ArmedProfile, PassProfiler, RecordingArm};
 
 /// Slots in the readback ring. One frame occupies a slot until its map
 /// completes, so a tight loop can keep profiling while two earlier frames
@@ -75,7 +75,7 @@ pub struct FrameGpuTimes {
 /// length does not match `names` or `period_ns` is not finite and
 /// strictly positive. Crate-private: callers read [`FrameGpuTimes`] from
 /// the profiler, they do not parse ticks themselves.
-pub(crate) fn frame_gpu_times<S: AsRef<str>>(
+pub fn frame_gpu_times<S: AsRef<str>>(
     names: &[S],
     stamps: &[u64],
     period_ns: f32,
@@ -151,7 +151,7 @@ fn resolve_buffer_size() -> u64 {
 }
 
 /// Borrowed query set and resolve buffers for the frame being recorded.
-pub(crate) struct StampView<'a> {
+pub struct StampView<'a> {
     queries: &'a wgpu::QuerySet,
     resolve: &'a wgpu::Buffer,
     readback: &'a wgpu::Buffer,
@@ -159,7 +159,7 @@ pub(crate) struct StampView<'a> {
 }
 
 /// Writes the frame-begin stamp when `stamp` is `Some`.
-pub(crate) fn stamp_frame_begin(encoder: &mut wgpu::CommandEncoder, stamp: Option<&StampView<'_>>) {
+pub fn stamp_frame_begin(encoder: &mut wgpu::CommandEncoder, stamp: Option<&StampView<'_>>) {
     let Some(stamp) = stamp else {
         return;
     };
@@ -167,7 +167,7 @@ pub(crate) fn stamp_frame_begin(encoder: &mut wgpu::CommandEncoder, stamp: Optio
 }
 
 /// Brackets `body` with the node's begin/end stamps when `stamp` is `Some`.
-pub(crate) fn stamp_pass(
+pub fn stamp_pass(
     encoder: &mut wgpu::CommandEncoder,
     stamp: Option<&StampView<'_>>,
     ordinal: u32,
@@ -184,7 +184,7 @@ pub(crate) fn stamp_pass(
 
 /// Writes the frame-end stamp, resolves the queries and copies them to the
 /// mapped readback buffer. No commands when `stamp` is `None`.
-pub(crate) fn stamp_frame_end(
+pub fn stamp_frame_end(
     encoder: &mut wgpu::CommandEncoder,
     stamp: Option<&StampView<'_>>,
     arm: &mut Option<RecordingArm>,
@@ -205,7 +205,7 @@ pub(crate) fn stamp_frame_end(
 
 /// Where a node sits in the frame, for per-encoder recording.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct NodePlace {
+pub struct NodePlace {
     /// Zero-based node index. Selects the timestamp pair.
     pub ordinal: u32,
     /// Write the frame-begin stamp before this node.
@@ -217,7 +217,7 @@ pub(crate) struct NodePlace {
 /// One node's stamps on its own encoder: frame begin on the first node,
 /// frame end (resolve + copy) on the last, pass brackets on every node.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn bracket_node(
+pub fn bracket_node(
     encoder: &mut wgpu::CommandEncoder,
     stamp: Option<&StampView<'_>>,
     place: NodePlace,
@@ -238,7 +238,7 @@ pub(crate) fn bracket_node(
 /// Reap walks slots by ring index. After the ring wraps, slot 0 can hold
 /// a newer frame than slot 2 and is published first; a later slot must
 /// not overwrite it.
-pub(crate) fn keeps_sample(frame: u64, latest_frame: u64) -> bool {
+pub fn keeps_sample(frame: u64, latest_frame: u64) -> bool {
     frame > latest_frame
 }
 

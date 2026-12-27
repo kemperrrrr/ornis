@@ -352,7 +352,7 @@ impl ColorGrading {
     ///
     /// [`grade_pixel`]: Self::grade_pixel
     #[must_use]
-    pub(crate) fn pack(&self) -> GradeUniform {
+    pub fn pack(&self) -> GradeUniform {
         let wb = white_balance_gains(self.white_balance);
         let inv_gamma = self.gamma.map(|gamma| {
             if gamma.is_finite() {
@@ -631,7 +631,7 @@ fn smoothstep(low: f32, high: f32, x: f32) -> f32 {
 #[must_use]
 pub fn tonemap(tonemapper: Tonemapper, color: [f32; 3]) -> [f32; 3] {
     match tonemapper {
-        Tonemapper::Aces => crate::shaders::math::aces_tonemap(glam::Vec3::from(color)).to_array(),
+        Tonemapper::Aces => ornis_render_core::aces_tonemap(glam::Vec3::from(color)).to_array(),
         Tonemapper::AgX => agx(color.map(|channel| channel.max(0.0))),
         Tonemapper::KhronosNeutral => khronos_neutral(color.map(|channel| channel.max(0.0))),
         Tonemapper::None => color.map(|channel| channel.clamp(0.0, 1.0)),
@@ -1038,23 +1038,23 @@ pub enum LutError {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable, ornis_macros::WgslStruct)]
 #[wgsl(name = "GradeParams")]
-pub(crate) struct GradeUniform {
+pub struct GradeUniform {
     /// `[enabled, tonemapper id, LUT enabled, vignette enabled]`.
-    pub(crate) flags: [f32; 4],
+    pub flags: [f32; 4],
     /// `[white-balance r, g, b, contrast]`.
-    pub(crate) white_balance: [f32; 4],
+    pub white_balance: [f32; 4],
     /// `[lift r, g, b, saturation]`.
-    pub(crate) lift_saturation: [f32; 4],
+    pub lift_saturation: [f32; 4],
     /// `[1/gamma r, g, b, gain r]`.
-    pub(crate) gamma_gain: [f32; 4],
+    pub gamma_gain: [f32; 4],
     /// `[gain g, b, vignette intensity, vignette softness]`.
-    pub(crate) gain_vignette: [f32; 4],
+    pub gain_vignette: [f32; 4],
     /// `[grain amount, grain seed, chromatic aberration, reserved]`.
-    pub(crate) extras: [f32; 4],
+    pub extras: [f32; 4],
     /// `[LUT domain min r, g, b, LUT edge length]`.
-    pub(crate) lut_domain: [f32; 4],
+    pub lut_domain: [f32; 4],
     /// `[LUT domain scale r, g, b, reserved]` (reciprocal of `max - min`).
-    pub(crate) lut_range: [f32; 4],
+    pub lut_range: [f32; 4],
 }
 
 #[cfg(test)]
@@ -1079,7 +1079,7 @@ mod tests {
     #[test]
     fn aces_matches_the_master_fit() {
         for value in [0.0, 0.18, 0.5, 1.0, 4.0] {
-            let expected = crate::shaders::math::aces_tonemap(glam::Vec3::splat(value));
+            let expected = ornis_render_core::aces_tonemap(glam::Vec3::splat(value));
             let actual = tonemap(Tonemapper::Aces, [value; 3]);
             assert_eq!(actual[0].to_bits(), expected.x.to_bits());
         }
@@ -1338,7 +1338,7 @@ LUT_3D_SIZE 2
     fn disabled_grading_is_the_master_aces_path() {
         let grading = ColorGrading::default();
         for value in [0.0, 0.18, 0.5, 1.0] {
-            let expected = crate::shaders::math::aces_tonemap(glam::Vec3::splat(value)).to_array();
+            let expected = ornis_render_core::aces_tonemap(glam::Vec3::splat(value)).to_array();
             assert_eq!(grading.grade_pixel([value; 3], [0.5, 0.5]), expected);
         }
     }

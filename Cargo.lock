@@ -4639,6 +4639,9 @@ dependencies = [
  "ornis-render",
  "ornis-render-core",
  "ornis-render-particles",
+ "ornis-render-postfx",
+ "ornis-render-recording",
+ "ornis-render-sky",
  "ornis-schedule",
  "ornis-texture",
  "ornis-wasm2gpu-testkit",
@@ -4659,6 +4662,7 @@ name = "ornis-render-core"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "glam",
  "ornis-gpu-abi",
  "ornis-wgpu-backend",
  "serde",
@@ -4678,6 +4682,49 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
+ "thiserror 2.0.24",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-postfx"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "ornis-gpu-abi",
+ "ornis-macros",
+ "ornis-render-core",
+ "ornis-wasm2gpu-testkit",
+ "serde",
+ "thiserror 2.0.24",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-recording"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "mp4",
+ "openh264",
+ "ornis-render-core",
+ "thiserror 2.0.24",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-sky"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "ornis-assets",
+ "ornis-core",
+ "ornis-render-core",
+ "ornis-texture",
  "thiserror 2.0.24",
  "wgpu",
 ]

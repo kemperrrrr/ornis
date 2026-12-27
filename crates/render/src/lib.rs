@@ -18,7 +18,7 @@ pub mod ao;
 /// GPU eye adaptation (auto-exposure) from a log-luminance histogram of
 /// the lit HDR target: the histogram compute pass, the adapted exposure
 /// the composite reads, and the manual/auto [`auto_exposure::ExposureMode`].
-pub mod auto_exposure;
+pub use ornis_render_postfx::auto_exposure;
 /// Client-side orbit camera and backend-neutral input consumer.
 pub mod camera;
 /// The LOD cut through a cluster DAG on the GPU (#385): per (instance,
@@ -26,7 +26,7 @@ pub mod camera;
 pub mod cluster_lod;
 /// Color grading of the final HDR image (#164): tonemapper selection, 3D LUT,
 /// white balance, lift/gamma/gain, contrast, saturation and vignette.
-pub mod color_grading;
+pub use ornis_render_postfx::color_grading;
 /// Final PBR/UI blend pass (legacy path).
 pub mod composite;
 /// Dynamic CPU bounding-volume hierarchy ([`cull_bvh::CullBvh`]) and shared
@@ -81,7 +81,7 @@ pub mod gpu_resources;
 #[doc(hidden)]
 pub mod gpu_test;
 /// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
-pub mod ibl;
+pub use ornis_render_sky::ibl;
 /// GPU IK → FK → joint palette compute pass (issue #381).
 pub mod ik;
 /// Reverse-Z, infinite far planes, and camera-relative matrices (#156).
@@ -109,10 +109,10 @@ pub mod msaa_edge;
 pub mod normal_map;
 pub mod particles;
 /// Opt-in per-node GPU timestamps for the frame plan (#162).
-pub mod pass_profiler;
+pub use ornis_render_core::pass_profiler;
 /// Video recording of the final presented image (#493): GPU readback ring,
 /// constant-rate pacing and the H.264/MP4 sink.
-pub mod recording;
+pub use ornis_render_recording as recording;
 /// Backend-neutral rendering trait plus its factory.
 pub mod render_backend;
 /// Camera output textures and multi-camera draw order (render to texture).
@@ -130,11 +130,7 @@ pub mod skinning;
 /// Sky and environment maps: HDRI cubes, procedural sky, colour sampling (#157).
 pub mod sky;
 /// GPU compute bake of the sky cube and split-sum IBL (#157).
-pub mod sky_gpu;
-mod sky_gpu_io;
-mod sky_gpu_read;
-mod sky_gpu_upload;
-mod sky_preetham;
+pub use ornis_render_sky::sky_gpu;
 /// 2D sprite rendering: atlas frames, layer-sorted batching, pixel-art
 /// filtering and alpha/additive blending.
 pub mod sprite2d;

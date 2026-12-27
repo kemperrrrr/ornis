@@ -107,3 +107,9 @@ pub fn read_bytes_back(
     readback.unmap();
     Some(out)
 }
+
+/// Default headless device/queue pair with no extra features or widened limits.
+#[doc(hidden)]
+pub fn try_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    headless_device("try_headless_device", Features::empty(), false)
+}

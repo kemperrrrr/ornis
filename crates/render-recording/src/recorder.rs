@@ -120,12 +120,12 @@ impl VideoRecorder {
     /// backpressured (encoder behind) frames are no-ops.
     ///
     /// Native only: the present path and its command-buffer handover live in
-    /// [`crate::gpu_resources`].
+    /// [`ornis_render_core::frame_buffers`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn record_frame(
         &mut self,
         device: &wgpu::Device,
-        buffers: &crate::gpu_resources::FrameCommandBuffers,
+        buffers: &ornis_render_core::FrameCommandBuffers,
         texture: &wgpu::Texture,
     ) {
         if !self.is_active() || !self.ring.has_capacity() {

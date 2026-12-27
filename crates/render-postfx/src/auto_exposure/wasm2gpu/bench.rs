@@ -81,12 +81,13 @@ struct ProductionFrame<'a> {
 fn open_session(warmup: usize, repeats: usize) -> Option<Session> {
     // Shared cached instance/adapter and serialized device creation
     // (issue #143).
-    let adapter = match crate::gpu_test::adapter() {
+    let adapter = match ornis_render_core::gpu_test::adapter() {
         Ok(adapter) => adapter,
         Err(err) => return no_adapter(err.to_string()),
     };
     let info = adapter.get_info();
-    let (device, queue) = match crate::gpu_test::device(wgpu::Features::empty(), false) {
+    let (device, queue) = match ornis_render_core::gpu_test::device(wgpu::Features::empty(), false)
+    {
         Ok(pair) => pair,
         Err(err) => return no_adapter(err),
     };
@@ -98,7 +99,7 @@ fn open_session(warmup: usize, repeats: usize) -> Option<Session> {
 }
 
 fn no_adapter(reason: String) -> Option<Session> {
-    if crate::gpu_required() {
+    if ornis_render_core::gpu_test::gpu_required() {
         eprintln!("ORNIS_REQUIRE_GPU is set but auto-exposure A/B has no wgpu device: {reason}");
         std::process::exit(1);
     }

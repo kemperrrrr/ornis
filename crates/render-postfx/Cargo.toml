@@ -1,0 +1,30 @@
+[package]
+name = "ornis-render-postfx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Post-processing passes: auto-exposure (histogram + adaptation) and color grading (LUT, ACES, vignette)"
+
+[dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0" }
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
+ornis-macros = { path = "../macros", version = "0.1.0" }
+wgpu = "31"
+naga = { version = "31", features = ["wgsl-out"] }
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.34"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2.0"
+ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0", optional = true }
+
+[features]
+test-util = ["ornis-render-core/test-util", "dep:ornis-wasm2gpu-testkit"]
+
+[dev-dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0", features = ["test-util"] }
+ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0" }
+
+[lints]
+workspace = true
