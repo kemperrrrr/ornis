@@ -37,6 +37,11 @@ pub struct Flipbook {
     pub columns: f32,
     /// Atlas grid rows.
     pub rows: f32,
+    /// Stable atlas slot of the emitter that spawned the particle.
+    ///
+    /// The draw resolves it against the current frame's tile table, so an
+    /// atlas rebuild never invalidates a live particle's UVs.
+    pub tile_slot: u32,
 }
 
 impl Flipbook {
@@ -57,6 +62,7 @@ impl Flipbook {
             mode: self.mode,
             columns: self.columns,
             rows: self.rows,
+            tile_slot: self.tile_slot,
         }
     }
 }
