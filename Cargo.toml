@@ -56,6 +56,7 @@ members = [
     "crates/physics-core",
     "crates/physics-articulated",
     "crates/physics-xpbd",
+    "crates/physics-query",
     "crates/physics-gpu-avbd",
     "crates/physics",
     "crates/wgpu_backend",

@@ -31,11 +31,11 @@ pub use math::{
 pub use mover::{KinematicMover, MoverHandle};
 pub use narrow::{box_manifold, detect_collisions_into, obb_sat};
 pub(crate) use queries::DEFAULT_MAX_CCD_SUBSTEPS;
+pub(crate) use queries::raycast_shape_hit;
 pub use queries::{
     ContinuousHit, ccd_impact_velocity, find_angular_continuous_hit, kinematic_cast,
     remove_angular_approach, sweep_gap,
 };
-pub(crate) use queries::{raycast_body_hit, raycast_shape_hit};
 pub use step::ManifoldState;
 pub(crate) use step::{WarmCache, WarmPoint};
 

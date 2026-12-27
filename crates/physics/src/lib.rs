@@ -68,8 +68,6 @@ pub use collision::distance;
 pub use ornis_physics_core::body;
 /// The physics step pipeline and the [`crate::engine::PhysicsEngine`] trait.
 pub mod engine;
-/// GJK/EPA fallback narrow phase for cylinder, cone and convex hull pairs.
-pub(crate) use collision::gjk;
 #[cfg(feature = "gpu")]
 /// GPU sequential-impulse accelerator for wide contact batches (G7).
 // The GPU subtree documents every public item by hand, but its modules are
