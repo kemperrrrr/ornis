@@ -46,10 +46,11 @@
 //! Additive emitters need no order. Premultiplied-alpha emitters are drawn
 //! with `ONE / ONE_MINUS_SRC_ALPHA`; when any alpha emitter is present the
 //! list is sorted far-to-near by a bitonic network in compute (see the `gpu`
-//! module). Billboard and mesh particles are two pipelines, so their draws are
-//! style-major; the pass alternates the pair over [`DRAW_WINDOWS`] rank windows
-//! of the sorted list, which is exact while a window holds one particle and
-//! bounds an inversion to two particles of one window beyond that. The choice
+//! module). Billboard, ribbon and mesh particles are separate pipelines, so
+//! their draws are style-major; the pass alternates them over [`DRAW_WINDOWS`]
+//! rank windows of the sorted list, which is exact while a window holds one
+//! particle and bounds an inversion to two particles of one window beyond
+//! that. The choice
 //! over OIT: the sort is one pass over the existing list with no extra
 //! attachments or composite step, and the particle count is bounded by design,
 //! so the `O(n log² n)` network stays cheap; OIT would add two full-screen
@@ -101,14 +102,15 @@
 //! The ribbon is one instance per particle, drawn with the particle's sort key
 //! and the same premultiplied fragment stage as the sprite: additive emitters
 //! need no order, alpha emitters are ordered per particle (the quads of one
-//! ribbon are not sorted against each other). The billboard and trail draws
-//! alternate over rank windows of the sorted list, so a particle's ribbon and
-//! sprite composite in far-to-near order (exact while a window holds one
-//! particle, bounded otherwise).
+//! ribbon are not sorted against each other). The billboard, trail and mesh
+//! draws alternate over rank windows of the sorted list, so a particle's
+//! ribbon and sprite (or mesh head) composite in far-to-near order (exact
+//! while a window holds one particle, bounded otherwise).
 //!
-//! The ribbon stage draws billboard-style particles only: a mesh-style emitter
-//! instances the frame's shared mesh instead, so its history is recorded but
-//! never drawn as a ribbon. With `trail_length == 0` the ring is never
+//! The ribbon stage is style-independent: billboard- and mesh-style particles
+//! both expand their recorded history here, so a mesh emitter with
+//! `trail_length > 0` instances the frame's shared mesh at the head and draws
+//! the ribbon along its path. With `trail_length == 0` the ring is never
 //! advanced and the ribbon stage is not recorded, so the frame is
 //! bit-identical to one without trails.
 //!
@@ -858,10 +860,10 @@ pub struct ParticleEmitter {
     /// default) spawns nothing and leaves the frame unchanged.
     #[serde(default)]
     pub sub_emitter: Option<SubEmitter>,
-    /// Trail length in history points: `0` (the default) draws the point
-    /// sprite only, a value draws a ribbon through the last `n` recorded
-    /// positions as well, clamped to
-    /// [`MAX_TRAIL_POINTS`].
+    /// Trail length in history points: `0` (the default) draws only the
+    /// particle body (billboard sprite or shared mesh), a value draws a ribbon
+    /// through the last `n` recorded positions as well, for both draw styles,
+    /// clamped to [`MAX_TRAIL_POINTS`].
     /// `n` points span `n - 1` ribbon segments.
     ///
     /// The history is sampled once per simulation step and lives in the

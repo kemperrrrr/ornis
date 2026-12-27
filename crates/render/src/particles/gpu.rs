@@ -11,12 +11,13 @@
 //! 4. `subevents` runs once per sub-emitter and spawns its children from its
 //!    parent's events,
 //! 5. `args` publishes the clamped live count as the draw-indirect records
-//!    (rank windows of the billboard and ribbon draws, one mesh record),
+//!    (rank windows of the billboard, ribbon and indexed mesh records),
 //! 6. when any drawn emitter blends alpha, `pad` and the bitonic `sort`
 //!    stages reorder the list far-to-near.
 //!
-//! The draws alternate the ribbon and the sprite over the sorted windows, so
-//! alpha blending composites in depth order instead of style-major.
+//! The draws alternate the ribbon, sprite and mesh over the sorted windows, so
+//! alpha blending composites in depth order instead of style-major. The ribbon
+//! stage expands the history of billboard- and mesh-style particles alike.
 //!
 //! The two list buffers alternate per frame generation: a recording reads
 //! one and writes the other, so recording the same generation twice (two
@@ -1224,7 +1225,8 @@ fn upload_blocks(
     // alpha billboards. Mode `0` is additive, `1` premultiplied alpha: the
     // forward vertex stage collapses particles of the other mode, because
     // the forward layer's composite multiplies by the sampled alpha and one
-    // pipeline cannot serve both blends.
+    // pipeline cannot serve both blends. The ribbon pipelines share those
+    // blocks and ignore the style lane, so both history styles draw.
     let deferred_block = gpu.slot_blocks - DEFERRED_BLOCK;
     let mesh_block = gpu.slot_blocks - MESH_BLOCK;
     let additive_block = gpu.slot_blocks - ADDITIVE_BLOCK;
@@ -1645,9 +1647,12 @@ impl DrawPlan {
     /// Plans the draws of a list with `billboard`/`mesh`/`trail` draws,
     /// `alpha` when any emitter blends alpha.
     ///
-    /// Billboard and mesh interleave when alpha blending is active; ribbons
-    /// and sprites interleave whenever both are active (live alpha particles
-    /// of a disabled emitter may still carry a trail history).
+    /// Every pair among the billboard, mesh and ribbon draws interleaves when
+    /// alpha blending is active (the ribbon record carries the history of
+    /// both billboard- and mesh-style particles, so a mesh-only trail emitter
+    /// takes the windows too); ribbons and sprites also interleave without
+    /// alpha (live alpha particles of a disabled emitter may still carry a
+    /// trail history).
     fn new(alpha: bool, billboard: bool, mesh: bool, trail: bool) -> Self {
         let windows = if (alpha && mesh && (billboard || trail)) || (trail && billboard) {
             abi::DRAW_WINDOWS
@@ -1713,8 +1718,8 @@ impl DrawBindings<'_> {
 }
 
 /// Draws one window of the alpha interleave: the trail ribbon first (when
-/// active, so a particle's head sprite blends over its own tail), then the
-/// billboard record, then the mesh record when the shared mesh draws.
+/// active, so a particle's head sprite or mesh blends over its own tail), then
+/// the billboard record, then the mesh record when the shared mesh draws.
 // qual:allow(srp, max_parameters=7) reason: "one argument per draw input: the pass, the gpu state, the pipeline set, the two bind groups, the trail flag and the window"
 fn draw_alpha_window(
     pass: &mut wgpu::RenderPass<'_>,

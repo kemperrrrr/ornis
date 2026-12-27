@@ -523,10 +523,12 @@ fn trail_age(trail: &[f32; TRAIL_WORDS as usize], head: u32, index: u32) -> f32 
 /// entry's recorded age, so the ribbon narrows and fades toward the tail.
 /// Entries past the recorded history collapse to zero width - the indirect
 /// record counts every live particle, so the stage gates instead of the
-/// dispatch. The whole ribbon shares the particle's sort key (the quads of one
-/// ribbon are not sorted against each other) and the fragment stage is the
-/// sprite one, so premultiplied output keeps additive and alpha blending
-/// identical to the billboard path.
+/// dispatch. The draw gate only selects the blend mode: billboard- and
+/// mesh-style particles both draw their recorded history as a ribbon beside
+/// their sprite or mesh head. The whole ribbon shares the particle's sort key
+/// (the quads of one ribbon are not sorted against each other) and the
+/// fragment stage is the sprite one, so premultiplied output keeps additive
+/// and alpha blending identical to the billboard path.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
 #[gpu_entry(vertex)]
 pub fn vs_main_trail(
@@ -551,13 +553,10 @@ pub fn vs_main_trail(
     // saturating subtract, which the shader subset does not have.
     let entry = clamp(index as f32, 0.0, live as f32 - 1.0) as u32;
     let present = if index < live { 1.0 } else { 0.0 };
-    // Same draw gates as the billboard: one pipeline per style and blend mode.
-    let (style, _, mode, _) = column::<{ COL_VIEW }>(params);
-    let style_scale = if style == STYLE_ALL {
-        1.0
-    } else {
-        matched(particle.style, style)
-    };
+    // The ribbon is style-independent: billboard- and mesh-style particles
+    // both expand their history here. Only the forward layer's blend-mode
+    // gate narrows the draw; the deferred pass uses `STYLE_ALL`.
+    let (_, _, mode, _) = column::<{ COL_VIEW }>(params);
     let mode_scale = if mode == STYLE_ALL {
         1.0
     } else {
@@ -565,7 +564,7 @@ pub fn vs_main_trail(
     };
     // A particle without a trail length draws no ribbon at all.
     let trail_scale = if points > 0 { present } else { 0.0 };
-    let gate = style_scale * mode_scale * trail_scale;
+    let gate = mode_scale * trail_scale;
     // The tangent chord is clamped at the end of the history.
     let older = if entry + 1 < live { entry + 1 } else { entry };
     let point = trail_point(&trail, particle.trail_head, entry);

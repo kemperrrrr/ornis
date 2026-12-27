@@ -471,8 +471,9 @@ pub const MIN_NORMAL_LEN2: f32 = 1.0e-30;
 
 /// Rank windows the alpha draw splits the sorted list into.
 ///
-/// Billboard, trail ribbon and mesh particles are separate pipelines, so
-/// their draws are style-major; alternating them over the far-to-near list in
+/// Billboard, trail ribbon and mesh particles are separate pipelines (the
+/// ribbon stage expands the history of both draw styles), so their draws are
+/// style-major; alternating them over the far-to-near list in
 /// rank windows keeps the blending order exact as long as one window holds
 /// one particle, and bounds an inversion to two particles of the same window
 /// (`ceil(live / DRAW_WINDOWS)` consecutive ranks) beyond that. Additive
