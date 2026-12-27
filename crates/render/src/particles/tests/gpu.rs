@@ -97,7 +97,7 @@ fn depth_texture(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
     )
 }
 
-/// Records one frame of `state` and submits it.
+/// Records one frame of `state` without a shared mesh and submits it.
 // qual:allow(srp, max_parameters=6) reason: "one argument per frame input: device, queue, state and the three views"
 fn submit_frame(
     device: &wgpu::Device,
@@ -106,6 +106,20 @@ fn submit_frame(
     camera: &ParticleCamera,
     depth: &wgpu::TextureView,
     target: &wgpu::TextureView,
+) {
+    submit_frame_with_mesh(device, queue, state, camera, depth, target, None);
+}
+
+/// Records one frame of `state` with the optional shared mesh and submits it.
+// qual:allow(srp, max_parameters=7) reason: "one argument per frame input: device, queue, state, the three views and the shared mesh"
+fn submit_frame_with_mesh(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    state: &mut ParticleState,
+    camera: &ParticleCamera,
+    depth: &wgpu::TextureView,
+    target: &wgpu::TextureView,
+    mesh: Option<&crate::mesh::Mesh>,
 ) {
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("particle test frame"),
@@ -119,7 +133,7 @@ fn submit_frame(
         target,
         1,
         ParticleLayer::Deferred,
-        None,
+        mesh,
     );
     queue.submit([encoder.finish()]);
 }
@@ -2096,6 +2110,73 @@ fn gpu_parity_trail_covers_more_pixels_along_the_path() {
 }
 
 #[test]
+fn gpu_parity_mesh_trail_covers_more_pixels_along_the_path() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    let (_depth, depth_view) = depth_texture(&device);
+    clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
+    let mesh = crate::mesh::create_sphere(&device, 0.5, 16, 12);
+    // Same staging as the billboard trail test: the history builds over the
+    // earlier frames and only the final frame is drawn into a cleared target,
+    // so the head mesh cannot stack along the path and hide the ribbon.
+    let render = |trail: u32| -> Vec<u16> {
+        let (target, target_view) = target_texture(&device);
+        let placed = instance(ParticleEmitter {
+            style: ParticleStyle::Mesh,
+            ..trail_emitter(trail)
+        });
+        let mut state = ParticleState::default();
+        for _ in 0..TRAIL_FRAMES - 1 {
+            state.update(std::slice::from_ref(&placed), trail_settings());
+            submit_frame_with_mesh(
+                &device,
+                &queue,
+                &mut state,
+                &camera,
+                &depth_view,
+                &target_view,
+                Some(&mesh),
+            );
+        }
+        clear_target(&device, &queue, &target_view);
+        state.update(std::slice::from_ref(&placed), trail_settings());
+        submit_frame_with_mesh(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+            Some(&mesh),
+        );
+        read_target(&device, &queue, &target)
+    };
+    let plain = render(0);
+    let trailed = render(abi::MAX_TRAIL_POINTS);
+    assert!(lit_pixels(&plain) > 0, "the mesh head draws");
+    assert!(
+        lit_pixels(&trailed) > lit_pixels(&plain),
+        "the mesh ribbon covers more than the head: {} vs {}",
+        lit_pixels(&trailed),
+        lit_pixels(&plain)
+    );
+    assert!(
+        leftmost_lit(&trailed) + 6 < leftmost_lit(&plain),
+        "the mesh trail reaches back to the spawn: {} vs {}",
+        leftmost_lit(&trailed),
+        leftmost_lit(&plain)
+    );
+    assert!(
+        centroid_x(&trailed) < centroid_x(&plain),
+        "the mesh trail follows the trajectory: {} vs {}",
+        centroid_x(&trailed),
+        centroid_x(&plain)
+    );
+}
+
+#[test]
 fn gpu_parity_trail_history_matches_the_cpu_reference() {
     let Some((device, queue)) = crate::try_headless_device() else {
         return;
@@ -2277,67 +2358,77 @@ fn gpu_parity_args_windows_partition_the_list() {
     let (_target, target_view) = target_texture(&device);
     let (_depth, depth_view) = depth_texture(&device);
     clear_depth(&device, &queue, &depth_view, abi::DEPTH_CLEAR);
-    // An alpha trail emitter: the billboard and ribbon records interleave.
-    let placed = instance(ParticleEmitter {
-        spawn_rate: 400.0,
-        lifetime: [10.0, 10.0],
-        speed: [0.2, 0.2],
-        blend: super::ParticleBlend::Alpha,
-        max_particles: 128,
-        seed: 7,
-        trail_length: abi::MAX_TRAIL_POINTS,
-        ..Default::default()
-    });
-    let settings = trail_settings();
-    let mut state = ParticleState::default();
-    for _ in 0..4 {
-        state.update(std::slice::from_ref(&placed), settings);
-        submit_frame(
+    let mesh = crate::mesh::create_quad(&device, [1.0, 1.0]);
+    // An alpha trail emitter of each draw style: billboard and ribbon records
+    // interleave, and a mesh-only emitter must publish the same rank windows
+    // for its ribbon and mesh head.
+    for (style, shared_mesh) in [
+        (ParticleStyle::Billboard, None),
+        (ParticleStyle::Mesh, Some(&mesh)),
+    ] {
+        let placed = instance(ParticleEmitter {
+            spawn_rate: 400.0,
+            lifetime: [10.0, 10.0],
+            speed: [0.2, 0.2],
+            blend: super::ParticleBlend::Alpha,
+            style,
+            max_particles: 128,
+            seed: 7,
+            trail_length: abi::MAX_TRAIL_POINTS,
+            ..Default::default()
+        });
+        let settings = trail_settings();
+        let mut state = ParticleState::default();
+        for _ in 0..4 {
+            state.update(std::slice::from_ref(&placed), settings);
+            submit_frame_with_mesh(
+                &device,
+                &queue,
+                &mut state,
+                &camera,
+                &depth_view,
+                &target_view,
+                shared_mesh,
+            );
+        }
+        let args_bytes = crate::read_bytes_back(
             &device,
             &queue,
-            &mut state,
-            &camera,
-            &depth_view,
-            &target_view,
-        );
-    }
-    let args_bytes = crate::read_bytes_back(
-        &device,
-        &queue,
-        state.gpu().expect("particle gpu resources").args(),
-        abi::ARGS_WORDS as u64 * 4,
-    )
-    .expect("args readback");
-    let args: &[u32] = bytemuck::cast_slice(&args_bytes);
-    let live: u32 = (0..abi::DRAW_WINDOWS)
-        .map(|window| {
+            state.gpu().expect("particle gpu resources").args(),
+            abi::ARGS_WORDS as u64 * 4,
+        )
+        .expect("args readback");
+        let args: &[u32] = bytemuck::cast_slice(&args_bytes);
+        let live: u32 = (0..abi::DRAW_WINDOWS)
+            .map(|window| {
+                let base = (window * abi::ARGS_WINDOW_WORDS) as usize;
+                args[base + abi::ARGS_INSTANCE_COUNT as usize]
+            })
+            .sum();
+        assert!(live > 0, "the {style:?} trail emitter spawned");
+        let bucket = live.div_ceil(abi::DRAW_WINDOWS);
+        let mut total = 0;
+        for window in 0..abi::DRAW_WINDOWS {
             let base = (window * abi::ARGS_WINDOW_WORDS) as usize;
-            args[base + abi::ARGS_INSTANCE_COUNT as usize]
-        })
-        .sum();
-    assert!(live > 0, "the emitter spawned");
-    let bucket = live.div_ceil(abi::DRAW_WINDOWS);
-    let mut total = 0;
-    for window in 0..abi::DRAW_WINDOWS {
-        let base = (window * abi::ARGS_WINDOW_WORDS) as usize;
-        let start = args[base + abi::ARGS_FIRST_INSTANCE as usize];
-        let count = args[base + abi::ARGS_INSTANCE_COUNT as usize];
-        assert_eq!(
-            args[base + abi::ARGS_TRAIL_INSTANCE_COUNT as usize],
-            count,
-            "window {window}: the ribbon covers the sprite's ranks"
-        );
-        assert_eq!(
-            args[base + abi::ARGS_INDEX_INSTANCE_COUNT as usize],
-            count,
-            "window {window}: the mesh covers the sprite's ranks"
-        );
-        assert_eq!(start, window * bucket, "window {window} starts at its rank");
-        let expected = live.saturating_sub(start).min(bucket);
-        assert_eq!(count, expected, "window {window} holds its ranks");
-        total += count;
+            let start = args[base + abi::ARGS_FIRST_INSTANCE as usize];
+            let count = args[base + abi::ARGS_INSTANCE_COUNT as usize];
+            assert_eq!(
+                args[base + abi::ARGS_TRAIL_INSTANCE_COUNT as usize],
+                count,
+                "window {window}: the ribbon covers the {style:?} ranks"
+            );
+            assert_eq!(
+                args[base + abi::ARGS_INDEX_INSTANCE_COUNT as usize],
+                count,
+                "window {window}: the mesh covers the {style:?} ranks"
+            );
+            assert_eq!(start, window * bucket, "window {window} starts at its rank");
+            let expected = live.saturating_sub(start).min(bucket);
+            assert_eq!(count, expected, "window {window} holds its ranks");
+            total += count;
+        }
+        assert_eq!(total, live, "the windows partition the live list");
     }
-    assert_eq!(total, live, "the windows partition the live list");
 }
 
 /// Near and far half-alpha colours of the cross-style order tests: the near
