@@ -695,12 +695,6 @@ jobs:
             cargo test -p ornis-shell
           } 2>&1 | tee target/quality-macos.log
 
-      - name: Surface gate errors (diagnostic)
-        if: failure()
-        shell: bash
-        run: |
-          perl -pe 's/\e\[[0-9;]*m//g' target/quality-macos.log | grep -E "error(\[[A-Z0-9]+\])?:|warning:|panicked at|FAILED" | head -40 | while IFS= read -r line; do echo "::error::$line"; done || true
-
       - name: Upload shard log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
