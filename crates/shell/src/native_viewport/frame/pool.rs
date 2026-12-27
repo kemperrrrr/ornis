@@ -143,7 +143,7 @@ const SCALE_TOLERANCE: f32 = 0.01;
 /// demand makes (as `DagView` does): its three axes keep one length
 /// (within [`SCALE_TOLERANCE]`), none of them zero.
 fn uniform_scale(model: Mat4) -> bool {
-    let (x, y, z) = (model.x_axis.xyz(), model.y_axis.xyz(), model.z_axis.xyz());
+    let (x, y, z) = (model.x_axis.truncate(), model.y_axis.truncate(), model.z_axis.truncate());
     let (lx, ly, lz) = (x.length(), y.length(), z.length());
     lx > 0.0 && (ly - lx).abs() <= SCALE_TOLERANCE * lx && (lz - lx).abs() <= SCALE_TOLERANCE * lx
 }
