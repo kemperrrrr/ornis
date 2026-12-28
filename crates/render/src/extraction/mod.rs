@@ -711,7 +711,7 @@ impl<'de> serde::Deserialize<'de> for RenderLayer {
 
 impl RenderLayer {
     /// Highest valid layer index (four bits in the material id).
-    pub const MAX: u8 = 15;
+    pub const MAX: u8 = ornis_render_core::MAX_RENDER_LAYER;
 
     /// Layer `index`, `None` outside `0..=15`.
     pub const fn new(index: u8) -> Option<Self> {

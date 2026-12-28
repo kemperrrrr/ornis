@@ -38,38 +38,36 @@ const HALF: f32 = 0.5;
 /// Mesh/collider recipes → solver bodies (the single projection point).
 pub mod colliders;
 /// Collision detection: broadphase backends, shapes and distance queries.
-pub mod collision;
+pub use ornis_physics_core::collision;
 /// Shared solver thresholds (effective-mass floor, degenerate length, …).
-pub(crate) mod constants;
+pub(crate) use ornis_physics_core::constants;
 /// Typed physics failures (point 5: thiserror hierarchies).
-pub mod errors;
+pub use ornis_physics_core::errors;
 /// Typed replacements for legacy `bool` flags (point 3: bool -> enum).
-pub mod flags;
+pub use ornis_physics_core::flags;
 /// Scene snapshots and joint-remap helpers for solver migration.
 pub mod migration;
 /// Versioned serde world snapshots (P8): deterministic capture plus RON
 /// round-trips. Unlike [`migration`]'s transient handoff struct, these are
 /// serializable and bit-faithful (warm starts, sleep and tuning included).
-pub mod snapshot;
+pub use ornis_physics_snapshot as snapshot;
 mod split;
 
 #[cfg(test)]
 mod engine_policy_tests;
 
-/// Featherstone articulated-body engine: reduced-coordinate ABA forward
-/// dynamics for jointed mechanisms (R6, opt-in; overturns the P6 verdict).
-pub mod articulated;
-/// AVBD rigid-body engine: second [`engine::PhysicsEngine`] implementation
-/// (M1, Genesis-style engine-level modularity).
-pub mod avbd;
-/// Rigid bodies: [`RigidBody`], mass model and body handles/types.
-pub mod body;
 /// Analytic closest-point and distance queries between convex shapes.
 pub use collision::distance;
+/// Featherstone articulated-body engine: reduced-coordinate ABA forward
+/// dynamics for jointed mechanisms (R6, opt-in; overturns the P6 verdict).
+pub use ornis_physics_articulated as articulated;
+/// AVBD rigid-body engine: second [`engine::PhysicsEngine`] implementation
+/// (M1, Genesis-style engine-level modularity).
+pub use ornis_physics_avbd as avbd;
+/// Rigid bodies: [`RigidBody`], mass model and body handles/types.
+pub use ornis_physics_core::body;
 /// The physics step pipeline and the [`crate::engine::PhysicsEngine`] trait.
 pub mod engine;
-/// GJK/EPA fallback narrow phase for cylinder, cone and convex hull pairs.
-pub(crate) use collision::gjk;
 #[cfg(feature = "gpu")]
 /// GPU sequential-impulse accelerator for wide contact batches (G7).
 // The GPU subtree documents every public item by hand, but its modules are
@@ -78,9 +76,9 @@ pub(crate) use collision::gjk;
 #[allow(missing_docs)]
 pub mod gpu;
 /// Invariant-preserving newtypes (mass, unit directions, capped manifolds).
-pub mod invariants;
-pub mod joint;
-pub mod math;
+pub use ornis_physics_core::invariants;
+pub use ornis_physics_core::joint;
+pub use ornis_physics_core::math;
 /// Bounded analytic collider snapshot of the world for the particle
 /// simulation ([`particle_colliders::collect_particle_colliders`]).
 pub mod particle_colliders;
@@ -89,29 +87,27 @@ pub mod particle_colliders;
 pub mod planar;
 /// Rapier-style read-only scene queries (ray / point / AABB / shape casts).
 pub mod query_pipeline;
-/// Sequential-impulse solver internals (Genesis-style `solvers/rigid/` box).
-pub mod sequential_impulse;
 /// Collision shapes with AABB projection and inertia tensors.
 pub use collision::shape;
-/// Deformable bodies (PLAN B2/D1): particles and distance topologies.
-pub mod soft;
-/// Render-only tube soup for rope/chain soft bodies (PLAN B2/D1 leftover #3).
-pub mod soft_render;
-/// Particle self-collision for soft bodies (PLAN B2/D1 leftover #1).
-pub(crate) mod soft_self;
 /// Trigger overlap event types emitted by the sequential-impulse physics engine.
-pub mod trigger;
+pub use ornis_physics_core::trigger;
+/// Sequential-impulse solver internals (Genesis-style `solvers/rigid/` box).
+pub use ornis_physics_si::sequential_impulse;
 /// SIMD-wide solver for single-point contact batches.
-pub mod wide;
+pub use ornis_physics_si::wide;
+/// Deformable bodies (PLAN B2/D1): particles and distance topologies.
+pub use ornis_physics_xpbd::soft;
+/// Render-only tube soup for rope/chain soft bodies (PLAN B2/D1 leftover #3).
+pub use ornis_physics_xpbd::soft_render;
 /// XPBD rigid-body engine: standalone [`engine::PhysicsEngine`]
 /// implementation (Small-Steps substepping over compliant constraints).
-pub mod xpbd;
+pub use ornis_physics_xpbd::xpbd;
 
 use migration::{JointSnapshot, SceneSnapshot};
 use split::{SplitBody, SplitJoint, SplitOwner, SplitState};
 // Internal paths kept stable after the `collision/` move: `broadphase` and
 // `broadphase_tree` were (and stay) crate-private, reachable as before.
-pub(crate) use collision::{broadphase, broadphase_tree};
+pub(crate) use collision::broadphase;
 
 pub use articulated::{BaseJoint, FeatherstoneEngine};
 pub use avbd::AvbdEngine;
@@ -1023,7 +1019,7 @@ impl Engine {
                 detail: "world snapshots need SolverKind::SequentialImpulse in v1".to_string(),
             });
         };
-        let mut snap = e.capture_world_snapshot()?;
+        let mut snap = crate::snapshot::capture_si_world_snapshot(e)?;
         // Stash first, then the inner queues the engine capture already
         // cloned (empty post-step by invariant): the same order the
         // `drain_*` methods serve.
@@ -1099,7 +1095,9 @@ impl Engine {
         let mut inner_snap = snap.clone();
         inner_snap.soft_bodies.clear();
         match &mut next.inner {
-            EngineInner::SequentialImpulse(e) => e.restore_world(&inner_snap)?,
+            EngineInner::SequentialImpulse(e) => {
+                crate::snapshot::restore_si_world_snapshot(e, &inner_snap)?
+            }
             EngineInner::Avbd(_) | EngineInner::Xpbd(_) => unreachable!("just built SI"),
         }
         next.contact_events = snap.pending_contacts.iter().map(|e| e.to_event()).collect();

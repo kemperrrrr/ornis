@@ -1,0 +1,49 @@
+[package]
+name = "ornis-physics-si"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sequential-impulse rigid-body physics solver for Ornis"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"], optional = true }
+dashmap = "6"
+glam = "0.34"
+naga = { version = "31", optional = true }
+ornis-gpu-si = { path = "../gpu-si", version = "0.1.0" }
+ornis-macros = { path = "../macros", version = "0.1.0", optional = true }
+ornis-physics-core = { path = "../physics-core", version = "0.1.0" }
+ornis-physics-query = { path = "../physics-query", version = "0.1.0" }
+ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false, optional = true }
+ornis-schedule = { path = "../schedule", version = "0.1.0" }
+rustc-hash = "2.1.4"
+wgpu = { version = "31", optional = true }
+
+[features]
+default = []
+gpu = [
+    "dep:bytemuck",
+    "dep:naga",
+    "dep:ornis-macros",
+    "dep:ornis-physics-gpu-avbd",
+    "ornis-physics-gpu-avbd/gpu",
+    "dep:wgpu",
+]
+
+[dev-dependencies]
+naga = "31"
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }
+pollster = "1.0"
+wgpu = "31"
+
+[lints]
+workspace = true
+
+# `ornis_macros::WgslStruct` expands to code that names `::naga` (the naga IR
+# mirror of the struct layout), so the optional `naga` dependency is used under
+# `gpu` even though no source file spells it. cargo-machete cannot see macro
+# expansions.
+[package.metadata.cargo-machete]
+ignored = ["naga"]

@@ -1,0 +1,20 @@
+[package]
+name = "ornis-physics-articulated"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Featherstone Articulated Body Algorithm (ABA) reduced-coordinate physics engine for Ornis"
+
+[dependencies]
+glam = "0.34"
+ornis-core = { path = "../core", version = "0.1.0" }
+ornis-physics-core = { path = "../physics-core", version = "0.1.0" }
+
+[features]
+default = []
+gpu = []
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "ornis-render-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Frame-plan flags, transient resource pool, camera, large-world precision, offscreen render targets, and debug draw"
+
+[dependencies]
+ornis-assets = { path = "../assets", version = "0.1.0" }
+ornis-core = { path = "../core", version = "0.1.0" }
+ornis-render-core = { path = "../render-core", version = "0.1.0" }
+ornis-render-textures = { path = "../render-textures", version = "0.1.0" }
+ornis-schedule = { path = "../schedule", version = "0.1.0" }
+wgpu = "31"
+glam = "0.34"
+
+[dev-dependencies]
+ornis-render-core = { path = "../render-core", version = "0.1.0", features = ["test-util"] }
+
+[lints]
+workspace = true

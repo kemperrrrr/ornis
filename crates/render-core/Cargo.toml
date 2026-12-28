@@ -1,0 +1,36 @@
+[package]
+name = "ornis-render-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared foundational render types, shader resource tables, pass profiler, and GPU test bootstrap"
+
+[dependencies]
+wgpu = "31"
+naga = { version = "31", features = ["wgsl-out"] }
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
+ornis-macros = { path = "../macros", version = "0.1.0" }
+ornis-texture = { path = "../texture", version = "0.1.0" }
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = true }
+
+[features]
+# Headless GPU-gate helpers (`gpu_required`, `headless_device`,
+# `read_bytes_back`). Test-only: production builds never pull the test
+# backend in.
+test-util = ["ornis-wgpu-backend/test-util"]
+
+[dev-dependencies]
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# `naga` is referenced only by code the `WgslStruct` derive expands
+# (`naga` IR constructors), so cargo-machete cannot see the use.
+ignored = ["naga"]

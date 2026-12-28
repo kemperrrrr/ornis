@@ -1,0 +1,22 @@
+[package]
+name = "ornis-render-shadows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shadow math (CSM, spot, point cube), budgeted shadow atlas packing, and IES photometric atlas"
+
+[dependencies]
+ornis-assets = { path = "../assets", version = "0.1.0" }
+ornis-texture = { path = "../texture", version = "0.1.0" }
+wgpu = "31"
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+ornis-core = { path = "../core", version = "0.1.0" }
+ornis-gpu-pbr = { path = "../gpu-pbr", version = "0.1.0" }
+
+[lints]
+workspace = true

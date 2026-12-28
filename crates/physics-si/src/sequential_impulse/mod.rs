@@ -1,0 +1,2142 @@
+//! Sequential-impulse (projected Gauss-Seidel) solver: thin step orchestrator.
+//! Owns [`SequentialImpulseEngine`] (structure, constructors/setters and the
+//! [`PhysicsEngine::step`](ornis_physics_core::engine::PhysicsEngine::step) pipeline); substep passes live in `step`, the
+//! narrowphase in `narrow`, caches in `caches`, island sleep in `sleep`,
+//! queries in `queries`, events in `events` and scalar helpers in `math`.
+
+mod caches;
+mod contacts;
+mod events;
+pub mod hooks;
+mod islands;
+pub mod joints;
+mod math;
+mod mover;
+mod narrow;
+mod queries;
+mod sleep;
+mod step;
+
+pub(crate) use crate::engine::{ContactImpulse, Manifold, ManifoldPoint, PhysicsEngine};
+pub use caches::{NarrowShardPool, SatCache, SatCacheEntry};
+pub(crate) use hooks::HookOverride;
+pub use hooks::{
+    ContactHooks, ContactPointView, ContactView, ModifyContext, OneWayPlatform, PairFilterContext,
+    SolverFlags,
+};
+pub use math::{
+    apply_impulse, effective_mass, inv_inertia_axis, mul_inv_inertia, point_velocity,
+    solve_normal_block, solve_small,
+};
+pub use mover::{KinematicMover, MoverHandle};
+pub use narrow::{box_manifold, detect_collisions_into, obb_sat};
+pub use queries::DEFAULT_MAX_CCD_SUBSTEPS;
+pub use queries::raycast_shape_hit;
+pub use queries::{
+    ContinuousHit, ccd_impact_velocity, find_angular_continuous_hit, kinematic_cast,
+    remove_angular_approach, sweep_gap,
+};
+pub use step::ManifoldState;
+pub use step::{WarmCache, WarmPoint};
+
+use self::caches::*;
+use self::events::*;
+use self::math::*;
+use self::narrow::*;
+use self::step::*;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::time::Instant;
+
+use dashmap::DashMap;
+
+use glam::{Quat, Vec3};
+
+/// Seconds → milliseconds for step-timing telemetry.
+const MS_PER_SEC: f64 = 1000.0;
+/// Max spread of per-body required substeps that still skips the filter.
+const SUBSTEP_FILTER_SPREAD: u32 = 4;
+
+use crate::body::{BodyHandle, BodyType, RigidBody};
+use crate::broadphase::{
+    BroadPhase, BroadPhaseBackend, BroadPhaseKind, BroadPhaseStats, PrevPose, StepBudget,
+    StepTiming,
+};
+use crate::distance;
+use crate::errors::{QueryError, SnapshotError, StepError};
+#[cfg(feature = "gpu")]
+use crate::gpu::GpuSequentialImpulse;
+use crate::joint::{Joint, JointHandle, JointKind};
+use crate::math::{Ray, RaycastHit};
+use crate::migration::{JointReference, JointSnapshot};
+use crate::shape::Shape;
+use crate::trigger::{
+    CONTACT_BEGIN_SLOP, ContactEvent, ContactEventKind, ContactForceEvent, TriggerEvent,
+    TriggerEventKind,
+};
+use crate::wide::{SolverStep, build_solver_steps};
+
+/// Manifold point capacity: every per-point parallel array (`acc`,
+/// `target`, `pen0`, warm-start tables) and the `1..=N` count invariant
+/// are sized by this. Box2D-class 4-point cap: one face contact (2) plus
+/// margin for speculative/rolling rows sharing the same lanes.
+pub const MAX_MANIFOLD_POINTS: usize = 4;
+
+/// Minimum substep count accepted by
+/// [`step_with_substeps`](SequentialImpulseEngine::step_with_substeps)
+/// (R7, Box3D `b3World_Step(dt, subStepCount)` parity).
+pub const MIN_SUBSTEP_COUNT: u32 = 1;
+/// Maximum substep count accepted by
+/// [`step_with_substeps`](SequentialImpulseEngine::step_with_substeps)
+/// (R7, Box3D `b3World_Step(dt, subStepCount)` parity).
+pub const MAX_SUBSTEP_COUNT: u32 = 64;
+
+/// Admission check for an explicit per-call substep count (R7): `1..=64`
+/// passes, anything else is a typed refusal — never a silent clamp (a
+/// clamped count would change solver quality behind the caller's back).
+pub fn check_substep_count(n: u32) -> Result<(), StepError> {
+    if (MIN_SUBSTEP_COUNT..=MAX_SUBSTEP_COUNT).contains(&n) {
+        Ok(())
+    } else {
+        Err(StepError::BadSubstepCount {
+            got: n,
+            min: MIN_SUBSTEP_COUNT,
+            max: MAX_SUBSTEP_COUNT,
+        })
+    }
+}
+
+/// The CPU reference physics engine: sequential-impulse solver with a
+/// selectable broadphase, manifold generation, island-coherent sleeping,
+/// warm-started contacts and joints, and optional SIMD-wide / GPU contact
+/// solving. Sweep-and-Prune is the default; UniformGrid is opt-in while its
+/// workload tradeoffs are benchmarked.
+///
+/// Step pipeline per [`PhysicsEngine::step`]: rebuild AABBs and broadphase
+/// pairs → narrowphase manifolds → union-find islands (contacts + joints) →
+/// `substeps` × (warm start, velocity iterations with friction/restitution,
+/// positional Baumgarte pass) → integration. Bodies outside active islands
+/// sleep as a whole island and wake together.
+#[allow(missing_docs)]
+/// Raw solver tuning exported for snapshot serialization.
+#[derive(Clone, Debug)]
+pub struct SiRawTuning {
+    /// Substeps per step.
+    pub substeps: u32,
+    /// Velocity iterations per substep.
+    pub velocity_iterations: u32,
+    /// Position iterations per substep.
+    pub position_iterations: u32,
+    /// Contact softness factor.
+    pub contact_softness: f32,
+    /// Optional worst-case substep budget.
+    pub step_budget: Option<StepBudget>,
+    /// Maximum angular CCD iterations per pair.
+    pub max_ccd_substeps: usize,
+    /// Active broadphase backend.
+    pub broadphase: BroadPhaseKind,
+    /// Whether the SIMD-wide contact path is enabled.
+    pub wide_solver: bool,
+}
+
+/// Raw joint state exported for snapshot serialization.
+#[derive(Clone, Debug)]
+pub struct SiRawJoint {
+    /// First body handle.
+    pub body_a: BodyHandle,
+    /// Second body handle.
+    pub body_b: BodyHandle,
+    /// Joint kind and parameters.
+    pub kind: JointKind,
+    /// Linear warm-start impulse accumulator.
+    pub acc_lin: [f32; 3],
+    /// Angular warm-start impulse accumulator.
+    pub acc_ang: [f32; 3],
+    /// Assembly reference angle.
+    pub reference_angle: f32,
+    /// Assembly reference length.
+    pub reference_length: f32,
+    /// Assembly reference distance.
+    pub reference_distance: f32,
+    /// Assembly reference relative orientation.
+    pub reference_quat: Quat,
+    /// Assembly reference anchor delta.
+    pub reference_anchor_delta: Vec3,
+    /// Limit warm-start accumulator.
+    pub acc_limit: f32,
+    /// Distance rod warm-start accumulator.
+    pub acc_dist: f32,
+    /// Rope warm-start accumulator.
+    pub acc_rope: f32,
+    /// Optional servo/motor drive.
+    pub servo: Option<crate::joint::JointMotor>,
+    /// Gear warm-start accumulator.
+    pub acc_gear: f32,
+    /// Gear wrap memory.
+    pub gear_mem: Option<([f32; 2], [f32; 2])>,
+    /// 6-DOF warm-start accumulators.
+    pub acc_6dof: [f32; 6],
+}
+
+/// Plain-data snapshot state owned by [`SequentialImpulseEngine`].
+#[derive(Clone, Debug)]
+pub struct SiRawSnapshot {
+    /// World gravity.
+    pub gravity: Vec3,
+    /// Solver tuning.
+    pub tuning: SiRawTuning,
+    /// All bodies in handle order.
+    pub bodies: Vec<RigidBody>,
+    /// Per-body sleep flags.
+    pub asleep: Vec<bool>,
+    /// Per-body moved flags.
+    pub moved: Vec<bool>,
+    /// Per-body island ids.
+    pub islands: Vec<u32>,
+    /// Sorted `(island_root, timer)` entries.
+    pub island_timers: Vec<(u32, f32)>,
+    /// Sorted `(island_root, grace)` entries.
+    pub island_grace: Vec<(u32, u32)>,
+    /// Per-body previous-step baseline poses.
+    pub prev_pose: Vec<PrevPose>,
+    /// Sorted touching contact pairs.
+    pub event_contacts: Vec<(u32, u32)>,
+    /// Sorted overlapping trigger pairs.
+    pub event_triggers: Vec<(u32, u32)>,
+    /// Pending contact begin/end events.
+    pub pending_contacts: Vec<ContactEvent>,
+    /// Pending trigger enter/exit events.
+    pub pending_triggers: Vec<TriggerEvent>,
+    /// Pending contact force events.
+    pub pending_forces: Vec<ContactForceEvent>,
+    /// Sorted warm-start contact cache entries.
+    pub warm: Vec<((usize, usize), Vec<WarmPoint>)>,
+    /// All joints in handle order.
+    pub joints: Vec<SiRawJoint>,
+}
+pub struct SequentialImpulseEngine {
+    pub bodies: Vec<RigidBody>,
+    broadphase: BroadPhaseBackend,
+    gravity: Vec3,
+    substeps: u32,
+    velocity_iterations: u32,
+    position_iterations: u32,
+    /// CFM softness scale for the positional pass (G3): 0 = rigid, larger =
+    /// softer, smoother corrections spread over more iterations.
+    contact_softness: f32,
+    /// Accumulated normal impulses per matched contact point, keyed by sorted
+    /// body pair. Applied in a dedicated WarmStart stage (G2b).
+    warm_impulses: WarmCache,
+    /// Island (constraint-graph component) per body, rebuilt every step from
+    /// the contact graph (G4). Sleep and wake are island-coherent, exactly
+    /// like Jolt/Box3D: a resting stack can only sleep as a whole, otherwise
+    /// an awake neighbour's contact immediately re-wakes a per-body sleeper.
+    island: Vec<u32>,
+    /// Per-island sleep timers, keyed by island root handle.
+    island_timers: FxHashMap<u32, f32>,
+    /// Whether each body ever exceeded the frozen speed gate since it was
+    /// added (parallel to `bodies`; see `is_body_frozen`). Monotonic until
+    /// the body is removed: an island whose members never moved qualifies
+    /// for the frozen fast track, one that did keeps the legacy timers, so
+    /// settling scenes (including the determinism snapshot) are untouched.
+    body_moved: Vec<bool>,
+    /// Post-wake grace before the frozen fast track may fire, keyed by
+    /// island root handle (see `update_sleep`). A woken island — even one
+    /// that settles back to numerical stillness immediately (zero-g
+    /// teleport overlaps) — accumulates sleep at the normal rate for a few
+    /// steps, preserving the pre-fast-track wakefulness floor the
+    /// penetration-wake tests pin. Never-woken exact-rest islands skip the
+    /// grace and sleep in ~2 steps.
+    island_grace: FxHashMap<u32, u32>,
+    asleep: Vec<bool>,
+    /// Step-start pose per body, parallel to `bodies`. Drivers move kinematic
+    /// bodies by setting positions directly, so the velocity field alone does
+    /// not describe their motion: the broadphase sweep, the speculative
+    /// margin and the kinematic sweep read the step displacement
+    /// (`position - prev`) instead. Updated at the top of every `step`
+    /// (even on the fully-sleeping fast path, so the delta stays one step).
+    prev_pose: Vec<PrevPose>,
+    /// Driver velocity save area, parallel to `bodies` conceptually: above-
+    /// gate teleports temporarily install the implied motion into the
+    /// kinematic velocity fields for the step (margins, CCD, contacts all
+    /// read fields), then restore the driver values at step end. Only
+    /// entries for touched bodies are pushed; empty in steady state when
+    /// nobody teleports.
+    saved_driver_vel: Vec<(usize, Vec3, Vec3)>,
+    /// Attached kinematic platform movers (R2, dense handle order — see
+    /// [`MoverHandle`]): transient driver state, not simulation state.
+    /// Snapshots, restores and solver migrations do not carry them;
+    /// re-attach after a restore. Invalidated by `remove_body` (dropped
+    /// with the platform, remapped with the swapped tail).
+    movers: Vec<KinematicMover>,
+    /// Persistent joint constraints with warm-start state (G5). Joints also
+    /// feed the island union-find: jointed bodies sleep and wake together.
+    joints: Vec<Joint>,
+    /// Sorted body pairs connected by a joint. Jointed bodies never collide
+    /// (Box2D `collide_connected = false` default): a hinge pin passes through
+    /// the arm, so the parts legitimately sweep through each other's space,
+    /// and contact friction there would act as a phantom brake on the joint.
+    joint_pairs: FxHashSet<(usize, usize)>,
+    /// Diagnostics: (body_a, body_b) of the last substep's manifolds.
+    debug_pairs: Vec<(usize, usize)>,
+    /// Trigger pairs overlapping on the previous completed step.
+    trigger_pairs: FxHashSet<(usize, usize)>,
+    /// Solid-contact pairs touching on the previous completed step
+    /// (canonical min/max keys). Frozen pairs retain their state — sleep
+    /// emits no transitions.
+    contact_touch: FxHashSet<(usize, usize)>,
+    /// Contact transitions waiting for the caller to drain (hits recorded
+    /// pre-solve every substep with per-step dedupe, begin/end reconciled
+    /// at step end).
+    contact_events: Vec<ContactEvent>,
+    /// Per-pair contact-force reports waiting for the caller to drain
+    /// (emitted at step end from the tracked step peak; empty unless a
+    /// body opts in via its contact-force threshold).
+    contact_force_events: Vec<ContactForceEvent>,
+    /// Running per-pair peak of per-substep contact force (total normal
+    /// impulse over the substep length), tracked only while at least one
+    /// body enables contact-force reports. Cleared at every step start;
+    /// step-end emission reads this, never the solver state directly.
+    force_peak: FxHashMap<(usize, usize), f32>,
+    /// Opt-in gate for the §10.4 contact-impulse readback (see
+    /// [`PhysicsEngine::set_contact_impulse_tracking`](ornis_physics_core::engine::PhysicsEngine::set_contact_impulse_tracking)):
+    /// when `false` (the default) nothing accumulates and untracked scenes
+    /// pay one flag check per substep.
+    track_impulses: bool,
+    /// Per-point contact impulses accumulated since the last
+    /// [`PhysicsEngine::drain_contact_impulses`](ornis_physics_core::engine::PhysicsEngine::drain_contact_impulses)
+    /// (§10.4 readback): one record per manifold point per substep, folded
+    /// from the warm cache in deterministic (sorted key, point) order.
+    impulses: Vec<ContactImpulse>,
+    /// Pairs that already emitted a hit this step (dedupe for sustained
+    /// crushes); cleared at s==0 of every step.
+    scratch_hit_pairs: FxHashSet<(usize, usize)>,
+    /// Wall-clock breakdown of the last completed `step` (diagnostics only).
+    last_step_timing: StepTiming,
+    /// Worst-case budget: deterministic substep shedding (see
+    /// [`StepBudget`]). `None` disables shedding. Default: on.
+    step_budget: Option<StepBudget>,
+    /// Substeps shed by the budget on the last completed `step` (0 when the
+    /// full speed-requested count ran). Observable marker for the fallback,
+    /// read via [`SequentialImpulseEngine::last_substep_shed`].
+    last_shed: u32,
+    /// Maximum conservative-advancement iterations per pair in the angular
+    /// (nonlinear) CCD sweep — the Rapier `max_ccd_substeps` analog.
+    /// `0` disables the angular sweep entirely. Default matches the legacy
+    /// fixed loop, so default scenes are bit-identical.
+    max_ccd_substeps: usize,
+    /// Angular sweeps that exhausted the iteration cap on the last completed
+    /// `step` (0 when every applied clamp carried the tunnel-free proof).
+    /// Observable marker for the best-effort fallback, read via
+    /// [`SequentialImpulseEngine::last_ccd_caps`].
+    last_ccd_caps: u32,
+    /// Enter/exit transitions waiting for the caller to drain.
+    trigger_events: Vec<TriggerEvent>,
+    /// G7: SIMD-wide contact solver path for single-point manifolds.
+    /// Default [`SolvePath::Wide`]. Select [`SolvePath::Scalar`] for
+    /// bit-exact scalar reproduction.
+    wide_solver: crate::flags::SolvePath,
+    /// Scratch buffers reused across substeps to avoid per-frame allocations.
+    scratch_manifolds: Vec<Manifold>,
+    pub scratch_pairs: Vec<(usize, usize)>,
+    /// Per-substep bucket boundaries over `scratch_pairs` (stable counting
+    /// sort by required substeps, rebuilt once per step when filtering).
+    scratch_bucket_edges: Vec<usize>,
+    scratch_clamped: Vec<bool>,
+    scratch_parent: Vec<usize>,
+    /// Pooled narrowphase shard buffers for scheduler dispatch, taken and
+    /// restored around the substep loop like the other scratch state.
+    scratch_narrow_shards: NarrowShardPool,
+    /// Generation stamps for the flat singleton eligibility scan (one entry
+    /// per body; see `flat_singleton_eligible`). Reused every step, never
+    /// reallocated after the first large scene.
+    flat_marks: Vec<u32>,
+    /// Current generation for `flat_marks` (0 reserved as the cleared state).
+    flat_gen: u32,
+    /// Reused flat-path solve shards (one per worker chunk, not per
+    /// manifold), taken and restored around the substep loop like the
+    /// other scratch state.
+    scratch_flat_shards: Vec<IslandWork>,
+    /// G7: optional GPU contact solver (gpu feature). When attached,
+    /// single-point manifolds are solved on the GPU instead of the CPU
+    /// wide path; multi-point manifolds stay on the CPU island path.
+    #[cfg(feature = "gpu")]
+    gpu_solver: Option<GpuSequentialImpulse>,
+    /// G7: position (NGS) work item for the contacts the GPU velocity path
+    /// solved this substep. The GPU path returns no CPU islands, so without
+    /// this the single-point contacts would never get a position correction
+    /// and penetration (and the stack) would sink over time. Built by the
+    /// velocity stage, consumed by the position stage; `None` when no GPU
+    /// contact was solved.
+    #[cfg(feature = "gpu")]
+    gpu_position: Option<IslandWork>,
+    narrow_cache: FxHashMap<(usize, usize), NarrowCacheEntry>,
+    sat_cache: SatCache,
+    /// Optional Rapier-style contact hooks (`filter_pair` at the narrow
+    /// input, `filter_intersection_pair` over the trigger overlaps,
+    /// `modify_contact` pre-solve). `None` (default) is the legacy
+    /// bit-exact path; see the [`hooks`](crate::sequential_impulse::hooks)
+    /// module docs for the determinism contract.
+    contact_hooks: Option<Box<dyn ContactHooks>>,
+    /// Canonical pair keys whose [`SolverFlags`](hooks::SolverFlags) say
+    /// `READ_ONLY` this step: manifolds are built and events emitted, but
+    /// the islands never solve them. Rebuilt by [`apply_hook_filter`](hooks)
+    /// every step; empty without hooks (or with all-`COMPUTE` hooks).
+    hook_read_only: FxHashSet<(usize, usize)>,
+}
+
+/// Dense joint rebuild after removals: drops the marked joints, remaps
+/// surviving gear references so they keep pointing at the same joints (a
+/// gear whose reference cannot be remapped is dropped — sound, never
+/// dangling), and recomputes the no-collide pair set (gears carry none —
+/// the underlying joints already do).
+fn rebuild_joints(
+    joints: &mut Vec<Joint>,
+    joint_pairs: &mut FxHashSet<(usize, usize)>,
+    drop_j: Vec<bool>,
+) {
+    let kinds: Vec<_> = joints.iter().map(|j| j.kind).collect();
+    let remap = crate::migration::joint_remap(&kinds, drop_j);
+    let mut old = 0;
+    joints.retain_mut(|j| {
+        let keep = remap[old].is_some();
+        old += 1;
+        if keep {
+            crate::migration::remap_gear(&mut j.kind, &remap);
+        }
+        keep
+    });
+    *joint_pairs = joints
+        .iter()
+        .filter(|j| !matches!(j.kind, JointKind::Gear { .. }))
+        .map(|j| {
+            let (a, b) = (j.body_a.index(), j.body_b.index());
+            (a.min(b), a.max(b))
+        })
+        .collect();
+}
+
+impl SequentialImpulseEngine {
+    /// Bodies in handle order, cloned for solver migration (`Engine`
+    /// re-registers them 1:1, so handles stay valid across the switch).
+    pub fn bodies_snapshot(&self) -> Vec<RigidBody> {
+        self.bodies.clone()
+    }
+
+    /// Number of registered bodies (dense handles).
+    pub fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// Driver baselines are physical step history, not discardable warm impulses.
+    pub fn body_baselines(&self) -> Vec<PrevPose> {
+        self.prev_pose.clone()
+    }
+
+    /// Restore a driver's within-step motion baseline after rebuilding.
+    pub fn restore_body_baseline(&mut self, h: BodyHandle, pose: PrevPose) {
+        if let Some(old) = self.prev_pose.get_mut(h.index()) {
+            *old = pose;
+        }
+    }
+
+    /// Completed-step event baseline for transparent solver migration.
+    pub fn event_state(&self) -> crate::migration::EventState {
+        crate::migration::EventState {
+            contacts: self
+                .contact_touch
+                .iter()
+                .copied()
+                .map(|(a, b)| (BodyHandle::from(a), BodyHandle::from(b)))
+                .collect(),
+            triggers: self
+                .trigger_pairs
+                .iter()
+                .copied()
+                .map(|(a, b)| (BodyHandle::from(a), BodyHandle::from(b)))
+                .collect(),
+        }
+    }
+
+    /// Seed a rebuilt solver without manufacturing a new contact/trigger begin.
+    pub fn restore_event_state(&mut self, state: crate::migration::EventState) {
+        self.contact_touch = state
+            .contacts
+            .into_iter()
+            .map(|(a, b)| (a.index(), b.index()))
+            .collect();
+        self.trigger_pairs = state
+            .triggers
+            .into_iter()
+            .map(|(a, b)| (a.index(), b.index()))
+            .collect();
+    }
+
+    /// Exports plain-data engine state for external snapshot codecs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::Unsupported`] when contact hooks or a GPU solver
+    /// are attached.
+    pub fn export_raw_snapshot(&self) -> Result<SiRawSnapshot, SnapshotError> {
+        if self.contact_hooks.is_some() {
+            return Err(SnapshotError::Unsupported {
+                detail: "cannot snapshot with contact hooks attached".to_string(),
+            });
+        }
+        #[cfg(feature = "gpu")]
+        if self.gpu_solver.is_some() {
+            return Err(SnapshotError::Unsupported {
+                detail: "cannot snapshot with a GPU solver attached".to_string(),
+            });
+        }
+        let mut island_timers: Vec<(u32, f32)> =
+            self.island_timers.iter().map(|(&k, &v)| (k, v)).collect();
+        island_timers.sort_by_key(|&(k, _)| k);
+        let mut island_grace: Vec<(u32, u32)> =
+            self.island_grace.iter().map(|(&k, &v)| (k, v)).collect();
+        island_grace.sort_unstable();
+        let mut event_contacts: Vec<(u32, u32)> = self
+            .contact_touch
+            .iter()
+            .map(|&(a, b)| (a as u32, b as u32))
+            .collect();
+        event_contacts.sort_unstable();
+        let mut event_triggers: Vec<(u32, u32)> = self
+            .trigger_pairs
+            .iter()
+            .map(|&(a, b)| (a as u32, b as u32))
+            .collect();
+        event_triggers.sort_unstable();
+        let mut warm: Vec<((usize, usize), Vec<WarmPoint>)> = self
+            .warm_impulses
+            .iter()
+            .map(|(&pair, (pts, count))| (pair, pts.iter().take(*count).copied().collect()))
+            .collect();
+        warm.sort_by_key(|(pair, _)| *pair);
+        Ok(SiRawSnapshot {
+            gravity: self.gravity,
+            tuning: SiRawTuning {
+                substeps: self.substeps,
+                velocity_iterations: self.velocity_iterations,
+                position_iterations: self.position_iterations,
+                contact_softness: self.contact_softness,
+                step_budget: self.step_budget,
+                max_ccd_substeps: self.max_ccd_substeps,
+                broadphase: self.broadphase_kind(),
+                wide_solver: self.wide_solver.use_wide(),
+            },
+            bodies: self.bodies.clone(),
+            asleep: self.asleep.clone(),
+            moved: self.body_moved.clone(),
+            islands: self.island.clone(),
+            island_timers,
+            island_grace,
+            prev_pose: self.prev_pose.clone(),
+            event_contacts,
+            event_triggers,
+            pending_contacts: self.contact_events.clone(),
+            pending_triggers: self.trigger_events.clone(),
+            pending_forces: self.contact_force_events.clone(),
+            warm,
+            joints: self
+                .joints
+                .iter()
+                .map(|j| SiRawJoint {
+                    body_a: j.body_a,
+                    body_b: j.body_b,
+                    kind: j.kind,
+                    acc_lin: j.acc_lin,
+                    acc_ang: j.acc_ang,
+                    reference_angle: j.reference_angle,
+                    reference_length: j.reference_length,
+                    reference_distance: j.reference_distance,
+                    reference_quat: j.reference_quat,
+                    reference_anchor_delta: j.reference_anchor_delta,
+                    acc_limit: j.acc_limit,
+                    acc_dist: j.acc_dist,
+                    acc_rope: j.acc_rope,
+                    servo: j.servo,
+                    acc_gear: j.acc_gear,
+                    gear_mem: j.gear_mem,
+                    acc_6dof: j.acc_6dof,
+                })
+                .collect(),
+        })
+    }
+
+    fn apply_raw_tuning(&mut self, tuning: &SiRawTuning) {
+        self.set_substeps(tuning.substeps);
+        self.set_velocity_iterations(tuning.velocity_iterations);
+        self.set_position_iterations(tuning.position_iterations);
+        self.set_contact_softness(tuning.contact_softness);
+        self.set_step_budget(tuning.step_budget);
+        self.set_max_ccd_substeps(tuning.max_ccd_substeps);
+        self.set_broadphase(tuning.broadphase);
+        self.set_solve_path(crate::flags::SolvePath::from(tuning.wide_solver));
+    }
+
+    fn apply_raw_bodies_and_joints(&mut self, raw: &SiRawSnapshot) {
+        for (i, body) in raw.bodies.iter().cloned().enumerate() {
+            let h = self.add_body(body);
+            debug_assert_eq!(h.index(), i);
+            self.asleep[i] = raw.asleep[i];
+            self.body_moved[i] = raw.moved[i];
+            self.island[i] = raw.islands[i];
+            self.prev_pose[i] = raw.prev_pose[i];
+        }
+        for j in &raw.joints {
+            let (a, b) = (j.body_a.index(), j.body_b.index());
+            let is_gear = matches!(j.kind, JointKind::Gear { .. });
+            self.joints.push(Joint {
+                body_a: j.body_a,
+                body_b: j.body_b,
+                kind: j.kind,
+                acc_lin: j.acc_lin,
+                acc_ang: j.acc_ang,
+                reference_angle: j.reference_angle,
+                reference_length: j.reference_length,
+                reference_distance: j.reference_distance,
+                reference_quat: j.reference_quat,
+                reference_anchor_delta: j.reference_anchor_delta,
+                acc_limit: j.acc_limit,
+                acc_dist: j.acc_dist,
+                acc_rope: j.acc_rope,
+                servo: j.servo,
+                acc_gear: j.acc_gear,
+                gear_mem: j.gear_mem,
+                acc_6dof: j.acc_6dof,
+            });
+            if !is_gear {
+                self.joint_pairs.insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+
+    fn apply_raw_events_and_warm(&mut self, raw: &SiRawSnapshot) {
+        self.contact_touch = raw
+            .event_contacts
+            .iter()
+            .map(|&(a, b)| ((a as usize).min(b as usize), (a as usize).max(b as usize)))
+            .collect();
+        self.trigger_pairs = raw
+            .event_triggers
+            .iter()
+            .map(|&(a, b)| ((a as usize).min(b as usize), (a as usize).max(b as usize)))
+            .collect();
+        self.contact_events = raw.pending_contacts.clone();
+        self.trigger_events = raw.pending_triggers.clone();
+        self.contact_force_events = raw.pending_forces.clone();
+        self.warm_impulses = raw
+            .warm
+            .iter()
+            .map(|(pair, points)| {
+                let mut pts = [WarmPoint::empty(); MAX_MANIFOLD_POINTS];
+                for (k, p) in points.iter().enumerate().take(MAX_MANIFOLD_POINTS) {
+                    pts[k] = *p;
+                }
+                (*pair, (pts, points.len().min(MAX_MANIFOLD_POINTS)))
+            })
+            .collect();
+        self.island_timers = raw.island_timers.iter().copied().collect();
+        self.island_grace = raw.island_grace.iter().copied().collect();
+    }
+
+    /// Replaces this engine's state from a pre-validated [`SiRawSnapshot`].
+    pub fn restore_raw_snapshot(&mut self, raw: &SiRawSnapshot) {
+        *self = Self::new(raw.gravity);
+        self.apply_raw_tuning(&raw.tuning);
+        self.apply_raw_bodies_and_joints(raw);
+        self.apply_raw_events_and_warm(raw);
+    }
+
+    /// Physical joint state in handle order, independent of warm impulses.
+    pub fn joint_snapshots(&self) -> Vec<JointSnapshot> {
+        self.joints
+            .iter()
+            .map(|j| {
+                let mut reference = JointReference {
+                    angle: crate::invariants::Radians(j.reference_angle),
+                    length: crate::invariants::Meters(j.reference_length),
+                    distance: crate::invariants::Meters(j.reference_distance),
+                    rotation: j.reference_quat,
+                    anchor_delta: j.reference_anchor_delta,
+                };
+                if let JointKind::Gear {
+                    joint_a,
+                    joint_b,
+                    ratio,
+                } = j.kind
+                {
+                    let offset = |h: JointHandle, k: usize| {
+                        let side = &self.joints[h.index()];
+                        let raw = joints::joint_coordinate(&self.bodies, side).unwrap_or(0.0);
+                        let kind = if matches!(side.kind, JointKind::Revolute { .. }) {
+                            crate::flags::CoordKind::Angular
+                        } else {
+                            crate::flags::CoordKind::Linear
+                        };
+                        let memory = j.gear_mem.map(|(r, c)| (r[k], c[k]));
+                        crate::migration::gear_coordinate(raw, kind, memory) - raw
+                    };
+                    reference.distance.0 -= offset(joint_a, 0) + ratio * offset(joint_b, 1);
+                }
+                JointSnapshot {
+                    a: j.body_a,
+                    b: j.body_b,
+                    spec: j.kind,
+                    reference,
+                    servo: j.servo,
+                }
+            })
+            .collect()
+    }
+
+    /// Restore physical assembly references after a solver migration.
+    pub fn restore_joint_reference(&mut self, h: JointHandle, r: JointReference) {
+        let Some(j) = self.joints.get_mut(h.index()) else {
+            return;
+        };
+        j.reference_angle = r.angle.0;
+        j.reference_length = r.length.0;
+        j.reference_distance = r.distance.0;
+        j.reference_quat = r.rotation;
+        j.reference_anchor_delta = r.anchor_delta;
+    }
+
+    /// Local-space body read: `h` is an SI-table index, not a global handle.
+    /// Thin reinterpretation over [`PhysicsEngine::get_body`]; same lookup.
+    pub fn get_body_local(&self, h: crate::body::LocalSiBody) -> Option<&RigidBody> {
+        self.bodies.get(h.index())
+    }
+
+    /// Local-space body write: `h` is an SI-table index, not a global handle.
+    pub fn get_body_mut_local(&mut self, h: crate::body::LocalSiBody) -> Option<&mut RigidBody> {
+        self.bodies.get_mut(h.index())
+    }
+
+    /// Local-space wake: `h` is an SI-table index, not a global handle.
+    pub fn wake_body_local(&mut self, h: crate::body::LocalSiBody) {
+        if h.index() < self.bodies.len() {
+            self.wake_island(h.index());
+        }
+    }
+
+    /// Local-space baseline restore: `h` is an SI-table index.
+    pub fn restore_body_baseline_local(&mut self, h: crate::body::LocalSiBody, pose: PrevPose) {
+        self.restore_body_baseline(BodyHandle::from(h), pose);
+    }
+
+    /// Local-space joint restore: `h` is an SI-table index.
+    pub fn restore_joint_reference_local(
+        &mut self,
+        h: crate::joint::LocalSiJoint,
+        r: JointReference,
+    ) {
+        self.restore_joint_reference(JointHandle::from(h), r);
+    }
+
+    /// Generalized motor override on an assembled joint (see
+    /// [`crate::joint::JointMotor`]): `Some` replaces the spec motor for
+    /// the drive, `None` clears the override. Only revolute, prismatic and
+    /// wheel joints take a motor (the wheel spin is the revolute special
+    /// case); every other kind is refused explicitly. Wakes the island so
+    /// the drive takes effect immediately.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::errors::JointError::UnknownRef`] for a stale handle,
+    /// `Unsupported` for a joint kind without a driven axis, `NonFinite`
+    /// for an invalid motor (see `crate::migration::validate_motor`).
+    pub fn set_joint_motor(
+        &mut self,
+        handle: JointHandle,
+        motor: Option<crate::joint::JointMotor>,
+    ) -> Result<(), crate::errors::JointError> {
+        use crate::errors::JointError;
+        if let Some(m) = motor {
+            crate::migration::validate_motor(&m)?;
+        }
+        let Some(j) = self.joints.get(handle.index()) else {
+            return Err(JointError::UnknownRef {
+                handle: handle.index(),
+            });
+        };
+        if !matches!(
+            j.kind,
+            JointKind::Revolute { .. } | JointKind::Prismatic { .. } | JointKind::Wheel { .. }
+        ) {
+            return Err(JointError::Unsupported {
+                detail: "set_joint_motor needs a revolute, prismatic or wheel joint".to_string(),
+            });
+        }
+        self.joints[handle.index()].servo = motor;
+        let (a, b) = (
+            self.joints[handle.index()].body_a,
+            self.joints[handle.index()].body_b,
+        );
+        for h in [a, b] {
+            if self.bodies[h.index()].body_type == BodyType::Dynamic {
+                self.wake_island(h.index());
+            }
+        }
+        Ok(())
+    }
+
+    /// Current motor override of a joint (`None` = spec motor applies, if
+    /// any). `None` for an invalid handle.
+    pub fn joint_motor(&self, handle: JointHandle) -> Option<crate::joint::JointMotor> {
+        self.joints.get(handle.index())?.servo
+    }
+
+    /// Restore the motor override after a solver migration (verbatim —
+    /// like the assembly references, the drive rides along).
+    pub fn restore_joint_motor(&mut self, h: JointHandle, motor: Option<crate::joint::JointMotor>) {
+        if let Some(j) = self.joints.get_mut(h.index()) {
+            j.servo = motor;
+        }
+    }
+
+    /// Local-space motor restore: `h` is an SI-table index.
+    pub fn restore_joint_motor_local(
+        &mut self,
+        h: crate::joint::LocalSiJoint,
+        motor: Option<crate::joint::JointMotor>,
+    ) {
+        self.restore_joint_motor(JointHandle::from(h), motor);
+    }
+
+    /// Local-space motor override: `h` is an SI-table index.
+    pub fn set_joint_motor_local(
+        &mut self,
+        h: crate::joint::LocalSiJoint,
+        motor: Option<crate::joint::JointMotor>,
+    ) -> Result<(), crate::errors::JointError> {
+        self.set_joint_motor(JointHandle::from(h), motor)
+    }
+
+    /// Local-space joint creation: inputs and output are SI-table indices.
+    /// Returns the local joint handle (a lossless `u32` reinterpretation of
+    /// the engine's dense [`JointHandle`]).
+    pub fn add_joint_local(
+        &mut self,
+        a: crate::body::LocalSiBody,
+        b: crate::body::LocalSiBody,
+        spec: JointKind,
+    ) -> Result<crate::joint::LocalSiJoint, crate::errors::JointError> {
+        self.add_joint(BodyHandle::from(a), BodyHandle::from(b), spec)
+            .map(crate::joint::LocalSiJoint::from)
+    }
+
+    /// Empty engine with the default tuning: 12 substeps, 8 velocity
+    /// iterations, 4 position iterations, rigid contacts, SIMD-wide solver
+    /// on, no gravity until set here. `gravity` is a constant world-space
+    /// acceleration (m/s²) applied to dynamic bodies each step.
+    pub fn new(gravity: Vec3) -> Self {
+        /// Default substeps per `step` call.
+        const DEFAULT_SUBSTEPS: u32 = 12;
+        /// Default velocity Gauss-Seidel iterations per substep.
+        const DEFAULT_VELOCITY_ITERS: u32 = 8;
+        /// Default NGS position iterations per substep.
+        const DEFAULT_POSITION_ITERS: u32 = 4;
+        Self {
+            bodies: Vec::new(),
+            broadphase: BroadPhaseBackend::new(BroadPhaseKind::UniformGrid),
+            gravity,
+            substeps: DEFAULT_SUBSTEPS,
+            velocity_iterations: DEFAULT_VELOCITY_ITERS,
+            position_iterations: DEFAULT_POSITION_ITERS,
+            contact_softness: 0.0,
+            warm_impulses: FxHashMap::default(),
+            island: Vec::new(),
+            island_timers: FxHashMap::default(),
+            island_grace: FxHashMap::default(),
+            body_moved: Vec::new(),
+            asleep: Vec::new(),
+            prev_pose: Vec::new(),
+            saved_driver_vel: Vec::new(),
+            movers: Vec::new(),
+            joints: Vec::new(),
+            joint_pairs: FxHashSet::default(),
+            debug_pairs: Vec::new(),
+            trigger_pairs: FxHashSet::default(),
+            contact_touch: FxHashSet::default(),
+            contact_events: Vec::new(),
+            contact_force_events: Vec::new(),
+            force_peak: FxHashMap::default(),
+            track_impulses: false,
+            impulses: Vec::new(),
+            scratch_hit_pairs: FxHashSet::default(),
+            last_step_timing: StepTiming::default(),
+            step_budget: Some(StepBudget::default()),
+            last_shed: 0,
+            max_ccd_substeps: DEFAULT_MAX_CCD_SUBSTEPS,
+            last_ccd_caps: 0,
+            trigger_events: Vec::new(),
+            wide_solver: crate::flags::SolvePath::Wide,
+            scratch_manifolds: Vec::new(),
+            scratch_pairs: Vec::new(),
+            scratch_bucket_edges: Vec::new(),
+            scratch_clamped: Vec::new(),
+            scratch_parent: Vec::new(),
+            scratch_narrow_shards: NarrowShardPool::default(),
+            flat_marks: Vec::new(),
+            flat_gen: 0,
+            scratch_flat_shards: Vec::new(),
+            narrow_cache: FxHashMap::default(),
+            sat_cache: DashMap::default(),
+            contact_hooks: None,
+            hook_read_only: FxHashSet::default(),
+            #[cfg(feature = "gpu")]
+            gpu_solver: None,
+            #[cfg(feature = "gpu")]
+            gpu_position: None,
+        }
+    }
+
+    /// Select the broadphase candidate-pair backend.
+    ///
+    /// The default is [`BroadPhaseKind::UniformGrid`] (wins the local 10k-body
+    /// scene matrix: tiled / giant_floor / sparse / islands / heterogeneous).
+    /// [`BroadPhaseKind::SweepAndPrune`] is retained as the compatibility
+    /// baseline; [`BroadPhaseKind::DynamicAabbTree`] is experimental.
+    /// [`BroadPhaseKind::Auto`] routes analytically between sweep, grid and
+    /// tree with hysteresis; see [`BroadPhaseKind::Auto`] for the contract.
+    pub fn set_broadphase(&mut self, kind: BroadPhaseKind) {
+        if self.broadphase.kind() != kind {
+            self.broadphase = BroadPhaseBackend::new(kind);
+            self.warm_impulses.clear();
+        }
+    }
+
+    /// Returns the currently selected broadphase backend.
+    pub fn broadphase_kind(&self) -> BroadPhaseKind {
+        self.broadphase.kind()
+    }
+
+    /// Backend that served the latest update when
+    /// [`BroadPhaseKind::Auto`] is selected (any of the three backends,
+    /// never `Auto` itself); `None` for explicit backend
+    /// selections. Diagnostics for tuning and benchmarks, not part of the
+    /// simulation contract.
+    pub fn auto_active_broadphase(&self) -> Option<BroadPhaseKind> {
+        self.broadphase.auto_active_kind()
+    }
+
+    /// Live dynamic AABB tree for read-only query acceleration (R5):
+    /// `Some` only while the broadphase is tree-backed (explicit
+    /// [`BroadPhaseKind::DynamicAabbTree`] or [`BroadPhaseKind::Auto`]
+    /// currently routed there). The reference borrows the trees the pair
+    /// pipeline maintains — no copy, no rebuild — and query passes hold it
+    /// shared, so no insert/rebalance can interleave with a traversal.
+    pub fn broadphase_tree_for_query(&self) -> Option<&crate::broadphase_tree::DynamicAabbTree> {
+        self.broadphase.as_query_tree()
+    }
+
+    /// Selects the uniform-grid backend and configures its cell size.
+    ///
+    /// Smaller cells reduce false candidate pairs at the cost of more cell
+    /// bookkeeping. The default grid size is 2.0 world units. This method
+    /// resets the warm-start cache because changing the backend is a
+    /// diagnostic/configuration boundary between simulation runs.
+    pub fn set_uniform_grid_cell_size(&mut self, cell_size: f32) {
+        self.broadphase = BroadPhaseBackend::uniform_grid(cell_size);
+        self.warm_impulses.clear();
+    }
+
+    /// Returns counters from the latest broadphase update.
+    ///
+    /// The values are diagnostics for tuning and benchmarks; they are not
+    /// part of the simulation contract.
+    pub fn broadphase_stats(&self) -> BroadPhaseStats {
+        self.broadphase.stats()
+    }
+
+    /// Wall-clock breakdown of the last completed `step`.
+    ///
+    /// Diagnostic only: per-substep phases are summed across the substep loop.
+    /// Zeroed until the first step runs.
+    pub fn step_timing(&self) -> StepTiming {
+        self.last_step_timing
+    }
+
+    /// Selects the single-point contact-solver path (default: wide).
+    /// [`SolvePath::Scalar`](crate::flags::SolvePath::Scalar) forces the scalar path, which is bit-exact
+    /// with the pre-G7 solver for scenes that predate the wide batches.
+    pub fn set_solve_path(&mut self, path: crate::flags::SolvePath) {
+        self.wide_solver = path;
+    }
+
+    /// Boolean-compat wrapper for [`Self::set_solve_path`] (kept for tests).
+    pub fn set_wide_solver(&mut self, enabled: bool) {
+        self.set_solve_path(crate::flags::SolvePath::from(enabled));
+    }
+
+    /// Current single-point solver path.
+    pub fn solve_path(&self) -> crate::flags::SolvePath {
+        self.wide_solver
+    }
+
+    /// Attach a GPU contact solver (G7, `gpu` feature). When the GPU solver
+    /// is present, single-point contacts are solved on the GPU and the CPU
+    /// wide-path is unused. The GPU solver sweeps wave-ordered blocks of
+    /// contacts and is deterministic between runs, but not bit-identical to
+    /// the CPU path; see the `gpu` module docs.
+    #[cfg(feature = "gpu")]
+    pub fn set_gpu_solver(&mut self, solver: GpuSequentialImpulse) {
+        self.gpu_solver = Some(solver);
+        self.gpu_position = None;
+    }
+
+    /// Number of sub-iterations the solver splits each `step(dt)` into
+    /// (default 12). More substeps = more stable stacks, linearly more cost.
+    pub fn set_substeps(&mut self, n: u32) {
+        self.substeps = n;
+    }
+
+    /// Current substep cap (default 12): what `step(dt)` splits the step
+    /// into before the adaptive pass and the step budget trim it down.
+    pub fn substeps(&self) -> u32 {
+        self.substeps
+    }
+
+    /// Box3D `b3World_Step(dt, subStepCount)` parity (R7): advance by `dt`
+    /// with exactly `n` substeps as the cap. The override is temporary —
+    /// restored before return, never stored or snapshotted — so `step(dt)`
+    /// keeps the configured default bit-identically afterwards. The
+    /// per-body adaptive pass and the step budget trim work on top of `n`
+    /// exactly as they work on top of
+    /// [`set_substeps`](Self::set_substeps).
+    ///
+    /// # Errors
+    ///
+    /// [`StepError::BadSubstepCount`] unless `n` is in `1..=64`
+    /// ([`MIN_SUBSTEP_COUNT`]..=[`MAX_SUBSTEP_COUNT`]): out-of-range
+    /// counts are refused explicitly, never clamped silently.
+    pub fn step_with_substeps(&mut self, dt: f32, substeps: u32) -> Result<(), StepError> {
+        check_substep_count(substeps)?;
+        let saved = self.substeps;
+        self.substeps = substeps;
+        PhysicsEngine::step(self, dt);
+        self.substeps = saved;
+        Ok(())
+    }
+
+    /// Worst-case step budget (default: on, see [`StepBudget::default`]).
+    /// `None` disables shedding and always runs the speed-requested count.
+    /// Some budget sheds substeps — never pairs — when the candidate-pair
+    /// count times the requested count exceeds the budget. The shed count of
+    /// the last step is observable via [`Self::last_substep_shed`].
+    pub fn set_step_budget(&mut self, budget: Option<StepBudget>) {
+        self.step_budget = budget;
+    }
+
+    /// Substeps shed by the budget on the last completed `step`: requested
+    /// minus applied (0 when the full count ran, or when the world slept
+    /// through the step). Diagnostics for tuning; not part of the
+    /// simulation contract.
+    pub fn last_substep_shed(&self) -> u32 {
+        self.last_shed
+    }
+
+    /// Maximum conservative-advancement iterations per pair in the angular
+    /// (nonlinear) CCD sweep (Rapier `max_ccd_substeps` analog). `0`
+    /// disables the angular sweep entirely. Exhausted sweeps fall back to
+    /// a best-effort clamp and are counted in
+    /// [`Self::last_ccd_caps`].
+    pub fn set_max_ccd_substeps(&mut self, n: usize) {
+        self.max_ccd_substeps = n;
+    }
+
+    /// Current angular-sweep iteration budget (default matches the legacy
+    /// fixed loop).
+    pub fn max_ccd_substeps(&self) -> usize {
+        self.max_ccd_substeps
+    }
+
+    /// Angular sweeps that exhausted the iteration cap on the last completed
+    /// `step`: accepted clamps without the tunnel-free TOI proof (0 when
+    /// every applied clamp was proven, or when the world slept through the
+    /// step). Diagnostics for tuning; not part of the simulation contract.
+    pub fn last_ccd_caps(&self) -> u32 {
+        self.last_ccd_caps
+    }
+
+    /// Sequential-impulse velocity iterations per substep (default 8).
+    pub fn set_velocity_iterations(&mut self, n: u32) {
+        self.velocity_iterations = n;
+    }
+
+    /// Baumgarte positional-correction iterations per substep (default 4).
+    pub fn set_position_iterations(&mut self, n: u32) {
+        self.position_iterations = n;
+    }
+
+    /// CFM softness scale for the positional pass: 0 (default) = rigid,
+    /// larger values spread corrections over more iterations for smoother
+    /// but softer penetration recovery.
+    pub fn set_contact_softness(&mut self, softness: f32) {
+        self.contact_softness = softness;
+    }
+
+    /// How many joint constraints are currently live (diagnostics for
+    /// joint creation/removal bookkeeping, including gear dependents).
+    pub fn joint_count(&self) -> usize {
+        self.joints.len()
+    }
+
+    /// (Diagnostics) how many contact manifolds touched the body on the last
+    /// substep of the previous step.
+    pub fn debug_contact_count(&self, handle: BodyHandle) -> usize {
+        let hi = handle.index();
+        self.debug_pairs
+            .iter()
+            .filter(|&&(a, b)| a == hi || b == hi)
+            .count()
+    }
+}
+
+impl SequentialImpulseEngine {
+    /// Folds one substep's merged warm impulses into the running per-pair
+    /// force peak (`impulse / sub_dt` per pair, maximum wins). Read-only:
+    /// the solver never observes this pass.
+    fn track_force_peak(&mut self, sub_dt: f32) {
+        if !(sub_dt.is_finite() && sub_dt > 0.0) {
+            return;
+        }
+        for (&key, (pts, count)) in self.warm_impulses.iter() {
+            let impulse: f32 = pts.iter().take(*count).map(|p| p.impulse).sum();
+            let force = impulse / sub_dt;
+            if force.is_finite() && force >= 0.0 {
+                let peak = self.force_peak.entry(key).or_insert(0.0);
+                if force > *peak {
+                    *peak = force;
+                }
+            }
+        }
+    }
+
+    /// Contact-impulse readback accumulation for one completed substep
+    /// (§10.4): folds every manifold point's solved impulse into the
+    /// public buffer. Called beside [`Self::track_force_peak`]; gated by
+    /// `track_impulses`, so the solver never observes this pass — tracked
+    /// and untracked scenes solve bit-identically. Records are appended in
+    /// sorted (pair key, point) order: the warm cache is a hash map and its
+    /// iteration order is NOT part of the determinism contract.
+    fn track_contact_impulses(&mut self) {
+        if !self.track_impulses {
+            return;
+        }
+        let n = self.bodies.len();
+        let mut sorted: Vec<((usize, usize), usize, ContactImpulse)> = Vec::new();
+        for (&key, (pts, count)) in self.warm_impulses.iter() {
+            if key.0 >= n || key.1 >= n {
+                continue;
+            }
+            for (k, p) in pts.iter().take(*count).enumerate() {
+                sorted.push((
+                    key,
+                    k,
+                    ContactImpulse {
+                        a: BodyHandle::from(key.0),
+                        b: BodyHandle::from(key.1),
+                        point: p.point_world,
+                        impulse: p.impulse_world,
+                    },
+                ));
+            }
+        }
+        sorted.sort_unstable_by_key(|(key, k, _)| (*key, *k));
+        self.impulses
+            .extend(sorted.into_iter().map(|(_, _, rec)| rec));
+    }
+
+    /// Contact-force emission for one completed step (called at the end of
+    /// [`PhysicsEngine::step`](ornis_physics_core::engine::PhysicsEngine::step)): one
+    /// report per opted-in pair whose tracked step peak reaches the
+    /// smaller enabled threshold, in canonical pair order. Reads the peak
+    /// map and the last manifolds only — the solver never observes this
+    /// pass, so untracked scenes stay bit-identical.
+    fn emit_contact_force_events(&mut self, manifolds: &[Manifold], track: bool) {
+        // Opt-in gate (mirrors the per-step decision in `step`): the
+        // default scene pays one linear flag scan per step and nothing else.
+        if !track {
+            return;
+        }
+        let n = self.bodies.len();
+        for m in manifolds {
+            let (a, b) = (m.body_a.index(), m.body_b.index());
+            if a >= n || b >= n {
+                continue;
+            }
+            let (lo, hi) = (a.min(b), a.max(b));
+            let threshold = self.bodies[lo]
+                .contact_force_threshold
+                .min(self.bodies[hi].contact_force_threshold);
+            if !threshold.is_finite() {
+                continue;
+            }
+            // Read-only hook pairs carry zeroed impulses by construction —
+            // reporting them would manufacture zero-force events.
+            if self.hook_read_only.contains(&(lo, hi)) {
+                continue;
+            }
+            let force = self.force_peak.get(&(lo, hi)).copied().unwrap_or(0.0);
+            // NaN forces never report: emission is finite-only.
+            if force.is_nan() || force < threshold {
+                continue;
+            }
+            // Deepest point wins (first maximum on ties: manifold order).
+            let mut point = m.points[0].world_point;
+            let mut deepest = f32::NEG_INFINITY;
+            for k in 0..m.point_count.min(MAX_MANIFOLD_POINTS) {
+                if m.points[k].penetration > deepest {
+                    deepest = m.points[k].penetration;
+                    point = m.points[k].world_point;
+                }
+            }
+            self.contact_force_events.push(ContactForceEvent {
+                a: BodyHandle::from(lo),
+                b: BodyHandle::from(hi),
+                force,
+                point,
+            });
+        }
+        self.contact_force_events.sort_by_key(|e| (e.a, e.b));
+    }
+}
+
+fn body_needed_slice(body_needed: &[u32]) -> Option<&[u32]> {
+    let min_needed = body_needed.iter().copied().min().unwrap_or(0);
+    let max_needed = body_needed.iter().copied().max().unwrap_or(0);
+    if max_needed - min_needed < SUBSTEP_FILTER_SPREAD {
+        None
+    } else {
+        Some(body_needed)
+    }
+}
+
+impl SequentialImpulseEngine {
+    fn is_world_sleeping(
+        &self,
+        teleported_kinematic: bool,
+        mover_motion: bool,
+        has_trigger: bool,
+    ) -> bool {
+        let has_awake_dynamic = self
+            .bodies
+            .iter()
+            .enumerate()
+            .any(|(i, b)| b.body_type == BodyType::Dynamic && !self.asleep[i]);
+        let has_driven_kinematic = self.bodies.iter().any(|b| {
+            b.body_type == BodyType::Kinematic
+                && (b.velocity.length_squared() > 0.0 || b.angular_velocity.length_squared() > 0.0)
+        });
+        !has_awake_dynamic
+            && !has_driven_kinematic
+            && !teleported_kinematic
+            && !mover_motion
+            && !has_trigger
+            && self.trigger_pairs.is_empty()
+    }
+
+    fn bucket_substep_pairs(
+        &self,
+        broad_active: &[(usize, usize)],
+        body_needed_opt: Option<&[u32]>,
+        eff: usize,
+        sorted_pairs: &mut Vec<(usize, usize)>,
+        bucket_edges: &mut Vec<usize>,
+    ) {
+        sorted_pairs.reserve(broad_active.len());
+        bucket_edges.resize(eff + 1, 0);
+        if self.joint_pairs.is_empty() {
+            if let Some(req) = body_needed_opt {
+                for &(a, b) in broad_active {
+                    bucket_edges[(req[a].max(req[b]) as usize).min(eff)] += 1;
+                }
+            } else {
+                bucket_edges[eff] = broad_active.len();
+            }
+        } else {
+            for &(a, b) in broad_active {
+                let c = if self.joint_pairs.contains(&(a, b)) {
+                    0
+                } else if let Some(req) = body_needed_opt {
+                    (req[a].max(req[b]) as usize).min(eff)
+                } else {
+                    eff
+                };
+                bucket_edges[c] += 1;
+            }
+        }
+        let mut cursor = 0;
+        for slot in bucket_edges.iter_mut() {
+            let n = *slot;
+            *slot = cursor;
+            cursor += n;
+        }
+        sorted_pairs.resize(broad_active.len(), (0, 0));
+        if self.joint_pairs.is_empty() {
+            if let Some(req) = body_needed_opt {
+                for &(a, b) in broad_active {
+                    let c = (req[a].max(req[b]) as usize).min(eff);
+                    let w = bucket_edges[c];
+                    sorted_pairs[w] = (a, b);
+                    bucket_edges[c] = w + 1;
+                }
+            } else {
+                sorted_pairs.copy_from_slice(broad_active);
+            }
+        } else {
+            let mut skipped = 0;
+            for &(a, b) in broad_active {
+                let c = if self.joint_pairs.contains(&(a, b)) {
+                    0
+                } else if let Some(req) = body_needed_opt {
+                    (req[a].max(req[b]) as usize).min(eff)
+                } else {
+                    eff
+                };
+                if c == 0 {
+                    skipped += 1;
+                    continue;
+                }
+                let w = bucket_edges[c];
+                sorted_pairs[w] = (a, b);
+                bucket_edges[c] = w + 1;
+            }
+            bucket_edges[0] = skipped;
+        }
+    }
+
+    fn run_substep_narrow(
+        &mut self,
+        s: u32,
+        sub_dt: f32,
+        pairs: &[(usize, usize)],
+        narrow_shards: &mut NarrowShardPool,
+        timing: &mut StepTiming,
+    ) -> Vec<Manifold> {
+        let t0 = Instant::now();
+        let mut manifolds_buf = std::mem::take(&mut self.scratch_manifolds);
+        manifolds_buf.clear();
+        detect_collisions_into_with_cache(
+            &self.bodies,
+            pairs,
+            &self.asleep,
+            sub_dt,
+            &mut manifolds_buf,
+            None,
+            s,
+            &mut self.narrow_cache,
+            Some(&self.sat_cache),
+            narrow_shards,
+        );
+        timing.narrow_phase_ms += t0.elapsed().as_secs_f64() * MS_PER_SEC;
+        manifolds_buf
+    }
+
+    fn solve_substep_contacts_vel(
+        &mut self,
+        use_flat: bool,
+        manifolds_buf: &mut [Manifold],
+        sub_dt: f32,
+        dt: f32,
+        flat_shards: &mut Vec<IslandWork>,
+    ) -> Vec<IslandWork> {
+        let gate = crate::flags::RestitutionGate::Enabled;
+        if use_flat {
+            self.solve_flat_velocity(manifolds_buf, gate, sub_dt, dt, flat_shards);
+            Vec::new()
+        } else {
+            self.solve_contacts_velocity(manifolds_buf, gate, sub_dt, dt)
+        }
+    }
+
+    fn maybe_solve_flat_position(
+        &mut self,
+        use_flat: bool,
+        flat_shards: &mut [IslandWork],
+        dt: f32,
+    ) {
+        if use_flat {
+            self.solve_flat_position(flat_shards, dt);
+        }
+    }
+
+    fn maybe_solve_island_position(&mut self, use_flat: bool, islands: &mut [IslandWork], dt: f32) {
+        if !use_flat {
+            self.solve_contacts_position(islands, dt);
+        }
+    }
+
+    fn solve_substep_contacts_pos(
+        &mut self,
+        use_flat: bool,
+        islands: &mut [IslandWork],
+        flat_shards: &mut [IslandWork],
+        dt: f32,
+    ) {
+        self.maybe_solve_flat_position(use_flat, flat_shards, dt);
+        self.maybe_solve_island_position(use_flat, islands, dt);
+    }
+
+    fn take_reset_clamped_buf(&mut self) -> Vec<bool> {
+        let mut clamped_buf = std::mem::take(&mut self.scratch_clamped);
+        clamped_buf.clear();
+        clamped_buf.resize(self.bodies.len(), false);
+        clamped_buf.fill(false);
+        clamped_buf
+    }
+
+    fn add_elapsed_ms(slot: &mut f64, t0: Instant) {
+        *slot += t0.elapsed().as_secs_f64() * MS_PER_SEC;
+    }
+
+    fn run_substep_solve(
+        &mut self,
+        sub_dt: f32,
+        dt: f32,
+        use_flat: bool,
+        manifolds_buf: &mut [Manifold],
+        flat_shards: &mut Vec<IslandWork>,
+        timing: &mut StepTiming,
+    ) {
+        let t0 = Instant::now();
+        let mut islands =
+            self.solve_substep_contacts_vel(use_flat, manifolds_buf, sub_dt, dt, flat_shards);
+        self.solve_joints_velocity(sub_dt);
+        let mut clamped_buf = self.take_reset_clamped_buf();
+        self.solve_continuous(sub_dt, &mut clamped_buf);
+        self.integrate_positions(sub_dt, &clamped_buf);
+        self.solve_substep_contacts_pos(use_flat, &mut islands, flat_shards, dt);
+        self.solve_joints_position();
+        self.scratch_clamped = clamped_buf;
+        Self::add_elapsed_ms(&mut timing.solver_ms, t0);
+    }
+
+    fn record_substep_end(
+        &mut self,
+        is_last: bool,
+        track_forces: bool,
+        sub_dt: f32,
+        manifolds_buf: Vec<Manifold>,
+        last_manifolds_snapshot: &mut Vec<Manifold>,
+    ) {
+        if is_last {
+            last_manifolds_snapshot.clear();
+            last_manifolds_snapshot.extend_from_slice(&manifolds_buf);
+        }
+        self.scratch_manifolds = manifolds_buf;
+        if track_forces {
+            self.track_force_peak(sub_dt);
+        }
+        self.track_contact_impulses();
+    }
+
+    fn clear_hit_pairs_on_first_substep(&mut self, s: u32) {
+        if s == 0 {
+            self.scratch_hit_pairs.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_one_substep(
+        &mut self,
+        s: u32,
+        is_last: bool,
+        sub_dt: f32,
+        dt: f32,
+        pairs: &[(usize, usize)],
+        use_flat: bool,
+        track_forces: bool,
+        narrow_shards: &mut NarrowShardPool,
+        flat_shards: &mut Vec<IslandWork>,
+        last_manifolds_snapshot: &mut Vec<Manifold>,
+        timing: &mut StepTiming,
+    ) {
+        self.clear_hit_pairs_on_first_substep(s);
+        self.integrate_velocities(sub_dt);
+        let mut manifolds_buf = self.run_substep_narrow(s, sub_dt, pairs, narrow_shards, timing);
+        self.run_substep_solve(
+            sub_dt,
+            dt,
+            use_flat,
+            &mut manifolds_buf,
+            flat_shards,
+            timing,
+        );
+        self.record_substep_end(
+            is_last,
+            track_forces,
+            sub_dt,
+            manifolds_buf,
+            last_manifolds_snapshot,
+        );
+    }
+
+    fn run_step_broadphase(&mut self, dt: f32) -> (Vec<(usize, usize)>, f64) {
+        let t0 = Instant::now();
+        self.broadphase
+            .update(&self.bodies, dt, Some(&self.prev_pose));
+        let broad_phase_ms = t0.elapsed().as_secs_f64() * MS_PER_SEC;
+        let mut broad_active: Vec<(usize, usize)> = self.broadphase.active().to_vec();
+        self.apply_hook_filter(&mut broad_active);
+        (broad_active, broad_phase_ms)
+    }
+
+    fn prepare_substep_buffers(
+        &mut self,
+        dt: f32,
+        eff_substeps: u32,
+        broad_active: &mut Vec<(usize, usize)>,
+    ) -> (bool, bool, Vec<(usize, usize)>, Vec<usize>) {
+        let body_needed = self.body_required_substeps(dt);
+        let body_needed_opt = body_needed_slice(&body_needed);
+        let needs_filter = body_needed_opt.is_some() || !self.joint_pairs.is_empty();
+        let mut sorted_pairs = std::mem::take(&mut self.scratch_pairs);
+        sorted_pairs.clear();
+        let mut bucket_edges = std::mem::take(&mut self.scratch_bucket_edges);
+        bucket_edges.clear();
+        if needs_filter {
+            self.bucket_substep_pairs(
+                broad_active,
+                body_needed_opt,
+                eff_substeps as usize,
+                &mut sorted_pairs,
+                &mut bucket_edges,
+            );
+        }
+        let use_flat = self.flat_singleton_eligible(broad_active) && !self.has_contact_hooks();
+        broad_active.retain(|&(a, b)| !(self.asleep[a] && self.asleep[b]));
+        (needs_filter, use_flat, sorted_pairs, bucket_edges)
+    }
+
+    fn substep_pairs<'a>(
+        needs_filter: bool,
+        s: u32,
+        sorted_pairs: &'a [(usize, usize)],
+        bucket_edges: &[usize],
+        broad_active: &'a [(usize, usize)],
+    ) -> &'a [(usize, usize)] {
+        if needs_filter {
+            &sorted_pairs[bucket_edges[s as usize]..]
+        } else {
+            broad_active
+        }
+    }
+
+    fn init_step_timing(eff_substeps: u32, broad_phase_ms: f64) -> StepTiming {
+        StepTiming {
+            substeps: eff_substeps,
+            broad_phase_ms,
+            ..StepTiming::default()
+        }
+    }
+
+    fn compute_sub_dt(dt: f32, eff_substeps: u32) -> f32 {
+        dt / eff_substeps as f32
+    }
+
+    fn is_last_substep(s: u32, eff_substeps: u32) -> bool {
+        s + 1 == eff_substeps
+    }
+
+    fn run_all_substeps(
+        &mut self,
+        dt: f32,
+        eff_substeps: u32,
+        broad_phase_ms: f64,
+        mut broad_active: Vec<(usize, usize)>,
+        track_forces: bool,
+    ) -> (Vec<Manifold>, StepTiming) {
+        let sub_dt = Self::compute_sub_dt(dt, eff_substeps);
+        let mut timing = Self::init_step_timing(eff_substeps, broad_phase_ms);
+        let (needs_filter, use_flat, sorted_pairs, bucket_edges) =
+            self.prepare_substep_buffers(dt, eff_substeps, &mut broad_active);
+        let mut narrow_shards = std::mem::take(&mut self.scratch_narrow_shards);
+        let mut flat_shards = std::mem::take(&mut self.scratch_flat_shards);
+        let mut last_manifolds_snapshot: Vec<Manifold> = Vec::new();
+        self.force_peak.clear();
+        for s in 0..eff_substeps {
+            let pairs =
+                Self::substep_pairs(needs_filter, s, &sorted_pairs, &bucket_edges, &broad_active);
+            let is_last = Self::is_last_substep(s, eff_substeps);
+            self.run_one_substep(
+                s,
+                is_last,
+                sub_dt,
+                dt,
+                pairs,
+                use_flat,
+                track_forces,
+                &mut narrow_shards,
+                &mut flat_shards,
+                &mut last_manifolds_snapshot,
+                &mut timing,
+            );
+        }
+        self.scratch_narrow_shards = narrow_shards;
+        self.scratch_pairs = sorted_pairs;
+        self.scratch_bucket_edges = bucket_edges;
+        self.scratch_flat_shards = flat_shards;
+        (last_manifolds_snapshot, timing)
+    }
+
+    fn finish_step_islands(
+        &mut self,
+        dt: f32,
+        last_manifolds_snapshot: &[Manifold],
+        mut timing: StepTiming,
+    ) {
+        self.debug_pairs.clear();
+        self.debug_pairs.extend(
+            last_manifolds_snapshot
+                .iter()
+                .map(|m| (m.body_a.index(), m.body_b.index())),
+        );
+        let t_island = Instant::now();
+        self.rebuild_islands(last_manifolds_snapshot);
+        self.update_sleep(dt);
+        timing.island_ms += t_island.elapsed().as_secs_f64() * MS_PER_SEC;
+        self.last_step_timing = timing;
+    }
+
+    fn record_sleeping_step(&mut self) {
+        self.last_step_timing = StepTiming::default();
+        self.last_shed = 0;
+        self.last_ccd_caps = 0;
+    }
+
+    fn has_any_trigger(&self) -> bool {
+        self.bodies.iter().any(|b| b.is_trigger)
+    }
+
+    fn has_force_tracking(&self) -> bool {
+        self.bodies.iter().any(|b| b.contact_force_events_enabled())
+    }
+
+    fn resolve_step_budget(&mut self, requested: u32, pair_count: usize) -> u32 {
+        let (eff_substeps, shed) = self.apply_step_budget(requested, pair_count);
+        self.last_shed = shed;
+        self.last_ccd_caps = 0;
+        eff_substeps
+    }
+
+    fn step_awake(&mut self, dt: f32, has_trigger: bool) {
+        let eff_substeps_before_budget = self.effective_substeps(dt);
+        self.apply_driver_velocity(dt);
+        self.scratch_manifolds.clear();
+        let (broad_active, broad_phase_ms) = self.run_step_broadphase(dt);
+        self.solve_kinematic_sweep(dt);
+        let eff_substeps = self.resolve_step_budget(eff_substeps_before_budget, broad_active.len());
+        let track_forces = self.has_force_tracking();
+        let (last_manifolds_snapshot, timing) =
+            self.run_all_substeps(dt, eff_substeps, broad_phase_ms, broad_active, track_forces);
+        self.finish_step_islands(dt, &last_manifolds_snapshot, timing);
+        self.finish_step_events(has_trigger, track_forces, &last_manifolds_snapshot);
+        self.restore_driver_velocity();
+        self.sync_prev_pose();
+    }
+
+    fn step_valid_dt(&mut self, dt: f32) {
+        let teleported_kinematic = self.snapshot_driver_motion();
+        let mover_motion = self.apply_movers();
+        let has_trigger = self.has_any_trigger();
+        if self.is_world_sleeping(teleported_kinematic, mover_motion, has_trigger) {
+            self.record_sleeping_step();
+        } else {
+            self.step_awake(dt, has_trigger);
+        }
+    }
+
+    fn reconcile_contact_events(&mut self, last_manifolds_snapshot: &[Manifold]) {
+        let n = self.bodies.len();
+        let mut current_touch: FxHashSet<(usize, usize)> = FxHashSet::default();
+        for m in last_manifolds_snapshot {
+            let (a, b) = (m.body_a.index(), m.body_b.index());
+            if a >= n || b >= n {
+                continue;
+            }
+            if (0..m.point_count).any(|k| m.points[k].penetration > -CONTACT_BEGIN_SLOP) {
+                current_touch.insert((a.min(b), a.max(b)));
+            }
+        }
+        for &(a, b) in &self.contact_touch {
+            if a < n && b < n && self.asleep[a] && self.asleep[b] {
+                current_touch.insert((a, b));
+            }
+        }
+        let prev_touch = std::mem::replace(&mut self.contact_touch, current_touch);
+        let mut begins: Vec<(usize, usize)> = self
+            .contact_touch
+            .iter()
+            .copied()
+            .filter(|p| !prev_touch.contains(p))
+            .collect();
+        begins.sort_unstable();
+        let mut ends: Vec<(usize, usize)> = prev_touch
+            .iter()
+            .copied()
+            .filter(|p| !self.contact_touch.contains(p))
+            .collect();
+        ends.sort_unstable();
+        for (a, b) in begins {
+            self.contact_events.push(ContactEvent {
+                body_a: BodyHandle::from(a),
+                body_b: BodyHandle::from(b),
+                kind: ContactEventKind::Begin,
+            });
+        }
+        for (a, b) in ends {
+            self.contact_events.push(ContactEvent {
+                body_a: BodyHandle::from(a),
+                body_b: BodyHandle::from(b),
+                kind: ContactEventKind::End,
+            });
+        }
+        self.contact_events
+            .sort_by_key(|e| (e.body_a.min(e.body_b), e.body_a.max(e.body_b)));
+    }
+
+    fn finish_step_events(
+        &mut self,
+        has_trigger: bool,
+        track_forces: bool,
+        last_manifolds_snapshot: &[Manifold],
+    ) {
+        let t_trigger = Instant::now();
+        if has_trigger || !self.trigger_pairs.is_empty() {
+            self.broadphase
+                .update(&self.bodies, 0.0, Some(&self.prev_pose));
+            let current_triggers = detect_trigger_overlaps(&self.bodies, self.broadphase.active());
+            let current_triggers = self.apply_hook_intersection_filter(current_triggers);
+            let previous_triggers = std::mem::take(&mut self.trigger_pairs);
+            self.trigger_pairs = update_trigger_events(
+                &previous_triggers,
+                current_triggers,
+                &mut self.trigger_events,
+            );
+        }
+        self.reconcile_contact_events(last_manifolds_snapshot);
+        self.emit_contact_force_events(last_manifolds_snapshot, track_forces);
+        self.last_step_timing.trigger_ms += t_trigger.elapsed().as_secs_f64() * MS_PER_SEC;
+    }
+}
+
+impl PhysicsEngine for SequentialImpulseEngine {
+    fn step(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            self.step_valid_dt(dt);
+        }
+    }
+
+    fn add_body(&mut self, body: RigidBody) -> BodyHandle {
+        let handle = BodyHandle::from(self.bodies.len());
+        let island_id = if body.body_type == BodyType::Dynamic {
+            handle.as_u32()
+        } else {
+            u32::MAX
+        };
+        // World-scale sleep foundation: statics are born asleep (they never
+        // move, so every frozen-pair skip in narrowphase/scheduler applies
+        // to them from step one). Kinematics stay awake — driven bodies
+        // must wake sleepers on contact, never ghost through them.
+        let born_asleep = body.body_type == BodyType::Static;
+        self.prev_pose.push(PrevPose {
+            pos: body.position,
+            rot: body.orientation,
+        });
+        self.bodies.push(body);
+        self.island.push(island_id);
+        self.asleep.push(born_asleep);
+        // Born pristine: the frozen fast track (see `update_sleep`) may
+        // only fire for bodies that never moved, so the flag starts clear
+        // and is set on the first above-gate motion.
+        self.body_moved.push(false);
+        handle
+    }
+
+    fn remove_body(&mut self, handle: BodyHandle) {
+        if handle.index() < self.bodies.len() {
+            let last_idx = self.bodies.len() - 1;
+            let last = BodyHandle::from(last_idx);
+            let hi = handle.index();
+            let previous_triggers = std::mem::take(&mut self.trigger_pairs);
+            let mut removed_triggers: Vec<(usize, usize)> = Vec::new();
+            let mut remapped_triggers: FxHashSet<(usize, usize)> = FxHashSet::default();
+            for (body_a, body_b) in previous_triggers {
+                if body_a == hi || body_b == hi {
+                    removed_triggers.push((body_a, body_b));
+                    continue;
+                }
+                let map = |body: usize| if body == last_idx { hi } else { body };
+                let a = map(body_a);
+                let b = map(body_b);
+                remapped_triggers.insert((a.min(b), a.max(b)));
+            }
+            removed_triggers.sort_unstable();
+            for (body_a, body_b) in removed_triggers {
+                self.trigger_events.push(TriggerEvent {
+                    body_a: BodyHandle::from(body_a),
+                    body_b: BodyHandle::from(body_b),
+                    kind: TriggerEventKind::Exited,
+                });
+            }
+            self.trigger_pairs = remapped_triggers;
+            self.bodies.swap_remove(handle.index());
+            self.island.swap_remove(handle.index());
+            self.asleep.swap_remove(handle.index());
+            self.body_moved.swap_remove(handle.index());
+            self.prev_pose.swap_remove(handle.index());
+            // Mover handles are body indices: drop movers driving the
+            // removed body, remap the swapped-in tail onto the freed slot
+            // (mover handles past a dropped mover shift — same convention
+            // as bodies).
+            let mut mi = 0;
+            while mi < self.movers.len() {
+                if self.movers[mi].body == handle {
+                    self.movers.swap_remove(mi);
+                } else {
+                    if self.movers[mi].body == last {
+                        self.movers[mi].body = handle;
+                    }
+                    mi += 1;
+                }
+            }
+            // Drop joints touching the removed body (gears die with their
+            // referenced joints inside the rebuild — dangling joint indices
+            // are never kept); remap the swapped-in body's index in the
+            // survivors first.
+            let drop_j: Vec<bool> = self
+                .joints
+                .iter()
+                .map(|j| j.body_a == handle || j.body_b == handle)
+                .collect();
+            for j in self.joints.iter_mut() {
+                if j.body_a == last {
+                    j.body_a = handle;
+                }
+                if j.body_b == last {
+                    j.body_b = handle;
+                }
+            }
+            rebuild_joints(&mut self.joints, &mut self.joint_pairs, drop_j);
+            // Body handles are identities: the swap remaps the tail body's
+            // index, so contact state keyed by handles is no longer valid.
+            // Drop it (Box2D parity: events may invalidate on destroy) —
+            // surviving contacts re-begin on the next step.
+            self.contact_touch.clear();
+            self.contact_events.clear();
+            self.contact_force_events.clear();
+            self.force_peak.clear();
+            // swap_remove shifts the last body's index; warm-start keys are
+            // body indices, so the cache is no longer valid.
+            self.warm_impulses.clear();
+        }
+    }
+
+    fn add_joint(
+        &mut self,
+        body_a: BodyHandle,
+        body_b: BodyHandle,
+        kind: JointKind,
+    ) -> Result<JointHandle, crate::errors::JointError> {
+        use crate::errors::JointError;
+        crate::migration::validate_joint(&kind)?;
+        let (ia, ib) = (usize::from(body_a), usize::from(body_b));
+        if ia == ib {
+            return Err(JointError::SelfJoint { handle: ia });
+        }
+        if ia >= self.bodies.len() || ib >= self.bodies.len() {
+            return Err(JointError::InvalidHandles { a: ia, b: ib });
+        }
+        // Resolve frames + assembly references once (shared with AVBD —
+        // see `joint::resolve_joint`): axis normalization, axle
+        // orthogonalization and Box2D-style reference capture live there.
+        // Gear coordinates other joints (needs the joint list) and is
+        // handled below; it resolves to `None` here.
+        let resolved = if matches!(kind, JointKind::Gear { .. }) {
+            None
+        } else {
+            crate::joint::resolve_joint(
+                &kind,
+                self.bodies[ia].position,
+                self.bodies[ia].orientation,
+                self.bodies[ib].position,
+                self.bodies[ib].orientation,
+            )
+        };
+        // Write the normalized frames back into the stored kind (the
+        // solvers read axes from `JointKind`).
+        let kind = match kind {
+            JointKind::Revolute {
+                local_anchor_a,
+                local_anchor_b,
+                limit,
+                motor,
+                ..
+            } => {
+                let Some(r) = resolved.as_ref() else {
+                    return Err(JointError::BadAxis {
+                        detail: "joint frame resolve failed".into(),
+                    });
+                };
+                JointKind::Revolute {
+                    local_anchor_a,
+                    local_anchor_b,
+                    local_axis_a: r.ax_a,
+                    local_axis_b: r.ax_b,
+                    limit,
+                    motor,
+                }
+            }
+            JointKind::Prismatic {
+                local_anchor_a,
+                local_anchor_b,
+                limit,
+                motor,
+                ..
+            } => {
+                let Some(r) = resolved.as_ref() else {
+                    return Err(JointError::BadAxis {
+                        detail: "joint frame resolve failed".into(),
+                    });
+                };
+                JointKind::Prismatic {
+                    local_anchor_a,
+                    local_anchor_b,
+                    local_axis_a: r.ax_a,
+                    local_axis_b: r.ax_b,
+                    limit,
+                    motor,
+                }
+            }
+            JointKind::Wheel {
+                local_anchor_a,
+                local_anchor_b,
+                suspension,
+                motor,
+                ..
+            } => {
+                let Some(r) = resolved.as_ref() else {
+                    return Err(JointError::BadAxis {
+                        detail: "joint frame resolve failed".into(),
+                    });
+                };
+                JointKind::Wheel {
+                    local_anchor_a,
+                    local_anchor_b,
+                    local_suspension_a: r.ax_a,
+                    local_suspension_b: r.ax_b,
+                    local_axle_a: r.bx_a,
+                    local_axle_b: r.bx_b,
+                    suspension,
+                    motor,
+                }
+            }
+            other => other,
+        };
+        // Gear validation: both references must exist and coordinate a
+        // revolute or prismatic joint. The gear holds no bodies of its own —
+        // keep the caller's distinct metadata endpoints. The gear pass
+        // and island union resolve all four coordinate participants.
+        let is_gear = matches!(kind, JointKind::Gear { .. });
+        if let JointKind::Gear {
+            joint_a,
+            joint_b,
+            ratio,
+        } = &kind
+        {
+            use crate::errors::JointError;
+            if !ratio.is_finite() {
+                return Err(JointError::NonFinite {
+                    field: "ratio".to_string(),
+                });
+            }
+            let (Some(ja), Some(jb)) = (
+                self.joints.get(joint_a.index()),
+                self.joints.get(joint_b.index()),
+            ) else {
+                return Err(JointError::UnknownRef {
+                    handle: self.joints.len(),
+                });
+            };
+            if !matches!(
+                ja.kind,
+                JointKind::Revolute { .. } | JointKind::Prismatic { .. }
+            ) || !matches!(
+                jb.kind,
+                JointKind::Revolute { .. } | JointKind::Prismatic { .. }
+            ) {
+                return Err(JointError::Unsupported {
+                    detail: "gear must coordinate revolute/prismatic joints".to_string(),
+                });
+            }
+        }
+        // A new joint on a sleeping island changes its constraint set — wake
+        // it so the joint state can settle coherently.
+        for (h, i) in [(body_a, ia), (body_b, ib)] {
+            if self.bodies[i].body_type == BodyType::Dynamic
+                && self.asleep.get(i).copied().unwrap_or(false)
+            {
+                self.wake_island(usize::from(h));
+            }
+        }
+        // Gears coordinate other joints instead of constraining a body pair —
+        // the underlying joints already carry the no-collide entry.
+        if !is_gear {
+            self.joint_pairs.insert((ia.min(ib), ia.max(ib)));
+        }
+        // Limits/motors measure travel from the assembly pose (Box2D
+        // `m_referenceAngle`): captured in `resolved` above.
+        // Wheels capture the same twist about their axle for the motor.
+        let reference_angle = resolved.map(|r| r.ref_angle).unwrap_or(0.0);
+        // Prismatic limits and the wheel spring measure anchor separation
+        // along the slide/suspension axis from the assembly pose.
+        let reference_length = resolved.map(|r| r.ref_length).unwrap_or(0.0);
+        // The distance rod keeps its assembly anchor distance; the gear
+        // captures its constraint constant.
+        let reference_distance = match &kind {
+            JointKind::Distance { .. } | JointKind::Rope { .. } | JointKind::Spring { .. } => {
+                resolved.map(|r| r.ref_distance).unwrap_or(0.0)
+            }
+            JointKind::Gear {
+                joint_a,
+                joint_b,
+                ratio,
+            } => {
+                let ca = crate::engine::joints::joint_coordinate(
+                    &self.bodies,
+                    &self.joints[joint_a.index()],
+                )
+                .unwrap_or(0.0);
+                let cb = crate::engine::joints::joint_coordinate(
+                    &self.bodies,
+                    &self.joints[joint_b.index()],
+                )
+                .unwrap_or(0.0);
+                ca + ratio * cb
+            }
+            _ => 0.0,
+        };
+        // Fixed, wheel and six-DOF angular locks measure drift from the
+        // assembly relative orientation.
+        let reference_quat = resolved.map(|r| r.ref_quat).unwrap_or(Quat::IDENTITY);
+        // Fixed, wheel and six-DOF locked-axis position steps measure the
+        // anchor separation from the assembly one (in A's frame), so offset
+        // assemblies hold instead of collapsing into coincidence.
+        let reference_anchor_delta = resolved.map(|r| r.ref_anchor_delta).unwrap_or(Vec3::ZERO);
+        let mut joint = Joint::new(body_a, body_b, kind);
+        joint.reference_angle = reference_angle;
+        joint.reference_length = reference_length;
+        joint.reference_distance = reference_distance;
+        joint.reference_quat = reference_quat;
+        joint.reference_anchor_delta = reference_anchor_delta;
+        self.joints.push(joint);
+        Ok(JointHandle::from(self.joints.len() - 1))
+    }
+
+    fn remove_joint(&mut self, handle: JointHandle) {
+        if handle.index() >= self.joints.len() {
+            return;
+        }
+        // Joint indices shift on removal, so gear references (joint indices)
+        // are remapped through a dense rebuild: the removed joint goes, gears
+        // pointing at it go with it (dangling references are never kept),
+        // survivors keep pointing at the same joints.
+        let old_len = self.joints.len();
+        let mut drop_j = vec![false; old_len];
+        drop_j[handle.index()] = true;
+        for (oi, j) in self.joints.iter().enumerate() {
+            if drop_j[oi] {
+                continue;
+            }
+            if let JointKind::Gear {
+                joint_a, joint_b, ..
+            } = &j.kind
+                && (*joint_a == handle || *joint_b == handle)
+            {
+                drop_j[oi] = true;
+            }
+        }
+        rebuild_joints(&mut self.joints, &mut self.joint_pairs, drop_j);
+    }
+
+    fn get_body(&self, handle: BodyHandle) -> Option<&RigidBody> {
+        self.bodies.get(usize::from(handle))
+    }
+
+    fn get_body_mut(&mut self, handle: BodyHandle) -> Option<&mut RigidBody> {
+        self.bodies.get_mut(usize::from(handle))
+    }
+
+    fn raycast(&self, ray: Ray, max_dist: f32) -> Result<Option<RaycastHit>, QueryError> {
+        crate::errors::check_ray_input(ray.origin, ray.direction, max_dist)?;
+        let mut closest: Option<RaycastHit> = None;
+        for handle in 0..self.bodies.len() {
+            if let Some(hit) = self.raycast_body(&ray, BodyHandle::from(handle), max_dist) {
+                match &closest {
+                    Some(best) if hit.distance < best.distance => closest = Some(hit),
+                    None => closest = Some(hit),
+                    _ => {}
+                }
+            }
+        }
+        Ok(closest)
+    }
+
+    /// Honest shapecast (G6): conservative advancement over exact pairwise
+    /// shape distances (`distance.rs`). Tunnel-free for any cast length and
+    /// any target thickness; the hit distance is the true first touch, not
+    /// the nearest fixed sample. Rotation of the cast shape is fixed during
+    /// the sweep (linear cast).
+    fn shapecast(&self, shape: &Shape, from: Vec3, to: Vec3) -> Option<RaycastHit> {
+        let mover = distance::ShapeRef {
+            shape,
+            pos: from,
+            rot: Quat::IDENTITY,
+        };
+        let targets = self.bodies.iter().enumerate().map(|(h, b)| {
+            (
+                BodyHandle::from(h),
+                distance::ShapeRef {
+                    shape: &b.shape,
+                    pos: b.position,
+                    rot: b.orientation,
+                },
+            )
+        });
+        distance::cast_shape(mover, to - from, targets).map(|h| RaycastHit {
+            handle: h.handle,
+            point: h.point,
+            normal: h.normal,
+            distance: h.t,
+        })
+    }
+
+    fn drain_trigger_events(&mut self) -> Vec<TriggerEvent> {
+        std::mem::take(&mut self.trigger_events)
+    }
+
+    fn drain_contact_events(&mut self) -> Vec<ContactEvent> {
+        std::mem::take(&mut self.contact_events)
+    }
+
+    fn drain_contact_force_events(&mut self) -> Vec<ContactForceEvent> {
+        std::mem::take(&mut self.contact_force_events)
+    }
+    fn set_contact_impulse_tracking(&mut self, on: bool) {
+        self.track_impulses = on;
+    }
+    fn drain_contact_impulses(&mut self) -> Vec<ContactImpulse> {
+        std::mem::take(&mut self.impulses)
+    }
+
+    fn wake_body(&mut self, handle: BodyHandle) {
+        if handle.index() < self.bodies.len() {
+            self.wake_island(handle.index());
+        }
+    }
+}

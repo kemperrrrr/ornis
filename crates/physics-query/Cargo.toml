@@ -1,0 +1,15 @@
+[package]
+name = "ornis-physics-query"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only scene queries (raycast, point projection, AABB/shape overlap, shape cast) for Ornis"
+
+[dependencies]
+glam = "0.34"
+ornis-physics-core = { path = "../physics-core", version = "0.1.0" }
+
+[lints]
+workspace = true
