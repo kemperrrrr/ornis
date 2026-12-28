@@ -209,10 +209,8 @@ fn memory_source_serves_word_ranges() {
 #[test]
 fn file_source_round_trips_word_ranges() {
     let words: Vec<u32> = (0..100).map(|i| i * 7 + 1).collect();
-    let path = std::env::temp_dir().join(format!(
-        "ornis-payload-{}-roundtrip.bin",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("ornis-payload-{}-roundtrip.bin", std::process::id()));
     let _ = std::fs::remove_file(&path);
     PayloadSource::write_file(&path, &words).expect("the stream file writes");
     let source = PayloadSource::open_file(&path).expect("the stream file opens");
@@ -227,10 +225,8 @@ fn file_source_round_trips_word_ranges() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_source_counts_whole_words_only() {
-    let path = std::env::temp_dir().join(format!(
-        "ornis-payload-{}-ragged.bin",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("ornis-payload-{}-ragged.bin", std::process::id()));
     let _ = std::fs::remove_file(&path);
     std::fs::write(&path, [1u8, 2, 3, 4, 5, 6]).expect("the ragged file writes");
     let source = PayloadSource::open_file(&path).expect("the ragged file opens");

@@ -134,7 +134,9 @@ impl PayloadSource {
     /// Opens the stream file at `path` for reads by word range.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_file(path: &std::path::Path) -> std::io::Result<Self> {
-        Ok(Self::File(std::sync::Mutex::new(std::fs::File::open(path)?)))
+        Ok(Self::File(
+            std::sync::Mutex::new(std::fs::File::open(path)?),
+        ))
     }
 
     /// Writes `words` as a stream file at `path` (little-endian
@@ -155,9 +157,7 @@ impl PayloadSource {
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(file) => {
                 let file = file.lock().unwrap_or_else(|e| e.into_inner());
-                file.metadata().map_or(0, |m| {
-                    usize::try_from(m.len() / 4).unwrap_or(usize::MAX)
-                })
+                file.metadata().map_or(0, |m| usize::try_from(m.len() / 4).unwrap_or(usize::MAX))
             }
         }
     }

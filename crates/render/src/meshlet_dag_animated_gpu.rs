@@ -11,8 +11,7 @@ use ornis_core::Entity;
 
 use super::meshlet_dag_gpu::bench_device;
 use super::meshlet_dag_posed_gpu::{
-    assert_pairs_match, gate_renderer, oracle_pairs, posed_fixture, rendered_pairs,
-    stretch_palette,
+    assert_pairs_match, gate_renderer, oracle_pairs, posed_fixture, rendered_pairs, stretch_palette,
 };
 use super::meshlet_draw_gpu::camera_vp;
 use super::{InstanceData, MaterialIdx};
@@ -76,15 +75,7 @@ fn staged_palette_refreshes_the_shared_dag_records() {
     let identity = vec![Mat4::IDENTITY.to_cols_array_2d(); 2];
     let renderer = gate_renderer(&device, &queue, DagWalkMode::Walk);
     let vp = camera_vp();
-    let entry = |palette| {
-        animated_entry(
-            entity,
-            &soup,
-            &fixture.joints,
-            &fixture.weights,
-            palette,
-        )
-    };
+    let entry = |palette| animated_entry(entity, &soup, &fixture.joints, &fixture.weights, palette);
     let bind_entry = entry(identity);
     let instances = [bind_entry.instance.clone()];
     // Stage the bind pose and share its DAG: the bind cut keeps.
@@ -94,7 +85,9 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         renderer.set_shared_cluster_dag(&device, &staged_mesh.mesh, &fixture.dag),
         "the bind DAG takes"
     );
-    let (kept, ties) = oracle_pairs(&fixture, fixture.dag.lods(), &instances, vp, renderer.height);
+    let (kept, ties) = oracle_pairs(
+        &fixture, fixture.dag.lods(), &instances, vp, renderer.height,
+    );
     let (pairs, _) = rendered_pairs(
         (&device, &queue),
         &renderer,

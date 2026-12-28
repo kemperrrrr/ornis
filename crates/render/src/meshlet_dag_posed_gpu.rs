@@ -405,11 +405,8 @@ fn posed_dag_walk_matches_the_posed_oracle() {
 /// A uniformly scaled, unrotated instance at `translation` (see
 /// the field's `placed` in `meshlet_draw_gpu`).
 fn placed_at(translation: Vec3, scale: f32) -> InstanceData {
-    let model = Mat4::from_scale_rotation_translation(
-        Vec3::splat(scale),
-        Quat::IDENTITY,
-        translation,
-    );
+    let model =
+        Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, translation);
     InstanceData {
         model_matrix: model,
         normal_matrix: model.inverse().transpose(),
@@ -488,9 +485,11 @@ fn posed_dag_walk_occludes() {
             0 => assert!(far_draws, "frame 0: no pyramid yet, the far sphere draws"),
             1 => assert!(!far_draws, "frame 1: the pyramid hides the far sphere"),
             _ => {
-                assert!(far_draws, "frame 2: the late phase brings the far sphere back");
-                let (oracle, ties) =
-                    oracle_pairs(&fixture, &posed, instances, vp, occluded.height);
+                assert!(
+                    far_draws,
+                    "frame 2: the late phase brings the far sphere back"
+                );
+                let (oracle, ties) = oracle_pairs(&fixture, &posed, instances, vp, occluded.height);
                 assert_pairs_match(
                     &snapshot.pairs.into_iter().collect(),
                     &oracle,
