@@ -22,23 +22,12 @@ ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", defa
 ornis-physics-avbd = { path = "../physics-avbd", version = "0.1.0", default-features = false }
 ornis-physics-si = { path = "../physics-si", version = "0.1.0", default-features = false }
 ornis-physics-snapshot = { path = "../physics-snapshot", version = "0.1.0" }
-# The wide/scalar solvers call the same isotropic contact row the GPU kernel
-# (`cs_main_contact`) is translated from, so the row cannot live on the CPU
-# side: one arithmetic, two consumers (`ornis_gpu_si::row`).
-ornis-gpu-si = { path = "../gpu-si", version = "0.1.0" }
 ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = true }
 ornis-core = { path = "../core", version = "0.1.0" }
 rayon = "1.12"
-dashmap = "6"
-ornis-macros = { path = "../macros", version = "0.1.0" }
-ornis-schedule = { path = "../schedule", version = "0.1.0" }
-thiserror = "2.0"
-serde = { version = "1", features = ["derive"] }
-ron = "0.12"
 wgpu = { version = "31" }
 naga = { version = "31", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
-rustc-hash = "2.1.4"
 
 [features]
 default = []

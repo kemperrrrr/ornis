@@ -38,3 +38,10 @@ pollster = "1.0"
 
 [lints]
 workspace = true
+
+# `ornis_macros::WgslStruct` expands to code that names `::naga` (the naga IR
+# mirror of the struct layout), so the optional `naga` dependency is used under
+# `gpu` even though no source file spells it. cargo-machete cannot see macro
+# expansions.
+[package.metadata.cargo-machete]
+ignored = ["naga"]

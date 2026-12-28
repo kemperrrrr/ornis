@@ -10,7 +10,6 @@ description = "AVBD (Augmented Vertex Block Descent) rigid-body and deformable p
 [dependencies]
 bytemuck = { version = "1", features = ["derive"], optional = true }
 glam = "0.34"
-ornis-core = { path = "../core", version = "0.1.0" }
 ornis-gpu-avbd = { path = "../gpu-avbd", version = "0.1.0" }
 ornis-physics-core = { path = "../physics-core", version = "0.1.0" }
 ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false }
