@@ -28,8 +28,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::{JointMatrix, enclose, finite, padded, transform, usable_sum};
-use crate::cluster_dag::{BvhChildren, ClusterDag, ClusterLod, DagSkin, LodSphere};
+use super::{JointMatrix, enclose, finite, transform, usable_sum};
+use crate::cluster_dag::{ClusterDag, ClusterLod, DagSkin, LodSphere};
 
 /// A bind sphere's identity for grouping: its exact words (the build
 /// copies one sphere's values to every member and produced cluster).
@@ -325,34 +325,3 @@ impl ClusterDag {
     }
 }
 
-/// The posed LOD sphere of every BVH node, in node order, from the
-/// clusters' posed bounds `posed`: the merge of the subtree's posed
-/// parent spheres, bottom-up, mirroring the build (see
-/// `BvhNode::lod`), padded like the posed bounds.
-pub(crate) fn posed_node_lods(dag: &ClusterDag, posed: &[ClusterLod]) -> Vec<LodSphere> {
-    use super::super::reduce::merge;
-
-    let mut lods = vec![LodSphere::default(); dag.bvh.nodes.len()];
-    for (index, node) in dag.bvh.nodes.iter().enumerate().rev() {
-        let merged = match &node.children {
-            BvhChildren::Clusters(range) => merge(
-                dag.bvh.clusters[range.start as usize..range.end as usize]
-                    .iter()
-                    .map(|&cluster| posed[cluster as usize].parent),
-            ),
-            BvhChildren::Nodes(range) => {
-                merge((range.start..range.end).map(|child| lods[child as usize]))
-            }
-        };
-        let grown = padded(super::PosedSphere {
-            center: merged.center,
-            radius: merged.radius,
-        });
-        lods[index] = LodSphere {
-            center: grown.center,
-            radius: grown.radius,
-            error: merged.error,
-        };
-    }
-    lods
-}
