@@ -530,6 +530,34 @@ fn posed_lods_follow_the_pose() {
         .dag
         .posed_lods(&blended.positions, &skin, &blended.palette)
         .expect("the blended pose inputs are valid");
+    // TEMP-DIAG (remove before merge): surface the actual errors.
+    let blend_bind = blended.dag.lods();
+    let finite = |lods: &[ClusterLod]| {
+        lods.iter()
+            .map(|lod| lod.parent.error)
+            .filter(|error| error.is_finite())
+            .count()
+    };
+    let peak = |lods: &[ClusterLod]| {
+        lods.iter()
+            .map(|lod| lod.parent.error)
+            .filter(|error| error.is_finite())
+            .fold(0.0f32, f32::max)
+    };
+    let differing = posed_blend
+        .iter()
+        .zip(blend_bind)
+        .filter(|(got, want)| got.parent.error != want.parent.error)
+        .count();
+    eprintln!(
+        "TEMP-DIAG bind finite={} peak={} blend finite={} peak={} differing={} skinned peak={}",
+        finite(blend_bind),
+        peak(blend_bind),
+        finite(&posed_blend),
+        peak(&posed_blend),
+        differing,
+        peak(&posed),
+    );
     assert!(
         posed_blend
             .iter()
