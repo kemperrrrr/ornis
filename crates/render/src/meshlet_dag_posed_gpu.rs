@@ -17,9 +17,9 @@ use glam::{Mat4, Quat, Vec3};
 use ornis_assets::cluster_dag::{ClusterDag, ClusterLod, DagAttributes, DagSkin, JointMatrix};
 
 use super::meshlet_dag_gpu::{bench_device, frame_under};
-use super::meshlet_draw_gpu::{camera_vp, field, lit_renderer};
+use super::meshlet_draw_gpu::{EYE, TARGET, camera_vp, field, lit_renderer};
 use super::triangle_cull::{CUSTOM_CULL_MODE, CUSTOM_FRONT_FACE};
-use super::{InstanceData, MeshletDrawStatus, Renderer3D};
+use super::{InstanceData, MaterialIdx, MeshletDrawStatus, Renderer3D};
 use crate::mesh::{Mesh, create_sphere_lods, sphere_lod_chain, sphere_soup};
 use crate::meshlet_cull::{
     CLUSTER_LOD_THRESHOLD, DagWalkMode, MeshletPair, MeshletReferenceInput, MeshletView,
@@ -396,4 +396,104 @@ fn posed_dag_walk_matches_the_posed_oracle() {
         drift.is_empty(),
         "the walk and the flat path differ off ties: {drift:?}"
     );
+}
+
+/// A uniformly scaled, unrotated instance at `translation` (see
+/// the field's `placed` in `meshlet_draw_gpu`).
+fn placed_at(translation: Vec3, scale: f32) -> InstanceData {
+    let model = Mat4::from_scale_rotation_translation(
+        Vec3::splat(scale),
+        Quat::IDENTITY,
+        translation,
+    );
+    InstanceData {
+        model_matrix: model,
+        normal_matrix: model.inverse().transpose(),
+        material_index: MaterialIdx::from_raw(0),
+    }
+}
+
+/// Posed LOD selection (#385) through the walk under Hi-Z
+/// occlusion: beside a far sphere, a near occluder first builds
+/// the previous frame's pyramid, then hides the far sphere (the
+/// walk defers its pairs and the late phase drops them), and
+/// moving it aside brings the far sphere back through the late
+/// list — the image matches the unoccluded render every frame.
+#[test]
+fn posed_dag_walk_occludes() {
+    let name = "posed_dag_walk_occludes";
+    let Some((device, queue)) = bench_device(name) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let fixture = posed_fixture();
+    let skin = fixture.skin();
+    let palette = stretch_palette();
+    let posed = fixture
+        .dag
+        .posed_lods(&fixture.positions, &skin, &palette)
+        .expect("the pose inputs are valid");
+    let mesh = posed_mesh(&device);
+    let vp = camera_vp();
+    let eye = Vec3::from(EYE);
+    let target = Vec3::from(TARGET);
+    let axis = (target - eye).normalize();
+    let in_front = eye.lerp(target, 0.5);
+    let aside = in_front + axis.cross(Vec3::Y).normalize() * 6.0;
+    let frames: [Vec<InstanceData>; 3] = [
+        vec![placed_at(in_front, 1.6), placed_at(Vec3::ZERO, 1.0)],
+        vec![placed_at(in_front, 1.6), placed_at(Vec3::ZERO, 1.0)],
+        vec![placed_at(aside, 1.6), placed_at(Vec3::ZERO, 1.0)],
+    ];
+    let arm = |occlusion: bool| {
+        let renderer = gate_renderer(&device, &queue, DagWalkMode::Walk);
+        renderer.set_occlusion_culling(occlusion);
+        assert!(
+            renderer.set_shared_cluster_dag_posed(
+                &device,
+                &mesh,
+                &fixture.dag,
+                &fixture.positions,
+                &skin,
+                &palette
+            ),
+            "the posed DAG takes"
+        );
+        renderer
+    };
+    let plain = arm(false);
+    let occluded = arm(true);
+    for (index, instances) in frames.iter().enumerate() {
+        let pixels_plain = frame_under(gpu, &plain, (&mesh, instances), vp);
+        let pixels_occluded = frame_under(gpu, &occluded, (&mesh, instances), vp);
+        assert_eq!(
+            pixels_occluded, pixels_plain,
+            "frame {index}: occlusion changes no pixel"
+        );
+        assert_eq!(
+            occluded.meshlet_draw_status(),
+            MeshletDrawStatus::Drawn,
+            "frame {index}: the walk draws"
+        );
+        assert!(occluded.meshlet_dag_walked(), "frame {index}: the walk ran");
+        let snapshot = occluded
+            .read_meshlet_snapshot(&device, &queue)
+            .expect("a snapshot read back");
+        let far_draws = snapshot.pairs.iter().any(|pair| pair.object == 1);
+        match index {
+            0 => assert!(far_draws, "frame 0: no pyramid yet, the far sphere draws"),
+            1 => assert!(!far_draws, "frame 1: the pyramid hides the far sphere"),
+            _ => {
+                assert!(far_draws, "frame 2: the late phase brings the far sphere back");
+                let (oracle, ties) =
+                    oracle_pairs(&fixture, &posed, instances, vp, occluded.height);
+                assert_pairs_match(
+                    &snapshot.pairs.into_iter().collect(),
+                    &oracle,
+                    &ties,
+                    "the unoccluded-again walk",
+                );
+            }
+        }
+    }
 }
