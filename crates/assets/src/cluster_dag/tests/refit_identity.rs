@@ -105,7 +105,13 @@ fn posed_torn_hemisphere_changes_errors() {
     let (positions, indices) = sphere();
     let joints: Vec<[u16; 4]> = positions
         .iter()
-        .map(|p| if p[0] < 0.0 { [0, 0, 0, 0] } else { [1, 0, 0, 0] })
+        .map(|p| {
+            if p[0] < 0.0 {
+                [0, 0, 0, 0]
+            } else {
+                [1, 0, 0, 0]
+            }
+        })
         .collect();
     let weights: Vec<[f32; 4]> = positions.iter().map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
     let skin = DagSkin {
