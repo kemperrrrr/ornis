@@ -142,7 +142,7 @@ impl PayloadSource {
     /// [`open_file`](Self::open_file).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn write_file(path: &std::path::Path, words: &[u32]) -> std::io::Result<()> {
-        let bytes: Vec<u8> = words.iter().flat_map(u32::to_le_bytes).collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         std::fs::write(path, bytes)
     }
 
