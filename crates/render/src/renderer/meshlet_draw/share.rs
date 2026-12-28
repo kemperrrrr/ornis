@@ -150,11 +150,18 @@ impl Renderer3D {
                     u16::try_from(joint[3]).ok()?,
                 ])
             };
-            let Some(joints): Option<Vec<[u16; 4]>> =
-                influences.joints.iter().map(|joint| narrow(joint)).collect()
-            else {
+            let mut joints = Vec::with_capacity(influences.joints.len());
+            let mut bounded = true;
+            for joint in &influences.joints {
+                let Some(lanes) = narrow(joint) else {
+                    bounded = false;
+                    break;
+                };
+                joints.push(lanes);
+            }
+            if !bounded {
                 continue;
-            };
+            }
             let positions: Vec<[f32; 3]> =
                 entry.vertices.iter().map(|vertex| vertex.position).collect();
             let skin = DagSkin {
@@ -203,6 +210,7 @@ impl Renderer3D {
     /// [`PayloadSource`](ornis_assets::cluster_dag::PayloadSource)
     /// file); [`None`] when the DAG was refused (the culling stays
     /// armed, as for the whole upload).
+    #[allow(clippy::type_complexity)]
     pub fn arm_sphere_paged_meshlet_culling(
         &self,
         device: &wgpu::Device,
