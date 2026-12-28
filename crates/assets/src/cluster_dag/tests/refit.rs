@@ -522,7 +522,6 @@ fn posed_lods_follow_the_pose() {
     // The posed errors follow the pose too — see the torn
     // hemisphere test in `refit_identity` (this grid simplifies
     // losslessly, so its errors stay at zero under any pose).
-    );
 }
 
 #[test]
