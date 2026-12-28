@@ -447,6 +447,34 @@ jobs:
           ulimit -c unlimited || echo "ulimit -c unlimited refused (limit: $(ulimit -c))"
           cargo xtask quality --ci --only test,test-render,test-lockfree 2>&1 | tee target/quality-test.log
 
+      # Best effort only: missing cores, gdb or symbols just shorten the
+      # report, they never fail the job (#410). A core exists only when a
+      # native crash happened, so this normally prints "no core file".
+      - name: Core dump backtrace (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p target/cores
+          # `|| true`: find may hit unreadable dirs and the runner shell is
+          # `bash -e -o pipefail`; this step must never fail the job.
+          cores="$(find "$PWD" /tmp -maxdepth 5 -type f -name 'core.*' 2>/dev/null | sort -u || true)"
+          if [ -z "$cores" ]; then
+            echo "no core file found (core_pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null || echo '?'))"
+            exit 0
+          fi
+          report="$PWD/target/cores/gdb-backtrace.txt"
+          : > "$report"
+          for core in $cores; do
+            {
+              echo "=== core: $core ==="
+              # -c only: gdb loads the executable from the core's own notes
+              # when it still exists at the original path.
+              timeout 180 gdb -batch -nx -ex 'set pagination off' \
+                -ex 'info sharedlibrary' -ex 'thread apply all bt' -c "$core"
+            } >> "$report" 2>&1 || true
+          done
+          tail -n 400 "$report" || true
+
       - name: Upload shard log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
