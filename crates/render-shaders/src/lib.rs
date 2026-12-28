@@ -2,7 +2,7 @@
 //!
 //! Each public function here assembles a complete WGSL module by splicing
 //! math-kernel snippets (generated from Rust via `wgsl_source()`, see
-//! [`math`](crate::math)) into a fixed entry-point skeleton, so CPU tests exercise the
+//! [`crate::math`]) into a fixed entry-point skeleton, so CPU tests exercise the
 //! exact BRDF code the GPU runs.
 
 pub mod aa_edge_generated;

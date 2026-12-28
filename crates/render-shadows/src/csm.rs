@@ -148,7 +148,7 @@ fn include_z(view: glam::Mat4, corners: &[[f32; 3]; 8], z: (f32, f32)) -> (f32, 
 
 /// Cascade view-projection for one camera-frustum slice (CSM, #121).
 ///
-/// The light view is rotation-only ([`csm_light_view`]). The map side is
+/// The light view is rotation-only (`csm_light_view`). The map side is
 /// the ceiled diameter of the slice's bounding sphere, and the sphere
 /// center is floored onto that texel grid — the stable-CSM fit from
 /// Bevy's `calculate_cascade`. Depth covers `depth_world` (the whole

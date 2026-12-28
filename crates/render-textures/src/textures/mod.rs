@@ -35,7 +35,7 @@
 //! ([`TextureRole::MetallicRoughness`], green holds roughness, blue holds
 //! metallic) uploads as `Rgba8Unorm`: linear data that must never be
 //! decoded. CPU mirrors of both conversions live here
-//! ([`sample_albedo_linear`](crate::textures::sample_albedo_linear), [`sample_metallic_roughness`](crate::textures::sample_metallic_roughness)) so tests pin
+//! ([`crate::textures::sample_albedo_linear`], [`crate::textures::sample_metallic_roughness`]) so tests pin
 //! the convention without an adapter.
 //!
 //! # What this module does not do

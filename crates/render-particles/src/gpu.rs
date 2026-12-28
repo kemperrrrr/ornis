@@ -848,12 +848,12 @@ pub struct ParticleState {
     /// Next parameter ring slot.
     next_slot: usize,
     /// Packed sprite atlas of the frame; `None` uses the single
-    /// [`Self::texture`] view (or its white fallback).
+    /// `Self::texture` view (or its white fallback).
     pub atlas: Option<ParticleSpriteAtlas>,
     /// Host-provided sprite base-colour view; `None` binds the white
     /// fallback.
     texture: Option<wgpu::TextureView>,
-    /// Sampler of [`Self::texture`]; `None` binds the fallback linear sampler.
+    /// Sampler of `Self::texture`; `None` binds the fallback linear sampler.
     sampler: Option<wgpu::Sampler>,
     /// Lazily created white 1x1 fallback view of an untextured sprite.
     fallback: Option<wgpu::TextureView>,

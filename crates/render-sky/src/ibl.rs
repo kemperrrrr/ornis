@@ -1117,7 +1117,7 @@ pub struct IblTargets {
     pub lut_view: wgpu::TextureView,
     /// Linear clamp sampler shared by the IBL textures.
     pub sampler: wgpu::Sampler,
-    /// Weight written into [`LightingUniform`].
+    /// Weight written into [`ornis_render_core::LightingUniform`].
     pub weight: f32,
     /// Highest prefilter mip, written next to `weight`.
     pub max_mip: f32,

@@ -51,7 +51,7 @@ pub enum AtlasCaster {
     Spot,
     /// One ortho tile for a non-cascaded directional light.
     Directional,
-    /// Six tiles, face order matching [`super::shadows::point_cube_face_vp`].
+    /// Six tiles, face order matching [`crate::math::point_cube_face_vp`].
     Point,
 }
 
@@ -71,7 +71,7 @@ pub struct AtlasRequest {
     pub distance_m: f32,
     /// Radiometric intensity. Zero never raises the tile size.
     pub intensity: f32,
-    /// Keeps a larger tile: the score is multiplied by [`HERO_WEIGHT`].
+    /// Keeps a larger tile: the score is multiplied by `HERO_WEIGHT`.
     pub hero: bool,
     /// View-projection hash mixed with the caster stamp.
     ///
@@ -176,7 +176,7 @@ pub fn plan_atlas(
     plan_atlas_limited(requests, side, memory, u32::MAX)
 }
 
-/// [`plan_atlas`] that also refuses a light whose tiles would not all fit
+/// `plan_atlas` that also refuses a light whose tiles would not all fit
 /// in `max_tiles`. A point is six draws: it is packed whole or dropped.
 pub fn plan_atlas_limited(
     requests: &[AtlasRequest],

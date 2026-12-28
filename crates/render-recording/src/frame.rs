@@ -3,6 +3,7 @@
 use super::FrameSize;
 use super::RecordingError;
 
+#[cfg(any(test, not(target_family = "wasm")))]
 /// Channel order of a captured texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TexelOrder {
@@ -12,6 +13,7 @@ pub(crate) enum TexelOrder {
     Bgra,
 }
 
+#[cfg(any(test, not(target_family = "wasm")))]
 impl TexelOrder {
     /// The order of `format`, or `None` when it is not an 8-bit
     /// RGBA/BGRA unorm view.
@@ -57,6 +59,7 @@ impl RgbaFrame {
         })
     }
 
+    #[cfg(any(test, not(target_family = "wasm")))]
     /// Copies `rows` (one frame of `width` × `height`, each row
     /// `bytes_per_row` long) into a tightly packed frame, swapping red and
     /// blue when the source is BGRA.
@@ -145,6 +148,7 @@ impl RgbaFrame {
     }
 }
 
+#[cfg(any(test, not(target_family = "wasm")))]
 /// Tightly packed RGBA rows of `rows` (each `bytes_per_row` long), with BGRA
 /// sources reordered to RGBA.
 fn unpack_rows(

@@ -353,11 +353,13 @@ fn check_region(
 ///
 /// [`MaterialRenderTargets`]: ornis_assets::material_images::MaterialRenderTargets
 /// [`RenderTextureId`]: ornis_assets::scene::RenderTextureId
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub struct NamedDynamicTextures {
     entries: Vec<(ornis_assets::scene::RenderTextureId, DynamicTexture)>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl NamedDynamicTextures {
     /// Token registered under `name`, if any.
     fn token(&self, name: &ornis_assets::scene::RenderTextureId) -> Option<DynamicTexture> {

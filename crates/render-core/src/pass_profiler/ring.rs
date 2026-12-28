@@ -36,7 +36,7 @@ struct Slot {
 /// Stack guard for the gap between reserving a slot and arming its map.
 ///
 /// Dropped on unwind before [`RecordingArm::commit`], it marks the flag
-/// abandoned so the next reap frees the slot. [`MapTicket`] takes over
+/// abandoned so the next reap frees the slot. `MapTicket` takes over
 /// once the callback is registered.
 pub struct RecordingArm {
     flag: Option<Arc<AtomicU8>>,

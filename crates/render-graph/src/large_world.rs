@@ -3,7 +3,7 @@
 //!
 //! The compatibility default keeps the historical DirectX `0..1` depth,
 //! `Less` compares, clear-to-`1` and world-space `f32` matrices, so a
-//! renderer that never enables [`LargeWorldConfig`] stays bit-identical to
+//! renderer that never enables [`crate::large_world::LargeWorldConfig`] stays bit-identical to
 //! master. Enabling the config switches the scene camera to reverse-Z
 //! (`Greater`, clear `0`), optionally drops the far plane, and rebuilds
 //! model matrices relative to the eye in `f64` so a 1 mm camera step 20 km

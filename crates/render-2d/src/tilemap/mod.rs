@@ -3,7 +3,7 @@
 //!
 //! The map is plain data ([`TileMap`](map/struct.TileMap.html)): cells, layers, dirty chunks and
 //! cell/world/screen conversion. [`tileset`](tileset/index.html) describes the atlas the indices
-//! point into, and [`mesh`] turns the visible window into one indexed mesh
+//! point into, and [`crate::tilemap::mesh`] turns the visible window into one indexed mesh
 //! that the existing 3D renderer draws with an orthographic camera (2D as
 //! degenerate 3D, per `PLAN.md` § k: no separate 2D renderer).
 //!

@@ -2,7 +2,7 @@
 //! sky, CPU colour sampling for later fog (#165), and the bake cache that
 //! keeps a static sky from rebuilding IBL every frame.
 //!
-//! Default scenes never construct a [`SkyEnvironment`]; the renderer stays
+//! Default scenes never construct a [`crate::sky::SkyEnvironment`]; the renderer stays
 //! on the black IBL placeholder and a black clear, bit-identical to master.
 
 use std::path::{Path, PathBuf};

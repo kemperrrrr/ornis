@@ -1,7 +1,7 @@
 //! Readback of a sky-bake RGB storage buffer into cube faces.
 //!
 //! The compute kernels write interleaved `f32` RGB. This module copies
-//! that buffer to the host and rebuilds an [`EnvironmentCube`].
+//! that buffer to the host and rebuilds an [`crate::ibl::EnvironmentCube`].
 
 use ornis_core::units::Color;
 

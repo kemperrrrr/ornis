@@ -78,7 +78,7 @@ pub const SHADOW_CUBE_SIZE: u32 = 512;
 /// sampling formula — change both together.
 pub const SHADOW_CUBE_NEAR: f32 = 0.1;
 
-/// Faces on a cube-map shadow (must match [`CUBE_FACES`]).
+/// Faces on a cube-map shadow (must match `CUBE_FACES`).
 pub const CUBE_FACE_COUNT: usize = 6;
 
 /// Cube-face axes (direction from the light) with the ups that reproduce
@@ -160,7 +160,7 @@ pub fn shadow_fit_for_bounds(min: [f32; 3], max: [f32; 3]) -> ([f32; 3], f32) {
 /// scene: ortho box ±`half` around `center`, eye at `half + 20` along the
 /// to-light direction, depth range covering the box diameter plus margin.
 /// Same `directx` depth convention as [`dir_shadow_vp`]; only used when a
-/// scene fit was set via [`Renderer3D::set_shadow_bounds`].
+/// scene fit was set via `Renderer3D::set_shadow_bounds`.
 pub fn dir_shadow_vp_fitted(to_light: glam::Vec3, center: [f32; 3], half: f32) -> [[f32; 4]; 4] {
     let dist = half + SHADOW_DIR_DEPTH_MARGIN;
     let c = glam::Vec3::from_array(center);

@@ -1,21 +1,21 @@
 //! Immediate-mode debug geometry (#163): lines, AABBs, spheres and frusta
 //! queued from any code and drained once per frame by the renderer.
 //!
-//! [`DebugDraw`] is a cheap handle over shared state: clone it into an ECS
-//! [`Resources`](ornis_core::Resources) map (see [`install_debug_draw`])
+//! [`crate::debug_draw::DebugDraw`] is a cheap handle over shared state: clone it into an ECS
+//! [`Resources`](ornis_core::Resources) map (see [`crate::debug_draw::install_debug_draw`])
 //! and hand one clone to the renderer
-//! ([`Renderer3D::set_debug_draw`](crate::renderer::Renderer3D::set_debug_draw)).
+//! (`Renderer3D::set_debug_draw`).
 //! Calls from systems and the render loop then feed the same queue.
 //!
 //! Geometry is collected only while the handle is enabled: a disabled
-//! [`DebugDraw`] (the default) allocates nothing and the renderer records
+//! [`crate::debug_draw::DebugDraw`] (the default) allocates nothing and the renderer records
 //! no pass, so the frame stays bit-for-bit identical to one without debug
 //! draw. Queued lines carry a color, a depth-test mode and a lifetime
-//! ([`DebugStyle`]); [`DebugDraw::advance`] expires them, which the
+//! ([`crate::debug_draw::DebugStyle`]); [`crate::debug_draw::DebugDraw::advance`] expires them, which the
 //! renderer does once per rendered frame.
 //!
-//! The primitive generators ([`aabb_edges`], [`frustum_corners`],
-//! [`frustum_edges`], [`sphere_edges`]) are pure functions, so the CPU
+//! The primitive generators ([`crate::debug_draw::aabb_edges`], [`crate::debug_draw::frustum_corners`],
+//! [`crate::debug_draw::frustum_edges`], [`crate::debug_draw::sphere_edges`]) are pure functions, so the CPU
 //! reference of the debug geometry is testable without a GPU.
 
 mod geometry;
@@ -200,7 +200,7 @@ impl DebugDraw {
 
     /// Turns collection on or off; turning it off also clears the queue
     /// (nothing stale reappears on the next enable). Installation applies
-    /// [`DEBUG_DRAW_ENV`](crate::render_backend::DEBUG_DRAW_ENV); hosts and
+    /// `DEBUG_DRAW_ENV`; hosts and
     /// systems also flip it through the ECS resource.
     pub fn set_enabled(&self, enabled: bool) {
         let mut state = self.lock();

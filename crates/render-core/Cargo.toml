@@ -29,3 +29,8 @@ ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = [
 
 [lints]
 workspace = true
+
+[package.metadata.cargo-machete]
+# `naga` is referenced only by code the `WgslStruct` derive expands
+# (`naga` IR constructors), so cargo-machete cannot see the use.
+ignored = ["naga"]

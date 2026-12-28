@@ -2,7 +2,7 @@
 //!
 //! The kernels in `ornis-gpu-sky-bake` write interleaved RGB. This module
 //! uploads the source, dispatches each entry, and rebuilds
-//! [`EnvironmentCube`] faces the CPU reference can compare against. A failed
+//! [`crate::ibl::EnvironmentCube`] faces the CPU reference can compare against. A failed
 //! map falls back to the caller, which keeps the CPU bake.
 
 use ornis_texture::EquirectHdr;

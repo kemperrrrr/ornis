@@ -18,7 +18,7 @@
 use ornis_core::units::{Clamped01, PositiveF32};
 
 /// Half-resolution divisor of the AO targets (matches the bloom chain
-/// convention: [`crate::transient_pool::SizePolicy::Fraction`]).
+/// convention: `SizePolicy::Fraction`).
 pub const AO_DIVISOR: u32 = 2;
 
 /// Format of the pooled AO targets: filterable 8-bit so the lighting pass
@@ -95,7 +95,7 @@ impl Default for AoSettings {
     }
 }
 
-/// Opt-in AO wiring for [`RenderFrame3D`](crate::frame_exec::RenderFrame3D):
+/// Opt-in AO wiring for `RenderFrame3D`:
 /// the kernel plus its settings in one value. Dropping it registers
 /// nothing — default plans stay AO-free and pixel-identical.
 #[derive(Debug, Clone, Copy, PartialEq)]

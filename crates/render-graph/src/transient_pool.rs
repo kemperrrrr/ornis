@@ -4,10 +4,10 @@
 //! [`Schedule`](ornis_core::Schedule) (and its render-side declaration registry) answers "what
 //! runs in which order" with static keys; the pool answers "where in
 //! memory, and does it fit" with runtime keys. It compiles a borrowed
-//! declaration snapshot (`PoolInput`) into a shared [`FrameLayout`]:
+//! declaration snapshot (`PoolInput`) into a shared [`crate::transient_pool::FrameLayout`]:
 //! resource lifetimes (`first_use..last_use`), interval-partitioned pool
-//! slots over matching [`TextureSpec`]s, per-pass live sets, parallel
-//! levels, and the [`Budget`] check. Results memoize by declaration
+//! slots over matching [`crate::transient_pool::TextureSpec`]s, per-pass live sets, parallel
+//! levels, and the [`crate::transient_pool::Budget`] check. Results memoize by declaration
 //! generation, so steady-state frames share one `Arc` without recompute.
 //!
 //! The pool assumes frame-quantized, upfront declarations with a
@@ -17,7 +17,7 @@
 //!
 //! Two instances coexist by design: the declaration registry keeps one
 //! for cold paths (`layout()`/`build()` in tests and tools), while
-//! [`FrameExecutor`](crate::frame_exec::FrameExecutor) owns one for the
+//! `FrameExecutor` owns one for the
 //! frame hot path (`ensure_layout`). Both key off the same generation,
 //! so a mutation refreshes each at most once.
 

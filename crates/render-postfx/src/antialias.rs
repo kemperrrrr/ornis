@@ -1,13 +1,13 @@
 //! Anti-aliasing: mode selection, temporal jitter and the CPU reference
 //! of the three resolve kernels (TAA, FXAA, SMAA).
 //!
-//! Four techniques are selectable through [`AntiAliasMode`]: hardware MSAA
+//! Four techniques are selectable through [`crate::antialias::AntiAliasMode`]: hardware MSAA
 //! (the historical default, 4x multisampled geometry layers), temporal
-//! anti-aliasing ([`AntiAliasMode::Taa`]), FXAA and SMAA (post-process
+//! anti-aliasing ([`crate::antialias::AntiAliasMode::Taa`]), FXAA and SMAA (post-process
 //! passes over the composited image).
 //!
 //! The temporal mode jitters the projection by a sub-pixel amount every
-//! frame ([`JitterSequence`], Halton base 2/3) and resolves the frame
+//! frame ([`crate::antialias::JitterSequence`], Halton base 2/3) and resolves the frame
 //! against a history buffer: the current sample is reprojected into the
 //! previous frame (through the depth buffer), the history is clamped to
 //! the colour range of the current neighbourhood and the two are blended.
@@ -32,7 +32,7 @@ pub use reference::{
 
 /// Which anti-aliasing technique the frame renders with.
 ///
-/// The mode is a plan-level decision: [`crate::frame_exec::RenderFrame3D`]
+/// The mode is a plan-level decision: `RenderFrame3D`
 /// wires the matching passes, and the renderer jitters the projection in
 /// the temporal mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -79,7 +79,7 @@ impl AntiAliasMode {
     /// The selector the edge-filter shader reads: 0 = FXAA, 1 = SMAA.
     ///
     /// The two post-process filters share one shader; the selector picks
-    /// the blend (see [`crate::shaders::aa_edge_generated`]).
+    /// the blend (see `aa_edge_generated`).
     pub fn shader_mode(self) -> u32 {
         match self {
             Self::Smaa => 1,

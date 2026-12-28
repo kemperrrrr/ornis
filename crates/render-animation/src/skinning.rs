@@ -3,7 +3,7 @@
 //! The CPU path blends bind vertices on the host and uploads world-space
 //! rows (`extraction` skin entries). This module stages the
 //! same final joint matrices (`model * inverse_bind`) as a storage palette
-//! ([`JointPalette`]) and blends them in the vertex stage
+//! ([`crate::skinning::JointPalette`]) and blends them in the vertex stage
 //! (`vs_main_skinned`, an llvm2gpu artifact — no hand-written WGSL outside
 //! generated sources). Bind-pose vertices ride `SkinnedVertexInput` (joints as
 //! `vec4<u32>`, weights as `vec4<f32>`); the varying is the shared
@@ -18,14 +18,14 @@
 //! [`ornis_animation::CPU_GPU_TOLERANCE`], not equality.
 //!
 //! Draw-path contract: the renderer owns one skinned g-buffer pipeline
-//! (vertex [`wgsl_vertex_source_skinned`], classic fragment) plus
+//! (vertex [`crate::skinning::wgsl_vertex_source_skinned`], classic fragment) plus
 //! depth-only skinned shadow pipelines, and a palette storage buffer of
-//! [`PALETTE_BYTE_SIZE`] slots. One entry draws through [`SkinnedDraw`]:
-//! [`SkinnedDraw::Cpu`] reuses the classic path (pre-skinned vertices,
-//! unchanged), [`SkinnedDraw::Gpu`] binds the palette slot
-//! ([`PaletteHandle`]) at binding 3 with interleaved
+//! [`crate::skinning::PALETTE_BYTE_SIZE`] slots. One entry draws through [`crate::skinning::SkinnedDraw`]:
+//! [`crate::skinning::SkinnedDraw::Cpu`] reuses the classic path (pre-skinned vertices,
+//! unchanged), [`crate::skinning::SkinnedDraw::Gpu`] binds the palette slot
+//! ([`crate::skinning::PaletteHandle`]) at binding 3 with interleaved
 //! [`SkinnedVertex`](ornis_render_core::SkinnedVertex) buffers. Resolution is
-//! fallible ([`SkinBindError`]) — callers fall back to CPU, never panic.
+//! fallible ([`crate::skinning::SkinBindError`]) — callers fall back to CPU, never panic.
 
 use glam::Mat4;
 use ornis_animation::{JointLimit, SkinError};

@@ -32,7 +32,7 @@
 //!   `min(speed*dt, |delta| * speed*dt / transition_distance, |delta|)`,
 //!   which behaves symmetrically for brightening and darkening;
 //! * the frame delta time is supplied by the host through
-//!   [`Renderer3D::set_frame_time`](Renderer3D::set_frame_time);
+//!   `Renderer3D::set_frame_time`;
 //!   [`DEFAULT_FRAME_DT_SECONDS`](crate::auto_exposure::DEFAULT_FRAME_DT_SECONDS) is only a fallback used before the first
 //!   host call;
 //! * the shared exposure uniform is never reset by the pass: switching to
@@ -112,7 +112,7 @@ const IN_RANGE_BINS: f32 = HISTOGRAM_BINS as f32 - 2.0;
 
 /// Fallback frame delta (seconds) used by the auto-exposure smoothing until
 /// the host supplies a measured delta through
-/// [`Renderer3D::set_frame_time`](Renderer3D::set_frame_time).
+/// `Renderer3D::set_frame_time`.
 ///
 /// The adaptation speed is expressed in F-stops per second, so it is only
 /// correct when `dt` is the real elapsed time (Bevy's `globals.delta_time`).
