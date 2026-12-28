@@ -6,7 +6,7 @@
 //! pass inputs.
 
 use super::super::{CPU_UNIFORM_USAGE, Renderer3D, SINGLE_SAMPLE_COUNT};
-use super::{AoPipelines, AoUniform};
+use super::{AoPipelines, pack_ao_uniform};
 use crate::ao::AoSettings;
 use crate::shaders;
 use std::borrow::Cow;
@@ -171,7 +171,7 @@ impl Renderer3D {
     ) {
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ao params buffer"),
-            contents: bytemuck::bytes_of(&AoUniform::pack(AoSettings::default())),
+            contents: bytemuck::bytes_of(&pack_ao_uniform(AoSettings::default())),
             usage: CPU_UNIFORM_USAGE,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {

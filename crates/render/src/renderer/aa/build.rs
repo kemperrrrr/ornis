@@ -6,7 +6,7 @@
 //! gate.
 
 use super::super::{CPU_UNIFORM_USAGE, Renderer3D, SINGLE_SAMPLE_COUNT};
-use super::{AaUniform, HISTORY_FORMAT};
+use super::{HISTORY_FORMAT, pack_aa_edge};
 use crate::antialias::{AntiAliasMode, EdgeFilterSettings};
 use crate::shaders;
 use std::borrow::Cow;
@@ -142,7 +142,7 @@ impl Renderer3D {
         );
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("aa params buffer"),
-            contents: bytemuck::bytes_of(&AaUniform::pack_edge(
+            contents: bytemuck::bytes_of(&pack_aa_edge(
                 EdgeFilterSettings::default(),
                 AntiAliasMode::Fxaa,
             )),

@@ -170,68 +170,7 @@ pub struct FogInputs<'a> {
     pub density: f32,
 }
 
-/// Per-frame bloom parameters shared by the bloom passes and the composite
-/// pass. `threshold` gates the bright-pass (first downsample level only);
-/// `intensity` scales the bloom contribution in the composite pass.
-/// `mode` (composite only) picks the layer mix: 0 = deferred-only,
-/// 1 = forward-only, 2 = hybrid.
-///
-/// The WGSL `BloomParams` declaration is generated from this layout
-/// ([`BloomUniform::WGSL_SOURCE`]).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "BloomParams")]
-pub(crate) struct BloomUniform {
-    threshold: f32,
-    intensity: f32,
-    mode: u32,
-    /// Trailing pad (padding: not shader-visible).
-    #[wgsl(skip)]
-    _pad: f32,
-}
-
-impl Default for BloomUniform {
-    fn default() -> Self {
-        Self {
-            threshold: 0.0,
-            intensity: 1.0,
-            mode: 0,
-            _pad: 0.0,
-        }
-    }
-}
-
-/// Per-frame fog parameters for the opt-in distance-fog pass.
-///
-/// `color` is the linear-space fog color mixed toward with depth;
-/// `density` is the exponential falloff rate (1/m, always positive —
-/// [`crate::frame_passes::FogState::Disabled`] carries no density at all).
-/// Depth is the view-space distance reconstructed from the g-buffer depth
-/// buffer (see [`crate::shaders::fog_generated`]): hardware depth is
-/// non-linear, so it is linearized through `Camera::inv_view_proj` (the
-/// same [`reconstruct_world_pos`](crate::shaders::helpers) path lighting
-/// uses) and the Euclidean distance to `Camera::camera_pos` feeds
-/// `1 - exp(-density * depth)`.
-///
-/// The WGSL `FogParams` declaration is generated from this layout
-/// ([`FogUniform::WGSL_SOURCE`]); the field list here is the single source
-/// of truth for the buffer layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "FogParams")]
-pub(crate) struct FogUniform {
-    /// Linear-space fog color.
-    color: [f32; 3],
-    /// Exponential density (1/m, `> 0`).
-    density: f32,
-}
-
-impl FogUniform {
-    /// Packs raw fog color + density for upload.
-    pub(crate) fn pack(color: [f32; 3], density: f32) -> Self {
-        Self { color, density }
-    }
-}
+pub(crate) use ornis_render_core::{BloomUniform, FogUniform};
 
 /// Bloom pass pipelines: a downsample (replace-blend, clear) and an upsample
 /// (additive blend over a loaded target) sharing one fragment shader.

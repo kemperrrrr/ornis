@@ -16,7 +16,7 @@
 mod build;
 mod state;
 
-use super::{FULLSCREEN_QUAD_VERTS, Renderer3D, WgslStruct};
+use super::{FULLSCREEN_QUAD_VERTS, Renderer3D};
 use crate::antialias::{AntiAliasMode, EdgeFilterSettings, TaaSettings};
 use crate::shaders;
 pub(crate) use build::AaPipelines;
@@ -30,59 +30,35 @@ pub(crate) const HISTORY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba
 /// Number of trailing `AaUniform` padding floats required for 16-byte alignment.
 const AA_UNIFORM_PADDING: usize = 3;
 
-/// Per-frame parameters of the anti-aliasing passes.
-///
-/// The temporal resolve reads the g-buffer motion vector and previous
-/// depth of the surface under the current pixel, plus the history-valid
-/// flag; the edge filters read the luma threshold and their mode selector.
-///
-/// The WGSL `AaParams` declaration is generated from this layout
-/// ([`AaUniform::WGSL_SOURCE`]); the field list here is the single source
-/// of truth for the buffer layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "AaParams")]
-pub(crate) struct AaUniform {
-    /// Weight of the history in the temporal blend.
-    feedback: f32,
-    /// Luma range below which a pixel is not filtered.
-    threshold: f32,
-    /// Radius of the temporal neighbourhood clamp, in pixels.
-    clamp_radius: f32,
-    /// `1.0` when a valid history buffer exists.
-    history_valid: f32,
-    /// Which edge filter the post-process pass runs: 0 = FXAA, 1 = SMAA.
-    mode: u32,
-    /// Trailing pad (padding: not shader-visible).
-    #[wgsl(skip)]
-    _pad: [f32; 3],
+pub(crate) use ornis_render_core::AaUniform;
+
+/// Packs the temporal resolve settings. `history_valid` says whether
+/// the history texture holds a resolved frame. `reverse_z` selects the
+/// background test (`depth <= 0` instead of `depth >= 1`).
+pub(crate) fn pack_aa_taa_ex(
+    settings: TaaSettings,
+    history_valid: bool,
+    reverse_z: bool,
+) -> AaUniform {
+    AaUniform {
+        feedback: settings.feedback(),
+        threshold: EdgeFilterSettings::default().threshold(),
+        clamp_radius: settings.clamp_radius() as f32,
+        history_valid: if history_valid { 1.0 } else { 0.0 },
+        mode: 0,
+        _pad: [if reverse_z { 1.0 } else { 0.0 }, 0.0, 0.0],
+    }
 }
 
-impl AaUniform {
-    /// Packs the temporal resolve settings. `history_valid` says whether
-    /// the history texture holds a resolved frame. `reverse_z` selects the
-    /// background test (`depth <= 0` instead of `depth >= 1`).
-    pub(crate) fn pack_taa_ex(settings: TaaSettings, history_valid: bool, reverse_z: bool) -> Self {
-        Self {
-            feedback: settings.feedback(),
-            threshold: EdgeFilterSettings::default().threshold(),
-            clamp_radius: settings.clamp_radius() as f32,
-            history_valid: if history_valid { 1.0 } else { 0.0 },
-            mode: 0,
-            _pad: [if reverse_z { 1.0 } else { 0.0 }, 0.0, 0.0],
-        }
-    }
-
-    /// Packs the parameters of the post-process edge filter.
-    pub(crate) fn pack_edge(settings: EdgeFilterSettings, mode: AntiAliasMode) -> Self {
-        Self {
-            feedback: 0.0,
-            threshold: settings.threshold(),
-            clamp_radius: 0.0,
-            history_valid: 0.0,
-            mode: mode.shader_mode(),
-            _pad: [0.0; AA_UNIFORM_PADDING],
-        }
+/// Packs the parameters of the post-process edge filter.
+pub(crate) fn pack_aa_edge(settings: EdgeFilterSettings, mode: AntiAliasMode) -> AaUniform {
+    AaUniform {
+        feedback: 0.0,
+        threshold: settings.threshold(),
+        clamp_radius: 0.0,
+        history_valid: 0.0,
+        mode: mode.shader_mode(),
+        _pad: [0.0; AA_UNIFORM_PADDING],
     }
 }
 
@@ -198,7 +174,7 @@ impl Renderer3D {
             return;
         };
         let (read_index, write_index) = self.aa_passes.history_slots();
-        let uniform = AaUniform::pack_taa_ex(
+        let uniform = pack_aa_taa_ex(
             settings,
             self.aa_state.history_valid(),
             self.large_world.depth.is_reverse(),
@@ -285,7 +261,7 @@ impl Renderer3D {
             settings,
             mode,
         } = inputs;
-        let uniform = AaUniform::pack_edge(settings, mode);
+        let uniform = pack_aa_edge(settings, mode);
         queue.write_buffer(
             &self.aa_passes.params_buffer,
             0,

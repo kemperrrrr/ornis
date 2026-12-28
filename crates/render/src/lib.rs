@@ -10,31 +10,31 @@
 // clippy gate in `dead_code`. Native clippy still reports real dead code;
 // wasm-only items are rare enough to review by hand.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+/// Client-side orbit camera and backend-neutral input consumer.
+pub use ornis_render_graph::camera;
 /// Anti-aliasing: the mode selection, the temporal jitter and the CPU
 /// reference of the resolve kernels (TAA, FXAA, SMAA).
-pub mod antialias;
+pub use ornis_render_postfx::antialias;
 /// Screen-space ambient occlusion (classic SSAO plus GTAO).
-pub mod ao;
+pub use ornis_render_postfx::ao;
 /// GPU eye adaptation (auto-exposure) from a log-luminance histogram of
 /// the lit HDR target: the histogram compute pass, the adapted exposure
 /// the composite reads, and the manual/auto [`auto_exposure::ExposureMode`].
-pub mod auto_exposure;
-/// Client-side orbit camera and backend-neutral input consumer.
-pub mod camera;
+pub use ornis_render_postfx::auto_exposure;
 /// The LOD cut through a cluster DAG on the GPU (#385): per (instance,
 /// cluster) the Nanite-style error test of `ornis_assets::cluster_dag`.
 pub mod cluster_lod;
 /// Color grading of the final HDR image (#164): tonemapper selection, 3D LUT,
 /// white balance, lift/gamma/gain, contrast, saturation and vignette.
-pub mod color_grading;
+pub use ornis_render_postfx::color_grading;
 /// Final PBR/UI blend pass (legacy path).
-pub mod composite;
+pub use ornis_render_postfx::composite;
 /// Dynamic CPU bounding-volume hierarchy ([`cull_bvh::CullBvh`]) and shared
 /// visibility queries for camera, shadow, and probe culling.
 pub mod cull_bvh;
 /// Immediate-mode debug geometry (#163): lines, AABBs, spheres and
 /// frusta queued from any code and drained once per frame by the renderer.
-pub mod debug_draw;
+pub use ornis_render_graph::debug_draw;
 /// Projected decals: oriented boxes painted into the deferred g-buffer.
 pub mod decal;
 /// Distance and screen-size culling of the camera view (#233), off by
@@ -43,7 +43,7 @@ pub mod detail_cull;
 /// Shared ECS-to-render extraction and logical render-world frame host.
 pub mod extraction;
 /// Typed replacements for `bool`/`u32` frame-plan flags.
-pub mod flags;
+pub use ornis_render_graph::flags;
 /// wgpu executor mapping plan slots to textures and running passes.
 pub mod frame_exec;
 /// Typed pass implementations wired into the frame plan.
@@ -80,19 +80,19 @@ pub mod gpu_resources;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod gpu_test;
-/// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
-pub mod ibl;
 /// GPU IK → FK → joint palette compute pass (issue #381).
-pub mod ik;
+pub use ornis_render_animation::ik;
 /// Reverse-Z, infinite far planes, and camera-relative matrices (#156).
-pub mod large_world;
+pub use ornis_render_graph::large_world;
+/// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
+pub use ornis_render_sky::ibl;
 mod legacy_tangent;
 /// Typed directional light spawned into a world light rig.
 pub mod light;
 /// Mesh LOD selection of the camera view (#126).
 pub mod lod;
 /// Device-local cache for extracted material images.
-pub mod material_images;
+pub use ornis_render_textures::material_images;
 /// GPU mesh representation and primitive generation.
 pub mod mesh;
 /// Upload of `ornis-mesh-editor` mesh data to the GPU.
@@ -102,58 +102,55 @@ pub mod mesh_upload;
 /// draw.
 pub mod meshlet_cull;
 /// Morph targets ("blend shapes"): staging + GPU layout (morphs before skinning).
-pub mod morph;
+pub use ornis_render_animation::morph;
 /// Deferred MSAA edge mask (covered samples only; clear normal is not +Z-shaded).
 pub mod msaa_edge;
 /// Tangent-space normals: MikkTSpace tangents, normal-map decode, occlusion.
 pub mod normal_map;
 pub mod particles;
 /// Opt-in per-node GPU timestamps for the frame plan (#162).
-pub mod pass_profiler;
+pub use ornis_render_core::pass_profiler;
 /// Video recording of the final presented image (#493): GPU readback ring,
 /// constant-rate pacing and the H.264/MP4 sink.
-pub mod recording;
+pub use ornis_render_recording as recording;
 /// Backend-neutral rendering trait plus its factory.
 pub mod render_backend;
 /// Camera output textures and multi-camera draw order (render to texture).
-pub mod render_targets;
+pub use ornis_render_graph::render_targets;
 /// The deferred [`renderer::Renderer3D`] and its passes.
 pub mod renderer;
 /// E1 (S5e) bridge: frame passes projected as ordinary core `Schedule`
 /// systems (declaration twins; level parity pinned by `scheduler_parity`).
 pub mod schedule_bridge;
-/// WGSL shader assembly and Rust-side BRDF math kernels.
-pub mod shaders;
 /// Phase D GPU skinning: joint-palette layout, skinned vertex stage and
 /// palette upload bytes (CPU-skinned extraction stays the fallback).
-pub mod skinning;
+pub use ornis_render_animation::skinning;
+/// WGSL shader assembly and Rust-side BRDF math kernels.
+pub use ornis_render_shaders as shaders;
+#[cfg(test)]
+mod skinning_wasm2gpu_tests;
 /// Sky and environment maps: HDRI cubes, procedural sky, colour sampling (#157).
 pub mod sky;
 /// GPU compute bake of the sky cube and split-sum IBL (#157).
-pub mod sky_gpu;
-mod sky_gpu_io;
-mod sky_gpu_read;
-mod sky_gpu_upload;
-mod sky_preetham;
+pub use ornis_render_sky::sky_gpu;
 /// 2D sprite rendering: atlas frames, layer-sorted batching, pixel-art
 /// filtering and alpha/additive blending.
 pub mod sprite2d;
 /// Typed plan systems + single declaration registry (d3).
 pub mod system;
 /// Compressed-format selection and material mip-chain upload.
-pub mod texture_upload;
+pub use ornis_render_textures::texture_upload;
 /// glTF texture image upload (`LoadedImage` → `wgpu` texture + sampler).
-pub mod textures;
+pub use ornis_render_textures::textures;
 /// 2D tile maps: layered grids over one tile set with partial updates and
 /// streaming visible-window geometry.
 pub mod tilemap;
-/// Shared inset math of sprite-frame and tile UV rectangles.
-mod uv_inset;
-/// Shared CPU texture representations used by import and rendering.
-pub use ornis_texture::{Ktx2Image, TextureEncoding, TextureImage};
 /// Transient pool — the dynamic half of the dissolved frame-plan shell
 /// (d2): declaration snapshots compile into shared layouts here.
-pub mod transient_pool;
+pub use ornis_render_graph::transient_pool;
+/// Shared inset math of sprite-frame and tile UV rectangles.
+/// Shared CPU texture representations used by import and rendering.
+pub use ornis_texture::{Ktx2Image, TextureEncoding, TextureImage};
 
 pub use antialias::{
     AaWiring, AntiAliasMode, EdgeFilterSettings, JitterSequence, MotionValidity, TaaSettings,
@@ -185,7 +182,7 @@ pub use recording::{VideoRecorder, VideoRecorderSlot};
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn gpu_required() -> bool {
-    ornis_gpu_abi::gpu_required_from(std::env::var("ORNIS_REQUIRE_GPU").ok().as_deref())
+    ornis_render_core::gpu_test::gpu_required()
 }
 /// Headless adapter/device pair, or `None` on a host with no wgpu adapter.
 /// It requests [`meshlet_cull::MESHLET_DRAW_FEATURES`] where the adapter
@@ -264,25 +261,7 @@ fn headless_device(
     wanted: wgpu::Features,
     raise_storage_limit: bool,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
-    if let Err(error) = gpu_test::adapter() {
-        assert!(
-            !gpu_required(),
-            "ORNIS_REQUIRE_GPU is set but no wgpu adapter: {error}"
-        );
-        eprintln!("SKIPPED ({label}): no wgpu adapter ({error}) — GPU gate skipped");
-        return None;
-    }
-    match gpu_test::device(wanted, raise_storage_limit) {
-        Ok(pair) => Some(pair),
-        Err(error) => {
-            assert!(
-                !gpu_required(),
-                "ORNIS_REQUIRE_GPU is set but no wgpu device: {error}"
-            );
-            eprintln!("SKIPPED ({label}): no wgpu device ({error}) — GPU gate skipped");
-            None
-        }
-    }
+    ornis_render_core::gpu_test::headless_device(label, wanted, raise_storage_limit)
 }
 
 /// Copies `bytes` from `src` into a mapping buffer and reads them back
@@ -302,37 +281,7 @@ pub fn read_bytes_back(
     src: &wgpu::Buffer,
     bytes: u64,
 ) -> Option<Vec<u8>> {
-    let floor = std::mem::size_of::<u32>() as u64;
-    let span = bytes.max(floor);
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("gpu test readback"),
-        size: span,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("gpu test readback encoder"),
-    });
-    encoder.copy_buffer_to_buffer(src, 0, &readback, 0, bytes);
-    queue.submit(std::iter::once(encoder.finish()));
-    let slice = readback.slice(0..span);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = tx.send(result);
-    });
-    if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
-        return None;
-    }
-    let Ok(Ok(())) = rx.recv() else {
-        return None;
-    };
-    let Ok(view) = slice.get_mapped_range() else {
-        return None;
-    };
-    let out = view[..bytes as usize].to_vec();
-    drop(view);
-    readback.unmap();
-    Some(out)
+    ornis_render_core::gpu_test::read_bytes_back(device, queue, src, bytes)
 }
 pub use camera::{
     CameraView, OrbitCamera, PointerDpr, camera_view_projection, install_orbit_camera,

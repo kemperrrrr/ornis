@@ -544,14 +544,13 @@ impl Renderer3D {
     ) -> PerObjectGpu {
         let model = self.uploaded_model(inst.model_matrix, false);
         let previous = self.uploaded_model(previous, true);
-        PerObjectGpu {
-            model: model.to_cols_array_2d(),
-            normal_matrix: inst.normal_matrix.to_cols_array_2d(),
-            previous_model: previous.to_cols_array_2d(),
-            material_index: inst.material_index,
-            motion_valid: validity.shader_flag(),
-            _padding: [0; 2],
-        }
+        PerObjectGpu::new(
+            model.to_cols_array_2d(),
+            inst.normal_matrix.to_cols_array_2d(),
+            previous.to_cols_array_2d(),
+            inst.material_index,
+            validity.shader_flag(),
+        )
     }
 }
 

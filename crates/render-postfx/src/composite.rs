@@ -1,0 +1,339 @@
+//! Final full-screen pass: blends the lit PBR image with the 2D UI texture.
+//!
+//! Draws one triangle-strip quad over the output target and mixes
+//! `ui.rgb` into `pbr.rgb` weighted by `ui.a`, decoding the sRGB-encoded
+//! UI bytes to linear light first (see the WGSL comment) so the hardware's
+//! single OETF re-encode lands on the correct value.
+
+//! Legacy composite is now served via Rust→WGSL: see `ornis_render_shaders::composite_generated`.
+
+/// WGSL source for the composite pass, generated from Rust (single source of truth).
+fn composite_shader_source() -> String {
+    crate::composite_generated::wgsl_source()
+}
+
+/// Final full-screen pass blending the lit PBR image with the 2D UI layer.
+pub struct CompositePass {
+    /// Full-screen triangle-strip pipeline targeting the surface format.
+    pipeline: wgpu::RenderPipeline,
+    /// Layout binding pbr/ui textures + shared sampler (bindings 0..3).
+    bind_group_layout: wgpu::BindGroupLayout,
+    /// Linear-filtering, clamp-to-edge sampler used by both textures.
+    sampler: wgpu::Sampler,
+}
+
+impl CompositePass {
+    /// Build the pipeline against `surface_format` (the final output format).
+    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+        let shader_source = composite_shader_source();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("composite shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(shader_source)),
+        });
+
+        // Layout entries come from the pass resource table.
+        let bgl_entries: Vec<wgpu::BindGroupLayoutEntry> =
+            crate::composite_generated::COMPOSITE_RESOURCES
+                .iter()
+                .map(|r| ornis_render_core::bgl_entry(r, false))
+                .collect();
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("composite bind group layout"),
+            entries: &bgl_entries,
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("composite pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("composite pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some(crate::composite_generated::VS_ENTRY),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(crate::composite_generated::FS_ENTRY),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("composite sampler"),
+            ..ornis_render_core::SamplerKind::LinearClamp.descriptor()
+        });
+
+        Self {
+            pipeline,
+            bind_group_layout,
+            sampler,
+        }
+    }
+
+    /// Record the blend pass: `target = mix(pbr, srgb_to_linear(ui), ui.a)`.
+    ///
+    /// `pbr_texture` must be an `*_Srgb` view (sampler returns linear);
+    /// `ui_texture` is plain `Rgba8Unorm` holding sRGB-encoded bytes.
+    pub fn compose(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        pbr_texture: &wgpu::TextureView,
+        ui_texture: &wgpu::TextureView,
+    ) {
+        let Some(entries) = ornis_render_core::bind_group_entries(
+            &crate::composite_generated::COMPOSITE_RESOURCES,
+            |r| match r.name {
+                "pbr_tex" => Some(wgpu::BindingResource::TextureView(pbr_texture)),
+                "pbr_sampler" => Some(wgpu::BindingResource::Sampler(&self.sampler)),
+                "ui_tex" => Some(wgpu::BindingResource::TextureView(ui_texture)),
+                "ui_sampler" => Some(wgpu::BindingResource::Sampler(&self.sampler)),
+                _ => None,
+            },
+        ) else {
+            return;
+        };
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite bind group"),
+            layout: &self.bind_group_layout,
+            // Binding numbers come from the table; only the name → live
+            // resource mapping is written out here.
+            entries: &entries,
+        });
+
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("composite render pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        rpass.set_pipeline(&self.pipeline);
+        rpass.set_bind_group(0, &bind_group, &[]);
+        /// Fullscreen triangle-strip vertex count.
+        const FULLSCREEN_QUAD_VERTS: u32 = 4;
+        rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 2;
+    const BPP: u32 = 4;
+    const ROW: u32 = WIDTH * BPP; // 256, satisfies the copy alignment
+
+    #[test]
+    fn composite_shader_validates_with_naga() {
+        let source = crate::composite_generated::wgsl_source();
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("composite shader must parse: {e}"));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("composite shader must validate: {e}"));
+    }
+
+    /// None when no adapter is available (headless CI without lavapipe).
+    ///
+    /// Shared bootstrap: one cached instance/adapter per process and
+    /// serialized device creation (issue #143).
+    fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        ornis_render_core::gpu_test::try_headless_device()
+    }
+
+    fn solid_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        format: wgpu::TextureFormat,
+        rgba: [u8; 4],
+    ) -> wgpu::TextureView {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let mut data = vec![0u8; (ROW * HEIGHT) as usize];
+        for px in data.chunks_exact_mut(4) {
+            px.copy_from_slice(&rgba);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ROW),
+                rows_per_image: Some(HEIGHT),
+            },
+            texture.size(),
+        );
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    fn compose_pixel(ui_rgba: [u8; 4]) -> Option<[u8; 4]> {
+        let (device, queue) = try_device()?;
+        let pass = CompositePass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        // Opaque red PBR background (sRGB target format, as in production).
+        let pbr = solid_texture(
+            &device,
+            &queue,
+            "pbr",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            [255, 0, 0, 255],
+        );
+        let ui = solid_texture(
+            &device,
+            &queue,
+            "ui",
+            wgpu::TextureFormat::Rgba8Unorm,
+            ui_rgba,
+        );
+        let target_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("composite target"),
+            size: wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let target = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("composite test encoder"),
+        });
+        pass.compose(&device, &mut encoder, &target, &pbr, &ui);
+
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("composite readback"),
+            size: (ROW * HEIGHT) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ROW),
+                    rows_per_image: Some(HEIGHT),
+                },
+            },
+            target_texture.size(),
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .ok();
+        rx.recv().ok()?.ok()?;
+        let view = slice.get_mapped_range().unwrap();
+        let pixel = [view[0], view[1], view[2], view[3]];
+        Some(pixel)
+    }
+
+    #[test]
+    fn opaque_ui_replaces_pbr_background() {
+        let Some(px) = compose_pixel([0, 255, 0, 255]) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        // ui.a = 1 -> pure UI green after the sRGB round trip.
+        assert!(px[0] < 10 && px[1] > 240 && px[2] < 10, "got {px:?}");
+    }
+
+    #[test]
+    fn transparent_ui_keeps_pbr_background() {
+        let Some(px) = compose_pixel([0, 255, 0, 0]) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        // ui.a = 0 -> untouched PBR red.
+        assert!(px[0] > 240 && px[1] < 10 && px[2] < 10, "got {px:?}");
+    }
+}

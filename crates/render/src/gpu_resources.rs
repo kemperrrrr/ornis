@@ -112,22 +112,7 @@ pub struct GpuSurface(pub Mutex<wgpu::Surface<'static>>);
 /// Stage 2 (not here): `RenderPresent` pushes here instead of calling
 /// `queue.submit` directly, and a separate system drains the buffers in
 /// registration order — so no system owns an encoder outright.
-#[derive(Debug, Default)]
-pub struct FrameCommandBuffers(pub Mutex<Vec<wgpu::CommandBuffer>>);
-
-impl FrameCommandBuffers {
-    /// E2 (S5e): drains the recorded buffers in registration order and
-    /// submits them with a single ordered submit — the flush half of the
-    /// encoder-as-frame-resource handover (the runtime's `RenderFlush`
-    /// system). Empty handover is a no-op submit.
-    pub fn flush(&self, queue: &wgpu::Queue) {
-        let mut guard = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.submit(guard.drain(..));
-    }
-}
+pub use ornis_render_core::FrameCommandBuffers;
 
 /// Acquired swapchain texture of the current frame, handed from the
 /// acquiring system (`RenderPresent`) to the submitting one

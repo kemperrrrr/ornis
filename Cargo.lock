@@ -4749,6 +4749,17 @@ dependencies = [
  "ornis-macros",
  "ornis-mesh-editor",
  "ornis-render",
+ "ornis-render-2d",
+ "ornis-render-animation",
+ "ornis-render-core",
+ "ornis-render-graph",
+ "ornis-render-particles",
+ "ornis-render-postfx",
+ "ornis-render-recording",
+ "ornis-render-shaders",
+ "ornis-render-shadows",
+ "ornis-render-sky",
+ "ornis-render-textures",
  "ornis-schedule",
  "ornis-texture",
  "ornis-wasm2gpu-testkit",
@@ -4760,6 +4771,164 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
+ "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-2d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "ornis-render-core",
+ "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-animation"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "ornis-animation",
+ "ornis-core",
+ "ornis-gpu-ik",
+ "ornis-macros",
+ "ornis-render-core",
+ "ornis-render-shaders",
+ "ornis-wasm2gpu-testkit",
+ "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-core"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "ornis-gpu-abi",
+ "ornis-macros",
+ "ornis-texture",
+ "ornis-wgpu-backend",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-graph"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-assets",
+ "ornis-core",
+ "ornis-render-core",
+ "ornis-render-textures",
+ "ornis-schedule",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-particles"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "ornis-core",
+ "ornis-gpu-abi",
+ "ornis-macros",
+ "ornis-render-core",
+ "ron",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-postfx"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "ornis-core",
+ "ornis-macros",
+ "ornis-render-core",
+ "ornis-wasm2gpu-testkit",
+ "serde",
+ "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-recording"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "mp4",
+ "openh264",
+ "ornis-render-core",
+ "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-shaders"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "naga",
+ "ornis-core",
+ "ornis-gpu-openpbr",
+ "ornis-gpu-pbr",
+ "ornis-gpu-shader",
+ "ornis-render-core",
+ "ornis-render-particles",
+ "ornis-render-postfx",
+ "ornis-render-sky",
+ "ornis-render-textures",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-shadows"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "ornis-assets",
+ "ornis-core",
+ "ornis-gpu-pbr",
+ "ornis-texture",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-sky"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "ornis-assets",
+ "ornis-core",
+ "ornis-render-core",
+ "ornis-texture",
+ "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-textures"
+version = "0.1.0"
+dependencies = [
+ "ornis-assets",
+ "ornis-render-core",
+ "ornis-texture",
  "thiserror 2.0.27",
  "wgpu",
 ]

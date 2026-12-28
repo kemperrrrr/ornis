@@ -23,7 +23,6 @@ use ornis_animation::SkinningMode;
 use ornis_assets::scene::LightDesc;
 use ornis_core::Entity;
 use ornis_core::material::{OPENPBR_MATERIAL_SIZE, OpenPBRMaterial};
-use ornis_macros::WgslStruct;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -53,7 +52,7 @@ mod normal_map_gpu;
 mod occlusion;
 pub(crate) mod outline;
 mod post;
-mod shadow_atlas;
+use ornis_render_shadows::shadow_atlas;
 mod shadows;
 mod sky;
 mod sky_draw;
@@ -62,16 +61,18 @@ pub(crate) mod test_util;
 mod triangle_cull;
 mod window_view;
 
-pub(crate) use aa::{AaPipelines, AaState, AaUniform};
+pub(crate) use aa::{AaPipelines, AaState};
 /// Anti-aliasing pass inputs (re-exported for pass authors; see
 /// [`TaaInputs`]).
 pub use aa::{EdgeInputs, TaaInputs};
+pub(crate) use ao::AoPipelines;
 /// AO pass inputs (re-exported for pass authors; see [`AoRawInputs`]).
 pub use ao::{AoBlurInputs, AoRawInputs};
-pub(crate) use ao::{AoPipelines, AoUniform};
 pub use buffers::{InstanceData, MaterialIdx, PerObjectGpu};
 pub use clusters::ClusterLightStats;
-pub(crate) use clusters::{ClusterParams, ClusterSpan, ClusteredLights};
+#[cfg(test)]
+pub(crate) use clusters::ClusterSpan;
+pub(crate) use clusters::{ClusterParams, ClusteredLights};
 // Cluster-assignment reference, heat ramp mirror and readback selector for
 // the GPU parity gates (test-only, like the extraction culler's CPU mirror).
 #[cfg(test)]
@@ -118,8 +119,8 @@ pub use meshes::{
     upload_skinned_mesh, upload_vertex_rows,
 };
 pub(crate) use post::ColorGradingPass;
+pub(crate) use post::FogPipeline;
 pub use post::{BloomPass, CompositeInputs, CompositePass, CompositeResources, FogInputs};
-pub(crate) use post::{BloomUniform, FogPipeline, FogUniform};
 pub use shadows::{
     CSM_CASCADES, CSM_SPLIT_LAMBDA, POINT_SHADOW_CUBES, SHADOW_CUBE_NEAR, SHADOW_CUBE_SIZE,
     SHADOW_LAYERS, SHADOW_ORTHO_HALF, SHADOW_SIZE, shadow_fit_for_bounds,
@@ -226,26 +227,7 @@ pub(crate) fn draw_level_args(
     }
 }
 
-/// Frame-global camera uniform (binding shared by every pass).
-///
-/// The WGSL `Camera` declaration is generated from this layout
-/// ([`CameraUniform::WGSL_SOURCE`]); the field list here is the single source
-/// of truth for the buffer layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
-#[wgsl(name = "Camera")]
-pub struct CameraUniform {
-    /// View-projection matrix of the frame being rendered (jittered in TAA).
-    pub view_proj: [[f32; 4]; 4],
-    /// Its inverse: reconstructs world position from depth in the lighting pass.
-    pub inv_view_proj: [[f32; 4]; 4],
-    /// World-space eye position (`w` = 1) for specular falloff.
-    pub camera_pos: [f32; 4],
-    /// Previous frame's view-projection matrix (jittered in TAA): paired
-    /// with the previous object transform to write the G-buffer motion
-    /// vector, including camera motion.
-    pub previous_view_proj: [[f32; 4]; 4],
-}
+pub use ornis_render_core::CameraUniform;
 
 /// Native MSAA sample count: 4x multisampled color/depth with resolve into
 /// the presented/observed texture.
@@ -266,7 +248,7 @@ pub struct CameraUniform {
 ///   count for its geometry layers (sampling the single-sample resolves
 ///   owned here — see [`Renderer3D::forward_resolve_view`]): every
 ///   pipeline's `multisample.count` matches its attachments.
-pub const MSAA_SAMPLE_COUNT: u32 = 4;
+pub use ornis_render_core::MSAA_SAMPLE_COUNT;
 
 /// Single-sample count: the default everywhere (headless gates, plan pool,
 /// shadow maps, fullscreen passes) and the documented fallback when the
@@ -282,7 +264,7 @@ pub const SINGLE_SAMPLE_COUNT: u32 = 1;
 /// becomes a hard white pixel and a walking normal quantizes into a
 /// whole-body flicker. The composite still tonemaps once into the
 /// swapchain.
-pub const DEFERRED_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub use ornis_render_core::DEFERRED_HDR_FORMAT;
 
 /// Clamps a requested sample count to the supported set (`{1, 4}`):
 /// [`MSAA_SAMPLE_COUNT`] passes through, anything else (including 0, 2, 8)
@@ -369,7 +351,8 @@ pub fn negotiate_sample_count(adapter: &wgpu::Adapter, requested: u32) -> u32 {
 /// Components in an RGB / xyz triple.
 const VEC3_COMPONENTS: usize = 3;
 
-/// Midpoint / half-extent scale.
+/// Midpoint / half-extent scale (used by renderer tests).
+#[cfg(test)]
 const HALF: f32 = 0.5;
 
 /// Indices per triangle.
