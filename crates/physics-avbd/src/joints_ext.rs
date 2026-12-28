@@ -53,9 +53,26 @@ impl AvbdEngine {
     /// Refresh gear angle memory once per step (see `gear_mem`): store the
     /// current raw side coordinates so `gear_sides` can unwrap continuity
     /// across PI crossings for the whole step.
+    ///
+    /// Called at the end of a CPU step (and after a post-solver pose
+    /// projection on a device step) so the stored phase is the next step's
+    /// step-start reference; a device step updates the same pair in the packed
+    /// scene with `cs_main_scene_gear_phase` and applies it on readback.
     pub(super) fn update_gear_mem(&mut self) {
         for gi in 0..self.joints.len() {
             self.update_one_gear_mem(gi);
+        }
+    }
+
+    /// Initialize phase memory for gears that have none yet (first step or a
+    /// gear added between steps), leaving already-refreshed memory untouched.
+    pub(super) fn init_missing_gear_mem(&mut self) {
+        for gi in 0..self.joints.len() {
+            if matches!(self.joints[gi].kind, AvbdJointKind::Gear)
+                && self.joints[gi].gear_mem.is_none()
+            {
+                self.update_one_gear_mem(gi);
+            }
         }
     }
 

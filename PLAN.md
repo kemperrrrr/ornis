@@ -1780,9 +1780,11 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   нормаль push-only, анизотропное трение (эллиптический конус на
   упакованном `t1`-фрейме) и rolling/torsion-пары; все 11 типов суставов
   (Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring/Wheel/Motor/SixDof/
-  Gear; лимиты и моторы на устройстве, у Gear фаза обновляется на хосте
-  раз за шаг, ряд и dual — на устройстве); `gpu_scene_supported()`
-  принимает любой тип сустава. Оба dual-update на устройстве:
+  Gear; лимиты и моторы на устройстве, у Gear ряд, dual и фаза
+  обновляются на устройстве: `cs_main_scene_gear_phase` в той же
+  submission, readback применяет фазу в `gear_mem`, при CPU-фолбэке фаза
+  считается на CPU); `gpu_scene_supported()` принимает любой тип сустава.
+  Оба dual-update на устройстве:
   `cs_main_scene_dual` — контакты и суставы одним диспатчем над
   `max(pairs, joints)` полосами. Device-resident loop всего `ITERS`-шага
   (#296): все colours, оба dual'а и все итерации кодируются в одну

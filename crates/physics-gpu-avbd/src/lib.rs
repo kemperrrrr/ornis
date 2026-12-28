@@ -30,14 +30,15 @@ pub mod runtime;
 
 #[cfg(feature = "gpu")]
 pub use avbd::{
-    AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_SCENE_DUAL_ENTRY, AVBD_STUB_ENTRY,
-    GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BOOL_THRESHOLD,
-    GpuAvbdColorInput, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneId,
-    GpuAvbdSceneInput, GpuAvbdStagedInput, GpuAvbdSystem, GpuStepProfile, GpuSweepProfile,
-    MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
-    avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl,
-    avbd_scene_dual_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
-    avbd_stamp_angular_row_cpu, avbd_stamp_row_cpu, avbd_stub_wgsl,
+    AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_SCENE_DUAL_ENTRY, AVBD_SCENE_GEAR_PHASE_ENTRY,
+    AVBD_STUB_ENTRY, GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE,
+    GPU_BOOL_THRESHOLD, GpuAvbdColorInput, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose,
+    GpuAvbdRow, GpuAvbdSceneId, GpuAvbdSceneInput, GpuAvbdStagedInput, GpuAvbdSystem,
+    GpuStepProfile, GpuSweepProfile, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver,
+    WgpuAvbdSolver, avbd_diag_solve_cpu, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu,
+    avbd_multi_wgsl, avbd_row_wgsl, avbd_scene_dual_wgsl, avbd_scene_gear_phase_wgsl,
+    avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_angular_row_cpu,
+    avbd_stamp_row_cpu, avbd_stub_wgsl,
 };
 #[cfg(feature = "gpu")]
 pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
