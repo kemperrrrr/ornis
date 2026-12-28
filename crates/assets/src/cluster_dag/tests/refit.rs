@@ -520,22 +520,24 @@ fn posed_lods_follow_the_pose() {
         "a turned joint moves some posed parent sphere"
     );
     // A rigid turn preserves distances, so the errors can match
-    // the bind ones; a stretched and shifted joint cannot. (The
-    // shift matters: the grid is flat, so a purely in-plane stretch
-    // keeps every deviation at zero.)
-    let mut stretched = case.palette.clone();
-    stretched[1][0][1] *= 2.0;
-    stretched[1][3][2] += 1.0;
-    let skin = case.skin();
-    let scaled = case
+    // the bind ones. A blended pose bends the surface itself —
+    // the single-joint grid above only transforms affinely, flat
+    // to flat, keeping every deviation at zero — so its errors
+    // cannot match.
+    let blended = blend_grid();
+    let skin = blended.skin();
+    let posed_blend = blended
         .dag
-        .posed_lods(&case.positions, &skin, &stretched)
-        .expect("the stretched pose is valid");
+        .posed_lods(&blended.positions, &skin, &blended.palette)
+        .expect("the blended pose inputs are valid");
     assert!(
-        scaled.iter().zip(bind).any(|(got, want)| {
-            got.parent.error.is_finite() && got.parent.error != want.parent.error
-        }),
-        "a stretched joint changes some posed parent error"
+        posed_blend
+            .iter()
+            .zip(blended.dag.lods())
+            .any(|(got, want)| {
+                got.parent.error.is_finite() && got.parent.error != want.parent.error
+            }),
+        "a blended pose changes some posed parent error"
     );
 }
 
