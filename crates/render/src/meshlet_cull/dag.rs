@@ -10,7 +10,7 @@
 //! (the renderer culls only the first level through meshlets), so a mesh
 //! of one level sends every instance through the DAG.
 
-use ornis_assets::cluster_dag::{ClusterDag, GpuBvh};
+use ornis_assets::cluster_dag::{ClusterDag, ClusterLod, DagSkin, GpuBvh, JointMatrix};
 use ornis_assets::meshlets::MeshletSet;
 use wgpu::util::DeviceExt;
 
@@ -71,6 +71,23 @@ pub fn cluster_dag_meshlets(dag: &ClusterDag, levels: usize) -> Option<MeshletSe
 
 impl MeshletGeometry {
     /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
+    /// levels)` with the LOD records `words` after the bounds and the
+    /// hierarchy `bvh`: the shared tail of the bind and posed uploads.
+    fn upload_cluster_dag(
+        device: &wgpu::Device,
+        dag: &ClusterDag,
+        levels: usize,
+        words: Vec<f32>,
+        bvh: &GpuBvh,
+    ) -> Option<(Self, MeshletSet)> {
+        let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
+        meshlet_count(&set)?;
+        let mut geometry = Self::upload(device, &set, &words)?;
+        geometry.tree = DagTree::upload(device, bvh);
+        Some((geometry, set))
+    }
+
+    /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
     /// levels)` with their LOD records (`ClusterDag::gpu_lods`) after the
     /// bounds: the kernel then keeps a pair only when the instance's LOD
     /// cut for the view's eye ([`super::MeshletView::lod_scale`]) holds
@@ -85,11 +102,30 @@ impl MeshletGeometry {
         dag: &ClusterDag,
         levels: usize,
     ) -> Option<(Self, MeshletSet)> {
-        let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
-        meshlet_count(&set)?;
-        let mut geometry = Self::upload(device, &set, &dag.gpu_lods())?;
-        geometry.tree = DagTree::upload(device, &dag.gpu_bvh());
-        Some((geometry, set))
+        Self::upload_cluster_dag(device, dag, levels, dag.gpu_lods(), &dag.gpu_bvh())
+    }
+
+    /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
+    /// levels)` with posed LOD records and hierarchy (`posed_lods`
+    /// under `palette`, `posed_gpu_bvh` over them): one pose, refit on the CPU and
+    /// uploaded whole, so the kernel's selection follows the pose. The
+    /// indices and vertices stay the bind ones (skinning happens in the
+    /// vertex stage). [`None`] where [`Self::of_cluster_dag`] gives
+    /// none or the pose inputs fail closed.
+    // qual:allow(srp, max_parameters=6) reason: "the device, the DAG and its level count upload the bind data; positions, skin and palette are the one pose, refit in one call"
+    #[must_use]
+    pub fn of_cluster_dag_posed(
+        device: &wgpu::Device,
+        dag: &ClusterDag,
+        levels: usize,
+        positions: &[[f32; 3]],
+        skin: &DagSkin<'_>,
+        palette: &[JointMatrix],
+    ) -> Option<(Self, MeshletSet)> {
+        let posed = dag.posed_lods(positions, skin, palette)?;
+        let words: Vec<f32> = posed.iter().flat_map(ClusterLod::gpu_record).collect();
+        let bvh = dag.posed_gpu_bvh(&posed)?;
+        Self::upload_cluster_dag(device, dag, levels, words, &bvh)
     }
 
     /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,

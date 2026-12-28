@@ -101,9 +101,9 @@
 //! ([`ClusterDag::posed_spheres`](crate::cluster_dag::ClusterDag::posed_spheres),
 //! [`ClusterDag::posed_bvh_spheres`](crate::cluster_dag::ClusterDag::posed_bvh_spheres),
 //! `refit.rs`): per joint, the bind box of the cluster's influenced
-//! vertices, transformed and unioned. Only geometry refits — LOD errors
-//! and walk skipping stay bind-pose quantities, so posed selection is a
-//! later step, not claimed here.
+//! vertices, transformed and unioned. The posed LOD errors (and the
+//! hierarchy's posed LOD spheres) refit in `refit::errors`, so LOD
+//! selection follows the pose ([`ClusterDag::posed_lods`](crate::cluster_dag::ClusterDag::posed_lods)).
 
 use std::ops::Range;
 
@@ -212,6 +212,13 @@ pub struct ClusterDag {
     pub(crate) clusters: MeshletSet,
     /// The LOD bounds of each cluster of [`Self::clusters`].
     pub(crate) lods: Vec<ClusterLod>,
+    /// The simplification group that produced each cluster, parallel
+    /// to `lods`: `u32::MAX` for level-0 clusters.
+    pub(crate) producer: Vec<u32>,
+    /// The simplification group that simplified each cluster (its
+    /// parent), parallel to `lods`: `u32::MAX` for roots — clusters
+    /// no group simplified.
+    pub(crate) parent_group: Vec<u32>,
     /// The hierarchy over the groups (see `cluster_dag::bvh`).
     pub(crate) bvh: DagBvh,
 }
@@ -322,6 +329,8 @@ impl ClusterDag {
         };
         dag.clusters.levels.push(leaves.clone());
         dag.lods = dag.clusters.meshlets.iter().map(ClusterLod::leaf).collect();
+        dag.producer = vec![u32::MAX; dag.lods.len()];
+        dag.parent_group = vec![u32::MAX; dag.lods.len()];
         if let Some(trace) = trace.as_deref_mut() {
             trace.leaves = leaves.clone();
         }
@@ -406,10 +415,23 @@ impl ClusterDag {
         for members in groups {
             let first_output = self.clusters.meshlets.len() as u32;
             if self.reduce(source, &locked, &members) {
+                let outputs = first_output..self.clusters.meshlets.len() as u32;
+                if let Ok(group) = u32::try_from(simplified.len()) {
+                    let fresh = outputs.len();
+                    self.producer.extend(std::iter::repeat_n(u32::MAX, fresh));
+                    self.parent_group
+                        .extend(std::iter::repeat_n(u32::MAX, fresh));
+                    for &member in &members {
+                        self.parent_group[member as usize] = group;
+                    }
+                    for cluster in outputs.clone() {
+                        self.producer[cluster as usize] = group;
+                    }
+                }
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.reductions.push(DagReduction {
                         inputs: members.clone(),
-                        outputs: first_output..self.clusters.meshlets.len() as u32,
+                        outputs,
                     });
                 }
                 simplified.push(SimplifiedGroup { level, members });

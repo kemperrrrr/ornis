@@ -3,7 +3,7 @@
 //! cluster, in cluster order, and the walk's records of the hierarchy
 //! ([`GpuBvh`]).
 
-use super::{BvhChildren, BvhNode, ClusterDag, ClusterLod, LodSphere};
+use super::{BvhChildren, BvhNode, ClusterDag, ClusterLod, LodSphere, PosedSphere};
 
 /// `f32` words of one cluster's record: the own sphere's centre and
 /// radius, the parent sphere's centre and radius, the own error, the
@@ -81,22 +81,29 @@ impl ClusterLod {
     }
 }
 
+/// The GPU node record of `lod` over the bound (`center`, `radius`):
+/// what the walk binds per node (see [`GPU_NODE_WORDS`]).
+fn node_record(lod: &LodSphere, center: [f32; 3], radius: f32) -> [f32; GPU_NODE_WORDS] {
+    let words = lod
+        .center
+        .into_iter()
+        .chain([lod.radius])
+        .chain(center)
+        .chain([radius, gpu_error(lod.error)])
+        .chain(NODE_PADDING);
+    let mut record = [0.0; GPU_NODE_WORDS];
+    record
+        .iter_mut()
+        .zip(words)
+        .for_each(|(slot, word)| *slot = word);
+    record
+}
+
 impl BvhNode {
     /// The GPU record of this node (see [`GPU_NODE_WORDS`]).
     #[must_use]
     pub fn gpu_record(&self) -> [f32; GPU_NODE_WORDS] {
-        let [x, y, z] = self.lod.center;
-        let [bx, by, bz] = self.center;
-        let words = [x, y, z, self.lod.radius, bx, by, bz, self.radius]
-            .into_iter()
-            .chain([gpu_error(self.lod.error)])
-            .chain(NODE_PADDING);
-        let mut record = [0.0; GPU_NODE_WORDS];
-        record
-            .iter_mut()
-            .zip(words)
-            .for_each(|(slot, word)| *slot = word);
-        record
+        node_record(&self.lod, self.center, self.radius)
     }
 
     /// The GPU link of this node (see [`GPU_LINK_WORDS`]), the members of
@@ -118,6 +125,38 @@ impl ClusterDag {
     #[must_use]
     pub fn gpu_lods(&self) -> Vec<f32> {
         self.lods.iter().flat_map(ClusterLod::gpu_record).collect()
+    }
+
+    /// The hierarchy as the GPU walk binds it over the clusters'
+    /// posed bounds `posed` (see [`GpuBvh`] and [`Self::posed_lods`]):
+    /// the nodes' LOD spheres and bounds refit from `posed`, the links
+    /// and widths unchanged. [`None`] when the posed bounds fail
+    /// closed (the conditions of [`Self::posed_bvh_spheres_from`]).
+    #[must_use]
+    pub fn posed_gpu_bvh(&self, posed: &[ClusterLod]) -> Option<GpuBvh> {
+        let spheres: Vec<PosedSphere> = posed
+            .iter()
+            .map(|lod| PosedSphere {
+                center: lod.own.center,
+                radius: lod.own.radius,
+            })
+            .collect();
+        let bounds = self.posed_bvh_spheres_from(&spheres)?;
+        let lods = super::refit::errors::posed_node_lods(self, posed);
+        let nodes: Vec<f32> = self
+            .bvh
+            .nodes
+            .iter()
+            .zip(&lods)
+            .zip(&bounds)
+            .flat_map(|((_, lod), bound)| node_record(lod, bound.center, bound.radius))
+            .collect();
+        let bind = self.gpu_bvh();
+        Some(GpuBvh {
+            nodes,
+            tree: bind.tree,
+            widths: bind.widths,
+        })
     }
 
     /// The hierarchy as the GPU walk binds it (see [`GpuBvh`]).

@@ -1630,6 +1630,10 @@ mod indirect_lod_gpu;
 mod meshlet_dag_gpu;
 
 #[cfg(test)]
+#[path = "../meshlet_dag_posed_gpu.rs"]
+mod meshlet_dag_posed_gpu;
+
+#[cfg(test)]
 #[path = "../mannequin_dag_gpu.rs"]
 mod mannequin_dag_gpu;
 

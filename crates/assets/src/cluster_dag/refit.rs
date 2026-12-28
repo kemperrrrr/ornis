@@ -21,11 +21,13 @@
 //! finiteness, sign and a positive sum), so normalizing is the caller's
 //! side of the contract.
 //!
-//! Only geometry is refit: the clusters' LOD errors and the hierarchy's
-//! walk skipping stay bind-pose quantities, so no posed LOD selection
-//! is claimed here.
+//! The posed LOD errors and hierarchy LOD spheres are refit in
+//! [`errors`] (the same largest-distance quantity in posed space), so
+//! LOD selection follows the pose; this module refits the bounds.
 
 use std::collections::BTreeMap;
+
+pub(super) mod errors;
 
 use super::reduce::merge;
 use super::{BvhChildren, ClusterDag, DagSkin, LodSphere};
@@ -42,6 +44,13 @@ const PAD: f32 = 1.0 / 4096.0;
 /// 0 at or below `1e-6`, so at or below it (or at a non-finite sum) the
 /// refit fails closed rather than bound a pose it did not model.
 const MIN_WEIGHT_SUM: f32 = 1.0e-6;
+
+/// One vertex's weight sum, kept when the runtime skinning normalizes
+/// by it: finite and above [`MIN_WEIGHT_SUM`].
+fn usable_sum<const LANES: usize>(weights: &[f32; LANES]) -> Option<f32> {
+    let sum: f32 = weights.iter().sum();
+    (sum.is_finite() && sum > MIN_WEIGHT_SUM).then_some(sum)
+}
 
 /// One joint's pose matrix, column-major like the skinning palette:
 /// skinning a point `p` by it is
@@ -227,10 +236,10 @@ impl ClusterDag {
         let finite_positions = positions
             .iter()
             .all(|position| position.iter().all(|lane| lane.is_finite()));
-        let sums_ok = skin.weights.iter().all(|weights| {
-            let sum: f32 = weights.iter().sum();
-            sum.is_finite() && sum > MIN_WEIGHT_SUM
-        });
+        let sums_ok = skin
+            .weights
+            .iter()
+            .all(|weights| usable_sum(weights).is_some());
         if !skin.valid(positions.len()) || !finite_positions || !sums_ok {
             return None;
         }
@@ -283,7 +292,7 @@ impl ClusterDag {
     /// spheres are untouched: walk skipping stays bind-pose (see the
     /// module docs). [`None`] when [`Self::posed_spheres`] is, or when
     /// a merged node sphere overflows to non-finite bounds.
-    // qual:api — public refit; the animated (posed) culling of #385 consumes it in a later step.
+    // qual:api — public refit; the posed GPU records of #385 build on `posed_bvh_spheres_from`.
     #[must_use]
     pub fn posed_bvh_spheres(
         &self,
