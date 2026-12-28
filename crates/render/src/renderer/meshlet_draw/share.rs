@@ -95,12 +95,16 @@ impl Renderer3D {
     /// [`arm_sphere_meshlet_culling`](Self::arm_sphere_meshlet_culling)
     /// at radius 1.0 (the placeholder sphere's), but the DAG's indices
     /// stream through a pool of `budget_bytes` instead of uploading
-    /// whole. On success returns the DAG and its flat index stream
+    /// whole. On success returns the DAG, its flat index stream
     /// (the [`meshlet_indices`] of its meshlets at the mesh's levels)
-    /// — the host drives the pool from them per frame
-    /// ([`Self::load_shared_cluster`] under a `ResidencyTracker`);
-    /// [`None`] when the DAG was refused (the culling stays armed, as
-    /// for the whole upload).
+    /// and each cluster's word range in that stream (first word,
+    /// word count, in cluster order) — the host drives the pool from
+    /// them per frame ([`Self::load_shared_cluster`] under a
+    /// `ResidencyTracker`, or [`Self::load_shared_cluster_words`]
+    /// when the words come from a non-resident source such as a
+    /// [`PayloadSource`](ornis_assets::cluster_dag::PayloadSource)
+    /// file); [`None`] when the DAG was refused (the culling stays
+    /// armed, as for the whole upload).
     pub fn arm_sphere_paged_meshlet_culling(
         &self,
         device: &wgpu::Device,
@@ -108,7 +112,7 @@ impl Renderer3D {
         sectors: u32,
         stacks: u32,
         budget_bytes: u64,
-    ) -> Option<(ClusterDag, Vec<u32>)> {
+    ) -> Option<(ClusterDag, Vec<u32>, Vec<(u32, u32)>)> {
         self.set_indirect_draw(true);
         self.set_meshlet_culling(true);
         let dag = sphere_cluster_dag(1.0, sectors, stacks);
@@ -116,7 +120,17 @@ impl Renderer3D {
             .then(|| {
                 let levels = mesh.lods.len().max(1);
                 let set = cluster_dag_meshlets(&dag, levels)?;
-                Some((dag, meshlet_indices(&set)))
+                let ranges = set
+                    .meshlets
+                    .iter()
+                    .map(|meshlet| {
+                        (
+                            meshlet.triangle_offset * TRIANGLE_CORNERS,
+                            meshlet.triangle_count * TRIANGLE_CORNERS,
+                        )
+                    })
+                    .collect();
+                Some((dag, meshlet_indices(&set), ranges))
             })?
     }
 
@@ -263,6 +277,47 @@ impl Renderer3D {
         flat_indices: &[u32],
         cluster: u32,
     ) -> bool {
+        let Some((start, count)) = self.shared_cluster_range(cluster) else {
+            return false;
+        };
+        let Some(words) = flat_indices.get(start..start + count) else {
+            return false;
+        };
+        self.load_cluster_words(queue, cluster, words)
+    }
+
+    /// [`Self::load_shared_cluster`] with the cluster's words already
+    /// sourced: a host whose flat stream is not resident (a
+    /// [`PayloadSource`](ornis_assets::cluster_dag::PayloadSource)
+    /// file, say) reads the cluster's range itself and hands the
+    /// words here. Whether the cluster is resident afterwards, as
+    /// for [`Self::load_shared_cluster`]; `false` also when `words`
+    /// is not the cluster's word count.
+    pub fn load_shared_cluster_words(
+        &self,
+        queue: &wgpu::Queue,
+        cluster: u32,
+        words: &[u32],
+    ) -> bool {
+        self.load_cluster_words(queue, cluster, words)
+    }
+
+    /// The word range (first word, word count) of `cluster` in the
+    /// shared set's flat index stream, or [`None`] when nothing is
+    /// shared or the cluster is outside the set.
+    fn shared_cluster_range(&self, cluster: u32) -> Option<(usize, usize)> {
+        let state = self.meshlet_state();
+        let meshlet = state.shared.as_ref()?.set.meshlets.get(cluster as usize)?;
+        let start = meshlet.triangle_offset as usize * TRIANGLE_CORNERS as usize;
+        let count = meshlet.triangle_count as usize * TRIANGLE_CORNERS as usize;
+        Some((start, count))
+    }
+
+    /// Loads `cluster`'s `words` into its pool slot and patches its
+    /// draw template (the shared core of
+    /// [`Self::load_shared_cluster`] and
+    /// [`Self::load_shared_cluster_words`]).
+    fn load_cluster_words(&self, queue: &wgpu::Queue, cluster: u32, words: &[u32]) -> bool {
         let mut state = self.meshlet_state();
         let Some(shared) = state.shared.as_mut() else {
             return false;
@@ -270,11 +325,10 @@ impl Renderer3D {
         let Some(meshlet) = shared.set.meshlets.get(cluster as usize) else {
             return false;
         };
-        let start = meshlet.triangle_offset as usize * TRIANGLE_CORNERS as usize;
         let count = meshlet.triangle_count as usize * TRIANGLE_CORNERS as usize;
-        let Some(words) = flat_indices.get(start..start + count) else {
+        if words.len() != count {
             return false;
-        };
+        }
         let Ok(word_count) = u32::try_from(count) else {
             return false;
         };

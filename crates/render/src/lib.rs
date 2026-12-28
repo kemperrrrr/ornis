@@ -348,7 +348,9 @@ pub use msaa_edge::{DeferredSample, SampleCoverage, shade_mask, shade_mask_for};
 /// The cluster DAG's residency surface (#385): hosts driving a paged
 /// pool (`Renderer3D::arm_sphere_paged_meshlet_culling`) track the
 /// frame's demand with it.
-pub use ornis_assets::cluster_dag::{ClusterDag, DagView, ResidencyTracker, demand};
+pub use ornis_assets::cluster_dag::{
+    ClusterDag, DagView, PayloadSource, ResidencyTracker, demand,
+};
 pub use ornis_core::{OPENPBR_MATERIAL_SIZE, OPENPBR_MATERIAL_VEC4_COUNT, OpenPBRMaterial};
 /// Unified explicit-ordering edge error (Phase A, audit §4.2); the same type
 /// `ornis_core` re-exports for systems.
@@ -356,11 +358,13 @@ pub use ornis_schedule::OrderError;
 pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use render_backend::{
     CULL_DEBUG_ENV, DEBUG_DRAW_ENV, DETAIL_CULLING_ENV, FRAME_CULLING_ENV, LOD_ENV,
-    MESHLET_CULLING_ENV, MESHLET_POOL_ENV, NO_VSYNC_ENV, RenderBackend, RenderBackendConfig,
+    MESHLET_CULLING_ENV, MESHLET_POOL_ENV, MESHLET_POOL_FILE_ENV, NO_VSYNC_ENV, RenderBackend,
+    RenderBackendConfig,
     RenderContext, create_render_backend, cull_debug_for, cull_debug_from_env, debug_draw_for,
     debug_draw_from_env, detail_culling_for, detail_culling_from_env, frame_culling_for,
     frame_culling_from_env, lod_selection_for, lod_selection_from_env, meshlet_culling_for,
-    meshlet_culling_from_env, meshlet_pool_for, meshlet_pool_from_env, present_mode_for,
+    meshlet_culling_from_env, meshlet_pool_file_for, meshlet_pool_file_from_env, meshlet_pool_for,
+    meshlet_pool_from_env, present_mode_for,
     surface_present_mode,
 };
 pub use renderer::{

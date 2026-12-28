@@ -33,6 +33,15 @@
 //! residency-aware selection is a later step), never a silent hole.
 //! The plan is a recipe: execute `evict` first (frees pool slots), then
 //! `load` (`update` already counts them resident).
+//!
+//! ## Payloads
+//!
+//! Loading a cluster reads its slice of the DAG's flat index stream
+//! (words `3 * triangle_offset`, `3 * triangle_count` per cluster):
+//! [`PayloadSource`] is that stream's home — resident in RAM, or a
+//! stream file read by range on demand, so a DAG larger than RAM
+//! still streams through the pool. A host that cannot source a
+//! demanded cluster falls back whole, as for `unmet` above.
 
 use std::collections::BTreeSet;
 
@@ -96,6 +105,97 @@ pub fn demand(dag: &ClusterDag, views: &[DagView]) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Where a DAG's flat cluster index stream lives host-side: the
+/// payloads a paged pool loads on demand, one cluster at a time by
+/// word range. [`Memory`](PayloadSource::Memory) keeps the whole
+/// stream resident; the file source reads each demanded range from a
+/// stream file (little-endian `u32` words, as
+/// [`write_file`](PayloadSource::write_file) writes them) so the
+/// stream itself need not fit in RAM.
+#[derive(Debug)]
+pub enum PayloadSource {
+    /// The whole flat stream, resident.
+    Memory(Vec<u32>),
+    /// A stream file read by word range on demand. Unavailable on
+    /// wasm32 (no filesystem behind the viewport there).
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::sync::Mutex<std::fs::File>),
+}
+
+impl PayloadSource {
+    /// A source holding `words` resident.
+    #[must_use]
+    pub fn memory(words: Vec<u32>) -> Self {
+        Self::Memory(words)
+    }
+
+    /// Opens the stream file at `path` for reads by word range.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_file(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self::File(std::sync::Mutex::new(std::fs::File::open(path)?)))
+    }
+
+    /// Writes `words` as a stream file at `path` (little-endian
+    /// `u32`s, creating or truncating), for
+    /// [`open_file`](Self::open_file).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_file(path: &std::path::Path, words: &[u32]) -> std::io::Result<()> {
+        let bytes: Vec<u8> = words.iter().flat_map(u32::to_le_bytes).collect();
+        std::fs::write(path, bytes)
+    }
+
+    /// Words in the stream, whole words only (`0` for an unreadable
+    /// file).
+    #[must_use]
+    pub fn word_count(&self) -> usize {
+        match self {
+            Self::Memory(words) => words.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(file) => {
+                let file = file.lock().unwrap_or_else(|e| e.into_inner());
+                file.metadata().map_or(0, |m| {
+                    usize::try_from(m.len() / 4).unwrap_or(usize::MAX)
+                })
+            }
+        }
+    }
+
+    /// The `count` words at `start`, or [`None`] outside the stream.
+    #[must_use]
+    pub fn words(&self, start: usize, count: usize) -> Option<Vec<u32>> {
+        let end = start.checked_add(count)?;
+        if end > self.word_count() {
+            return None;
+        }
+        match self {
+            Self::Memory(words) => words.get(start..end).map(<[u32]>::to_vec),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::File(file) => Self::file_words(file, start, count),
+        }
+    }
+
+    /// Reads one word range from the stream file (see
+    /// [`words`](Self::words)).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn file_words(
+        file: &std::sync::Mutex<std::fs::File>,
+        start: usize,
+        count: usize,
+    ) -> Option<Vec<u32>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+        file.seek(SeekFrom::Start((start * 4) as u64)).ok()?;
+        let mut bytes = vec![0u8; count * 4];
+        file.read_exact(&mut bytes).ok()?;
+        Some(
+            bytes
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+        )
+    }
 }
 
 /// What one [`ResidencyTracker::update`] decided: clusters to make

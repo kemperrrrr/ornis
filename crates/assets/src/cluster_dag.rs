@@ -130,7 +130,8 @@ pub use input::{DagAttributes, DagSkin};
 pub use provenance::{DagProvenance, DagReduction};
 pub use refit::{JointMatrix, PosedSphere};
 pub use residency::{
-    DEMAND_MARGIN, ResidencyPlan, ResidencyTracker, demand, payload_bytes, total_payload_bytes,
+    DEMAND_MARGIN, PayloadSource, ResidencyPlan, ResidencyTracker, demand, payload_bytes,
+    total_payload_bytes,
 };
 pub use select::DagView;
 

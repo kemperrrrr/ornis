@@ -196,6 +196,51 @@ fn tracker_follows_a_shifting_demand() {
 }
 
 #[test]
+fn memory_source_serves_word_ranges() {
+    let source = PayloadSource::memory(vec![10, 11, 12, 13]);
+    assert_eq!(source.word_count(), 4);
+    assert_eq!(source.words(1, 2).as_deref(), Some(&[11, 12][..]));
+    assert_eq!(source.words(4, 0), Some(Vec::new()));
+    assert_eq!(source.words(3, 2), None, "past the end");
+    assert_eq!(source.words(usize::MAX, 1), None, "the range overflows");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_source_round_trips_word_ranges() {
+    let words: Vec<u32> = (0..100).map(|i| i * 7 + 1).collect();
+    let path = std::env::temp_dir().join(format!(
+        "ornis-payload-{}-roundtrip.bin",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    PayloadSource::write_file(&path, &words).expect("the stream file writes");
+    let source = PayloadSource::open_file(&path).expect("the stream file opens");
+    assert_eq!(source.word_count(), words.len());
+    assert_eq!(source.words(10, 5).as_deref(), Some(&words[10..15]));
+    assert_eq!(source.words(99, 1).as_deref(), Some(&words[99..100]));
+    assert_eq!(source.words(100, 1), None, "past the end");
+    assert_eq!(source.words(0, 101), None, "past the end");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_source_counts_whole_words_only() {
+    let path = std::env::temp_dir().join(format!(
+        "ornis-payload-{}-ragged.bin",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, [1u8, 2, 3, 4, 5, 6]).expect("the ragged file writes");
+    let source = PayloadSource::open_file(&path).expect("the ragged file opens");
+    assert_eq!(source.word_count(), 1, "whole words only");
+    assert_eq!(source.words(0, 1), Some(vec![0x0403_0201]));
+    assert_eq!(source.words(1, 1), None);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn tracker_ignores_demand_outside_the_dag() {
     let dag = sphere_dag();
     let mut tracker = ResidencyTracker::new(total_payload_bytes(&dag));

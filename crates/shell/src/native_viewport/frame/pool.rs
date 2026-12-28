@@ -4,34 +4,87 @@
 //! prepared. Armed only by `ORNIS_MESHLET_POOL_BYTES` (see
 //! `ViewportFrame::arm_meshlet_culling`); any demand the pool cannot
 //! cover falls back to the whole DAG — never a stale slot.
+//!
+//! The flat index stream the clusters load from need not squat in
+//! RAM: `ORNIS_MESHLET_POOL_FILE` points the pool at a stream file
+//! read by range on demand ([`PayloadSource`]), written through on
+//! first arm when absent or stale-sized; any failure keeps the
+//! stream resident instead.
 
 use glam::{Mat4, Vec3};
-use ornis_render::{CLUSTER_LOD_THRESHOLD, DagView, ResidencyTracker, demand, meshlet_lod_scale};
+use ornis_render::{
+    CLUSTER_LOD_THRESHOLD, DagView, PayloadSource, ResidencyTracker, demand, meshlet_lod_scale,
+};
 
 use super::ViewportFrame;
 
-/// Host state of the paged pool: the sphere's DAG, its flat index
-/// stream, and the residency tracker under the env budget.
+/// Host state of the paged pool: the sphere's DAG, each cluster's
+/// word range in its flat index stream, the stream's source, and
+/// the residency tracker under the env budget.
 pub(super) struct PoolState {
     /// The DAG whose clusters the pool streams.
     dag: ornis_render::ClusterDag,
-    /// The DAG meshlets' flat index stream: loading a cluster slices
-    /// its range out of it.
-    flat: Vec<u32>,
+    /// Word range (first word, word count) of every cluster in the
+    /// flat stream, in cluster order.
+    ranges: Vec<(u32, u32)>,
+    /// Where the flat stream lives: resident, or read from disk by
+    /// range per load.
+    source: PayloadSource,
     /// The LRU tracker deciding loads and evictions per frame.
     tracker: ResidencyTracker,
 }
 
 impl PoolState {
-    /// A fresh pool state over `dag`/`flat` under `budget_bytes`: the
-    /// tracker starts empty, so the first frame loads its whole demand.
-    pub(super) fn new(dag: ornis_render::ClusterDag, flat: Vec<u32>, budget_bytes: u64) -> Self {
+    /// A fresh pool state over `dag`/`ranges`/`source` under
+    /// `budget_bytes`: the tracker starts empty, so the first frame
+    /// loads its whole demand.
+    pub(super) fn new(
+        dag: ornis_render::ClusterDag,
+        ranges: Vec<(u32, u32)>,
+        source: PayloadSource,
+        budget_bytes: u64,
+    ) -> Self {
         Self {
             dag,
-            flat,
+            ranges,
+            source,
             tracker: ResidencyTracker::new(budget_bytes),
         }
     }
+}
+
+/// The payload source for an armed pool: the env-named stream file
+/// when it opens (written through from `flat` on first arm) and
+/// holds exactly `flat`'s words, the resident stream otherwise.
+pub(super) fn pool_source(flat: Vec<u32>) -> PayloadSource {
+    let Some(path) = ornis_render::meshlet_pool_file_from_env() else {
+        return PayloadSource::memory(flat);
+    };
+    match pool_source_file(&path, &flat) {
+        Some(source) => source,
+        None => {
+            eprintln!(
+                "shell viewport: pool payload file {} unusable; keeping the stream in RAM",
+                path.display()
+            );
+            PayloadSource::memory(flat)
+        }
+    }
+}
+
+/// Opens the stream file at `path`, (re)writing it from `words`
+/// when missing or stale-sized; [`None`] on any failure, or when
+/// the file does not hold exactly `words`.
+fn pool_source_file(path: &std::path::Path, words: &[u32]) -> Option<PayloadSource> {
+    let fresh = PayloadSource::open_file(path)
+        .ok()
+        .filter(|source| source.word_count() == words.len());
+    if let Some(source) = fresh {
+        return Some(source);
+    }
+    PayloadSource::write_file(path, words).ok()?;
+    let source = PayloadSource::open_file(path).ok()?;
+    (source.word_count() == words.len()).then_some(source)
 }
 
 impl ViewportFrame {
@@ -90,9 +143,19 @@ impl ViewportFrame {
                 self.renderer.evict_shared_cluster(cluster);
             }
             for &cluster in &plan.load {
+                let Some(&(start, count)) = pool.ranges.get(cluster as usize) else {
+                    loaded = false;
+                    break;
+                };
+                let Some(words) =
+                    pool.source.words(start as usize, count as usize)
+                else {
+                    loaded = false;
+                    break;
+                };
                 if !self
                     .renderer
-                    .load_shared_cluster(&self.queue, &pool.flat, cluster)
+                    .load_shared_cluster_words(&self.queue, cluster, &words)
                     || !self.renderer.shared_cluster_resident(cluster)
                 {
                     loaded = false;
