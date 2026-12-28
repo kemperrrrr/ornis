@@ -235,24 +235,31 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
-      # TEMP-SRP-DIAG3 (remove before merge): SRP findings on touched files only.
-      - name: TEMP srp diag3
+      # TEMP-SRP-DIAG4 (remove before merge): SRP module JSON for errors.rs.
+      - name: TEMP srp diag4
         if: always()
         env:
           CARGO_TERM_COLOR: never
         run: |
           python3 - <<'PY' || true
-          import subprocess
+          import json, re, subprocess
           def show(msg):
-              print(f'::error title=srpdiag3::{msg}')
+              print(f'::error title=srpdiag4::{msg}')
           binary = 'third_party/rustqual/target/release/rustqual'
-          out = subprocess.run([binary, '--findings'], capture_output=True, text=True, timeout=1200)
-          touched = ('crates/assets/src/cluster_dag.rs', 'crates/assets/src/cluster_dag/refit/errors.rs', 'crates/assets/src/cluster_dag/refit.rs', 'crates/assets/src/cluster_dag/tests.rs', 'crates/assets/src/cluster_dag/tests/refit_identity.rs', 'crates/assets/src/cluster_dag/tests/refit.rs', 'crates/render/src/meshlet_dag_posed_gpu.rs', 'crates/render/src/meshlet_cull/dag.rs', 'crates/render/src/renderer/meshlet_draw/share.rs', 'crates/assets/src/cluster_dag/gpu.rs')
-          hits = [ln.strip() for ln in (out.stdout + out.stderr).splitlines() if any(ln.strip().startswith(x) for x in touched)]
-          srp = [h for h in hits if 'SRP_MODULE' in h]
-          show(f'touched-hits={len(hits)} srp={len(srp)}')
-          for ln in hits[:40]:
-              show(ln[:300])
+          subprocess.run([binary, '--save-baseline', '/tmp/rq.json'], capture_output=True, text=True, timeout=1200)
+          try:
+              raw = open('/tmp/rq.json').read()
+              data = json.loads(raw)
+          except Exception as e:
+              show(f'no json: {e}')
+              raise SystemExit
+          vd = [v for v in data.get('violation_details', []) if 'refit/errors.rs' in str(v.get('file', ''))]
+          show(f'errors.rs details={len(vd)}')
+          for v in vd[:6]:
+              show(json.dumps(v)[:700])
+          for m in re.finditer(r'refit/errors\.rs', raw):
+              show(raw[max(0, m.start()-80):m.start()+320].replace(chr(10), ' ')[:420])
+              break
           PY
 
 
