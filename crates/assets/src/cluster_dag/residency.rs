@@ -51,6 +51,7 @@ use super::{ClusterDag, DagView};
 const INDEX_BYTES_PER_TRIANGLE: u64 = 12;
 
 /// Bytes of one index word (a `u32`) in a flat stream.
+#[cfg(not(target_arch = "wasm32"))]
 const WORD_BYTES: usize = 4;
 
 /// Fraction of a view's threshold [`demand`] widens on both sides of
@@ -137,9 +138,7 @@ impl PayloadSource {
     /// Opens the stream file at `path` for reads by word range.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_file(path: &std::path::Path) -> std::io::Result<Self> {
-        Ok(Self::File(std::sync::Mutex::new(
-            std::fs::File::open(path)?,
-        )))
+        Ok(Self::File(std::sync::Mutex::new(std::fs::File::open(path)?)))
     }
 
     /// Writes `words` as a stream file at `path` (little-endian
@@ -190,7 +189,8 @@ impl PayloadSource {
     ) -> Option<Vec<u32>> {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-        file.seek(SeekFrom::Start((start * WORD_BYTES) as u64)).ok()?;
+        file.seek(SeekFrom::Start((start * WORD_BYTES) as u64))
+            .ok()?;
         let mut bytes = vec![0u8; count * WORD_BYTES];
         file.read_exact(&mut bytes).ok()?;
         Some(

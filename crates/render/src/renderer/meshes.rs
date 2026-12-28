@@ -1029,9 +1029,12 @@ impl Renderer3D {
     /// [`Self::share_entry_cluster_dag`]): staging stops refreshing
     /// its records; the shared meshlets stay as last refreshed.
     /// Whether one was registered.
+    // qual:api — public host seam paired with share_entry_cluster_dag; hosts drop registrations here.
     #[must_use]
     pub fn remove_entry_cluster_dag(&self, entity: Entity) -> bool {
-        write_lock(&self.entry_cluster_dags).remove(&entity).is_some()
+        write_lock(&self.entry_cluster_dags)
+            .remove(&entity)
+            .is_some()
     }
 
     /// The DAG registered for `entity`, if any: a snapshot clone,

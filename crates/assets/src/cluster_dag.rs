@@ -105,8 +105,6 @@
 //! hierarchy's posed LOD spheres) refit in `refit::errors`, so LOD
 //! selection follows the pose ([`ClusterDag::posed_lods`](crate::cluster_dag::ClusterDag::posed_lods)).
 
-use std::ops::Range;
-
 use crate::meshlets::{Meshlet, MeshletSet, weld};
 
 mod bvh;
@@ -126,7 +124,8 @@ pub use gpu::{
 };
 pub(crate) use input::DagOptions;
 use input::{ATTRIBUTES, Corner};
-pub use {input::{DagAttributes, DagSkin}, provenance::{DagProvenance, DagReduction}};
+pub use input::{DagAttributes, DagSkin};
+pub use provenance::{DagProvenance, DagReduction};
 pub use refit::{JointMatrix, PosedSphere};
 pub use residency::{
     DEMAND_MARGIN, PayloadSource, ResidencyPlan, ResidencyTracker, demand, payload_bytes,
@@ -391,7 +390,7 @@ impl ClusterDag {
     /// The clusters at level `level`, or [`None`] past the last level.
     // qual:api — public accessor of the levels; the renderer's upload of #385 reads it in a later step.
     #[must_use]
-    pub fn level(&self, level: usize) -> Option<Range<u32>> {
+    pub fn level(&self, level: usize) -> Option<std::ops::Range<u32>> {
         self.clusters.levels.get(level).cloned()
     }
 
@@ -464,9 +463,7 @@ impl ClusterDag {
             .collect();
         let mut local = reduce::Local::new((source.corners, locked), &indices);
         let boundary = if source.indexed_boundaries {
-            let Some(boundary) = local.lock_indexed_boundary() else {
-                return false;
-            };
+            let Some(boundary) = local.lock_indexed_boundary() else { return false; };
             Some(boundary)
         } else {
             None

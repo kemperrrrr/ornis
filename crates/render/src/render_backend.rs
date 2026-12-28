@@ -192,7 +192,6 @@ pub fn meshlet_pool_from_env() -> Option<u64> {
     meshlet_pool_for(std::env::var(MESHLET_POOL_ENV).ok().as_deref())
 }
 
-
 /// Environment variable selecting the distance and screen-size culling of
 /// the camera view (#233): `off`, `DISTANCE`, or `DISTANCE,SIZE`
 /// ([`DetailCulling::from_spec`]). Unset or unknown keeps

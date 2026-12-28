@@ -159,9 +159,7 @@ impl ViewportFrame {
                     loaded = false;
                     break;
                 };
-                let Some(words) =
-                    PayloadSource::words(&pool.source, start as usize, count as usize)
-                else {
+                let Some(words) = pool.source.words(start as usize, count as usize) else {
                     loaded = false;
                     break;
                 };
