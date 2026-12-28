@@ -235,43 +235,36 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
-      # TEMP-DEPS-DIAG (remove before merge): name the lagging dependencies.
+      # TEMP-DEPS-DIAG (remove before merge): full lock-refresh list with checksums.
       - name: TEMP deps diag
         if: always()
         env:
           CARGO_TERM_COLOR: never
         run: |
           python3 - <<'PY' || true
-          import json, subprocess
+          import json, re, subprocess, urllib.request
           def show(msg):
               print(f'::error title=deps-diag::{msg}')
           try:
-              out = subprocess.run(['cargo', 'outdated', '--workspace', '--root-deps-only', '--format', 'json'],
-                                   capture_output=True, text=True, timeout=600)
-              for line in out.stdout.splitlines():
-                  line = line.strip()
-                  if not line:
-                      continue
+              out = subprocess.run(['cargo', 'update', '--dry-run'], capture_output=True, text=True, timeout=900)
+              text = out.stdout + out.stderr
+              seen = []
+              for line in text.splitlines():
+                  m = re.search(r'Updating\s+(\S+)\s+v(\S+) -> v(\S+)', line)
+                  if m and (m.group(1), m.group(3)) not in seen:
+                      seen.append((m.group(1), m.group(3)))
+                  m2 = re.search(r'(Adding|Removing)\s+(\S+)\s+v(\S+)', line)
+                  if m2:
+                      show(f"{m2.group(1)} {m2.group(2)} {m2.group(3)}")
+              for name, new in seen:
                   try:
-                      v = json.loads(line)
-                  except Exception:
-                      continue
-                  for dep in v.get('dependencies', []):
-                      name = dep.get('name', '?')
-                      project = dep.get('project', '')
-                      compat = dep.get('compat', '')
-                      latest = dep.get('latest', '')
-                      if latest == 'Removed' or compat == 'Removed' or (latest and latest != '---' and latest != compat):
-                          show(f"LAG {name} {project} compat={compat} latest={latest}")
+                      with urllib.request.urlopen(f'https://crates.io/api/v1/crates/{name}/{new}', timeout=60) as r:
+                          ver = json.load(r)['version']
+                      show(f"UPD {name} -> {new} cksum={ver['checksum']}")
+                  except Exception as e:
+                      show(f'UPD {name} -> {new} FETCH-FAIL {e}')
           except Exception as e:
-              show(f'outdated failed: {e}')
-          try:
-              out = subprocess.run(['cargo', 'update', '--dry-run'], capture_output=True, text=True, timeout=600)
-              for line in (out.stdout + out.stderr).splitlines():
-                  if line.startswith(('Updating', 'Adding', 'Removing')):
-                      show(f'LOCK {line}')
-          except Exception as e:
-              show(f'update dry-run failed: {e}')
+              show(f'dry-run failed: {e}')
           PY
 
       - name: Upload shard log
