@@ -129,10 +129,16 @@ fn oracle_pairs(
         lod_scale: meshlet_lod_scale(vp, height, CLUSTER_LOD_THRESHOLD),
         ..MeshletView::of_camera_ex(vp, BACKFACE, false)
     };
-    let models: Vec<Mat4> = instances.iter().map(|instance| instance.model_matrix).collect();
-    let listed: Vec<Vec<u32>> = vec![(0..instances.len())
-        .map(|index| u32::try_from(index).expect("the instance count fits u32"))
-        .collect()];
+    let mut models = Vec::with_capacity(instances.len());
+    for instance in instances.iter() {
+        models.push(instance.model_matrix);
+    }
+    let mut only = Vec::with_capacity(instances.len());
+    for index in 0..instances.len() {
+        let index = u32::try_from(index).expect("the instance count fits u32");
+        only.push(index);
+    }
+    let listed = vec![only];
     let input = MeshletReferenceInput {
         set: &set,
         lods,
@@ -229,7 +235,12 @@ fn posed_dag_selection_matches_posed_upload() {
     let (bind_pairs, bind_ties) =
         oracle_pairs(&fixture, fixture.dag.lods(), &instances, vp, bind.height);
     let (kept_bind, pixels_bind) = rendered_pairs(gpu, &bind, &mesh, &instances, vp);
-    assert_matches_oracle(kept_bind, bind_pairs.len(), bind_ties.len(), "the bind upload");
+    assert_matches_oracle(
+        kept_bind,
+        bind_pairs.len(),
+        bind_ties.len(),
+        "the bind upload",
+    );
 
     let (posed_pairs, posed_ties) = oracle_pairs(&fixture, &posed, &instances, vp, bind.height);
     assert_ne!(
@@ -249,8 +260,7 @@ fn posed_dag_selection_matches_posed_upload() {
         ),
         "the posed DAG takes"
     );
-    let (kept_posed, pixels_posed) =
-        rendered_pairs(gpu, &posed_upload, &mesh, &instances, vp);
+    let (kept_posed, pixels_posed) = rendered_pairs(gpu, &posed_upload, &mesh, &instances, vp);
     assert_matches_oracle(
         kept_posed,
         posed_pairs.len(),

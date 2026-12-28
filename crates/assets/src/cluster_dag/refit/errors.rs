@@ -136,7 +136,11 @@ pub(crate) fn triangle_distance(point: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f
 }
 
 /// The posed triangles of `cluster` (see [`skin_positions`]).
-pub(crate) fn posed_triangles(dag: &ClusterDag, cluster: u32, posed: &[[f32; 3]]) -> Vec<[[f32; 3]; 3]> {
+pub(crate) fn posed_triangles(
+    dag: &ClusterDag,
+    cluster: u32,
+    posed: &[[f32; 3]],
+) -> Vec<[[f32; 3]; 3]> {
     let set = &dag.clusters;
     let meshlet = &set.meshlets[cluster as usize];
     let vertices = set.meshlet_vertices(meshlet);
