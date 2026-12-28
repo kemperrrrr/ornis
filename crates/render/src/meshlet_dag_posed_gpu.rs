@@ -1,14 +1,17 @@
 //! Headless gate of posed LOD selection over the shared-batch DAG
 //! (#385): a skinned sphere DAG under a stretching pose keeps, on
 //! the CPU reference of the cull kernel, a different cut than the
-//! bind records; the renderer's posed upload keeps the pairs the
-//! reference keeps on the posed records (within the pairs it allows
-//! to tie) and draws a different frame than the bind upload; under
-//! the identity pose the posed upload likewise matches the
-//! reference on its own records. The kernel runs flat with the
-//! pixel test off — the pair of tests the reference mirrors — over
-//! the field's uniform prefix (see the residency gate in
+//! bind records; the renderer's posed upload keeps — flat and
+//! through the hierarchical walk alike — the pairs the reference
+//! keeps on the posed records (within the pairs it allows to tie)
+//! and draws a different frame than the bind upload; under the
+//! identity pose the posed upload likewise matches the reference
+//! on its own records. The kernel runs with the pixel test off —
+//! the pair of tests the reference mirrors — over the field's
+//! uniform prefix (see the residency gate in
 //! [`super::meshlet_dag_gpu`]).
+
+use std::collections::BTreeSet;
 
 use glam::{Mat4, Quat, Vec3};
 use ornis_assets::cluster_dag::{ClusterDag, ClusterLod, DagAttributes, DagSkin, JointMatrix};
@@ -152,28 +155,27 @@ fn oracle_pairs(
     )
 }
 
-/// A lit renderer armed for the gate: indirect meshlet draws with
-/// stats read back, the flat DAG path and the pixel test off.
-fn gate_renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> Renderer3D {
+/// A lit renderer armed for the gate: indirect meshlet draws, the
+/// DAG path under `walk` and the pixel test off.
+fn gate_renderer(device: &wgpu::Device, queue: &wgpu::Queue, walk: DagWalkMode) -> Renderer3D {
     let renderer = lit_renderer(device, queue);
     renderer.set_indirect_draw(true);
     renderer.set_meshlet_culling(true);
-    renderer.set_meshlet_stats(true);
     renderer.set_meshlet_pixel_culling(false);
-    renderer.set_meshlet_dag_walk(DagWalkMode::Flat);
+    renderer.set_meshlet_dag_walk(walk);
     renderer
 }
 
 /// Four frames of `instances` over `mesh` through `renderer` under
-/// `vp`: the pairs the last completed readback kept and the last
-/// frame's pixels.
+/// `vp`: the pairs the last culling kept (read back from the draw
+/// records) and the last frame's pixels.
 fn rendered_pairs(
     gpu: (&wgpu::Device, &wgpu::Queue),
     renderer: &Renderer3D,
     mesh: &Mesh,
     instances: &[InstanceData],
     vp: Mat4,
-) -> (u32, Vec<u8>) {
+) -> (BTreeSet<MeshletPair>, Vec<u8>) {
     let mut pixels = Vec::new();
     for _ in 0..4 {
         pixels = frame_under(gpu, renderer, (mesh, instances), vp);
@@ -183,19 +185,41 @@ fn rendered_pairs(
         MeshletDrawStatus::Drawn,
         "the upload draws meshlets"
     );
-    assert!(!renderer.meshlet_dag_walked(), "the flat path ran");
-    let kept = renderer.meshlet_stats().expect("a readback completed").kept;
-    (kept, pixels)
+    let (device, queue) = gpu;
+    let snapshot = renderer
+        .read_meshlet_snapshot(device, queue)
+        .expect("a snapshot read back");
+    (snapshot.pairs.into_iter().collect(), pixels)
 }
 
-/// The kernel's `kept` against the reference's `pairs` and its
-/// `ties`: off the ties the kernel decides as the reference does.
-fn assert_matches_oracle(kept: u32, pairs: usize, ties: usize, what: &str) {
-    let kept = usize::try_from(kept).expect("kept fits usize");
-    let low = pairs.saturating_sub(ties);
+/// The GPU's `gpu` pairs against the reference's `kept` pairs and
+/// its `ties`: off the ties the kernel keeps exactly the pairs the
+/// reference does.
+fn assert_pairs_match(
+    gpu: &BTreeSet<MeshletPair>,
+    kept: &[MeshletPair],
+    ties: &[MeshletPair],
+    what: &str,
+) {
+    let kept_set: BTreeSet<MeshletPair> = kept.iter().copied().collect();
+    let tie_set: BTreeSet<MeshletPair> = ties.iter().copied().collect();
+    let stray: Vec<MeshletPair> = gpu
+        .iter()
+        .filter(|pair| !kept_set.contains(pair) && !tie_set.contains(pair))
+        .copied()
+        .collect();
     assert!(
-        (low..=pairs + ties).contains(&kept),
-        "{what}: the kernel kept {kept}, the reference {pairs} with {ties} ties"
+        stray.is_empty(),
+        "{what}: the GPU kept pairs off the reference: {stray:?}"
+    );
+    let missing: Vec<MeshletPair> = kept_set
+        .iter()
+        .filter(|pair| !tie_set.contains(pair) && !gpu.contains(pair))
+        .copied()
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{what}: the GPU dropped pairs the reference keeps: {missing:?}"
     );
 }
 
@@ -227,7 +251,7 @@ fn posed_dag_selection_matches_posed_upload() {
     let mesh = posed_mesh(&device);
     let vp = camera_vp();
 
-    let bind = gate_renderer(&device, &queue);
+    let bind = gate_renderer(&device, &queue, DagWalkMode::Flat);
     assert!(
         bind.set_shared_cluster_dag(&device, &mesh, &fixture.dag),
         "the bind DAG takes"
@@ -235,12 +259,8 @@ fn posed_dag_selection_matches_posed_upload() {
     let (bind_pairs, bind_ties) =
         oracle_pairs(&fixture, fixture.dag.lods(), &instances, vp, bind.height);
     let (kept_bind, pixels_bind) = rendered_pairs(gpu, &bind, &mesh, &instances, vp);
-    assert_matches_oracle(
-        kept_bind,
-        bind_pairs.len(),
-        bind_ties.len(),
-        "the bind upload",
-    );
+    assert!(!bind.meshlet_dag_walked(), "the flat path ran");
+    assert_pairs_match(&kept_bind, &bind_pairs, &bind_ties, "the bind upload");
 
     let (posed_pairs, posed_ties) = oracle_pairs(&fixture, &posed, &instances, vp, bind.height);
     assert_ne!(
@@ -248,7 +268,7 @@ fn posed_dag_selection_matches_posed_upload() {
         "the stretching pose moves the reference cut"
     );
 
-    let posed_upload = gate_renderer(&device, &queue);
+    let posed_upload = gate_renderer(&device, &queue, DagWalkMode::Flat);
     assert!(
         posed_upload.set_shared_cluster_dag_posed(
             &device,
@@ -261,12 +281,8 @@ fn posed_dag_selection_matches_posed_upload() {
         "the posed DAG takes"
     );
     let (kept_posed, pixels_posed) = rendered_pairs(gpu, &posed_upload, &mesh, &instances, vp);
-    assert_matches_oracle(
-        kept_posed,
-        posed_pairs.len(),
-        posed_ties.len(),
-        "the posed upload",
-    );
+    assert!(!posed_upload.meshlet_dag_walked(), "the flat path ran");
+    assert_pairs_match(&kept_posed, &posed_pairs, &posed_ties, "the posed upload");
     assert_ne!(
         pixels_posed, pixels_bind,
         "the posed upload draws a different frame than the bind upload"
@@ -296,7 +312,7 @@ fn posed_identity_upload_matches_its_oracle() {
     let mesh = posed_mesh(&device);
     let vp = camera_vp();
 
-    let renderer = gate_renderer(&device, &queue);
+    let renderer = gate_renderer(&device, &queue, DagWalkMode::Flat);
     assert!(
         renderer.set_shared_cluster_dag_posed(
             &device,
@@ -310,5 +326,74 @@ fn posed_identity_upload_matches_its_oracle() {
     );
     let (pairs, ties) = oracle_pairs(&fixture, &posed, &instances, vp, renderer.height);
     let (kept, _) = rendered_pairs(gpu, &renderer, &mesh, &instances, vp);
-    assert_matches_oracle(kept, pairs.len(), ties.len(), "the identity-posed upload");
+    assert!(!renderer.meshlet_dag_walked(), "the flat path ran");
+    assert_pairs_match(&kept, &pairs, &ties, "the identity-posed upload");
+}
+
+/// Posed LOD selection (#385) through the hierarchical walk: the
+/// posed upload's walk keeps the pairs the reference keeps on the
+/// posed records (within its ties), as the flat path does — the
+/// walk reads the posed node bounds `posed_node_lods` packs, over
+/// the single centered instance.
+#[test]
+fn posed_dag_walk_matches_the_posed_oracle() {
+    let name = "posed_dag_walk_matches_the_posed_oracle";
+    let Some((device, queue)) = bench_device(name) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let fixture = posed_fixture();
+    let skin = fixture.skin();
+    let palette = stretch_palette();
+    let posed = fixture
+        .dag
+        .posed_lods(&fixture.positions, &skin, &palette)
+        .expect("the pose inputs are valid");
+    let instances = posed_instances();
+    let single = &instances[..1];
+    let mesh = posed_mesh(&device);
+    let vp = camera_vp();
+
+    let flat = gate_renderer(&device, &queue, DagWalkMode::Flat);
+    assert!(
+        flat.set_shared_cluster_dag_posed(
+            &device,
+            &mesh,
+            &fixture.dag,
+            &fixture.positions,
+            &skin,
+            &palette
+        ),
+        "the posed DAG takes"
+    );
+    let (flat_pairs, _) = rendered_pairs(gpu, &flat, &mesh, single, vp);
+    assert!(!flat.meshlet_dag_walked(), "the flat path ran");
+    let (oracle, ties) = oracle_pairs(&fixture, &posed, single, vp, flat.height);
+    assert_pairs_match(&flat_pairs, &oracle, &ties, "the posed flat upload");
+
+    let walked = gate_renderer(&device, &queue, DagWalkMode::Walk);
+    assert!(
+        walked.set_shared_cluster_dag_posed(
+            &device,
+            &mesh,
+            &fixture.dag,
+            &fixture.positions,
+            &skin,
+            &palette
+        ),
+        "the posed DAG takes"
+    );
+    let (walk_pairs, _) = rendered_pairs(gpu, &walked, &mesh, single, vp);
+    assert!(walked.meshlet_dag_walked(), "the walk ran");
+    assert_pairs_match(&walk_pairs, &oracle, &ties, "the posed walk upload");
+    let tie_set: BTreeSet<MeshletPair> = ties.iter().copied().collect();
+    let drift: Vec<MeshletPair> = walk_pairs
+        .symmetric_difference(&flat_pairs)
+        .filter(|pair| !tie_set.contains(pair))
+        .copied()
+        .collect();
+    assert!(
+        drift.is_empty(),
+        "the walk and the flat path differ off ties: {drift:?}"
+    );
 }

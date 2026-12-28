@@ -25,7 +25,7 @@
 //! a group's posed distance overflows to a non-finite value, or the
 //! stored group ids do not line up with the clusters.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::{JointMatrix, enclose, finite, padded, transform, usable_sum};
@@ -200,17 +200,60 @@ pub(crate) fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
 /// docs): the group's deviation — the largest distance from a posed
 /// member vertex to the nearest posed triangle of the clusters the
 /// group produced — accumulated over the members' own errors like
-/// the build's `reduce`. Groups iterate in id order (the build
-/// assigns ids round by round), so a producing group totals before
-/// the groups its clusters join.
+/// the build's `reduce`. Groups are totalled in topological order
+/// of the producer links, so a producing group always totals
+/// before the groups its clusters join; a cycle there (producer
+/// ids that never resolve) fails closed.
 pub(crate) fn posed_group_errors(
     dag: &ClusterDag,
     groups: &PoseGroups,
     posed: &[[f32; 3]],
 ) -> Option<BTreeMap<u32, f32>> {
     let set = &dag.clusters;
-    let mut errors = BTreeMap::new();
+    // Topological order of the producer links (Kahn): a group is
+    // ready once every group that produced one of its members has
+    // totalled. `waiting` holds each group's unresolved producers,
+    // `depended` the consuming groups per producer.
+    let mut waiting: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut depended: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (key, members) in &groups.members {
+        let mut deps = BTreeSet::new();
+        for &member in members {
+            if !groups.level0.contains(&member) {
+                deps.insert(dag.producer[member as usize]);
+            }
+        }
+        for &dep in &deps {
+            depended.entry(dep).or_default().push(*key);
+        }
+        waiting.insert(*key, deps);
+    }
+    let mut ready: BTreeSet<u32> = waiting
+        .iter()
+        .filter(|(_, deps)| deps.is_empty())
+        .map(|(&key, _)| key)
+        .collect();
+    let mut order = Vec::with_capacity(waiting.len());
+    while let Some(key) = ready.iter().next().copied() {
+        ready.remove(&key);
+        order.push(key);
+        if let Some(consumers) = depended.get(&key) {
+            for &consumer in consumers {
+                if let Some(deps) = waiting.get_mut(&consumer) {
+                    deps.remove(&key);
+                    if deps.is_empty() {
+                        ready.insert(consumer);
+                    }
+                }
+            }
+        }
+    }
+    if order.len() != groups.members.len() {
+        return None;
+    }
+    let mut errors = BTreeMap::new();
+    for key in &order {
+        let members = &groups.members[key];
         let made = groups.produced.get(key)?;
         let mut triangles = Vec::new();
         for &cluster in made {
