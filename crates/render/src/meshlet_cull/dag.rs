@@ -106,8 +106,8 @@ impl MeshletGeometry {
     }
 
     /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
-    /// levels)` with posed LOD records and hierarchy (`posed_lods` and
-    /// `posed_gpu_bvh` under `palette`): one pose, refit on the CPU and
+    /// levels)` with posed LOD records and hierarchy (`posed_lods`
+    /// under `palette`, `posed_gpu_bvh` over them): one pose, refit on the CPU and
     /// uploaded whole, so the kernel's selection follows the pose. The
     /// indices and vertices stay the bind ones (skinning happens in the
     /// vertex stage). [`None`] where [`Self::of_cluster_dag`] gives
@@ -124,7 +124,7 @@ impl MeshletGeometry {
     ) -> Option<(Self, MeshletSet)> {
         let posed = dag.posed_lods(positions, skin, palette)?;
         let words: Vec<f32> = posed.iter().flat_map(ClusterLod::gpu_record).collect();
-        let bvh = dag.posed_gpu_bvh(positions, skin, palette)?;
+        let bvh = dag.posed_gpu_bvh(&posed)?;
         Self::upload_cluster_dag(device, dag, levels, words, &bvh)
     }
 

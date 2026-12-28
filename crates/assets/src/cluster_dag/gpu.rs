@@ -3,9 +3,7 @@
 //! cluster, in cluster order, and the walk's records of the hierarchy
 //! ([`GpuBvh`]).
 
-use super::{
-    BvhChildren, BvhNode, ClusterDag, ClusterLod, DagSkin, JointMatrix, LodSphere, PosedSphere,
-};
+use super::{BvhChildren, BvhNode, ClusterDag, ClusterLod, LodSphere, PosedSphere};
 
 /// `f32` words of one cluster's record: the own sphere's centre and
 /// radius, the parent sphere's centre and radius, the own error, the
@@ -129,19 +127,13 @@ impl ClusterDag {
         self.lods.iter().flat_map(ClusterLod::gpu_record).collect()
     }
 
-    /// The hierarchy as the GPU walk binds it under one pose (see
-    /// [`GpuBvh`]): the nodes' LOD spheres and bounds refit from the
-    /// posed clusters ([`Self::posed_lods`]), the links and widths
-    /// unchanged. [`None`] when the pose inputs fail closed (the
-    /// conditions of [`Self::posed_lods`]).
+    /// The hierarchy as the GPU walk binds it over the clusters'
+    /// posed bounds `posed` (see [`GpuBvh`] and [`Self::posed_lods`]):
+    /// the nodes' LOD spheres and bounds refit from `posed`, the links
+    /// and widths unchanged. [`None`] when the posed bounds fail
+    /// closed (the conditions of [`Self::posed_bvh_spheres_from`]).
     #[must_use]
-    pub fn posed_gpu_bvh(
-        &self,
-        positions: &[[f32; 3]],
-        skin: &DagSkin<'_>,
-        palette: &[JointMatrix],
-    ) -> Option<GpuBvh> {
-        let posed = self.posed_lods(positions, skin, palette)?;
+    pub fn posed_gpu_bvh(&self, posed: &[ClusterLod]) -> Option<GpuBvh> {
         let spheres: Vec<PosedSphere> = posed
             .iter()
             .map(|lod| PosedSphere {
@@ -150,7 +142,7 @@ impl ClusterDag {
             })
             .collect();
         let bounds = self.posed_bvh_spheres_from(&spheres)?;
-        let lods = super::refit::errors::posed_node_lods(self, &posed);
+        let lods = super::refit::errors::posed_node_lods(self, posed);
         let nodes: Vec<f32> = self
             .bvh
             .nodes

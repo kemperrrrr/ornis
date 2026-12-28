@@ -45,7 +45,7 @@ impl Renderer3D {
         dag: &ClusterDag,
     ) -> bool {
         let levels = mesh.lods.len().max(1);
-        self.share_uploaded(mesh, MeshletGeometry::of_cluster_dag(device, dag, levels))
+        self.share_meshlets(mesh, MeshletGeometry::of_cluster_dag(device, dag, levels))
     }
 
     /// [`Self::set_shared_cluster_dag`] under one pose: the LOD records
@@ -66,12 +66,6 @@ impl Renderer3D {
         let levels = mesh.lods.len().max(1);
         let uploaded =
             MeshletGeometry::of_cluster_dag_posed(device, dag, levels, positions, skin, palette);
-        self.share_uploaded(mesh, uploaded)
-    }
-
-    /// Shares one uploaded DAG geometry with the batch (see
-    /// [`Self::share_meshlets`]).
-    fn share_uploaded(&self, mesh: &Mesh, uploaded: Option<(MeshletGeometry, MeshletSet)>) -> bool {
         self.share_meshlets(mesh, uploaded)
     }
 

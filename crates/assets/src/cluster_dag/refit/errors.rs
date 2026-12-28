@@ -17,7 +17,9 @@
 //! the members' posed spheres.
 //!
 //! Groups are identified by their bind parent sphere, which the
-//! build copies verbatim to every member and produced cluster.
+//! build copies verbatim to every member and produced cluster;
+//! groups the bits cannot separate (their members would not all
+//! predate the produced clusters) fail closed with [`None`].
 //! [`None`] when the pose inputs fail closed (the conditions of
 //! [`ClusterDag::posed_spheres`](crate::cluster_dag::ClusterDag::posed_spheres))
 //! or a group's posed distance
@@ -195,19 +197,30 @@ fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
                 .push(cluster);
         }
     }
+    // A group's members predate its produced clusters (the build
+    // appends them round by round); a violation means two groups
+    // share one sphere and merged — fail closed.
+    for (key, members) in &groups.members {
+        let first_made = groups.produced.get(key)?.iter().min().copied()?;
+        if members.iter().max().is_some_and(|&last| last >= first_made) {
+            return None;
+        }
+    }
     Some(groups)
 }
 
 /// The posed error of every group of `groups` (see the module
-/// docs): the largest distance from a posed member vertex to the
-/// posed triangles of the clusters its group produced.
+/// docs): the group's deviation — the largest distance from a posed
+/// member vertex to the nearest posed triangle of the clusters the
+/// group produced — accumulated over the members' own errors like
+/// the build's `reduce`.
 fn posed_group_errors(
     dag: &ClusterDag,
     groups: &PoseGroups,
     posed: &[[f32; 3]],
 ) -> Option<BTreeMap<SphereKey, f32>> {
     let set = &dag.clusters;
-    let mut errors = BTreeMap::new();
+    let mut deviations = BTreeMap::new();
     for (key, group) in &groups.members {
         let made = groups.produced.get(key)?;
         let mut triangles = Vec::new();
@@ -222,16 +235,36 @@ fn posed_group_errors(
             let meshlet = &set.meshlets[member as usize];
             for &vertex in set.meshlet_vertices(meshlet) {
                 let point = posed[vertex as usize];
+                let mut nearest = f32::INFINITY;
                 for triangle in &triangles {
                     let distance = triangle_distance(point, triangle[0], triangle[1], triangle[2]);
-                    error = error.max(distance);
+                    nearest = nearest.min(distance);
                 }
+                error = error.max(nearest);
             }
         }
         if !error.is_finite() {
             return None;
         }
-        errors.insert(*key, error);
+        deviations.insert(*key, error);
+    }
+    // Accumulate like the build (see `reduce` in `cluster_dag.rs`):
+    // a group's error is its deviation over the largest own error
+    // its members carry. Groups order by their first produced
+    // cluster: a producing group appends its clusters before the
+    // groups they later join, so producers total first.
+    let mut ordered: Vec<(&SphereKey, &Vec<u32>)> = groups.members.iter().collect();
+    ordered.sort_by_key(|(key, _members)| groups.produced[*key].iter().min().copied());
+    let mut errors = BTreeMap::new();
+    for (key, members) in ordered {
+        let mut own = 0.0f32;
+        for &member in members {
+            if !groups.level0.contains(&member) {
+                let producer = sphere_key(&dag.lods[member as usize].own);
+                own = own.max(*errors.get(&producer)?);
+            }
+        }
+        errors.insert(*key, deviations[*key] + own);
     }
     Some(errors)
 }
