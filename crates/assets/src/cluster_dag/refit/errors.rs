@@ -96,7 +96,7 @@ fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// The distance from `point` to the triangle `a, b, c`: the
 /// perpendicular distance when the projection falls inside the
 /// triangle, else the closest edge.
-fn triangle_distance(point: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+pub(crate) fn triangle_distance(point: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
     // The distance from `point` to the closest point of a segment.
     let segment_distance = |from: &[f32], to: &[f32]| {
         let edge = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
@@ -136,7 +136,7 @@ fn triangle_distance(point: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> 
 }
 
 /// The posed triangles of `cluster` (see [`skin_positions`]).
-fn posed_triangles(dag: &ClusterDag, cluster: u32, posed: &[[f32; 3]]) -> Vec<[[f32; 3]; 3]> {
+pub(crate) fn posed_triangles(dag: &ClusterDag, cluster: u32, posed: &[[f32; 3]]) -> Vec<[[f32; 3]; 3]> {
     let set = &dag.clusters;
     let meshlet = &set.meshlets[cluster as usize];
     let vertices = set.meshlet_vertices(meshlet);
@@ -162,7 +162,7 @@ struct PoseGroups {
 
 /// The groups of `dag` by their stored group ids (see the module
 /// docs).
-fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
+pub(crate) fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
     let level0 = dag.clusters.levels.first().cloned()?;
     if dag.producer.len() != dag.lods.len() || dag.parent_group.len() != dag.lods.len() {
         return None;
@@ -199,7 +199,7 @@ fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
 /// the build's `reduce`. Groups iterate in id order (the build
 /// assigns ids round by round), so a producing group totals before
 /// the groups its clusters join.
-fn posed_group_errors(
+pub(crate) fn posed_group_errors(
     dag: &ClusterDag,
     groups: &PoseGroups,
     posed: &[[f32; 3]],

@@ -253,6 +253,11 @@ jobs:
           except Exception as e:
               show(f'no json: {e}')
               raise SystemExit
+          bare = subprocess.run([binary], capture_output=True, text=True, timeout=1200)
+          blines = [ln.strip() for ln in (bare.stdout + bare.stderr).splitlines() if 'refit/errors' in ln and ('SRP' in ln or 'cluster' in ln.lower())]
+          show(f'bare srp lines={len(blines)}')
+          for ln in blines[:6]:
+              show(ln[:500])
           vd = [v for v in data.get('violation_details', []) if 'refit/errors.rs' in str(v.get('file', ''))]
           show(f'errors.rs details={len(vd)}')
           for v in vd[:6]:
