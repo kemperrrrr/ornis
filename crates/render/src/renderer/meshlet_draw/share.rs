@@ -4,11 +4,7 @@
 use ornis_assets::cluster_dag::{ClusterDag, DagSkin, JointMatrix};
 use ornis_assets::meshlets::MeshletSet;
 
-use ornis_core::Entity;
-
-use super::super::meshes::StagedCustomMesh;
 use super::{SharedMeshlets, fits_mesh};
-use crate::extraction::{CustomMeshEntry, MeshPose};
 use crate::mesh::{Mesh, sphere_cluster_dag};
 use crate::meshlet_cull::{
     DagWalkMode, MESHLET_DRAW_WORDS, MeshletGeometry, TRIANGLE_CORNERS, cluster_dag_meshlets,
@@ -73,107 +69,6 @@ impl Renderer3D {
         self.share_meshlets(mesh, uploaded)
     }
 
-    /// Registers `dag` as the cluster DAG of the skinned entry
-    /// `entity` (the animated host stage of #385): every later
-    /// staging of that entry refreshes the shared records from the
-    /// entry's frame palette while its staged mesh is the mesh the
-    /// DAG is shared for, so the culling's cut follows the pose
-    /// (see `stage_custom_meshes_at`). Registration alone changes
-    /// nothing: until a host shares the DAG for the entry's mesh
-    /// (the bind setter or its posed sibling) the refreshes are
-    /// no-ops.
-    // qual:api — public host seam; the animated present path registers its skinned entries here.
-    pub fn share_entry_cluster_dag(&self, entity: Entity, dag: ClusterDag) {
-        self.meshlet_state().entry_dags.insert(entity, dag);
-    }
-
-    /// Drops `entity`'s registered cluster DAG (see
-    /// [`Self::share_entry_cluster_dag`]): staging stops refreshing
-    /// its records; the shared meshlets stay as last refreshed.
-    /// Whether one was registered.
-    #[must_use]
-    pub fn remove_entry_cluster_dag(&self, entity: Entity) -> bool {
-        self.meshlet_state().entry_dags.remove(&entity).is_some()
-    }
-
-    /// The DAG registered for `entity`, if any: a snapshot clone,
-    /// taken and released before any setter call (the setters lock
-    /// the same state).
-    pub(in crate::renderer) fn entry_cluster_dag(&self, entity: Entity) -> Option<ClusterDag> {
-        self.meshlet_state().entry_dags.get(&entity).cloned()
-    }
-
-    /// Refreshes the shared DAG records of staged entries that
-    /// registered one (the animated host stage of #385, called by
-    /// `stage_custom_meshes_at` once per frame before any draw):
-    /// an entry staging a GPU palette whose staged mesh is the
-    /// shared mesh gets its registered DAG re-uploaded posed (bind
-    /// positions, influences and frame palette from the entry), so
-    /// the batch prepared next culls for this frame's pose.
-    /// Fail-closed per entry: a palette-less entry (CPU blend or
-    /// GPU-IK, whose palette never reaches the host), influences
-    /// disagreeing with the vertices or past the DAG skin lanes'
-    /// `u16` joints, or a refused posed upload keeps the previous
-    /// records.
-    pub(in crate::renderer) fn refresh_entry_cluster_dags(
-        &self,
-        device: &wgpu::Device,
-        entries: &[CustomMeshEntry],
-        staged: &[StagedCustomMesh],
-    ) {
-        for entry in entries {
-            let Some(staged) = staged.iter().find(|mesh| mesh.entity == entry.entity) else {
-                continue;
-            };
-            let Some(dag) = self.entry_cluster_dag(entry.entity) else {
-                continue;
-            };
-            if !self.shared_meshlets_match(&staged.mesh) {
-                continue;
-            }
-            let MeshPose::Bind(influences) = &entry.pose else {
-                continue;
-            };
-            let Some(palette) = entry.joint_palette.as_deref() else {
-                continue;
-            };
-            if influences.joints.len() != entry.vertices.len()
-                || influences.weights.len() != entry.vertices.len()
-            {
-                continue;
-            }
-            let narrow = |joint: &[u32; 4]| -> Option<[u16; 4]> {
-                Some([
-                    u16::try_from(joint[0]).ok()?,
-                    u16::try_from(joint[1]).ok()?,
-                    u16::try_from(joint[2]).ok()?,
-                    u16::try_from(joint[3]).ok()?,
-                ])
-            };
-            let mut joints = Vec::with_capacity(influences.joints.len());
-            let mut bounded = true;
-            for joint in &influences.joints {
-                let Some(lanes) = narrow(joint) else {
-                    bounded = false;
-                    break;
-                };
-                joints.push(lanes);
-            }
-            if !bounded {
-                continue;
-            }
-            let positions: Vec<[f32; 3]> =
-                entry.vertices.iter().map(|vertex| vertex.position).collect();
-            let skin = DagSkin {
-                joints: &joints,
-                weights: &influences.weights,
-            };
-            self.set_shared_cluster_dag_posed(
-                device, &staged.mesh, &dag, &positions, &skin, palette,
-            );
-        }
-    }
-
     /// Arms the meshlet culling over the shared batch's sphere `mesh`
     /// (#385): the indirect batch, the culling itself, and the sphere's
     /// cluster DAG at `(sectors, stacks)` ([`sphere_cluster_dag`])
@@ -222,22 +117,18 @@ impl Renderer3D {
         self.set_indirect_draw(true);
         self.set_meshlet_culling(true);
         let dag = sphere_cluster_dag(1.0, sectors, stacks);
-        self.set_shared_paged_cluster_dag(device, mesh, &dag, budget_bytes)
-            .then(|| {
-                let levels = mesh.lods.len().max(1);
-                let set = cluster_dag_meshlets(&dag, levels)?;
-                let ranges = set
-                    .meshlets
-                    .iter()
-                    .map(|meshlet| {
-                        (
-                            meshlet.triangle_offset * TRIANGLE_CORNERS,
-                            meshlet.triangle_count * TRIANGLE_CORNERS,
-                        )
-                    })
-                    .collect();
-                Some((dag, meshlet_indices(&set), ranges))
-            })?
+        if !self.set_shared_paged_cluster_dag(device, mesh, &dag, budget_bytes) {
+            return None;
+        }
+        let set = cluster_dag_meshlets(&dag, mesh.lods.len().max(1))?;
+        let mut ranges = Vec::with_capacity(set.meshlets.len());
+        for meshlet in &set.meshlets {
+            ranges.push((
+                meshlet.triangle_offset * TRIANGLE_CORNERS,
+                meshlet.triangle_count * TRIANGLE_CORNERS,
+            ));
+        }
+        Some((dag, meshlet_indices(&set), ranges))
     }
 
     /// Whether the meshlet culling is on (the armed state, whatever
@@ -383,10 +274,10 @@ impl Renderer3D {
         flat_indices: &[u32],
         cluster: u32,
     ) -> bool {
-        let Some((start, count)) = self.shared_cluster_range(cluster) else {
-            return false;
-        };
-        let Some(words) = flat_indices.get(start..start + count) else {
+        let Some(words) = self
+            .shared_cluster_range(cluster)
+            .and_then(|(start, count)| flat_indices.get(start..start + count))
+        else {
             return false;
         };
         self.load_cluster_words(queue, cluster, words)
@@ -431,11 +322,10 @@ impl Renderer3D {
         let Some(meshlet) = shared.set.meshlets.get(cluster as usize) else {
             return false;
         };
-        let count = meshlet.triangle_count as usize * TRIANGLE_CORNERS as usize;
-        if words.len() != count {
+        if words.len() != meshlet.triangle_count as usize * TRIANGLE_CORNERS as usize {
             return false;
         }
-        let Ok(word_count) = u32::try_from(count) else {
+        let Ok(word_count) = u32::try_from(words.len()) else {
             return false;
         };
         let Some(pool) = shared.pool.as_mut() else {

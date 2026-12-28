@@ -77,7 +77,7 @@ fn staged_palette_refreshes_the_shared_dag_records() {
     let vp = camera_vp();
     let entry = |palette| animated_entry(entity, &soup, &fixture.joints, &fixture.weights, palette);
     let bind_entry = entry(identity);
-    let instances = [bind_entry.instance.clone()];
+    let instances = [bind_entry.instance];
     // Stage the bind pose and share its DAG: the bind cut keeps.
     let staged = renderer.stage_custom_meshes_at(&device, &queue, &[bind_entry], &[], 0);
     let staged_mesh = staged.into_iter().next().expect("the entry stages");
@@ -86,7 +86,11 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         "the bind DAG takes"
     );
     let (kept, ties) = oracle_pairs(
-        &fixture, fixture.dag.lods(), &instances, vp, renderer.height,
+        &fixture,
+        fixture.dag.lods(),
+        &instances,
+        vp,
+        renderer.height,
     );
     let (pairs, _) = rendered_pairs(
         (&device, &queue),

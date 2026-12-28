@@ -50,6 +50,9 @@ use super::{ClusterDag, DagView};
 /// Bytes one cluster's payload costs per triangle: three `u32` indices.
 const INDEX_BYTES_PER_TRIANGLE: u64 = 12;
 
+/// Bytes of one index word (a `u32`) in a flat stream.
+const WORD_BYTES: usize = 4;
+
 /// Fraction of a view's threshold [`demand`] widens on both sides of
 /// the cut: far above the GPU pair test's keep band and instance
 /// transform rounding, so demand covers every cluster the kernel may
@@ -134,9 +137,9 @@ impl PayloadSource {
     /// Opens the stream file at `path` for reads by word range.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_file(path: &std::path::Path) -> std::io::Result<Self> {
-        Ok(Self::File(
-            std::sync::Mutex::new(std::fs::File::open(path)?),
-        ))
+        Ok(Self::File(std::sync::Mutex::new(
+            std::fs::File::open(path)?,
+        )))
     }
 
     /// Writes `words` as a stream file at `path` (little-endian
@@ -157,7 +160,8 @@ impl PayloadSource {
             #[cfg(not(target_arch = "wasm32"))]
             Self::File(file) => {
                 let file = file.lock().unwrap_or_else(|e| e.into_inner());
-                file.metadata().map_or(0, |m| usize::try_from(m.len() / 4).unwrap_or(usize::MAX))
+                let bytes = file.metadata().map_or(0, |m| m.len());
+                usize::try_from(bytes / (WORD_BYTES as u64)).unwrap_or(usize::MAX)
             }
         }
     }
@@ -186,12 +190,12 @@ impl PayloadSource {
     ) -> Option<Vec<u32>> {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-        file.seek(SeekFrom::Start((start * 4) as u64)).ok()?;
-        let mut bytes = vec![0u8; count * 4];
+        file.seek(SeekFrom::Start((start * WORD_BYTES) as u64)).ok()?;
+        let mut bytes = vec![0u8; count * WORD_BYTES];
         file.read_exact(&mut bytes).ok()?;
         Some(
             bytes
-                .chunks_exact(4)
+                .chunks_exact(WORD_BYTES)
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect(),
         )

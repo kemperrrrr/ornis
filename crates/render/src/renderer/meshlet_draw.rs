@@ -74,9 +74,7 @@
 //! (one draw per meshlet, empty or not), so the culling stays opt-in.
 
 use glam::Mat4;
-use ornis_assets::cluster_dag::ClusterDag;
 use ornis_assets::meshlets::MeshletSet;
-use ornis_core::Entity;
 
 use super::triangle_cull::{CUSTOM_CULL_MODE, CUSTOM_FRONT_FACE};
 use super::{BatchDraw, Renderer3D, read_lock};
@@ -180,11 +178,6 @@ pub(super) struct MeshletDraw {
     occluded: bool,
     /// What the last g-buffer pass did.
     status: MeshletDrawStatus,
-    /// Cluster DAGs hosts registered for skinned entries (the
-    /// animated stage of #385): staging refreshes the shared
-    /// records of a registered entry from its frame palette while
-    /// its staged mesh is the shared one.
-    entry_dags: std::collections::HashMap<Entity, ClusterDag>,
     /// Meshlets the triangle stream holds; `0` keeps it off.
     stream_room: u32,
     /// The triangle stream's pipelines, built by its first frame.

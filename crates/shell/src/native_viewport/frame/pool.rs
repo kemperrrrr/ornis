@@ -53,11 +53,23 @@ impl PoolState {
     }
 }
 
+/// Environment variable naming the pool payload stream file (the
+/// sibling ask of the budget's `ORNIS_MESHLET_POOL_BYTES`): the flat
+/// little-endian `u32` index stream of the armed DAG.
+const POOL_FILE_ENV: &str = "ORNIS_MESHLET_POOL_FILE";
+
+/// The env-named payload stream file, when set and non-empty.
+fn pool_file_path() -> Option<std::path::PathBuf> {
+    let value = std::env::var(POOL_FILE_ENV).ok()?;
+    let path = value.trim();
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+}
+
 /// The payload source for an armed pool: the env-named stream file
 /// when it opens (written through from `flat` on first arm) and
 /// holds exactly `flat`'s words, the resident stream otherwise.
 pub(super) fn pool_source(flat: Vec<u32>) -> PayloadSource {
-    let Some(path) = ornis_render::meshlet_pool_file_from_env() else {
+    let Some(path) = pool_file_path() else {
         return PayloadSource::memory(flat);
     };
     match pool_source_file(&path, &flat) {
@@ -147,7 +159,9 @@ impl ViewportFrame {
                     loaded = false;
                     break;
                 };
-                let Some(words) = pool.source.words(start as usize, count as usize) else {
+                let Some(words) =
+                    PayloadSource::words(&pool.source, start as usize, count as usize)
+                else {
                     loaded = false;
                     break;
                 };

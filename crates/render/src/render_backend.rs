@@ -192,28 +192,6 @@ pub fn meshlet_pool_from_env() -> Option<u64> {
     meshlet_pool_for(std::env::var(MESHLET_POOL_ENV).ok().as_deref())
 }
 
-/// Environment variable naming the stream file a paged pool host
-/// streams cluster payloads from instead of RAM (the sibling of
-/// [`MESHLET_POOL_ENV`]): the flat little-endian `u32` index stream
-/// of the armed DAG, written through on first use when absent or
-/// stale-sized.
-pub const MESHLET_POOL_FILE_ENV: &str = "ORNIS_MESHLET_POOL_FILE";
-
-/// The pool payload file for a given [`MESHLET_POOL_FILE_ENV`]
-/// value: the path when set and non-empty, [`None`] (payloads stay
-/// resident) otherwise.
-#[must_use]
-pub fn meshlet_pool_file_for(value: Option<&str>) -> Option<std::path::PathBuf> {
-    let path = value?.trim();
-    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
-}
-
-/// The pool payload file every host applies:
-/// [`MESHLET_POOL_FILE_ENV`]'s choice, resident payloads otherwise.
-#[must_use]
-pub fn meshlet_pool_file_from_env() -> Option<std::path::PathBuf> {
-    meshlet_pool_file_for(std::env::var(MESHLET_POOL_FILE_ENV).ok().as_deref())
-}
 
 /// Environment variable selecting the distance and screen-size culling of
 /// the camera view (#233): `off`, `DISTANCE`, or `DISTANCE,SIZE`

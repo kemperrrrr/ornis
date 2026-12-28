@@ -209,8 +209,9 @@ fn memory_source_serves_word_ranges() {
 #[test]
 fn file_source_round_trips_word_ranges() {
     let words: Vec<u32> = (0..100).map(|i| i * 7 + 1).collect();
-    let path =
-        std::env::temp_dir().join(format!("ornis-payload-{}-roundtrip.bin", std::process::id()));
+    let path = std::env::temp_dir().join(
+        format!("ornis-payload-{}-roundtrip.bin", std::process::id()),
+    );
     let _ = std::fs::remove_file(&path);
     PayloadSource::write_file(&path, &words).expect("the stream file writes");
     let source = PayloadSource::open_file(&path).expect("the stream file opens");

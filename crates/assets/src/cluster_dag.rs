@@ -126,8 +126,7 @@ pub use gpu::{
 };
 pub(crate) use input::DagOptions;
 use input::{ATTRIBUTES, Corner};
-pub use input::{DagAttributes, DagSkin};
-pub use provenance::{DagProvenance, DagReduction};
+pub use {input::{DagAttributes, DagSkin}, provenance::{DagProvenance, DagReduction}};
 pub use refit::{JointMatrix, PosedSphere};
 pub use residency::{
     DEMAND_MARGIN, PayloadSource, ResidencyPlan, ResidencyTracker, demand, payload_bytes,

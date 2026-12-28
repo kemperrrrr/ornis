@@ -20,6 +20,7 @@ use crate::textures::{
 };
 use glam::Mat4;
 use ornis_animation::SkinningMode;
+use ornis_assets::cluster_dag::ClusterDag;
 use ornis_assets::scene::LightDesc;
 use ornis_core::Entity;
 use ornis_core::material::{OPENPBR_MATERIAL_SIZE, OpenPBRMaterial};
@@ -616,6 +617,11 @@ pub struct Renderer3D {
     /// Meshlet culling of the shared batch in the g-buffer pass (#235;
     /// see [`set_meshlet_culling`](Self::set_meshlet_culling)).
     meshlet_draw: std::sync::Mutex<meshlet_draw::MeshletDraw>,
+    /// Cluster DAGs hosts registered for skinned entries (the
+    /// animated stage of #385): staging refreshes the shared
+    /// records of a registered entry from its frame palette while
+    /// its staged mesh is the shared one.
+    entry_cluster_dags: std::sync::RwLock<HashMap<Entity, ClusterDag>>,
     /// Culling debug overlay switch and pipelines (#241; see
     /// [`set_cull_debug`](Self::set_cull_debug)).
     cull_debug: std::sync::Mutex<cull_debug::CullDebug>,
