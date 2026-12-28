@@ -1,7 +1,8 @@
-//! Posed LOD errors in the identity pose on a volumetric mesh: the
-//! posed errors re-measure the bind simplification, so they track
-//! the bind errors and stay monotone — no cluster the bind records
-//! can select turns unselectable posed.
+//! Posed LOD errors on a volumetric mesh: in the identity pose
+//! they re-measure the bind simplification, so they track the bind
+//! errors and stay monotone — no cluster the bind records can
+//! select turns unselectable posed. Under a torn hemisphere pose
+//! the seam groups' errors move off the bind ones instead.
 
 use super::*;
 
@@ -93,4 +94,57 @@ fn posed_identity_errors_track_the_bind_errors() {
             );
         }
     }
+}
+
+/// Posed LOD errors under a torn pose: turning one hemisphere of
+/// the sphere against the other moves the seam groups' posed
+/// deviation off the bind one, so some posed parent error differs
+/// from its bind error.
+#[test]
+fn posed_torn_hemisphere_changes_errors() {
+    let (positions, indices) = sphere();
+    let joints: Vec<[u16; 4]> = positions
+        .iter()
+        .map(|p| if p[0] < 0.0 { [0, 0, 0, 0] } else { [1, 0, 0, 0] })
+        .collect();
+    let weights: Vec<[f32; 4]> = positions.iter().map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
+    let skin = DagSkin {
+        joints: &joints,
+        weights: &weights,
+    };
+    let dag = ClusterDag::build_with_attributes(
+        &positions,
+        &indices,
+        &DagAttributes {
+            normals: None,
+            uvs: None,
+            skin: Some(skin),
+        },
+    );
+    let bind = dag.lods();
+    assert!(
+        bind.iter().any(|lod| lod.parent.error > 0.0),
+        "the sphere DAG simplifies lossily"
+    );
+    let identity: JointMatrix = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let turned: JointMatrix = [
+        [0.0, 1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let posed = dag
+        .posed_lods(&positions, &skin, &[identity, turned])
+        .expect("the torn pose is valid");
+    assert!(
+        posed.iter().zip(bind).any(|(got, want)| {
+            got.parent.error.is_finite() && got.parent.error != want.parent.error
+        }),
+        "a torn hemisphere changes some posed parent error"
+    );
 }

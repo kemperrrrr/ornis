@@ -448,25 +448,6 @@ jobs:
           ulimit -c unlimited || echo "ulimit -c unlimited refused (limit: $(ulimit -c))"
           cargo xtask quality --ci --only test,test-render,test-lockfree 2>&1 | tee target/quality-test.log
 
-      # TEMP-POSED-DIAG (remove before merge): one test's panic text.
-      - name: TEMP posed diag
-        if: always()
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          cargo test -p ornis-assets --lib posed_lods_follow_the_pose -- --nocapture --test-threads=1 > /tmp/posed-out.txt 2>&1 || true
-          python3 - <<'PY' || true
-          import re
-          def show(msg):
-              print(f'::error title=poseddiag::{msg}')
-          text = open('/tmp/posed-out.txt').read()
-          hits = re.findall(r'TEMP-DIAG[^\n]*', text)
-          show(f'hits={len(hits)}')
-          for h in hits[:3]:
-              show(h.replace('\n', ' | ')[:400])
-          PY
-
-
       - name: Upload shard log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

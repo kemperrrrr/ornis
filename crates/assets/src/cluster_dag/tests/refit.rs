@@ -519,38 +519,9 @@ fn posed_lods_follow_the_pose() {
                 || got.parent.radius != want.parent.radius),
         "a turned joint moves some posed parent sphere"
     );
-    // A rigid turn preserves distances, so the errors can match
-    // the bind ones. A blended pose bends the surface itself —
-    // the single-joint grid above only transforms affinely, flat
-    // to flat, keeping every deviation at zero — so its errors
-    // cannot match.
-    let blended = blend_grid();
-    let skin = blended.skin();
-    let posed_blend = blended
-        .dag
-        .posed_lods(&blended.positions, &skin, &blended.palette)
-        .expect("the blended pose inputs are valid");
-    // TEMP-DIAG (remove before merge): the peaks ride the message.
-    let blend_bind = blended.dag.lods();
-    let peak = |lods: &[ClusterLod]| {
-        lods.iter()
-            .map(|lod| lod.parent.error)
-            .filter(|error| error.is_finite())
-            .fold(0.0f32, f32::max)
-    };
-    let differing = posed_blend
-        .iter()
-        .zip(blend_bind)
-        .filter(|(got, want)| got.parent.error != want.parent.error)
-        .count();
-    assert!(
-        differing > 0,
-        "TEMP-DIAG blendbind {} skinnedbind {} skinned {} blend {} differing {}",
-        peak(blend_bind),
-        peak(bind),
-        peak(&posed),
-        peak(&posed_blend),
-        differing,
+    // The posed errors follow the pose too — see the torn
+    // hemisphere test in `refit_identity` (this grid simplifies
+    // losslessly, so its errors stay at zero under any pose).
     );
 }
 
