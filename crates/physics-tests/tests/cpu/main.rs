@@ -1,0 +1,29 @@
+//! CPU integration tests for ornis-physics.
+
+mod avbd_deform;
+mod avbd_engine;
+mod box_capsule_toi;
+mod contact_force;
+mod contact_hooks;
+mod engine_soft;
+mod fracture;
+mod math_props;
+mod motor_joint;
+mod mover_substeps;
+mod p5_shapes;
+mod p6_rope_spring_motor;
+mod planar;
+mod query_pipeline;
+mod query_tree;
+mod rapier_scenarios;
+mod rotational_ccd_bullet;
+mod si_narrow;
+mod si_queries;
+mod si_sleep;
+mod si_step;
+mod solver_cross_joints;
+mod solver_kind;
+mod solver_lifecycle;
+mod solver_split;
+mod solver_split_invariants;
+mod world_snapshot;

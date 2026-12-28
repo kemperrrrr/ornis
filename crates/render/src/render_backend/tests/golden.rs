@@ -8,7 +8,7 @@ use ornis_core::units::LinearRgb;
 /// via `RenderBackend` — pinning regressions of the real GPU pipeline.
 ///
 /// Compares the current frame pixel-by-pixel against the checked-in
-/// `crates/render/tests/data/golden_probe_1280x720.png` (recaptured on
+/// `crates/render-tests/tests/data/golden_probe_1280x720.png` (recaptured on
 /// lavapipe after the single-ACES / thin-film / coat-darkening fixes,
 /// via `cargo run -p ornis-render --example render_probe`). Cross-driver
 /// noise is tolerated explicitly: per-channel drift ≤4 plus a ≤1px shift
@@ -30,7 +30,7 @@ fn golden_full_scene_probe_matches_snapshot() {
 
     // ── Gold PNG → bytes ───────────────────────────────────────
     let gold_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/data/golden_probe_1280x720.png");
+        .join("../render-tests/tests/data/golden_probe_1280x720.png");
     let gold_bytes =
         std::fs::read(&gold_path).unwrap_or_else(|e| panic!("read {}: {e}", gold_path.display()));
     let mut decoder = png::Decoder::new(std::io::Cursor::new(&gold_bytes));
@@ -338,7 +338,7 @@ fn golden_full_scene_probe_matches_snapshot() {
         unmatched_total <= MAX_UNMATCHED,
         "golden frame drifted: {unmatched_total} pixels differ by >{TOL}/channel even after \
          1px shift tolerance (max_diff={max_diff}); first unmatched={first_unmatched:?} — \
-         update tests/data/golden_probe_1280x720.png via render_probe if change is intentional"
+         update ../render-tests/tests/data/golden_probe_1280x720.png via render_probe if change is intentional"
     );
     // Sanity check: center is not black, as in probe log [52,52,186].
     let center_off = ((H / 2 * W + W / 2) * bpp) as usize;

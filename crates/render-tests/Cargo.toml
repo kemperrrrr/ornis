@@ -1,0 +1,53 @@
+[package]
+name = "ornis-render-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+autotests = false
+description = "Integration tests for ornis-render (split into cpu and gpu binaries)"
+
+[dependencies]
+ornis-render = { path = "../render", version = "0.1.0" }
+ornis-assets = { path = "../assets", version = "0.1.0" }
+ornis-core = { path = "../core", version = "0.1.0" }
+ornis-animation = { path = "../animation", version = "0.1.0" }
+ornis-mesh-editor = { path = "../mesh-editor", version = "0.1.0" }
+ornis-texture = { path = "../texture", version = "0.1.0" }
+ornis-gpu-ik = { path = "../gpu-ik", version = "0.1.0" }
+ornis-gpu-gbuffer = { path = "../gpu-gbuffer", version = "0.1.0" }
+ornis-gpu-meshlet-cull = { path = "../gpu-meshlet-cull", version = "0.1.0" }
+ornis-gpu-cluster-lod = { path = "../gpu-cluster-lod", version = "0.1.0" }
+ornis-gpu-volume-probe = { path = "../gpu-volume-probe", version = "0.1.0" }
+ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0" }
+wgpu = "31"
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.34"
+png = "0.18"
+proptest = "1"
+libm = "0.2"
+rayon = "1.12"
+pollster = "1.0"
+
+[dev-dependencies]
+# Integration tests need the headless GPU helpers. Kept out of normal
+# dependencies so `cargo doc --workspace` does not unify `test-util`
+# into the documented `ornis-render` library.
+ornis-render = { path = "../render", version = "0.1.0", features = ["test-util"] }
+
+[[test]]
+name = "cpu"
+path = "tests/cpu/main.rs"
+
+[[test]]
+name = "gpu"
+path = "tests/gpu/main.rs"
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-machete]
+# Used by #[path = "../../../render/benches/cull_bvh_bench/f8.rs"] in tests/cpu/cull_bvh_scenes.rs.
+ignored = ["rayon"]

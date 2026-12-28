@@ -51,13 +51,13 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p target
-          cargo test -p ornis-physics --no-fail-fast -- --ignored --skip regenerate --skip known_limit_ 2>&1 | tee target/determinism-nightly.log
+          cargo test -p ornis-physics -p ornis-physics-tests --no-fail-fast -- --ignored --skip regenerate --skip known_limit_ 2>&1 | tee target/determinism-nightly.log
 
       - name: Canonical snapshots untouched
         shell: bash
         run: |
           mkdir -p target
-          git status --porcelain -- crates/physics/tests/data/ | tee target/determinism-dirty.log
+          git status --porcelain -- crates/physics-tests/tests/data/ | tee target/determinism-dirty.log
           test ! -s target/determinism-dirty.log
 
   # BVH rebalancing property test (#337 F11): the per-push suite runs a
@@ -81,7 +81,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p target
-          cargo test --release -p ornis-render --test cull_bvh_rebalance 2>&1 | tee target/bvh-rebalance.log
+          cargo test --release -p ornis-render-tests --test cpu cull_bvh_rebalance:: 2>&1 | tee target/bvh-rebalance.log
 
   # Feature matrix (RAT-9): every feature of every workspace crate must
   # `cargo check` without dev-deps (`cargo hack check --workspace
