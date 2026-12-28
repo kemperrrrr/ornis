@@ -520,9 +520,12 @@ fn posed_lods_follow_the_pose() {
         "a turned joint moves some posed parent sphere"
     );
     // A rigid turn preserves distances, so the errors can match
-    // the bind ones; a stretched joint cannot.
+    // the bind ones; a stretched and shifted joint cannot. (The
+    // shift matters: the grid is flat, so a purely in-plane stretch
+    // keeps every deviation at zero.)
     let mut stretched = case.palette.clone();
     stretched[1][0][1] *= 2.0;
+    stretched[1][3][2] += 1.0;
     let skin = case.skin();
     let scaled = case
         .dag
