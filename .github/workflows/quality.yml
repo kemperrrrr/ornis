@@ -157,6 +157,12 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # TEMP-FMT-DIAG (remove after use): print every fmt diff line as a
+      # uniquely-titled annotation so the sandbox can read it whole.
+      - name: TEMP fmt diag
+        run: |
+          n=0; cargo fmt --all --check 2>&1 | head -n 400 | while IFS= read -r line; do n=$((n+1)); echo "::error title=fmtdiag$n::${line:0:180}"; done; true
+
       # `upgrade-check` no longer needs cargo-edit: it parses
       # `cargo outdated --workspace --format json` (cargo-outdated is
       # installed below), so it really runs here instead of SKIPping.
