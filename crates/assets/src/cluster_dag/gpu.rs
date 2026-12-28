@@ -142,7 +142,7 @@ impl ClusterDag {
             })
             .collect();
         let bounds = self.posed_bvh_spheres_from(&spheres)?;
-        let lods = super::refit::posed_node_lods(self, posed);
+        let lods = super::refit::errors::posed_node_lods(self, posed);
         let nodes: Vec<f32> = self
             .bvh
             .nodes

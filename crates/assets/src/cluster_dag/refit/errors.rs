@@ -28,8 +28,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::{JointMatrix, enclose, finite, transform, usable_sum};
-use crate::cluster_dag::{ClusterDag, ClusterLod, DagSkin, LodSphere};
+use super::{JointMatrix, enclose, finite, padded, transform, usable_sum};
+use crate::cluster_dag::{BvhChildren, ClusterDag, ClusterLod, DagSkin, LodSphere};
 
 /// A bind sphere's identity for grouping: its exact words (the build
 /// copies one sphere's values to every member and produced cluster).
@@ -201,9 +201,10 @@ fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
     // appends them round by round); a violation means two groups
     // share one sphere and merged — fail closed.
     for (key, members) in &groups.members {
-        let first_made = groups.produced.get(key)?.iter().min().copied()?;
+        let made = groups.produced.get(key).expect("DIAG produced missing for group");
+        let first_made = made.iter().min().copied().expect("DIAG produced empty");
         if members.iter().max().is_some_and(|&last| last >= first_made) {
-            return None;
+            panic!("DIAG round order: members={members:?} made={made:?}");
         }
     }
     Some(groups)
@@ -261,7 +262,13 @@ fn posed_group_errors(
         for &member in members {
             if !groups.level0.contains(&member) {
                 let producer = sphere_key(&dag.lods[member as usize].own);
-                own = own.max(*errors.get(&producer)?);
+                let total = errors.get(&producer).unwrap_or_else(|| {
+                    panic!(
+                        "DIAG producer missing member={member} producer={producer:?} have={:?}",
+                        errors.keys().collect::<Vec<_>>()
+                    )
+                });
+                own = own.max(*total);
             }
         }
         errors.insert(*key, deviations[key] + own);
@@ -325,3 +332,34 @@ impl ClusterDag {
     }
 }
 
+/// The posed LOD sphere of every BVH node, in node order, from the
+/// clusters' posed bounds `posed`: the merge of the subtree's posed
+/// parent spheres, bottom-up, mirroring the build (see
+/// `BvhNode::lod`), padded like the posed bounds.
+pub(crate) fn posed_node_lods(dag: &ClusterDag, posed: &[ClusterLod]) -> Vec<LodSphere> {
+    use super::super::reduce::merge;
+
+    let mut lods = vec![LodSphere::default(); dag.bvh.nodes.len()];
+    for (index, node) in dag.bvh.nodes.iter().enumerate().rev() {
+        let merged = match &node.children {
+            BvhChildren::Clusters(range) => merge(
+                dag.bvh.clusters[range.start as usize..range.end as usize]
+                    .iter()
+                    .map(|&cluster| posed[cluster as usize].parent),
+            ),
+            BvhChildren::Nodes(range) => {
+                merge((range.start..range.end).map(|child| lods[child as usize]))
+            }
+        };
+        let grown = padded(super::PosedSphere {
+            center: merged.center,
+            radius: merged.radius,
+        });
+        lods[index] = LodSphere {
+            center: grown.center,
+            radius: grown.radius,
+            error: merged.error,
+        };
+    }
+    lods
+}

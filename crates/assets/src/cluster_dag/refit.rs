@@ -21,17 +21,16 @@
 //! finiteness, sign and a positive sum), so normalizing is the caller's
 //! side of the contract.
 //!
-//! The posed LOD errors are refit in [`errors`] (the same
-//! largest-distance quantity in posed space) and the hierarchy's
-//! posed LOD spheres here, so LOD selection follows the pose; this
-//! module refits the bounds.
+//! The posed LOD errors and hierarchy LOD spheres are refit in
+//! [`errors`] (the same largest-distance quantity in posed space), so
+//! LOD selection follows the pose; this module refits the bounds.
 
 use std::collections::BTreeMap;
 
 pub(super) mod errors;
 
 use super::reduce::merge;
-use super::{BvhChildren, ClusterDag, ClusterLod, DagSkin, LodSphere};
+use super::{BvhChildren, ClusterDag, DagSkin, LodSphere};
 
 /// Growth of a posed sphere's radius per unit of its radius and the
 /// magnitudes of its centre (`2^-12`): above the rounding of the corner
@@ -306,32 +305,3 @@ impl ClusterDag {
     }
 }
 
-/// The posed LOD sphere of every BVH node, in node order, from the
-/// clusters' posed bounds `posed`: the merge of the subtree's posed
-/// parent spheres, bottom-up, mirroring the build (see
-/// `BvhNode::lod`), padded like the posed bounds.
-pub(crate) fn posed_node_lods(dag: &ClusterDag, posed: &[ClusterLod]) -> Vec<LodSphere> {
-    let mut lods = vec![LodSphere::default(); dag.bvh.nodes.len()];
-    for (index, node) in dag.bvh.nodes.iter().enumerate().rev() {
-        let merged = match &node.children {
-            BvhChildren::Clusters(range) => merge(
-                dag.bvh.clusters[range.start as usize..range.end as usize]
-                    .iter()
-                    .map(|&cluster| posed[cluster as usize].parent),
-            ),
-            BvhChildren::Nodes(range) => {
-                merge((range.start..range.end).map(|child| lods[child as usize]))
-            }
-        };
-        let grown = padded(PosedSphere {
-            center: merged.center,
-            radius: merged.radius,
-        });
-        lods[index] = LodSphere {
-            center: grown.center,
-            radius: grown.radius,
-            error: merged.error,
-        };
-    }
-    lods
-}
