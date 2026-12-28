@@ -14,8 +14,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # B: CI runners have 4 vCPUs — use them. `.cargo/config.toml` keeps
-  # `jobs = 2` as the local default (env overrides the file, so local
-  # behavior is unchanged). Serialism for the shared lavapipe device is
+  # `jobs = 4` as the local default too (issue #659; env overrides the file). Serialism for the shared lavapipe device is
   # kept at test *runtime* (`--test-threads=1` in xtask), not at build time.
   CARGO_BUILD_JOBS: 4
   # C: sccache env (CARGO_INCREMENTAL=0, RUSTC_WRAPPER, SCCACHE_GHA_ENABLED)

@@ -1,16 +1,16 @@
 //! Golden-frame helpers shared by the in-crate 2D pixel gates
 //! (`sprite2d` and `tilemap`): locate, decode, encode and compare the
-//! checked-in RGBA8 snapshots under `tests/data`.
+//! checked-in RGBA8 snapshots under `crates/render-tests/tests/data`.
 
 use std::path::{Path, PathBuf};
 
 /// RGB channel count before alpha.
 const RGB: usize = 3;
 
-/// Path of the golden `name` under `tests/data`.
+/// Path of the golden `name` under `../render-tests/tests/data`.
 fn golden_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/data")
+        .join("../render-tests/tests/data")
         .join(name)
 }
 

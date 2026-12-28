@@ -2,9 +2,16 @@
 xtask = "run --package xtask --"
 editor = "run --package xtask -- editor"
 
-# Local default: keep compiler/linker memory bounded. Runtime physics
-# parallelism is independent of Cargo's compilation job count.
-# CI overrides this with CARGO_BUILD_JOBS=4 (see .github/workflows/quality.yml):
-# env takes precedence over this file, so local behavior is unchanged.
+# Local default for a 16 GB machine (issue #659). Measured on an 8-core
+# Linux box with 15 GiB RAM, clean `cargo build -p ornis-render`:
+#   jobs=2  300.3 s, peak tree RSS 1518 MiB
+#   jobs=3  202.3 s, peak tree RSS 2063 MiB
+#   jobs=4  151.1 s, peak tree RSS 2230 MiB
+# Peak stays far below 16 GB for one build. If several agents compile at
+# once on the same 16 GB machine, lower it: CARGO_BUILD_JOBS=2.
+# CI also sets CARGO_BUILD_JOBS=4 (.github/workflows/quality.yml); env
+# overrides this file. Runtime physics parallelism is independent of
+# Cargo's compilation job count.
+# Local linker and cache options are opt-in: see docs/build-speed.md.
 [build]
-jobs = 2
+jobs = 4
