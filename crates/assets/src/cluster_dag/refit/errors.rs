@@ -264,7 +264,7 @@ fn posed_group_errors(
                 own = own.max(*errors.get(&producer)?);
             }
         }
-        errors.insert(*key, deviations[*key] + own);
+        errors.insert(*key, deviations[key] + own);
     }
     Some(errors)
 }
