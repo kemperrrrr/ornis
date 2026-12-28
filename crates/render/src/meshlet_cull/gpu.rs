@@ -122,7 +122,8 @@ pub struct MeshletCull {
     /// other geometry would copy and draw past the staged records.
     staged: Option<wgpu::Buffer>,
     /// The draw template last copied into the draw buffer, and that
-    /// buffer: the static words stand until either changes.
+    /// buffer: the static words stand until either changes or a host
+    /// load invalidates the copy (`invalidate_template`).
     templated: Option<(wgpu::Buffer, wgpu::Buffer)>,
     /// Whether [`record`](Self::record) copies the draw records out for the
     /// readback ([`Self::set_stats`]).

@@ -1,0 +1,19 @@
+[package]
+name = "ornis-physics-snapshot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned serde world snapshot codec for Ornis physics"
+
+[dependencies]
+glam = "0.34"
+ornis-physics-core = { path = "../physics-core", version = "0.1.0" }
+ornis-physics-si = { path = "../physics-si", version = "0.1.0", default-features = false }
+ornis-physics-xpbd = { path = "../physics-xpbd", version = "0.1.0" }
+ron = "0.12"
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

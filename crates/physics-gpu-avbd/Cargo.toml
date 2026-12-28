@@ -1,0 +1,47 @@
+[package]
+name = "ornis-physics-gpu-avbd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GPU AVBD host dispatcher, scene packing, graph colouring, and reference sweeps for ornis-physics"
+
+[dependencies]
+glam = "0.34"
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
+ornis-gpu-avbd = { path = "../gpu-avbd", version = "0.1.0", optional = true }
+ornis-macros = { path = "../macros", version = "0.1.0", optional = true }
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = true }
+thiserror = { version = "2.0", optional = true }
+wgpu = { version = "31", optional = true }
+naga = { version = "31", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+
+[features]
+default = []
+test-util = []
+gpu = [
+    "dep:bytemuck",
+    "dep:naga",
+    "dep:wgpu",
+    "dep:thiserror",
+    "dep:ornis-gpu-avbd",
+    "dep:ornis-macros",
+    "dep:ornis-wgpu-backend",
+]
+
+[dev-dependencies]
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }
+naga = "31"
+pollster = "1.0"
+
+[lints]
+workspace = true
+
+# `ornis_macros::WgslStruct` expands to code that names `::naga` (the naga IR
+# mirror of the struct layout), so the optional `naga` dependency is used under
+# `gpu` even though no source file spells it. cargo-machete cannot see macro
+# expansions.
+[package.metadata.cargo-machete]
+ignored = ["naga"]

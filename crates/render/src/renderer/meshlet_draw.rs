@@ -141,6 +141,9 @@ struct SharedMeshlets {
     /// The triangle stream's vertex uniform once the topology was uploaded
     /// with it (`Some(None)`: the meshlets do not fit the stream).
     stream_uniform: Option<Option<wgpu::Buffer>>,
+    /// The paged pool the geometry's indices stream through, when the
+    /// meshlets were shared paged (`set_shared_paged_cluster_dag`).
+    pool: Option<share::ClusterPool>,
 }
 
 impl SharedMeshlets {

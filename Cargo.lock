@@ -4593,7 +4593,6 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "criterion",
- "dashmap",
  "glam",
  "naga",
  "ornis-animation",
@@ -4601,17 +4600,123 @@ dependencies = [
  "ornis-core",
  "ornis-gpu-abi",
  "ornis-gpu-avbd",
- "ornis-gpu-si",
- "ornis-macros",
- "ornis-schedule",
+ "ornis-physics-articulated",
+ "ornis-physics-avbd",
+ "ornis-physics-core",
+ "ornis-physics-gpu-avbd",
+ "ornis-physics-query",
+ "ornis-physics-si",
+ "ornis-physics-snapshot",
+ "ornis-physics-xpbd",
  "ornis-wgpu-backend",
  "pollster",
  "rayon",
- "ron",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-physics-articulated"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-core",
+ "ornis-physics-core",
+]
+
+[[package]]
+name = "ornis-physics-avbd"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "ornis-gpu-avbd",
+ "ornis-physics-core",
+ "ornis-physics-gpu-avbd",
+ "ornis-physics-xpbd",
+ "ornis-wgpu-backend",
+ "pollster",
+ "rayon",
  "rustc-hash 2.1.5",
- "serde",
  "thiserror 2.0.27",
  "wgpu",
+]
+
+[[package]]
+name = "ornis-physics-core"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-core",
+ "ornis-gpu-abi",
+ "ornis-physics-gpu-avbd",
+ "rustc-hash 2.1.5",
+ "thiserror 2.0.27",
+]
+
+[[package]]
+name = "ornis-physics-gpu-avbd"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "ornis-gpu-abi",
+ "ornis-gpu-avbd",
+ "ornis-macros",
+ "ornis-wgpu-backend",
+ "pollster",
+ "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-physics-query"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-physics-core",
+]
+
+[[package]]
+name = "ornis-physics-si"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "dashmap",
+ "glam",
+ "naga",
+ "ornis-gpu-si",
+ "ornis-macros",
+ "ornis-physics-core",
+ "ornis-physics-gpu-avbd",
+ "ornis-physics-query",
+ "ornis-schedule",
+ "ornis-wgpu-backend",
+ "pollster",
+ "rustc-hash 2.1.5",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-physics-snapshot"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-physics-core",
+ "ornis-physics-si",
+ "ornis-physics-xpbd",
+ "ron",
+ "serde",
+]
+
+[[package]]
+name = "ornis-physics-xpbd"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-core",
+ "ornis-physics-core",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]
@@ -4860,6 +4965,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "editor-backend",
+ "glam",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",

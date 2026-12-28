@@ -1,0 +1,34 @@
+[package]
+name = "ornis-physics-avbd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "AVBD (Augmented Vertex Block Descent) rigid-body and deformable physics engine for Ornis"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"], optional = true }
+glam = "0.34"
+ornis-gpu-avbd = { path = "../gpu-avbd", version = "0.1.0" }
+ornis-physics-core = { path = "../physics-core", version = "0.1.0" }
+ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false }
+ornis-physics-xpbd = { path = "../physics-xpbd", version = "0.1.0" }
+rayon = "1.12"
+rustc-hash = "2.1.4"
+thiserror = "2.0"
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = true }
+wgpu = { version = "31", optional = true }
+
+[features]
+default = []
+gpu = ["dep:bytemuck", "dep:ornis-wgpu-backend", "dep:wgpu", "ornis-physics-gpu-avbd/gpu"]
+
+[dev-dependencies]
+ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false, features = ["test-util"] }
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }
+pollster = "1.0"
+wgpu = "31"
+
+[lints]
+workspace = true

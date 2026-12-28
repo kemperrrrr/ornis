@@ -14,27 +14,24 @@ ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
 # Shared AVBD row math: the CPU deform sweep and the device kernel call the
 # same functions, so this is not gated behind `gpu`.
 ornis-gpu-avbd = { path = "../gpu-avbd", version = "0.1.0" }
-# The wide/scalar solvers call the same isotropic contact row the GPU kernel
-# (`cs_main_contact`) is translated from, so the row cannot live on the CPU
-# side: one arithmetic, two consumers (`ornis_gpu_si::row`).
-ornis-gpu-si = { path = "../gpu-si", version = "0.1.0" }
+ornis-physics-core = { path = "../physics-core", version = "0.1.0" }
+ornis-physics-articulated = { path = "../physics-articulated", version = "0.1.0" }
+ornis-physics-xpbd = { path = "../physics-xpbd", version = "0.1.0" }
+ornis-physics-query = { path = "../physics-query", version = "0.1.0" }
+ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false }
+ornis-physics-avbd = { path = "../physics-avbd", version = "0.1.0", default-features = false }
+ornis-physics-si = { path = "../physics-si", version = "0.1.0", default-features = false }
+ornis-physics-snapshot = { path = "../physics-snapshot", version = "0.1.0" }
 ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = true }
 ornis-core = { path = "../core", version = "0.1.0" }
 rayon = "1.12"
-dashmap = "6"
-ornis-macros = { path = "../macros", version = "0.1.0" }
-ornis-schedule = { path = "../schedule", version = "0.1.0" }
-thiserror = "2.0"
-serde = { version = "1", features = ["derive"] }
-ron = "0.12"
 wgpu = { version = "31" }
 naga = { version = "31", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
-rustc-hash = "2.1.4"
 
 [features]
 default = []
-gpu = ["dep:bytemuck", "dep:naga", "dep:ornis-wgpu-backend"]
+gpu = ["dep:bytemuck", "dep:naga", "dep:ornis-wgpu-backend", "ornis-physics-gpu-avbd/gpu", "ornis-physics-articulated/gpu", "ornis-physics-avbd/gpu", "ornis-physics-si/gpu"]
 # Shootout backend feature names kept for check-cfg + a later restore.
 # Optional `rapier3d` / `boxddd` deps are temporarily omitted: their lockfile
 # pull of nalgebra convert-glam030/031/032 makes `cargo outdated --workspace`
@@ -44,6 +41,7 @@ rapier = []
 box3d = []
 
 [dev-dependencies]
+ornis-physics-gpu-avbd = { path = "../physics-gpu-avbd", version = "0.1.0", default-features = false, features = ["test-util"] }
 # The GPU pose-route gate cross-checks its record layout against the IK pass's
 # `IkRagdollJoint` contract (test-only edge; the library keeps its layering).
 ornis-animation = { path = "../animation", version = "0.1.0" }
