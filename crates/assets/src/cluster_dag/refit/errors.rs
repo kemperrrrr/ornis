@@ -10,38 +10,26 @@
 //! distance from a posed member vertex to the posed surface the
 //! group simplified into (the produced clusters' triangles). Every
 //! member carries its group's posed error as its parent error, and
-//! the produced clusters carry it as their own, mirroring the bind
-//! records; level-0 own errors stay `0.0` and roots keep an infinite
-//! parent error. The spheres are the posed bounds: own from the
+//! the produced clusters carry it as their own — the deviation
+//! accumulated over the members' own errors, as the build
+//! accumulates; level-0 own errors stay `0.0` and roots keep an
+//! infinite parent error. The spheres are the posed bounds: own from the
 //! cluster's posed sphere, the parent sphere the enclosing sphere of
 //! the members' posed spheres.
 //!
-//! Groups are identified by their bind parent sphere, which the
-//! build copies verbatim to every member and produced cluster;
-//! groups the bits cannot separate (their members would not all
-//! predate the produced clusters) fail closed with [`None`].
+//! Groups are the build's simplification groups, told apart by the
+//! group ids stored per cluster at build time (sphere bits alone
+//! cannot: two groups' parent spheres can coincide bit for bit).
 //! [`None`] when the pose inputs fail closed (the conditions of
-//! [`ClusterDag::posed_spheres`](crate::cluster_dag::ClusterDag::posed_spheres))
-//! or a group's posed distance
-//! overflows to a non-finite value.
+//! [`ClusterDag::posed_spheres`](crate::cluster_dag::ClusterDag::posed_spheres)),
+//! a group's posed distance overflows to a non-finite value, or the
+//! stored group ids do not line up with the clusters.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::{JointMatrix, enclose, finite, padded, transform, usable_sum};
 use crate::cluster_dag::{BvhChildren, ClusterDag, ClusterLod, DagSkin, LodSphere};
-
-/// A bind sphere's identity for grouping: its exact words (the build
-/// copies one sphere's values to every member and produced cluster).
-type SphereKey = ([u32; 3], u32, u32);
-
-fn sphere_key(sphere: &LodSphere) -> SphereKey {
-    (
-        sphere.center.map(f32::to_bits),
-        sphere.radius.to_bits(),
-        sphere.error.to_bits(),
-    )
-}
 
 /// Every position posed by normalized blending over `palette` (the
 /// runtime's skinning stage, see [`super`]); [`None`] when the lanes
@@ -161,50 +149,44 @@ fn posed_triangles(dag: &ClusterDag, cluster: u32, posed: &[[f32; 3]]) -> Vec<[[
 }
 
 /// The simplification groups of a DAG (see the module docs): the
-/// clusters simplified into each bind parent sphere, the clusters
-/// each group produced, and level 0's range.
+/// clusters each group simplified, the clusters each group
+/// produced, and level 0's range.
 struct PoseGroups {
-    /// Clusters simplified into the keyed bind parent sphere.
-    members: BTreeMap<SphereKey, Vec<u32>>,
+    /// Clusters the keyed group simplified (their parent group).
+    members: BTreeMap<u32, Vec<u32>>,
     /// Clusters the keyed group produced.
-    produced: BTreeMap<SphereKey, Vec<u32>>,
+    produced: BTreeMap<u32, Vec<u32>>,
     /// Level 0's clusters: their own error stays zero.
     level0: Range<u32>,
 }
 
-/// The groups of `dag` by exact sphere bits (see the module docs).
+/// The groups of `dag` by their stored group ids (see the module
+/// docs).
 fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
     let level0 = dag.clusters.levels.first().cloned()?;
+    if dag.producer.len() != dag.lods.len() || dag.parent_group.len() != dag.lods.len() {
+        return None;
+    }
     let mut groups = PoseGroups {
         members: BTreeMap::new(),
         produced: BTreeMap::new(),
         level0,
     };
-    for (index, lod) in dag.lods.iter().enumerate() {
+    for (index, &parent_group) in dag.parent_group.iter().enumerate() {
         let cluster = u32::try_from(index).ok()?;
-        if lod.parent.error.is_finite() {
+        if parent_group != u32::MAX {
             groups
                 .members
-                .entry(sphere_key(&lod.parent))
+                .entry(parent_group)
                 .or_default()
                 .push(cluster);
         }
         if !groups.level0.contains(&cluster) {
-            groups
-                .produced
-                .entry(sphere_key(&lod.own))
-                .or_default()
-                .push(cluster);
-        }
-    }
-    // A group's members predate its produced clusters (the build
-    // appends them round by round); a violation means two groups
-    // share one sphere and merged — fail closed.
-    for (key, members) in &groups.members {
-        let made = groups.produced.get(key).expect("DIAG produced missing for group");
-        let first_made = made.iter().min().copied().expect("DIAG produced empty");
-        if members.iter().max().is_some_and(|&last| last >= first_made) {
-            panic!("DIAG round order: members={members:?} made={made:?}");
+            let producer = dag.producer[index];
+            if producer == u32::MAX {
+                return None;
+            }
+            groups.produced.entry(producer).or_default().push(cluster);
         }
     }
     Some(groups)
@@ -214,15 +196,17 @@ fn pose_groups(dag: &ClusterDag) -> Option<PoseGroups> {
 /// docs): the group's deviation — the largest distance from a posed
 /// member vertex to the nearest posed triangle of the clusters the
 /// group produced — accumulated over the members' own errors like
-/// the build's `reduce`.
+/// the build's `reduce`. Groups iterate in id order (the build
+/// assigns ids round by round), so a producing group totals before
+/// the groups its clusters join.
 fn posed_group_errors(
     dag: &ClusterDag,
     groups: &PoseGroups,
     posed: &[[f32; 3]],
-) -> Option<BTreeMap<SphereKey, f32>> {
+) -> Option<BTreeMap<u32, f32>> {
     let set = &dag.clusters;
-    let mut deviations = BTreeMap::new();
-    for (key, group) in &groups.members {
+    let mut errors = BTreeMap::new();
+    for (key, members) in &groups.members {
         let made = groups.produced.get(key)?;
         let mut triangles = Vec::new();
         for &cluster in made {
@@ -232,7 +216,7 @@ fn posed_group_errors(
             return None;
         }
         let mut error = 0.0f32;
-        for &member in group {
+        for &member in members {
             let meshlet = &set.meshlets[member as usize];
             for &vertex in set.meshlet_vertices(meshlet) {
                 let point = posed[vertex as usize];
@@ -247,31 +231,13 @@ fn posed_group_errors(
         if !error.is_finite() {
             return None;
         }
-        deviations.insert(*key, error);
-    }
-    // Accumulate like the build (see `reduce` in `cluster_dag.rs`):
-    // a group's error is its deviation over the largest own error
-    // its members carry. Groups order by their first produced
-    // cluster: a producing group appends its clusters before the
-    // groups they later join, so producers total first.
-    let mut ordered: Vec<(&SphereKey, &Vec<u32>)> = groups.members.iter().collect();
-    ordered.sort_by_key(|(key, _members)| groups.produced[*key].iter().min().copied());
-    let mut errors = BTreeMap::new();
-    for (key, members) in ordered {
         let mut own = 0.0f32;
         for &member in members {
             if !groups.level0.contains(&member) {
-                let producer = sphere_key(&dag.lods[member as usize].own);
-                let total = errors.get(&producer).unwrap_or_else(|| {
-                    panic!(
-                        "DIAG producer missing member={member} producer={producer:?} have={:?}",
-                        errors.keys().collect::<Vec<_>>()
-                    )
-                });
-                own = own.max(*total);
+                own = own.max(*errors.get(&dag.producer[member as usize])?);
             }
         }
-        errors.insert(*key, deviations[key] + own);
+        errors.insert(*key, error + own);
     }
     Some(errors)
 }
@@ -299,7 +265,7 @@ impl ClusterDag {
         let groups = pose_groups(self)?;
         let errors = posed_group_errors(self, &groups, &posed)?;
         let mut out = Vec::with_capacity(spheres.len());
-        for (index, lod) in self.lods.iter().enumerate() {
+        for index in 0..self.lods.len() {
             let cluster = u32::try_from(index).ok()?;
             let sphere = spheres[index];
             let own = LodSphere {
@@ -308,23 +274,23 @@ impl ClusterDag {
                 error: if groups.level0.contains(&cluster) {
                     0.0
                 } else {
-                    *errors.get(&sphere_key(&lod.own))?
+                    *errors.get(&self.producer[index])?
                 },
             };
             let mut parent = own;
             parent.error = f32::INFINITY;
-            if !lod.parent.error.is_infinite() {
-                let key = sphere_key(&lod.parent);
+            let parent_group = self.parent_group[index];
+            if parent_group != u32::MAX {
                 let bound = enclose(
                     groups
                         .members
-                        .get(&key)?
+                        .get(&parent_group)?
                         .iter()
                         .map(|&member| spheres[member as usize]),
                 );
                 parent.center = bound.center;
                 parent.radius = bound.radius;
-                parent.error = errors[&key];
+                parent.error = errors[&parent_group];
             }
             out.push(ClusterLod { own, parent });
         }
