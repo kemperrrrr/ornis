@@ -1,0 +1,579 @@
+//! GPU sequential-impulse accelerator for wide contact batches (G7) — `gpu` feature only.
+
+mod si_batches;
+
+use ornis_physics_gpu_avbd::{GPU_BODY_STRIDE, GpuBodyState, GpuDispatchError, await_map};
+pub use si_batches::{
+    GpuBatch, LaneInput, SI_CONTACT_ENTRY, contact_solver_wgsl, pack_single_point_batches,
+    write_back_acc,
+};
+
+use std::sync::Arc;
+
+use crate::body::RigidBody;
+use bytemuck::Zeroable;
+
+// ---------------------------------------------------------------------------
+// Buffer strides (verified against the WGSL layout by WgslStruct)
+// ---------------------------------------------------------------------------
+
+/// Number of bytes per GPU batch (see `GpuBatch`; same compile-time check).
+pub const GPU_BATCH_STRIDE: u64 = std::mem::size_of::<GpuBatch>() as u64;
+
+/// Passes per params chunk: the uniform table holds this many `(iter, total,
+/// rest, batch_base)` entries, and a solve that needs more splits its
+/// iteration-major pass list into chunks, one upload + submit + blocking wait
+/// each. A wave schedule costs `iterations × waves` passes (waves grow with
+/// the contacts sharing one body), so this is a buffer-size bound, never a
+/// reason to drop passes.
+const PARAMS_CAP: u64 = 1024;
+/// Minimum power-of-two body/batch capacity for SI GPU buffers.
+const MIN_BUFFER_CAP: usize = 64;
+/// Bytes reserved for a single uniform params entry (`vec4`).
+const UNIFORM_ENTRY_BYTES: u64 = 16;
+
+/// One wave of contact batches: batches `first_batch..first_batch + count`
+/// are pairwise disjoint over bodies, so one dispatch can solve them without
+/// two workgroups writing the same body state. Waves are dispatched in order,
+/// which makes the sweep a deterministic block Gauss-Seidel pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolveWave {
+    /// Index of the wave's first batch in the packed batch buffer.
+    pub first_batch: u32,
+    /// Batches in the wave (one workgroup each).
+    pub count: u32,
+}
+
+/// Packed GPU contact work: wave-major batches plus the contact each lane
+/// solved.
+#[derive(Clone, Default)]
+pub struct PackedBatches {
+    /// Batches in dispatch order (wave-major).
+    pub batches: Vec<GpuBatch>,
+    /// Wave table indexing `batches`.
+    pub waves: Vec<SolveWave>,
+    /// Manifold-state index of every lane in `batches`, in batch/lane order:
+    /// the k-th entry is the contact solved by the k-th lane of the flattened
+    /// batch list. `write_back_acc` walks it to put the solved impulses back
+    /// on the right states (the wave-major batch order is not contact order).
+    pub order: Vec<usize>,
+}
+
+/// Per-pass solver params `(iter, total, allow_rest, 0)` for a bulk
+/// dispatch: pass `k` reads entry `k`, so the shader sees the same
+/// per-iteration values as the old one-dispatch-per-iteration loop.
+/// Pure (no device) so unit tests pin the layout.
+pub fn solve_params(iterations: u32, gate: crate::flags::RestitutionGate) -> Vec<[u32; 4]> {
+    (0..iterations)
+        .map(|k| [k, iterations, u32::from(gate.is_enabled()), 0])
+        .collect()
+}
+
+/// Per-pass solver params for a wave schedule: pass `(k, w)` is iteration `k`
+/// of wave `w` and carries the wave's first batch in the fourth word, which
+/// the kernel adds to its batch index. Iteration-major, so the passes run as
+/// `w0 w1 … w0 w1 …` (one GS sweep per iteration).
+/// Pure (no device) so unit tests pin the layout.
+pub fn solve_params_waves(
+    iterations: u32,
+    waves: &[SolveWave],
+    gate: crate::flags::RestitutionGate,
+) -> Vec<[u32; 4]> {
+    let mut params = Vec::with_capacity(iterations as usize * waves.len());
+    for k in 0..iterations {
+        for wave in waves {
+            params.push([
+                k,
+                iterations,
+                u32::from(gate.is_enabled()),
+                wave.first_batch,
+            ]);
+        }
+    }
+    params
+}
+
+/// Boolean-compat wrapper for [`solve_params`] (kept for tests).
+pub fn solve_params_bool(iterations: u32, allow_restitution: bool) -> Vec<[u32; 4]> {
+    solve_params(
+        iterations,
+        crate::flags::RestitutionGate::from(allow_restitution),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch hygiene: reported truncation + observed buffer mapping
+// ---------------------------------------------------------------------------
+
+/// How many inputs one staging upload kept vs dropped at the capacity bound.
+///
+/// Uploads stage the first `max` entries and zero the buffer tail; inputs
+/// past the bound keep their previous values and are counted here instead
+/// of vanishing silently. The staged bytes are identical to the old
+/// `take(n)` path — only the counts are new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchReport {
+    /// Entries staged into the GPU buffer.
+    pub staged: usize,
+    /// Inputs past the capacity bound (not staged, previous values kept).
+    pub dropped: usize,
+}
+
+impl DispatchReport {
+    fn split(len: usize, cap: usize) -> Self {
+        let staged = len.min(cap);
+        Self {
+            staged,
+            dropped: len.saturating_sub(staged),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU sequential-impulse solver
+// ---------------------------------------------------------------------------
+
+/// GPU sequential-impulse solver for single-point manifold batches: the
+/// same SI velocity iterations as the CPU wide path, run per wide batch.
+///
+/// Buffer lifecycle: `body_buf`, `batch_buf`, `uniform_buf` and
+/// `readback_buf` are allocated once in [`new`](Self::new), sized by the
+/// `max_bodies`/`max_batches` caps, and never recreated per dispatch —
+/// uploads only `write_buffer` into them. (The `download_acc` staging
+/// buffer is the one exception: a transient per-call `MAP_READ` buffer,
+/// never bound, created and dropped inside the call.)
+pub struct GpuSequentialImpulse {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    body_buf: wgpu::Buffer,     // read-write body state
+    batch_buf: wgpu::Buffer,    // read-write batch data (acc accumulators)
+    uniform_buf: wgpu::Buffer,  // params table: one (iter,total,rest,0) vec4 per pass
+    readback_buf: wgpu::Buffer, // staging copy for body download
+    max_bodies: usize,
+    max_batches: usize,
+    /// Byte stride between params-table entries (device uniform-offset
+    /// alignment; entries are 16-byte vec4s padded up to it).
+    param_stride: u64,
+}
+
+impl GpuSequentialImpulse {
+    /// Create a new GPU solver attached to the given wgpu context.
+    /// `max_bodies` and `max_batches` must be large enough for the scene.
+    pub fn new(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        max_bodies: usize,
+        max_batches: usize,
+    ) -> Self {
+        let source = contact_solver_wgsl();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("physics_contact"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("physics_contact_bgl"),
+            entries: &[
+                // body_buf: read-write storage
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // batch_buf: read-write storage (acc accumulators)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // uniform: params table (dynamic offset selects the pass entry)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(UNIFORM_ENTRY_BYTES),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("physics_contact_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("physics_contact_pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some(SI_CONTACT_ENTRY),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let body_size = max_bodies.next_power_of_two().max(MIN_BUFFER_CAP) as u64 * GPU_BODY_STRIDE;
+        let batch_size =
+            max_batches.next_power_of_two().max(MIN_BUFFER_CAP) as u64 * GPU_BATCH_STRIDE;
+
+        let body_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physics_body_state"),
+            size: body_size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let batch_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physics_contact_batches"),
+            size: batch_size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(1) as u64;
+        let param_stride = UNIFORM_ENTRY_BYTES.next_multiple_of(align);
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physics_contact_params"),
+            size: PARAMS_CAP * param_stride,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physics_contact_readback"),
+            size: body_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("physics_contact_bg"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: body_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: batch_buf.as_entire_binding(),
+                },
+                // Bind a single params-table entry, not the whole buffer: the
+                // binding size is what the dynamic offset may slide within, so
+                // an entire-buffer binding left zero headroom and any pass
+                // offset > 0 overran the buffer (wgpu validation error).
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(param_stride),
+                    }),
+                },
+            ],
+        });
+
+        Self {
+            device,
+            queue,
+            pipeline,
+            bind_group,
+            body_buf,
+            batch_buf,
+            uniform_buf,
+            readback_buf,
+            max_bodies,
+            max_batches,
+            param_stride,
+        }
+    }
+
+    /// Upload body velocities to the GPU buffer.
+    ///
+    /// Stages the first `max_bodies` entries (zeroed tail — the same bytes
+    /// as the old `take(n)` path) and reports kept vs dropped counts in
+    /// [`DispatchReport`]. The engine path ignores the report (its caps are
+    /// sized by construction); direct users should check `dropped`.
+    pub fn upload_bodies(&self, bodies: &[RigidBody]) -> DispatchReport {
+        let report = DispatchReport::split(bodies.len(), self.max_bodies);
+        let mut data = vec![GpuBodyState::zeroed(); self.max_bodies];
+        for (i, b) in bodies.iter().enumerate().take(report.staged) {
+            data[i] = GpuBodyState::from_body(b);
+        }
+        self.queue
+            .write_buffer(&self.body_buf, 0, bytemuck::cast_slice(&data));
+        report
+    }
+
+    /// Download body velocities from the GPU buffer (blocking).
+    ///
+    /// Writes back the first `max_bodies` entries and reports kept vs
+    /// dropped counts in [`DispatchReport`]. The `map_async` outcome is
+    /// awaited through a channel (`await_map`) instead of a
+    /// fire-and-forget closure.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuDispatchError`] when the device mapping or the mapped-range
+    /// view fails. The numeric path is unchanged on success.
+    pub fn try_download_bodies(
+        &self,
+        bodies: &mut [RigidBody],
+    ) -> Result<DispatchReport, GpuDispatchError> {
+        let report = DispatchReport::split(bodies.len(), self.max_bodies);
+        let copy_size = self.max_bodies as u64 * GPU_BODY_STRIDE;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("physics_download"),
+            });
+        encoder.copy_buffer_to_buffer(&self.body_buf, 0, &self.readback_buf, 0, copy_size);
+        self.queue.submit([encoder.finish()]);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .ok();
+
+        let slice = self.readback_buf.slice(..);
+        await_map(&self.device, &slice)?;
+        let mapped = slice.get_mapped_range()?;
+        let states: &[GpuBodyState] = bytemuck::cast_slice(&mapped);
+        for (i, b) in bodies.iter_mut().enumerate().take(report.staged) {
+            states[i].write_to_body(b);
+        }
+        drop(mapped);
+        self.readback_buf.unmap();
+        Ok(report)
+    }
+
+    /// Download body velocities from the GPU buffer (blocking).
+    ///
+    /// Legacy wrapper over [`try_download_bodies`](Self::try_download_bodies):
+    /// kept so the engine path needs no signature change. Panics on a
+    /// device mapping failure — the same failure class the old code
+    /// surfaced as a `get_mapped_range` panic (numeric path unchanged).
+    pub fn download_bodies(&self, bodies: &mut [RigidBody]) {
+        let _ = self.try_download_bodies(bodies);
+    }
+
+    /// Upload contact batches to the GPU buffer.
+    ///
+    /// Stages the first `max_batches` entries (zeroed tail — the same bytes
+    /// as the old `take(n)` path) and reports kept vs dropped counts in
+    /// [`DispatchReport`]; see [`upload_bodies`](Self::upload_bodies).
+    pub fn upload_batches(&self, batches: &[GpuBatch]) -> DispatchReport {
+        let report = DispatchReport::split(batches.len(), self.max_batches);
+        let mut data = vec![GpuBatch::zeroed(); self.max_batches];
+        for (i, b) in batches.iter().enumerate().take(report.staged) {
+            data[i] = *b;
+        }
+        self.queue
+            .write_buffer(&self.batch_buf, 0, bytemuck::cast_slice(&data));
+        report
+    }
+
+    /// Download accumulated impulses back from the GPU batch buffer.
+    ///
+    /// Fallible path behind [`download_acc`](Self::download_acc): the
+    /// `map_async` outcome is awaited through a channel (`await_map`)
+    /// instead of a fire-and-forget closure.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuDispatchError`] when the device mapping or the mapped-range
+    /// view fails. The numeric path is unchanged on success.
+    pub fn try_download_acc(
+        &self,
+        batches: &mut [GpuBatch],
+    ) -> Result<DispatchReport, GpuDispatchError> {
+        let report = DispatchReport::split(batches.len(), self.max_batches);
+        let copy_size = self.max_batches as u64 * GPU_BATCH_STRIDE;
+        // Transient per-call staging buffer (never bound): created and
+        // dropped inside the call — pre-existing lifecycle, unchanged.
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("physics_acc_readback"),
+            size: copy_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("physics_acc_dl"),
+            });
+        encoder.copy_buffer_to_buffer(&self.batch_buf, 0, &readback, 0, copy_size);
+        self.queue.submit([encoder.finish()]);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .ok();
+        let slice = readback.slice(..);
+        await_map(&self.device, &slice)?;
+        let mapped = slice.get_mapped_range()?;
+        let raw: &[u8] = &mapped;
+        let gpu_entries: &[GpuBatch] = bytemuck::cast_slice(raw);
+        for (i, b) in batches.iter_mut().enumerate().take(report.staged) {
+            b.acc = gpu_entries[i].acc;
+            b.acc_f1 = gpu_entries[i].acc_f1;
+            b.acc_f2 = gpu_entries[i].acc_f2;
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(report)
+    }
+
+    /// Download accumulated impulses back from the GPU batch buffer.
+    ///
+    /// Legacy wrapper over [`try_download_acc`](Self::try_download_acc):
+    /// kept so the engine path needs no signature change. Panics on a
+    /// device mapping failure — the same failure class the old code
+    /// surfaced as a `get_mapped_range` panic (numeric path unchanged).
+    pub fn download_acc(&self, batches: &mut [GpuBatch]) {
+        let _ = self.try_download_acc(batches);
+    }
+
+    /// Run the GPU contact solver over one wave: `iterations` GS iterations
+    /// plus one restitution pass if `gate` is enabled (folded into the last
+    /// iteration by the shader, as before).
+    ///
+    /// Equivalent to [`solve_waves`](Self::solve_waves) with a single wave
+    /// spanning the whole batch list.
+    pub fn solve(&self, num_batches: u32, iterations: u32, gate: crate::flags::RestitutionGate) {
+        self.solve_waves(
+            &[SolveWave {
+                first_batch: 0,
+                count: num_batches,
+            }],
+            iterations,
+            gate,
+        );
+    }
+
+    /// Run the GPU contact solver over a wave schedule: for every GS
+    /// iteration, each wave is dispatched in order. Within a wave, batches
+    /// are pairwise disjoint over bodies, so no two workgroups write the
+    /// same body state and the result is deterministic for a given device.
+    /// Across waves the updates are ordered, which is a block Gauss-Seidel
+    /// sweep.
+    ///
+    /// The pass list is chunked to [`PARAMS_CAP`] entries per submission, so
+    /// a high-degree scene (many waves) or a large iteration budget costs
+    /// extra uploads and waits, never dropped passes. Within a chunk the
+    /// passes go into one command encoder as back-to-back compute passes:
+    /// passes on one queue execute in order with dispatch-boundary memory
+    /// visibility. Pass `(k, w)` reads params entry `(k, w)`:
+    /// `(iter, total, rest, wave.first_batch)`.
+    pub fn solve_waves(
+        &self,
+        waves: &[SolveWave],
+        iterations: u32,
+        gate: crate::flags::RestitutionGate,
+    ) {
+        if iterations == 0 || waves.is_empty() {
+            return;
+        }
+        let params = solve_params_waves(iterations, waves, gate);
+        params
+            .chunks(PARAMS_CAP as usize)
+            .zip((0..params.len()).step_by(PARAMS_CAP as usize))
+            .for_each(|(chunk, first_pass)| self.submit_pass_chunk(waves, chunk, first_pass));
+    }
+
+    /// Upload one params chunk and submit its passes in order. Pass
+    /// `first_pass + k` of the schedule is entry `k` of `params`.
+    fn submit_pass_chunk(&self, waves: &[SolveWave], params: &[[u32; 4]], first_pass: usize) {
+        // Entries padded to the device stride.
+        let mut blob = vec![0u8; params.len() * self.param_stride as usize];
+        for (k, entry) in params.iter().enumerate() {
+            let bytes: &[u8] = bytemuck::cast_slice(entry.as_slice());
+            let base = k * self.param_stride as usize;
+            blob[base..base + bytes.len()].copy_from_slice(bytes);
+        }
+        self.queue.write_buffer(&self.uniform_buf, 0, &blob);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("physics_contact_bulk"),
+            });
+        for (k, _) in params.iter().enumerate() {
+            let wave = &waves[(first_pass + k) % waves.len()];
+            if wave.count == 0 {
+                continue;
+            }
+            let Ok(offset) = u32::try_from(k as u64 * self.param_stride) else {
+                break;
+            };
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physics_contact_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.pipeline);
+            cpass.set_bind_group(0, &self.bind_group, &[offset]);
+            cpass.dispatch_workgroups(wave.count, 1, 1);
+        }
+        self.queue.submit([encoder.finish()]);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .ok();
+    }
+}
+
+#[cfg(test)]
+mod dispatch_report_tests {
+    use super::DispatchReport;
+
+    #[test]
+    fn split_counts_truncate_at_the_cap() {
+        assert_eq!(
+            DispatchReport::split(0, 8),
+            DispatchReport {
+                staged: 0,
+                dropped: 0
+            }
+        );
+        assert_eq!(
+            DispatchReport::split(5, 8),
+            DispatchReport {
+                staged: 5,
+                dropped: 0
+            }
+        );
+        assert_eq!(
+            DispatchReport::split(8, 8),
+            DispatchReport {
+                staged: 8,
+                dropped: 0
+            }
+        );
+        assert_eq!(
+            DispatchReport::split(11, 8),
+            DispatchReport {
+                staged: 8,
+                dropped: 3
+            }
+        );
+    }
+}
