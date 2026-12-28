@@ -34,20 +34,20 @@ const BACKFACE: bool = matches!(CUSTOM_CULL_MODE, Some(wgpu::Face::Back))
 
 /// The gate's skinned sphere DAG and its skinning lanes: joint 0 on
 /// the `x < 0` hemisphere, joint 1 on the rest.
-struct PosedFixture {
+pub(super) struct PosedFixture {
     /// The DAG under its two-bone skinning.
-    dag: ClusterDag,
+    pub(super) dag: ClusterDag,
     /// The mesh positions.
-    positions: Vec<[f32; 3]>,
+    pub(super) positions: Vec<[f32; 3]>,
     /// Per-vertex dominant joints.
-    joints: Vec<[u16; 4]>,
+    pub(super) joints: Vec<[u16; 4]>,
     /// Per-vertex skinning weights.
-    weights: Vec<[f32; 4]>,
+    pub(super) weights: Vec<[f32; 4]>,
 }
 
 impl PosedFixture {
     /// The fixture's skinning lanes.
-    fn skin(&self) -> DagSkin<'_> {
+    pub(super) fn skin(&self) -> DagSkin<'_> {
         DagSkin {
             joints: &self.joints,
             weights: &self.weights,
@@ -56,7 +56,7 @@ impl PosedFixture {
 }
 
 /// The skinned sphere DAG of the gate.
-fn posed_fixture() -> PosedFixture {
+pub(super) fn posed_fixture() -> PosedFixture {
     let (positions, indices) = sphere_soup(1.0, 64, 48);
     let joints: Vec<[u16; 4]> = positions
         .iter()
@@ -103,7 +103,7 @@ fn posed_mesh(device: &wgpu::Device) -> Mesh {
 
 /// The stretching pose: joint 0 identity; joint 1 stretched and
 /// turned, so its hemisphere's posed errors grow by the stretch.
-fn stretch_palette() -> Vec<JointMatrix> {
+pub(super) fn stretch_palette() -> Vec<JointMatrix> {
     vec![
         Mat4::IDENTITY.to_cols_array_2d(),
         Mat4::from_scale_rotation_translation(
@@ -120,7 +120,7 @@ fn stretch_palette() -> Vec<JointMatrix> {
 /// kernel to decide either way: the view the renderer stages (the
 /// backface cone test and the LOD scale), its screen off because
 /// the gate turns the kernel's pixel test off.
-fn oracle_pairs(
+pub(super) fn oracle_pairs(
     fixture: &PosedFixture,
     lods: &[ClusterLod],
     instances: &[InstanceData],
@@ -157,7 +157,11 @@ fn oracle_pairs(
 
 /// A lit renderer armed for the gate: indirect meshlet draws, the
 /// DAG path under `walk` and the pixel test off.
-fn gate_renderer(device: &wgpu::Device, queue: &wgpu::Queue, walk: DagWalkMode) -> Renderer3D {
+pub(super) fn gate_renderer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    walk: DagWalkMode,
+) -> Renderer3D {
     let renderer = lit_renderer(device, queue);
     renderer.set_indirect_draw(true);
     renderer.set_meshlet_culling(true);
@@ -169,7 +173,7 @@ fn gate_renderer(device: &wgpu::Device, queue: &wgpu::Queue, walk: DagWalkMode) 
 /// Four frames of `instances` over `mesh` through `renderer` under
 /// `vp`: the pairs the last culling kept (read back from the draw
 /// records) and the last frame's pixels.
-fn rendered_pairs(
+pub(super) fn rendered_pairs(
     gpu: (&wgpu::Device, &wgpu::Queue),
     renderer: &Renderer3D,
     mesh: &Mesh,
@@ -195,7 +199,7 @@ fn rendered_pairs(
 /// The GPU's `gpu` pairs against the reference's `kept` pairs and
 /// its `ties`: off the ties the kernel keeps exactly the pairs the
 /// reference does.
-fn assert_pairs_match(
+pub(super) fn assert_pairs_match(
     gpu: &BTreeSet<MeshletPair>,
     kept: &[MeshletPair],
     ties: &[MeshletPair],

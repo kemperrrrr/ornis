@@ -1,0 +1,124 @@
+//! Headless gate of the animated DAG host seam (#385): staging a
+//! GPU-skinned entry that registered its cluster DAG refreshes the
+//! shared meshlet records from the frame palette inside staging, so
+//! the kept pairs move from the bind oracle to the posed oracle
+//! without the host re-sharing by hand. The fixture and its oracles
+//! are the posed gate's ([`super::meshlet_dag_posed_gpu`]).
+
+use glam::Mat4;
+use ornis_animation::SkinningMode;
+use ornis_core::Entity;
+
+use super::meshlet_dag_gpu::bench_device;
+use super::meshlet_dag_posed_gpu::{
+    assert_pairs_match, gate_renderer, oracle_pairs, posed_fixture, rendered_pairs,
+    stretch_palette,
+};
+use super::meshlet_draw_gpu::camera_vp;
+use super::{InstanceData, MaterialIdx};
+use crate::antialias::MotionValidity;
+use crate::extraction::{CustomLod, CustomMeshEntry, MeshPose, SkinInfluences};
+use crate::mesh::sphere_soup;
+use crate::mesh_upload::custom_vertices;
+use crate::meshlet_cull::DagWalkMode;
+
+/// A GPU-skinned entry of `entity` over `soup` under `palette`:
+/// bind rows, the widened influences, one identity instance.
+fn animated_entry(
+    entity: Entity,
+    soup: &(Vec<[f32; 3]>, Vec<u32>),
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    palette: Vec<[[f32; 4]; 4]>,
+) -> CustomMeshEntry {
+    let (vertices, indices) = custom_vertices(&soup.0, &soup.1).expect("the soup converts");
+    CustomMeshEntry {
+        entity,
+        vertices: vertices.into(),
+        indices: indices.into(),
+        instance: InstanceData {
+            model_matrix: Mat4::IDENTITY,
+            normal_matrix: Mat4::IDENTITY,
+            material_index: MaterialIdx::from_raw(0),
+        },
+        motion_valid: MotionValidity::Valid,
+        skinning: SkinningMode::Gpu,
+        joint_palette: Some(palette),
+        pose: MeshPose::Bind(SkinInfluences {
+            joints: joints.iter().map(|joint| joint.map(u32::from)).collect(),
+            weights: weights.to_vec(),
+        }),
+        morph_targets: Vec::new().into(),
+        morph_stage: None,
+        lod: CustomLod::Off,
+        ik: None,
+    }
+}
+
+/// Animated host wiring (#385): the bind share keeps the bind cut;
+/// registering the entry's DAG and staging the stretching palette
+/// refreshes the records in staging, and the walk then keeps the
+/// posed oracle's pairs.
+#[test]
+fn staged_palette_refreshes_the_shared_dag_records() {
+    let name = "staged_palette_refreshes_the_shared_dag_records";
+    let Some((device, queue)) = bench_device(name) else {
+        return;
+    };
+    let fixture = posed_fixture();
+    let soup = sphere_soup(1.0, 64, 48);
+    assert_eq!(
+        soup.0.len(),
+        fixture.positions.len(),
+        "the entry soup is the fixture soup"
+    );
+    let entity = Entity::new(7);
+    let identity = vec![Mat4::IDENTITY.to_cols_array_2d(); 2];
+    let renderer = gate_renderer(&device, &queue, DagWalkMode::Walk);
+    let vp = camera_vp();
+    let entry = |palette| {
+        animated_entry(
+            entity,
+            &soup,
+            &fixture.joints,
+            &fixture.weights,
+            palette,
+        )
+    };
+    let bind_entry = entry(identity);
+    let instances = [bind_entry.instance.clone()];
+    // Stage the bind pose and share its DAG: the bind cut keeps.
+    let staged = renderer.stage_custom_meshes_at(&device, &queue, &[bind_entry], &[], 0);
+    let staged_mesh = staged.into_iter().next().expect("the entry stages");
+    assert!(
+        renderer.set_shared_cluster_dag(&device, &staged_mesh.mesh, &fixture.dag),
+        "the bind DAG takes"
+    );
+    let (kept, ties) = oracle_pairs(&fixture, fixture.dag.lods(), &instances, vp, renderer.height);
+    let (pairs, _) = rendered_pairs(
+        (&device, &queue),
+        &renderer,
+        &staged_mesh.mesh,
+        &instances,
+        vp,
+    );
+    assert_pairs_match(&pairs, &kept, &ties, "bind records");
+    // Register the DAG, then stage the stretch: staging refreshes.
+    renderer.share_entry_cluster_dag(entity, fixture.dag.clone());
+    let stretch = stretch_palette();
+    let posed = fixture
+        .dag
+        .posed_lods(&fixture.positions, &fixture.skin(), &stretch)
+        .expect("the pose inputs are valid");
+    let staged = renderer.stage_custom_meshes_at(&device, &queue, &[entry(stretch)], &[], 0);
+    let staged_mesh = staged.into_iter().next().expect("the entry stages again");
+    let (kept, ties) = oracle_pairs(&fixture, &posed, &instances, vp, renderer.height);
+    let (pairs, _) = rendered_pairs(
+        (&device, &queue),
+        &renderer,
+        &staged_mesh.mesh,
+        &instances,
+        vp,
+    );
+    assert_pairs_match(&pairs, &kept, &ties, "palette-refreshed records");
+}

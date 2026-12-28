@@ -1003,6 +1003,10 @@ impl Renderer3D {
             let slots: std::collections::HashMap<Entity, u32> = ik_slots.into_iter().collect();
             *write_lock(&self.previous_ik_slots) = slots;
         }
+        // Animated DAG hosts (#385): entries that registered a
+        // cluster DAG refresh the shared records from this frame's
+        // palettes before any draw reads them.
+        self.refresh_entry_cluster_dags(device, entries, &staged);
         staged
     }
 
