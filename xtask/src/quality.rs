@@ -2507,7 +2507,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages,
         Some("ornis-gpu-si"),
         Some("cs_main_contact"),
-        "crates/physics/src/gpu/si_contact_generated.wgsl",
+        "crates/physics-si/src/gpu/si_contact_generated.wgsl",
         "cargo xtask build-shaders --check (SI contact WGSL drift)",
     );
     check_shader_artifact(

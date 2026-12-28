@@ -220,11 +220,11 @@ impl SequentialImpulseEngine {
     }
 
     /// Detach a mover; no-op for an invalid handle (same convention as
-    /// [`remove_body`](crate::engine::PhysicsEngine::remove_body)). Surviving movers past
+    /// [`remove_body`](ornis_physics_core::engine::PhysicsEngine::remove_body)). Surviving movers past
     /// the removal shift down one slot (swap-remove, like bodies).
     ///
-    /// [`remove_body`](crate::engine::PhysicsEngine::remove_body):
-    /// [`PhysicsEngine`](crate::engine::PhysicsEngine) trait method for
+    /// [`remove_body`](ornis_physics_core::engine::PhysicsEngine::remove_body):
+    /// [`PhysicsEngine`](ornis_physics_core::engine::PhysicsEngine) trait method for
     /// bodies; movers are dropped/remapped there automatically.
     pub fn remove_mover(&mut self, handle: MoverHandle) {
         if handle.index() < self.movers.len() {

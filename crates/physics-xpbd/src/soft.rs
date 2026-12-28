@@ -1,21 +1,21 @@
 //! Deformable bodies (PLAN B2/D1): particles and distance constraints.
 //!
-//! [`Particle`] is a 3-DOF point mass — deliberately not a [`ornis_physics_core::body::RigidBody`]:
+//! [`Particle`](crate::soft::Particle) is a 3-DOF point mass — deliberately not a [`ornis_physics_core::body::RigidBody`]:
 //! hauling a quaternion and an inertia tensor per cloth vertex is wasteful
-//! and meaningless. [`SoftBody`] bundles particles with a distance-constraint
+//! and meaningless. [`SoftBody`](crate::soft::SoftBody) bundles particles with a distance-constraint
 //! topology (structural/shear/bend groups, each with its own compliance).
 //! The solver is XPBD on the shared [`crate::xpbd`] kernel: constraints are
 //! equalities solved with `Δλ = (−C − α̃λ)/(w + α̃)`, `α̃ = α/h²`, one
 //! Lagrange multiplier per scalar row, reset every substep (Small-Steps
 //! regime — see [`crate::xpbd`]).
 //!
-//! Builders cover the D1 scenes: [`SoftBody::chain`] (rope/cable),
-//! [`SoftBody::cloth_grid`] (draping sheet) and [`SoftBody::soft_cube`]
+//! Builders cover the D1 scenes: [`SoftBody::chain`](crate::soft::SoftBody::chain) (rope/cable),
+//! [`SoftBody::cloth_grid`](crate::soft::SoftBody::cloth_grid) (draping sheet) and [`SoftBody::soft_cube`](crate::soft::SoftBody::soft_cube)
 //! (volume body). The global volume row, deformable↔rigid coupling and
-//! render-mesh upload ([`SoftBody::surface`] plus
-//! [`SoftBody::positions_snapshot`]) are implemented: tearing duplicates
+//! render-mesh upload ([`SoftBody::surface`](crate::soft::SoftBody::surface) plus
+//! [`SoftBody::positions_snapshot`](crate::soft::SoftBody::positions_snapshot)) are implemented: tearing duplicates
 //! particles along the rip so the two lips separate (see
-//! [`SoftBody::apply_breakage`]), and self-collision accumulates `λ ≥ 0`
+//! [`SoftBody::apply_breakage`](crate::soft::SoftBody::apply_breakage)), and self-collision accumulates `λ ≥ 0`
 //! across the iterations of one substep (see `crate::soft_self`).
 
 use std::collections::{HashMap, HashSet, VecDeque};

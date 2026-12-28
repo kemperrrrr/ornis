@@ -1,6 +1,6 @@
 //! Sequential-impulse (projected Gauss-Seidel) solver: thin step orchestrator.
 //! Owns [`SequentialImpulseEngine`] (structure, constructors/setters and the
-//! [`PhysicsEngine::step`] pipeline); substep passes live in `step`, the
+//! [`PhysicsEngine::step`](ornis_physics_core::engine::PhysicsEngine::step) pipeline); substep passes live in `step`, the
 //! narrowphase in `narrow`, caches in `caches`, island sleep in `sleep`,
 //! queries in `queries`, events in `events` and scalar helpers in `math`.
 
@@ -299,12 +299,12 @@ pub struct SequentialImpulseEngine {
     /// step-end emission reads this, never the solver state directly.
     force_peak: FxHashMap<(usize, usize), f32>,
     /// Opt-in gate for the §10.4 contact-impulse readback (see
-    /// [`PhysicsEngine::set_contact_impulse_tracking`](crate::engine::PhysicsEngine::set_contact_impulse_tracking)):
+    /// [`PhysicsEngine::set_contact_impulse_tracking`](ornis_physics_core::engine::PhysicsEngine::set_contact_impulse_tracking)):
     /// when `false` (the default) nothing accumulates and untracked scenes
     /// pay one flag check per substep.
     track_impulses: bool,
     /// Per-point contact impulses accumulated since the last
-    /// [`PhysicsEngine::drain_contact_impulses`](crate::engine::PhysicsEngine::drain_contact_impulses)
+    /// [`PhysicsEngine::drain_contact_impulses`](ornis_physics_core::engine::PhysicsEngine::drain_contact_impulses)
     /// (§10.4 readback): one record per manifold point per substep, folded
     /// from the warm cache in deterministic (sorted key, point) order.
     impulses: Vec<ContactImpulse>,
@@ -1152,7 +1152,7 @@ impl SequentialImpulseEngine {
     }
 
     /// Contact-force emission for one completed step (called at the end of
-    /// [`PhysicsEngine::step`](crate::engine::PhysicsEngine::step)): one
+    /// [`PhysicsEngine::step`](ornis_physics_core::engine::PhysicsEngine::step)): one
     /// report per opted-in pair whose tracked step peak reaches the
     /// smaller enabled threshold, in canonical pair order. Reads the peak
     /// map and the last manifolds only — the solver never observes this

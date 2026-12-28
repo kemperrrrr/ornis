@@ -9,7 +9,7 @@
 //! engine: no state is mutated, nothing sleeps or wakes, solver behavior is
 //! bit-identical before and after any query.
 //!
-//! Scope (P1): the built-in [`Shape`](ornis_physics_core::shape::Shape) variants (plus
+//! Scope (P1): the built-in [`Shape`] variants (plus
 //! the P5 compound/rounded/half-space shapes, evaluated by the same
 //! per-shape kernels),
 //! evaluated by exact per-shape kernels shared with the solver (the
@@ -18,7 +18,7 @@
 //! (terrain-vs-terrain, mesh-vs-mesh) report separation, so they never
 //! produce cast hits or shape overlaps — same standing as the solver.
 //! Motion (CCD) filters stay in
-//! [`hooks`](crate::sequential_impulse::hooks): this pipeline never
+//! `hooks`: this pipeline never
 //! filters contacts, it only reads poses.
 //!
 //! Determinism: bodies are visited in handle order; [`QueryPipeline::cast_ray`]
@@ -28,7 +28,7 @@
 //! per-query cost is linear in the body count — broadphase acceleration is
 //! an explicit follow-up, as is a [`PhysicsEngine`](ornis_physics_core::engine::PhysicsEngine)
 //! trait-level surface (today the binding lives on
-//! [`SequentialImpulseEngine`](crate::sequential_impulse::SequentialImpulseEngine),
+//! `SequentialImpulseEngine`,
 //! the main simulation path, via the `query_*` methods below).
 
 use glam::{Quat, Vec2, Vec3};

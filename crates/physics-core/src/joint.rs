@@ -8,17 +8,17 @@
 //! (`MotorModel`/`JointMotor`, after Rapier `motor_model.rs` + `JointMotor`):
 //! velocity, position and servo drives with force- or acceleration-based
 //! spring interpretation, shared by every engine through one drive equation
-//! (see [`JointMotor::servo_impulse`]) instead of per-joint duplicates.
+//! (see [`crate::joint::JointMotor::servo_impulse`]) instead of per-joint duplicates.
 //!
 //! # Multibody: maximal coordinates by default, Featherstone opt-in (R6)
 //!
 //! The P6 verdict ("no reduced-coordinate solver; chains from the existing
 //! joints suffice") was overturned by the owner as wrong (Box3D-audit
-//! program, R6). Chains composed from [`JointKind`]s in the SI/AVBD/XPBD
+//! program, R6). Chains composed from [`crate::joint::JointKind`]s in the SI/AVBD/XPBD
 //! engines remain the default and the only path that couples articulated
 //! bodies with contacts, islands and sleep. For drift-free, exact tree
 //! dynamics of free/loaded mechanisms there is now the opt-in
-//! reduced-coordinate engine [`crate::articulated::FeatherstoneEngine`]
+//! reduced-coordinate engine `FeatherstoneEngine`
 //! (ABA, revolute/fixed/floating-base joints, no contacts in v1 — see its
 //! module docs for the full scope).
 
@@ -94,11 +94,11 @@ impl From<JointHandle> for usize {
     }
 }
 
-/// Local joint index inside an [`AvbdEngine`](crate::avbd::AvbdEngine).
+/// Local joint index inside an `AvbdEngine`.
 ///
 /// Same `u32` representation as [`JointHandle`], but a different handle
 /// space: the AVBD engine's dense joint table, not the
-/// [`Engine`](crate::Engine) global registry. Convert explicitly at the
+/// `Engine` global registry. Convert explicitly at the
 /// split-registry boundary (`split.rs`); lossless `u32` reinterpretation,
 /// bit-identical behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -157,7 +157,7 @@ impl From<JointHandle> for LocalAvbdJoint {
     }
 }
 
-/// Local joint index inside a [`SequentialImpulseEngine`](crate::engine::SequentialImpulseEngine).
+/// Local joint index inside a `SequentialImpulseEngine`.
 ///
 /// Same contract as [`LocalAvbdJoint`]: the SI engine's dense joint table,
 /// not the global registry. Explicit conversions only, at the split boundary.
@@ -410,7 +410,7 @@ pub enum JointKind {
     /// position pull; AVBD/XPBD run the velocity drive only (no positional
     /// rows — correction is SI-only there). Cross-solver has no structural
     /// row, so a cross motor is explicitly `Unsupported` (pin both ends to
-    /// one solver). Boundary with [`KinematicMover`](crate::KinematicMover):
+    /// one solver). Boundary with `KinematicMover`:
     /// the motor drives DYNAMIC bodies through impulses, the mover carries
     /// KINEMATIC bodies through displacement — different bodies, no overlap.
     Motor {
@@ -1357,12 +1357,12 @@ pub fn resolve_joint(
 }
 
 /// Cross-solver coupling row of a joint whose ends live in different
-/// solvers under [`RoutingKind::Islands`](crate::RoutingKind) routing.
+/// solvers under `RoutingKind::Islands` routing.
 /// Only structural point rows qualify: a ball row pins two world anchors
 /// together (3 linear equalities), a distance row pins their separation to
 /// the assembly rest length (1 linear equality along the anchor delta).
 /// Every other [`JointKind`] has no cross row — the split coupling pass
-/// leaves it unmirrored and [`Engine::cross_joint_status`](crate::Engine::cross_joint_status)
+/// leaves it unmirrored and `Engine::cross_joint_status`
 /// reports it as unsupported instead of silently mis-solving it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrossRowKind {

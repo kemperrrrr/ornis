@@ -1,9 +1,9 @@
 //! Rigid-body data model: handles, body types and mass properties.
 //!
-//! [`RigidBody`] bundles pose, velocities, material coefficients and the
-//! collision [`Shape`]; [`BodyType`] decides which solver terms apply. The
+//! [`RigidBody`](crate::body::RigidBody) bundles pose, velocities, material coefficients and the
+//! collision [`Shape`]; [`BodyType`](crate::body::BodyType) decides which solver terms apply. The
 //! solver reads only inverse quantities, so `mass` and `inv_mass` must stay
-//! consistent when mutated directly. [`BodyHandle`] is a plain vector index:
+//! consistent when mutated directly. [`BodyHandle`](crate::body::BodyHandle) is a plain vector index:
 //! removal swaps the last body into the removed slot. Handles survive
 //! solver migrations, but callers must remap the moved body after removal.
 
@@ -34,7 +34,7 @@ const TORSION_FRICTION_DEBRIS: f32 = 0.05;
 /// Fallback half-extents when trimesh soup construction fails.
 const FALLBACK_BOX_HALF: f32 = 0.5;
 
-/// Stable index of a body inside its owning [`SequentialImpulseEngine`](crate::engine::SequentialImpulseEngine).
+/// Stable index of a body inside its owning `SequentialImpulseEngine`.
 ///
 /// Solver/routing migrations preserve handles. Removal swaps the final body
 /// into the removed slot; only that surviving body's handle changes. A removed
@@ -86,10 +86,10 @@ impl From<BodyHandle> for usize {
     }
 }
 
-/// Local body index inside an [`AvbdEngine`](crate::avbd::AvbdEngine).
+/// Local body index inside an `AvbdEngine`.
 ///
 /// Same `u32` representation as [`BodyHandle`], but a different handle
-/// space: the AVBD engine's dense table, not the [`Engine`](crate::Engine)
+/// space: the AVBD engine's dense table, not the `Engine`
 /// global registry. Convert explicitly at the split-registry boundary
 /// (`split.rs`); the conversion is a lossless `u32` reinterpretation, so
 /// simulation behavior is bit-identical.
@@ -149,7 +149,7 @@ impl From<BodyHandle> for LocalAvbdBody {
     }
 }
 
-/// Local body index inside a [`SequentialImpulseEngine`](crate::engine::SequentialImpulseEngine).
+/// Local body index inside a `SequentialImpulseEngine`.
 ///
 /// Same contract as [`LocalAvbdBody`]: the SI engine's dense table, not
 /// the global registry. Explicit conversions only, at the split boundary.
@@ -310,7 +310,7 @@ pub struct RigidBody {
     /// contact or CCD impulses. Triggers still obey collision filters.
     /// Prefer [`Self::role`] / [`Self::set_role`] with [`crate::flags::BodyRole`].
     pub is_trigger: bool,
-    /// Impact speed (m/s) at which the [`crate::Engine`] fracture pass
+    /// Impact speed (m/s) at which the `Engine` fracture pass
     /// splits this body, compared against [`ContactEventKind::Hit`](crate::trigger::ContactEventKind::Hit)
     /// approach speeds after each step. `INFINITY` (default) never
     /// fractures — existing scenes are bit-identical. Only dynamic boxes
@@ -928,7 +928,7 @@ impl RigidBody {
     /// Builder-style trigger configuration.
     ///
     /// A trigger remains in broadphase overlap queries, but its contacts are
-    /// reported as [`crate::TriggerEvent`] values instead of being solved.
+    /// reported as [`crate::trigger::TriggerEvent`] values instead of being solved.
     pub fn with_trigger(mut self, is_trigger: bool) -> Self {
         self.set_trigger(is_trigger);
         self

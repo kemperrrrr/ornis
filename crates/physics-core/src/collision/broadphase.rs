@@ -175,7 +175,7 @@ impl Default for StepBudget {
     }
 }
 
-/// Available candidate-pair backends for [`crate::SequentialImpulseEngine`].
+/// Available candidate-pair backends for `SequentialImpulseEngine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BroadPhaseKind {
     /// Axis sweep baseline used by default for compatibility.

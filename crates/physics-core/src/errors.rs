@@ -287,7 +287,7 @@ pub enum MoverError {
     #[error("mover displacement must be finite")]
     BadDisplacement,
     /// Movers live on the sequential-impulse engine under
-    /// [`RoutingKind::Single`](crate::RoutingKind): solver switches and
+    /// `RoutingKind::Single`: solver switches and
     /// Islands routing rebuild engines without them (re-attach after).
     #[error("movers unsupported here: {detail}")]
     Unsupported {
@@ -325,7 +325,7 @@ pub enum StepError {
 #[derive(Error, Debug, Clone, PartialEq)]
 pub enum SnapshotError {
     /// Snapshot `version` does not match
-    /// [`WORLD_SNAPSHOT_VERSION`](crate::snapshot::WORLD_SNAPSHOT_VERSION).
+    /// `WORLD_SNAPSHOT_VERSION`.
     #[error("unsupported snapshot version {found}, expected {expected}")]
     VersionMismatch {
         /// Required version.
@@ -347,7 +347,7 @@ pub enum SnapshotError {
         detail: String,
     },
     /// Engine or routing path outside the v1 snapshot scope (see
-    /// [`crate::snapshot`] for the supported surface).
+    /// `snapshot` for the supported surface).
     #[error("snapshot not supported here: {detail}")]
     Unsupported {
         /// What was requested and why it is refused.

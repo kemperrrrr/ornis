@@ -2,7 +2,7 @@
 //! broadphase backends, joint descriptors, and the [`engine::PhysicsEngine`] trait.
 #![warn(missing_docs)]
 
-/// Rigid bodies: [`RigidBody`], mass model and body handles/types.
+/// Rigid bodies: [`body::RigidBody`], mass model and body handles/types.
 pub mod body;
 /// Collision detection: broadphase backends, shapes and distance queries.
 pub mod collision;

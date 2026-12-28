@@ -11,8 +11,8 @@
 ///
 /// Below this, `k_eff` / tangential / rolling masses are treated as inert
 /// (skip the impulse, or emit a zero inverse). Shared by the island path
-/// ([`crate::sequential_impulse::contacts`]) and the SIMD wide path
-/// ([`crate::wide`]) so both gates stay bit-identical.
+/// (`sequential_impulse::contacts`) and the SIMD wide path
+/// (`wide`) so both gates stay bit-identical.
 pub const MIN_EFFECTIVE_MASS: f32 = 1e-10;
 
 /// Squared length below which a vector/axis is treated as degenerate.

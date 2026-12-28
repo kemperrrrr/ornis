@@ -1,10 +1,10 @@
 //! Sequential-impulse (projected Gauss-Seidel, Catto-Box2D-Jolt class)
 //! physics engine: trait + CPU implementation.
 //!
-//! [`PhysicsEngine`] defines a single simulation step (broadphase →
+//! [`crate::engine::PhysicsEngine`] defines a single simulation step (broadphase →
 //! narrowphase → island partitioning → substepped contact/joint solving →
 //! integration; `dt` must be positive and finite) plus body/joint
-//! management and ray/shape cast queries. [`SequentialImpulseEngine`] is the
+//! management and ray/shape cast queries. `SequentialImpulseEngine` is the
 //! reference implementation: velocity iterations + friction/restitution +
 //! Baumgarte positional correction, parallelized with rayon, with optional GPU
 //! contact solving behind the `gpu` feature.

@@ -41,15 +41,15 @@
 //! # Scope v1 (deliberate, documented)
 //!
 //! - Joints: revolute (1-DOF), fixed/weld (0-DOF), floating base (6-DOF
-//!   root). Every other [`JointKind`](ornis_physics_core::joint::JointKind) —
+//!   root). Every other [`JointKind`] —
 //!   ball/spherical, prismatic, distance, rope, spring, wheel, gear,
 //!   six-DOF, free motor — is rejected by [`PhysicsEngine::add_joint`] with
-//!   [`JointError::Unsupported`](ornis_physics_core::errors::JointError::Unsupported),
+//!   [`JointError::Unsupported`],
 //!   never silently mis-solved.
 //! - Gravity, per-joint viscous damping plus a smooth Coulomb term, and
-//!   actuation through the shared [`JointMotor`](ornis_physics_core::joint::JointMotor)
+//!   actuation through the shared [`JointMotor`]
 //!   drive (velocity/position/servo torque forms; legacy
-//!   [`RevoluteMotor`](ornis_physics_core::joint::RevoluteMotor) converts via
+//!   [`RevoluteMotor`] converts via
 //!   [`RevoluteMotor::as_general`](ornis_physics_core::joint::RevoluteMotor::as_general)).
 //!   A position/servo motor on the floating root tethers the base to the
 //!   pose captured when the motor was set (the fixed-vs-floating path).
@@ -62,7 +62,7 @@
 //!   each other). [`PhysicsEngine::raycast`] works (exact shape queries);
 //!   [`PhysicsEngine::shapecast`] reports no hit. Coupling articulated
 //!   bodies with the SI contact world and cross-solver routing are explicit
-//!   follow-ups — the orchestrator [`crate::Engine`] does not know this
+//!   follow-ups — the orchestrator `Engine` does not know this
 //!   engine yet.
 //! - Revolute limits are cheap hard stops (clamp + outward-velocity kill
 //!   after integration), not constraint forces: fast slams can stick for a
@@ -1068,7 +1068,7 @@ impl FeatherstoneEngine {
     }
 
     /// Joint torque for a revolute link: damping + smooth friction + the
-    /// effective (override-or-spec) [`JointMotor`](ornis_physics_core::joint::JointMotor)
+    /// effective (override-or-spec) [`JointMotor`]
     /// drive in torque form (`D` is the articulated inertia about the
     /// joint, so `1/D` is the drive's inverse effective mass).
     fn joint_torque(&self, i: usize, d: f32, h: f32) -> f32 {

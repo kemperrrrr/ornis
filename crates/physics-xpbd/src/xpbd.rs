@@ -53,19 +53,19 @@
 //!   neighbour re-wakes a sleeper on impact instead. Soft↔rigid begin/end
 //!   transitions drain through [`XpbdEngine::drain_soft_contact_events`];
 //!   rigid↔rigid and trigger events are not produced here: use
-//!   [`ornis_physics_core::engine::SequentialImpulseEngine`] or
-//!   [`crate::avbd::AvbdEngine`] when those are needed. Full islands remain
+//!   `SequentialImpulseEngine` or
+//!   `AvbdEngine` when those are needed. Full islands remain
 //!   the documented next step.
 //! - Soft bodies ([`crate::soft::SoftBody`], PLAN B2/D1): particles +
 //!   distance rows + global volume row + self-collision + breakage step in
 //!   the same substep loop, with a render-upload surface
-//!   ([`SoftBody::surface`] / [`SoftBody::positions_snapshot`]). Particles
+//!   ([`SoftBody::surface`](crate::soft::SoftBody::surface) / [`SoftBody::positions_snapshot`](crate::soft::SoftBody::positions_snapshot)). Particles
 //!   couple against rigid bodies as spheres with Coulomb friction (a
 //!   velocity pass over the BDF1 velocities clamped by `µ·λ/h`, position
 //!   corrections alone cannot hold at Small-Steps sizes) and mutual
-//!   layer/mask filtering ([`SoftBody::can_couple_with`]).
-//! - Wired into the [`crate::Engine`] orchestrator as
-//!   [`crate::SolverKind::Xpbd`]: a world with soft bodies migrates wholly
+//!   layer/mask filtering ([`SoftBody::can_couple_with`](crate::soft::SoftBody::can_couple_with)).
+//! - Wired into the `Engine` orchestrator as
+//!   `SolverKind::Xpbd`: a world with soft bodies migrates wholly
 //!   onto this path (rigid + soft step in the one substep loop, so
 //!   soft↔rigid coupling actually runs). Worlds without soft bodies stay on
 //!   sequential-impulse/AVBD; soft bodies parked outside the XPBD path keep
@@ -118,7 +118,7 @@ enum XpbdJointKind {
 /// Persistent joint state: structural kind plus assembly-time frames.
 ///
 /// The original [`JointKind`] spec and its assembly [`JointReference`] ride
-/// along untouched by the solve (migration payload for the [`crate::Engine`]
+/// along untouched by the solve (migration payload for the `Engine`
 /// orchestrator — the structural rows alone cannot rebuild the spec).
 #[derive(Debug, Clone, Copy)]
 struct XpbdJoint {
@@ -492,7 +492,7 @@ impl XpbdEngine {
         self.soft_bodies.get_mut(handle.index())
     }
 
-    /// Bodies in handle order, cloned for solver migration ([`crate::Engine`]
+    /// Bodies in handle order, cloned for solver migration (`Engine`
     /// re-registers them 1:1, so handles stay valid across the switch).
     /// Sleepers migrate awake with their mass model restored (warm-start
     /// state never migrates, and a zeroed inverse mass must not leak into
@@ -2034,7 +2034,7 @@ impl PhysicsEngine for XpbdEngine {
     }
 }
 
-/// Whether the [`crate::Engine`] orchestrator can migrate this joint onto
+/// Whether the `Engine` orchestrator can migrate this joint onto
 /// the XPBD path: ball, revolute, prismatic, fixed, distance, rope,
 /// spring and motor solve here (see [`XpbdEngine::add_joint`]; the motor
 /// drives velocity only, without position rows). Wheel needs a suspension

@@ -4,7 +4,7 @@
 //! hull: the analytic pairwise routines in `distance` cover
 //! sphere/box/capsule only. GJK gives the separation (distance +
 //! witnesses), EPA the penetration (normal + depth + witnesses) — together
-//! they answer the [`GjkDistance`] query the generic contact builder needs.
+//! they answer the [`GjkDistance`](crate::collision::gjk::GjkDistance) query the generic contact builder needs.
 //! Heightfields never enter here (they are not convex; they collide
 //! column-wise in `distance`).
 //!

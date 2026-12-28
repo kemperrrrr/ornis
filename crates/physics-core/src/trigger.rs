@@ -8,7 +8,7 @@
 //! linear CCD path, and share the same collision `layer`/`mask` model as
 //! solid bodies (see `body::RigidBody`).
 //!
-//! Solid-contact events ([`ContactEvent`]) live here too: same drain-after-step
+//! Solid-contact events ([`crate::trigger::ContactEvent`]) live here too: same drain-after-step
 //! discipline, same deterministic ordering, but for impulse-carrying contacts.
 
 use glam::Vec3;
@@ -91,7 +91,7 @@ pub struct ContactEvent {
 /// two enabled thresholds. The force is the step peak of the per-substep
 /// total normal impulse divided by the substep length (newtons) — the same
 /// `impulse / sub_dt` estimate the
-/// [`ContactView`](crate::engine::ContactView) hook input documents,
+/// `ContactView` hook input documents,
 /// tracked across every substep so transient impacts are not lost when
 /// they resolve before the last substep. Resting weight, impacts and
 /// joint-free presses all read through this one number; read-only hook
@@ -110,7 +110,7 @@ pub struct ContactForceEvent {
     pub point: Vec3,
 }
 
-/// A body split by the [`crate::Engine`] fracture pass, drained after the
+/// A body split by the `Engine` fracture pass, drained after the
 /// step like [`TriggerEvent`]. Fracture is orchestrator policy (uniform
 /// across solvers): a dynamic box whose [`crate::body::RigidBody`]'s
 /// `fracture_impact_speed` is reached by a [`ContactEventKind::Hit`]

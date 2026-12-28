@@ -15,9 +15,9 @@
 //!
 //! Scope (v1):
 //!
-//! - Engines: [`SequentialImpulseEngine`](crate::engine::SequentialImpulseEngine)
-//!   directly, plus the [`Engine`](crate::Engine) orchestrator in
-//!   [`RoutingKind::Single`](crate::RoutingKind) with the sequential-impulse
+//! - Engines: `SequentialImpulseEngine`
+//!   directly, plus the `Engine` orchestrator in
+//!   `RoutingKind::Single` with the sequential-impulse
 //!   solver. AVBD/XPBD engines and Islands routing are refused with a typed
 //!   [`SnapshotError::Unsupported`] (follow-up, not silent loss).
 //! - Soft bodies travel as parked payload only (persistent particle /
@@ -26,7 +26,7 @@
 //!   [`SoftBody::begin_substep`](crate::soft::SoftBody::begin_substep) every
 //!   substep, so they are not carried. Restoring soft bodies into a bare
 //!   sequential-impulse engine is refused (it cannot own them); restore
-//!   through [`Engine`](crate::Engine), which re-parks them.
+//!   through `Engine`, which re-parks them.
 //! - Not carried (documented, never silent): contact hooks and GPU solver
 //!   attachments (capture refuses while they are attached), the
 //!   narrowphase/SAT derived caches (rebuilt naturally), scratch buffers,
@@ -856,7 +856,7 @@ impl WorldSnapshot {
     /// scalars or rejected shapes/joints; [`SnapshotError::Unsupported`]
     /// when the snapshot carries soft bodies (a bare
     /// sequential-impulse engine cannot own them — restore through
-    /// [`Engine::restore_world_snapshot`](crate::Engine::restore_world_snapshot),
+    /// `Engine::restore_world_snapshot`,
     /// which re-parks them).
     pub fn instantiate_si(&self) -> Result<CoreSiEngine, SnapshotError> {
         let mut engine = CoreSiEngine::new(vec3(self.gravity));

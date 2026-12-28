@@ -89,7 +89,7 @@ fn ray_halfspace_hit(
 
 /// Shared exact ray/shape query for engine implementations: hit distance
 /// plus the surface normal in shape-local coordinates, or `None`.
-/// [`SequentialImpulseEngine`] and [`crate::avbd::AvbdEngine`] both route
+/// `SequentialImpulseEngine` and `AvbdEngine` both route
 /// through this routine so raycasts agree by construction.
 pub fn raycast_shape_hit(
     shape: &Shape,
