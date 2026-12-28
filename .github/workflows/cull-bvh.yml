@@ -137,10 +137,10 @@ jobs:
           set -o pipefail
           mkdir -p target
           nproc | sed 's/^/cpus: /' | tee target/cull-bvh-wall.log
-          cargo test --locked --release -p ornis-render --test cull_bvh_scenes -- \
+          cargo test --locked --release -p ornis-render-tests --test cpu cull_bvh_scenes:: -- \
             --ignored --nocapture --test-threads=1 2>&1 | tee -a target/cull-bvh-wall.log
           # F2 series: 1 % teleported per frame, p99 against the rebuild spike.
-          cargo test --locked --release -p ornis-render --test cull_bvh_frames -- \
+          cargo test --locked --release -p ornis-render-tests --test cpu cull_bvh_frames:: -- \
             --ignored --nocapture --test-threads=1 2>&1 | tee -a target/cull-bvh-wall.log
           {
             echo '### Cull BVH wall-clock (ubuntu-latest, absolute values for reference)'
@@ -209,14 +209,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p target
-          cargo test --locked --release -p ornis-render --features test-util --test frame_cull_ab -- \
+          cargo test --locked --release -p ornis-render-tests --test gpu frame_cull_ab:: -- \
             --include-ignored --nocapture --test-threads=1 2>&1 | tee target/frame-ab.log
 
       - name: write_buffer cost model (reported)
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked --release -p ornis-render --features test-util --test write_buffer_cost -- \
+          cargo test --locked --release -p ornis-render-tests --test gpu write_buffer_cost:: -- \
             --include-ignored --nocapture --test-threads=1 2>&1 | tee -a target/frame-ab.log
 
       - name: Frame A/B gate (ratios within this run)

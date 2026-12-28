@@ -4594,7 +4594,6 @@ dependencies = [
  "bytemuck",
  "criterion",
  "glam",
- "naga",
  "ornis-animation",
  "ornis-assets",
  "ornis-core",
@@ -4610,7 +4609,6 @@ dependencies = [
  "ornis-physics-xpbd",
  "ornis-wgpu-backend",
  "pollster",
- "rayon",
  "wgpu",
 ]
 
@@ -4707,6 +4705,20 @@ dependencies = [
  "ornis-physics-xpbd",
  "ron",
  "serde",
+]
+
+[[package]]
+name = "ornis-physics-tests"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "ornis-animation",
+ "ornis-physics",
+ "ornis-wgpu-backend",
+ "rayon",
+ "wgpu",
 ]
 
 [[package]]
@@ -4919,6 +4931,32 @@ dependencies = [
  "ornis-render-core",
  "ornis-texture",
  "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
+name = "ornis-render-tests"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "libm",
+ "ornis-animation",
+ "ornis-assets",
+ "ornis-core",
+ "ornis-gpu-cluster-lod",
+ "ornis-gpu-gbuffer",
+ "ornis-gpu-ik",
+ "ornis-gpu-meshlet-cull",
+ "ornis-gpu-volume-probe",
+ "ornis-mesh-editor",
+ "ornis-render",
+ "ornis-texture",
+ "ornis-wasm2gpu-testkit",
+ "png",
+ "pollster",
+ "proptest",
+ "rayon",
  "wgpu",
 ]
 

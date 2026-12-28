@@ -1421,11 +1421,13 @@ fn level1(stages: &mut StageList<'_>) {
     stages.run(
         "clippy-physics",
         "clippy (physics gpu)",
-        "cargo clippy -p ornis-physics --features gpu --all-targets -- -D warnings",
+        "cargo clippy -p ornis-physics -p ornis-physics-tests --features gpu --all-targets -- -D warnings",
         stages.cargo(&[
             "clippy",
             "-p",
             "ornis-physics",
+            "-p",
+            "ornis-physics-tests",
             "--features",
             "gpu",
             "--all-targets",
@@ -1446,11 +1448,13 @@ fn level1(stages: &mut StageList<'_>) {
     stages.run(
         "test-physics",
         "test (physics gpu)",
-        "cargo test -p ornis-physics --features gpu --no-fail-fast -- --test-threads=1",
+        "cargo test -p ornis-physics -p ornis-physics-tests --features gpu --no-fail-fast -- --test-threads=1",
         stages.cargo(&[
             "test",
             "-p",
             "ornis-physics",
+            "-p",
+            "ornis-physics-tests",
             "--features",
             "gpu",
             "--no-fail-fast",
@@ -1536,31 +1540,18 @@ fn level1(stages: &mut StageList<'_>) {
     stages.run(
         "test-render-gpu",
         "test (render gpu)",
-        "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
-         --test frame_cull_parity --test detail_cull_parity --test occlusion_parity \
-         --test triangle_cull_parity --test meshlet_cull_parity --test cluster_lod_parity \
-         -- --test-threads=1 --nocapture auto_exposure:: gpu_parity_ motion_history_gpu::",
+        "cargo test -p ornis-render -p ornis-render-tests --features ornis-render/test-util \
+         --lib --tests -- --test-threads=1 --nocapture auto_exposure:: gpu_parity_ motion_history_gpu::",
         stages.cargo(&[
             "test",
             "-p",
             "ornis-render",
+            "-p",
+            "ornis-render-tests",
             "--features",
-            "test-util",
+            "ornis-render/test-util",
             "--lib",
-            "--test",
-            "cull_bvh_parity",
-            "--test",
-            "frame_cull_parity",
-            "--test",
-            "detail_cull_parity",
-            "--test",
-            "occlusion_parity",
-            "--test",
-            "triangle_cull_parity",
-            "--test",
-            "meshlet_cull_parity",
-            "--test",
-            "cluster_lod_parity",
+            "--tests",
             "--",
             "--test-threads=1",
             // The shared GPU context prints the adapter name and backend once;
@@ -1636,12 +1627,14 @@ fn level1(stages: &mut StageList<'_>) {
     stages.run(
         "test",
         "test",
-        "cargo test --workspace --exclude ornis-render --no-fail-fast --locked",
+        "cargo test --workspace --exclude ornis-render --exclude ornis-render-tests --no-fail-fast --locked",
         stages.cargo(&[
             "test",
             "--workspace",
             "--exclude",
             "ornis-render",
+            "--exclude",
+            "ornis-render-tests",
             "--no-fail-fast",
             "--locked",
         ]),
@@ -1658,11 +1651,13 @@ fn level1(stages: &mut StageList<'_>) {
     stages.run(
         "test-render",
         "test (render serial)",
-        "cargo test -p ornis-render --no-fail-fast --locked -- --test-threads=1",
+        "cargo test -p ornis-render -p ornis-render-tests --no-fail-fast --locked -- --test-threads=1",
         stages.cargo(&[
             "test",
             "-p",
             "ornis-render",
+            "-p",
+            "ornis-render-tests",
             "--no-fail-fast",
             "--locked",
             "--",

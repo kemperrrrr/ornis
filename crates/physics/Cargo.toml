@@ -24,14 +24,12 @@ ornis-physics-si = { path = "../physics-si", version = "0.1.0", default-features
 ornis-physics-snapshot = { path = "../physics-snapshot", version = "0.1.0" }
 ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = true }
 ornis-core = { path = "../core", version = "0.1.0" }
-rayon = "1.12"
 wgpu = { version = "31" }
-naga = { version = "31", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
 
 [features]
 default = []
-gpu = ["dep:bytemuck", "dep:naga", "dep:ornis-wgpu-backend", "ornis-physics-gpu-avbd/gpu", "ornis-physics-articulated/gpu", "ornis-physics-avbd/gpu", "ornis-physics-si/gpu"]
+gpu = ["dep:bytemuck", "dep:ornis-wgpu-backend", "ornis-physics-gpu-avbd/gpu", "ornis-physics-articulated/gpu", "ornis-physics-avbd/gpu", "ornis-physics-si/gpu"]
 # Shootout backend feature names kept for check-cfg + a later restore.
 # Optional `rapier3d` / `boxddd` deps are temporarily omitted: their lockfile
 # pull of nalgebra convert-glam030/031/032 makes `cargo outdated --workspace`
@@ -49,7 +47,6 @@ ornis-animation = { path = "../animation", version = "0.1.0" }
 # normal `gpu` builds do not expose them.
 ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }
 criterion = { version = "0.8", features = ["rayon"] }
-naga = "31"
 pollster = "1.0"
 
 [[bench]]
