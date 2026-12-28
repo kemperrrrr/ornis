@@ -519,11 +519,20 @@ fn posed_lods_follow_the_pose() {
                 || got.parent.radius != want.parent.radius),
         "a turned joint moves some posed parent sphere"
     );
+    // A rigid turn preserves distances, so the errors can match
+    // the bind ones; a stretched joint cannot.
+    let mut stretched = case.palette.clone();
+    stretched[1][0][0] *= 2.0;
+    let skin = case.skin();
+    let scaled = case
+        .dag
+        .posed_lods(&case.positions, &skin, &stretched)
+        .expect("the stretched pose is valid");
     assert!(
-        posed.iter().zip(bind).any(|(got, want)| {
+        scaled.iter().zip(bind).any(|(got, want)| {
             got.parent.error.is_finite() && got.parent.error != want.parent.error
         }),
-        "the pose changes some posed parent error"
+        "a stretched joint changes some posed parent error"
     );
 }
 

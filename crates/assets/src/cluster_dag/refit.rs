@@ -304,4 +304,3 @@ impl ClusterDag {
         self.posed_bvh_spheres_from(&clusters)
     }
 }
-

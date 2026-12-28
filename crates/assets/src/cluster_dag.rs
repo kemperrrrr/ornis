@@ -417,9 +417,10 @@ impl ClusterDag {
             if self.reduce(source, &locked, &members) {
                 let outputs = first_output..self.clusters.meshlets.len() as u32;
                 if let Ok(group) = u32::try_from(simplified.len()) {
-                    let fresh = outputs.len() as usize;
+                    let fresh = outputs.len();
                     self.producer.extend(std::iter::repeat_n(u32::MAX, fresh));
-                    self.parent_group.extend(std::iter::repeat_n(u32::MAX, fresh));
+                    self.parent_group
+                        .extend(std::iter::repeat_n(u32::MAX, fresh));
                     for &member in &members {
                         self.parent_group[member as usize] = group;
                     }
