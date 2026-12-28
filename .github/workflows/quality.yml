@@ -241,10 +241,38 @@ jobs:
         env:
           CARGO_TERM_COLOR: never
         run: |
-          echo "== outdated root-deps-only ==" | sed 's/^/::error title=deps-diag::/'
-          cargo outdated --workspace --root-deps-only 2>&1 | head -n 40 | sed 's/^/::error title=deps-diag::/' || true
-          echo "== update dry-run ==" | sed 's/^/::error title=deps-diag::/'
-          cargo update --dry-run 2>&1 | head -n 40 | sed 's/^/::error title=deps-diag::/' || true
+          python3 - <<'PY' || true
+          import json, subprocess
+          def show(msg):
+              print(f'::error title=deps-diag::{msg}')
+          try:
+              out = subprocess.run(['cargo', 'outdated', '--workspace', '--root-deps-only', '--format', 'json'],
+                                   capture_output=True, text=True, timeout=600)
+              for line in out.stdout.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  try:
+                      v = json.loads(line)
+                  except Exception:
+                      continue
+                  for dep in v.get('dependencies', []):
+                      name = dep.get('name', '?')
+                      project = dep.get('project', '')
+                      compat = dep.get('compat', '')
+                      latest = dep.get('latest', '')
+                      if latest == 'Removed' or compat == 'Removed' or (latest and latest != '---' and latest != compat):
+                          show(f"LAG {name} {project} compat={compat} latest={latest}")
+          except Exception as e:
+              show(f'outdated failed: {e}')
+          try:
+              out = subprocess.run(['cargo', 'update', '--dry-run'], capture_output=True, text=True, timeout=600)
+              for line in (out.stdout + out.stderr).splitlines():
+                  if line.startswith(('Updating', 'Adding', 'Removing')):
+                      show(f'LOCK {line}')
+          except Exception as e:
+              show(f'update dry-run failed: {e}')
+          PY
 
       - name: Upload shard log
         if: always()
