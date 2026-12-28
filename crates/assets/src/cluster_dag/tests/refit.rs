@@ -545,8 +545,10 @@ fn posed_lods_follow_the_pose() {
         .count();
     assert!(
         differing > 0,
-        "TEMP-DIAG bind peak {} blend peak {} differing {}",
+        "TEMP-DIAG blendbind {} skinnedbind {} skinned {} blend {} differing {}",
         peak(blend_bind),
+        peak(bind),
+        peak(&posed),
         peak(&posed_blend),
         differing,
     );
