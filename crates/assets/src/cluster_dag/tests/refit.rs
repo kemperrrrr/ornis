@@ -522,7 +522,7 @@ fn posed_lods_follow_the_pose() {
     // A rigid turn preserves distances, so the errors can match
     // the bind ones; a stretched joint cannot.
     let mut stretched = case.palette.clone();
-    stretched[1][0][0] *= 2.0;
+    stretched[1][0][1] *= 2.0;
     let skin = case.skin();
     let scaled = case
         .dag

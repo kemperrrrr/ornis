@@ -155,7 +155,7 @@ pub(crate) fn posed_triangles(
 /// The simplification groups of a DAG (see the module docs): the
 /// clusters each group simplified, the clusters each group
 /// produced, and level 0's range.
-struct PoseGroups {
+pub(crate) struct PoseGroups {
     /// Clusters the keyed group simplified (their parent group).
     members: BTreeMap<u32, Vec<u32>>,
     /// Clusters the keyed group produced.
