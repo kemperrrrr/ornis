@@ -235,39 +235,6 @@ jobs:
           mkdir -p target
           cargo xtask quality --ci --only fmt,audit,deny,outdated,upgrade-check,rustqual,machete,typos,editor-viewport 2>&1 | tee target/quality-fast.log
 
-      # TEMP-SRP-DIAG4 (remove before merge): SRP module JSON for errors.rs.
-      - name: TEMP srp diag4
-        if: always()
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          python3 - <<'PY' || true
-          import json, re, subprocess
-          def show(msg):
-              print(f'::error title=srpdiag4::{msg}')
-          binary = 'third_party/rustqual/target/release/rustqual'
-          subprocess.run([binary, '--save-baseline', '/tmp/rq.json'], capture_output=True, text=True, timeout=1200)
-          try:
-              raw = open('/tmp/rq.json').read()
-              data = json.loads(raw)
-          except Exception as e:
-              show(f'no json: {e}')
-              raise SystemExit
-          bare = subprocess.run([binary], capture_output=True, text=True, timeout=1200)
-          blines = [ln.strip() for ln in (bare.stdout + bare.stderr).splitlines() if 'refit/errors' in ln and ('SRP' in ln or 'cluster' in ln.lower())]
-          show(f'bare srp lines={len(blines)}')
-          for ln in blines[:6]:
-              show(ln[:500])
-          vd = [v for v in data.get('violation_details', []) if 'refit/errors.rs' in str(v.get('file', ''))]
-          show(f'errors.rs details={len(vd)}')
-          for v in vd[:6]:
-              show(json.dumps(v)[:700])
-          for m in re.finditer(r'refit/errors\.rs', raw):
-              show(raw[max(0, m.start()-80):m.start()+320].replace(chr(10), ' ')[:420])
-              break
-          PY
-
-
       - name: Upload shard log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -480,53 +447,6 @@ jobs:
           # refused limit must never fail the gate before the tests run.
           ulimit -c unlimited || echo "ulimit -c unlimited refused (limit: $(ulimit -c))"
           cargo xtask quality --ci --only test,test-render,test-lockfree 2>&1 | tee target/quality-test.log
-
-      # TEMP-GATE-DIAG (remove before merge): posed gate panic messages.
-      - name: TEMP gate diag
-        if: always()
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          cargo test -p ornis-render --lib posed_ -- --nocapture --test-threads=1 > /tmp/gate-out.txt 2>&1 || true
-          python3 - <<'PY' || true
-          import re
-          def show(msg):
-              print(f'::error title=gatediag::{msg}')
-          text = open('/tmp/gate-out.txt').read()
-          hits = re.findall(r'panicked at[^\n]*(?:\n[^\n]{0,300})?', text)
-          show(f'panics={len(hits)}')
-          for h in hits[:6]:
-              show(h.replace('\n', ' | ')[:380])
-          PY
-
-
-      # Best effort only: missing cores, gdb or symbols just shorten the
-      # report, they never fail the job (#410). A core exists only when a
-      # native crash happened, so this normally prints "no core file".
-      - name: Core dump backtrace (on failure)
-        if: failure()
-        shell: bash
-        run: |
-          mkdir -p target/cores
-          # `|| true`: find may hit unreadable dirs and the runner shell is
-          # `bash -e -o pipefail`; this step must never fail the job.
-          cores="$(find "$PWD" /tmp -maxdepth 5 -type f -name 'core.*' 2>/dev/null | sort -u || true)"
-          if [ -z "$cores" ]; then
-            echo "no core file found (core_pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null || echo '?'))"
-            exit 0
-          fi
-          report="$PWD/target/cores/gdb-backtrace.txt"
-          : > "$report"
-          for core in $cores; do
-            {
-              echo "=== core: $core ==="
-              # -c only: gdb loads the executable from the core's own notes
-              # when it still exists at the original path.
-              timeout 180 gdb -batch -nx -ex 'set pagination off' \
-                -ex 'info sharedlibrary' -ex 'thread apply all bt' -c "$core"
-            } >> "$report" 2>&1 || true
-          done
-          tail -n 400 "$report" || true
 
       - name: Upload shard log
         if: always()
