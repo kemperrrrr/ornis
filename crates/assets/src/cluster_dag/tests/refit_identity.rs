@@ -12,14 +12,10 @@ fn sphere() -> (Vec<[f32; 3]>, Vec<u32>) {
     let stacks = sectors / 2;
     let mut positions = Vec::new();
     for ring in 0..=stacks {
-        let phi = std::f32::consts::PI * f32::from(ring) / f32::from(stacks);
+        let phi = std::f32::consts::PI * ring as f32 / stacks as f32;
         for sector in 0..sectors {
-            let theta = std::f32::consts::TAU * f32::from(sector) / f32::from(sectors);
-            positions.push([
-                phi.sin() * theta.cos(),
-                phi.cos(),
-                phi.sin() * theta.sin(),
-            ]);
+            let theta = std::f32::consts::TAU * sector as f32 / sectors as f32;
+            positions.push([phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin()]);
         }
     }
     let mut indices = Vec::new();
