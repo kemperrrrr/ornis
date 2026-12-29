@@ -225,10 +225,8 @@ fn file_source_round_trips_word_ranges() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn file_source_rejects_a_foreign_file() {
-    let path = std::env::temp_dir().join(format!(
-        "ornis-payload-{}-foreign.bin",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("ornis-payload-{}-foreign.bin", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let foreign = [1u8, 2, 3, 4, 5, 6];
     std::fs::write(&path, foreign).expect("the foreign file writes");
@@ -250,10 +248,8 @@ fn file_source_rejects_a_foreign_file() {
 #[test]
 fn file_source_rejects_a_corrupt_payload() {
     let words: Vec<u32> = (0..8).collect();
-    let path = std::env::temp_dir().join(format!(
-        "ornis-payload-{}-corrupt.bin",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("ornis-payload-{}-corrupt.bin", std::process::id()));
     let _ = std::fs::remove_file(&path);
     PayloadSource::write_file(&path, &words).expect("the stream file writes");
     let mut bytes = std::fs::read(&path).expect("the stream file reads");
@@ -274,10 +270,8 @@ fn file_source_rejects_a_corrupt_payload() {
 fn file_source_rejects_a_resized_stream() {
     use std::io::Write;
     let words = vec![1, 2, 3];
-    let path = std::env::temp_dir().join(format!(
-        "ornis-payload-{}-resized.bin",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("ornis-payload-{}-resized.bin", std::process::id()));
     let _ = std::fs::remove_file(&path);
     PayloadSource::write_file(&path, &words).expect("the stream file writes");
     let mut file = std::fs::OpenOptions::new()

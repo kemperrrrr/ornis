@@ -145,7 +145,12 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         &instances,
         vp,
     );
-    assert_pairs_match(&pairs, &kept, &ties, "records untouched by the unshared staging");
+    assert_pairs_match(
+        &pairs,
+        &kept,
+        &ties,
+        "records untouched by the unshared staging"
+    );
     // Fail-closed: a posed refit that refuses (here a palette too
     // short for the skin's joints) drops the shared meshlets, so
     // the frame draws unculled instead of under the previous

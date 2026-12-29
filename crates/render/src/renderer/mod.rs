@@ -20,7 +20,6 @@ use crate::textures::{
 };
 use glam::Mat4;
 use ornis_animation::SkinningMode;
-use ornis_assets::cluster_dag::ClusterDag;
 use ornis_assets::scene::LightDesc;
 use ornis_core::Entity;
 use ornis_core::material::{OPENPBR_MATERIAL_SIZE, OpenPBRMaterial};

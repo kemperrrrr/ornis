@@ -109,7 +109,9 @@ pub fn payload_bytes(dag: &ClusterDag, cluster: u32) -> u64 {
 /// `total_payload_bytes` (or above) always fits.
 #[must_use]
 pub fn total_payload_bytes(dag: &ClusterDag) -> u64 {
-    (0..dag.clusters.meshlets.len()).map(|cluster| payload_bytes(dag, cluster as u32)).sum()
+    (0..dag.clusters.meshlets.len())
+        .map(|cluster| payload_bytes(dag, cluster as u32))
+        .sum()
 }
 
 /// The clusters any of `views` may draw (see the module docs):

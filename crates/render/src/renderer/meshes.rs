@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1030) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant, the attach motion staging and the animated DAG entry registration and refresh are the renderer's mesh seam"
+// qual:allow(srp, file_length=1040) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant, the attach motion staging and the animated DAG entry registration and refresh are the renderer's mesh seam"
 //! Custom and skinned mesh upload, staging, and draw recording (color and shadow entries) for `Renderer3D`.
 mod validation;
 pub(crate) use validation::validate_rows;
@@ -379,7 +379,6 @@ pub(super) struct RegisteredDag {
 
 /// The pose inputs one successful refresh uploaded, compared whole:
 /// any palette, joint or weight change refits the records.
-#[derive(PartialEq)]
 struct RefreshedPose {
     /// The frame palette uploaded.
     palette: Vec<[[f32; 4]; 4]>,
@@ -1092,9 +1091,13 @@ impl Renderer3D {
     /// exactly `pose` (see [`RefreshedPose`]): an unchanged pose
     /// skips the refit.
     fn entry_dag_current(&self, entity: Entity, pose: &RefreshedPose) -> bool {
-        read_lock(&self.entry_cluster_dags)
-            .get(&entity)
-            .is_some_and(|registered| registered.refreshed.as_ref() == Some(pose))
+        let registered = read_lock(&self.entry_cluster_dags);
+        let Some(stored) = registered.get(&entity).and_then(|r| r.refreshed.as_ref()) else {
+            return false;
+        };
+        stored.palette == pose.palette
+            && stored.joints == pose.joints
+            && stored.weights == pose.weights
     }
 
     /// Records `pose` as the pose `entity`'s shared records were
@@ -1113,9 +1116,7 @@ impl Renderer3D {
     /// previous pose's bounds culling this frame's geometry.
     fn drop_stale_shared_meshlets(&self, mesh: &Mesh, reason: &str) {
         if self.drop_shared_meshlets(mesh) {
-            eprintln!(
-                "render: cluster DAG refresh refused ({reason}); dropping the shared meshlets"
-            );
+            eprintln!("render: DAG refresh refused ({reason}); shared meshlets dropped");
         }
     }
 
