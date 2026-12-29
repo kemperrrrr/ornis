@@ -104,7 +104,9 @@ fn pool_source_file(path: &std::path::Path, words: &[u32]) -> Option<PayloadSour
     match PayloadSource::open_file(path) {
         Ok(source)
             if source.word_count() == words.len()
-                && source.words(0, words.len()).is_some_and(|held| held == words) =>
+                && source
+                    .words(0, words.len())
+                    .is_some_and(|held| held == words) =>
         {
             return Some(source);
         }
