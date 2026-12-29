@@ -463,7 +463,9 @@ impl ClusterDag {
             .collect();
         let mut local = reduce::Local::new((source.corners, locked), &indices);
         let boundary = if source.indexed_boundaries {
-            let Some(boundary) = local.lock_indexed_boundary() else { return false; };
+            let Some(boundary) = local.lock_indexed_boundary() else {
+                return false;
+            };
             Some(boundary)
         } else {
             None

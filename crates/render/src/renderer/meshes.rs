@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=900) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant and the attach motion staging are the renderer's mesh seam"
+// qual:allow(srp, file_length=1000) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant, the attach motion staging and the animated DAG entry registration and refresh are the renderer's mesh seam"
 //! Custom and skinned mesh upload, staging, and draw recording (color and shadow entries) for `Renderer3D`.
 mod validation;
 pub(crate) use validation::validate_rows;
@@ -11,6 +11,12 @@ use crate::extraction::MeshPose;
 use crate::ik::{AttachPalette, AttachStage};
 use ornis_assets::cluster_dag::{ClusterDag, DagSkin};
 use ornis_core::Entity;
+/// Skin influence lanes per vertex: the width of the joint/weight
+/// rows the bind upload and the animated DAG refresh convert
+/// through (`DagSkin` lanes).
+const INFLUENCE_LANES: usize = 4;
+/// XYZ components of one bind position row.
+const POSITION_COMPONENTS: usize = 3;
 /// Upload one inline `MeshDesc::Custom` soup as its own [`Mesh`].
 ///
 /// Per-entity path: each Custom entity owns its vertex/index buffers (the
@@ -1083,7 +1089,7 @@ impl Renderer3D {
             {
                 continue;
             }
-            let narrow = |joint: &[u32; 4]| -> Option<[u16; 4]> {
+            let narrow = |joint: &[u32; INFLUENCE_LANES]| -> Option<[u16; INFLUENCE_LANES]> {
                 Some([
                     u16::try_from(joint[0]).ok()?,
                     u16::try_from(joint[1]).ok()?,
@@ -1103,7 +1109,7 @@ impl Renderer3D {
             if !bounded {
                 continue;
             }
-            let positions: Vec<[f32; 3]> = entry
+            let positions: Vec<[f32; POSITION_COMPONENTS]> = entry
                 .vertices
                 .iter()
                 .map(|vertex| vertex.position)

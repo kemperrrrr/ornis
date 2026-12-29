@@ -316,17 +316,27 @@ impl Renderer3D {
     /// [`Self::load_shared_cluster_words`]).
     fn load_cluster_words(&self, queue: &wgpu::Queue, cluster: u32, words: &[u32]) -> bool {
         let mut state = self.meshlet_state();
-        let Some(shared) = state.shared.as_mut() else { return false; };
-        let Some(meshlet) = shared.set.meshlets.get(cluster as usize) else { return false; };
+        let Some(shared) = state.shared.as_mut() else {
+            return false;
+        };
+        let Some(meshlet) = shared.set.meshlets.get(cluster as usize) else {
+            return false;
+        };
         if words.len() != meshlet.triangle_count as usize * TRIANGLE_CORNERS as usize {
             return false;
         }
-        let Ok(word_count) = u32::try_from(words.len()) else { return false; };
-        let Some(pool) = shared.pool.as_mut() else { return false; };
+        let Ok(word_count) = u32::try_from(words.len()) else {
+            return false;
+        };
+        let Some(pool) = shared.pool.as_mut() else {
+            return false;
+        };
         if pool.is_resident(cluster) {
             return true;
         }
-        let Some(offset) = pool.alloc(cluster, word_count) else { return false; };
+        let Some(offset) = pool.alloc(cluster, word_count) else {
+            return false;
+        };
         queue.write_buffer(
             &shared.geometry.indices,
             u64::from(offset) * WORD_BYTES,
