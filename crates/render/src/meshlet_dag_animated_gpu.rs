@@ -11,7 +11,8 @@ use ornis_core::Entity;
 
 use super::meshlet_dag_gpu::{bench_device, frame_under};
 use super::meshlet_dag_posed_gpu::{
-    assert_pairs_match, gate_renderer, oracle_pairs, posed_fixture, rendered_pairs, stretch_palette,
+    assert_pairs_match, gate_renderer, oracle_pairs, posed_fixture, posed_instances,
+    rendered_pairs, stretch_palette,
 };
 use super::meshlet_draw_gpu::camera_vp;
 use super::{InstanceData, MaterialIdx, MeshletDrawStatus};
@@ -77,7 +78,7 @@ fn staged_palette_refreshes_the_shared_dag_records() {
     let vp = camera_vp();
     let entry = |palette| animated_entry(entity, &soup, &fixture.joints, &fixture.weights, palette);
     let bind_entry = entry(identity);
-    let instances = [bind_entry.instance];
+    let instances = posed_instances();
     // Stage the bind pose and share its DAG: the bind cut keeps.
     let staged = renderer.stage_custom_meshes_at(&device, &queue, &[bind_entry], &[], 0);
     let staged_mesh = staged.into_iter().next().expect("the entry stages");
@@ -149,7 +150,7 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         &pairs,
         &kept,
         &ties,
-        "records untouched by the unshared staging"
+        "records untouched by the unshared staging",
     );
     // Fail-closed: a posed refit that refuses (here a palette too
     // short for the skin's joints) drops the shared meshlets, so

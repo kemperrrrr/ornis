@@ -189,12 +189,12 @@ impl PayloadSource {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = std::fs::File::open(path)?;
         let mut header = [0u8; HEADER_BYTES];
-        file.read_exact(&mut header)?;
+        let complete = file.read_exact(&mut header).is_ok();
         let fields: Vec<u32> = header
             .chunks_exact(WORD_BYTES)
             .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
             .collect();
-        if fields[0] != FILE_MAGIC {
+        if !complete || fields[0] != FILE_MAGIC {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "not a payload stream file",

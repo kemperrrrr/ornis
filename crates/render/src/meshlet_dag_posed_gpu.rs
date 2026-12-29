@@ -92,7 +92,7 @@ pub(super) fn posed_fixture() -> PosedFixture {
 
 /// The gate's instances: the field's uniform prefix (see the
 /// residency gate in [`super::meshlet_dag_gpu`]).
-fn posed_instances() -> Vec<InstanceData> {
+pub(super) fn posed_instances() -> Vec<InstanceData> {
     field().into_iter().take(9).collect()
 }
 
