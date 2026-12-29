@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=320) reason: "the shared meshlet uploads, the paged pool slots and the paged-share guards the animated refresh reads are one sharing seam"
 //! The uploads of the shared batch's meshlets: their sharing, and a
 //! cluster DAG's clusters as meshlets (#385).
 
@@ -148,6 +149,33 @@ impl Renderer3D {
             .shared
             .as_ref()
             .is_some_and(|shared| shared.of(mesh))
+    }
+
+    /// Whether the meshlets shared for the batch are paged (their
+    /// indices stream through the pool
+    /// [`set_shared_paged_cluster_dag`](Self::set_shared_paged_cluster_dag)
+    /// installed): a posed re-upload uploads them whole and would
+    /// silently reset the pool, so the animated refresh skips paged
+    /// geometry instead of re-sharing over it.
+    pub(crate) fn shared_is_paged(&self) -> bool {
+        self.meshlet_state()
+            .shared
+            .as_ref()
+            .is_some_and(|shared| shared.pool.is_some())
+    }
+
+    /// Drops the shared meshlets when they are `mesh`'s, returning
+    /// whether any stood: frames of `mesh` then draw through the
+    /// instance path until a setter shares meshlets for it again
+    /// (the animated refresh's fail-closed arm — never leave a
+    /// previous pose's bounds culling a frame they do not bound).
+    pub(crate) fn drop_shared_meshlets(&self, mesh: &Mesh) -> bool {
+        let mut state = self.meshlet_state();
+        let shared = state.shared.as_ref().is_some_and(|shared| shared.of(mesh));
+        if shared {
+            state.shared = None;
+        }
+        shared
     }
 
     /// Whether the meshlet culling of a cluster DAG shared with

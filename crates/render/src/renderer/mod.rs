@@ -621,7 +621,7 @@ pub struct Renderer3D {
     /// animated stage of #385): staging refreshes the shared
     /// records of a registered entry from its frame palette while
     /// its staged mesh is the shared one.
-    entry_cluster_dags: std::sync::RwLock<HashMap<Entity, ClusterDag>>,
+    entry_cluster_dags: std::sync::RwLock<HashMap<Entity, meshes::RegisteredDag>>,
     /// Culling debug overlay switch and pipelines (#241; see
     /// [`set_cull_debug`](Self::set_cull_debug)).
     cull_debug: std::sync::Mutex<cull_debug::CullDebug>,
