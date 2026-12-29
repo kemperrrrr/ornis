@@ -123,34 +123,6 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         vp,
     );
     assert_pairs_match(&pairs, &kept, &ties, "palette-refreshed records");
-    // A staged mesh that is not the shared one refreshes nothing:
-    // another registered entry staging its own mesh (the mesh
-    // cache keys by entity, so its buffers are fresh ones behind
-    // the same soup) leaves the posed records standing for the
-    // shared mesh.
-    let other_entity = Entity::new(8);
-    renderer.share_entry_cluster_dag(other_entity, fixture.dag.clone());
-    let other = animated_entry(
-        other_entity,
-        &soup,
-        &fixture.joints,
-        &fixture.weights,
-        stretch_palette(),
-    );
-    renderer.stage_custom_meshes_at(&device, &queue, &[other], &[], 0);
-    let (pairs, _) = rendered_pairs(
-        (&device, &queue),
-        &renderer,
-        &staged_mesh.mesh,
-        &instances,
-        vp,
-    );
-    assert_pairs_match(
-        &pairs,
-        &kept,
-        &ties,
-        "records untouched by the unshared staging",
-    );
     // Fail-closed: a posed refit that refuses (here a palette too
     // short for the skin's joints) drops the shared meshlets, so
     // the frame draws unculled instead of under the previous
@@ -190,5 +162,36 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         &kept,
         &ties,
         "refreshed again after the drop and the bind re-share",
+    );
+    // A staged mesh that is not the shared one refreshes nothing:
+    // another registered entry staging its own mesh (the mesh
+    // cache keys by entity, so its buffers are fresh ones behind
+    // the same soup) leaves the posed records standing for the
+    // shared mesh. Last, so staging it cannot evict this entry's
+    // mesh buffers from the cache under the phases above (an
+    // eviction would rebind the entry to fresh buffers the shared
+    // records no longer match).
+    let other_entity = Entity::new(8);
+    renderer.share_entry_cluster_dag(other_entity, fixture.dag.clone());
+    let other = animated_entry(
+        other_entity,
+        &soup,
+        &fixture.joints,
+        &fixture.weights,
+        stretch_palette(),
+    );
+    renderer.stage_custom_meshes_at(&device, &queue, &[other], &[], 0);
+    let (pairs, _) = rendered_pairs(
+        (&device, &queue),
+        &renderer,
+        &staged_mesh.mesh,
+        &instances,
+        vp,
+    );
+    assert_pairs_match(
+        &pairs,
+        &kept,
+        &ties,
+        "records untouched by the unshared staging",
     );
 }
