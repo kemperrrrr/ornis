@@ -39,9 +39,15 @@
 //! Loading a cluster reads its slice of the DAG's flat index stream
 //! (words `3 * triangle_offset`, `3 * triangle_count` per cluster):
 //! [`PayloadSource`] is that stream's home — resident in RAM, or a
-//! stream file read by range on demand, so a DAG larger than RAM
-//! still streams through the pool. A host that cannot source a
-//! demanded cluster falls back whole, as for `unmet` above.
+//! stream file read by range on demand. The file carries a header
+//! (magic, format version, word count, payload checksum) validated
+//! whole at open and is written through a temporary sibling renamed
+//! into place; a foreign file — one without the header — is never
+//! overwritten. In steady state only resident clusters' payloads
+//! stay in RAM, though arming a pool still builds the flat stream
+//! once (it is what the file is written from and checked against).
+//! A host that cannot source a demanded cluster falls back whole,
+//! as for `unmet` above.
 
 use std::collections::BTreeSet;
 
@@ -53,6 +59,33 @@ const INDEX_BYTES_PER_TRIANGLE: u64 = 12;
 /// Bytes of one index word (a `u32`) in a flat stream.
 #[cfg(not(target_arch = "wasm32"))]
 const WORD_BYTES: usize = 4;
+
+/// Magic of a payload stream file's header (`ORP1`): a file without
+/// it is foreign and never overwritten (see
+/// [`PayloadSource::write_file`]).
+#[cfg(not(target_arch = "wasm32"))]
+const FILE_MAGIC: u32 = 0x4F52_5031;
+
+/// Format version of the payload stream file header.
+#[cfg(not(target_arch = "wasm32"))]
+const FILE_VERSION: u32 = 1;
+
+/// Bytes of the stream file header: magic, format version, word
+/// count and payload checksum, four little-endian `u32`s.
+#[cfg(not(target_arch = "wasm32"))]
+const HEADER_BYTES: usize = 16;
+
+/// FNV-1a offset basis of the stream file payload checksum.
+#[cfg(not(target_arch = "wasm32"))]
+const CHECKSUM_OFFSET: u32 = 2_166_136_261;
+
+/// FNV-1a prime of the stream file payload checksum.
+#[cfg(not(target_arch = "wasm32"))]
+const CHECKSUM_PRIME: u32 = 16_777_619;
+
+/// Chunk bytes the open-time checksum verification streams.
+#[cfg(not(target_arch = "wasm32"))]
+const CHECKSUM_CHUNK: usize = 8192;
 
 /// Fraction of a view's threshold [`demand`] widens on both sides of
 /// the cut: far above the GPU pair test's keep band and instance
@@ -76,11 +109,7 @@ pub fn payload_bytes(dag: &ClusterDag, cluster: u32) -> u64 {
 /// `total_payload_bytes` (or above) always fits.
 #[must_use]
 pub fn total_payload_bytes(dag: &ClusterDag) -> u64 {
-    dag.clusters
-        .meshlets
-        .iter()
-        .map(|meshlet| u64::from(meshlet.triangle_count) * INDEX_BYTES_PER_TRIANGLE)
-        .sum()
+    (0..dag.clusters.meshlets.len()).map(|cluster| payload_bytes(dag, cluster as u32)).sum()
 }
 
 /// The clusters any of `views` may draw (see the module docs):
@@ -115,9 +144,12 @@ pub fn demand(dag: &ClusterDag, views: &[DagView]) -> Vec<u32> {
 /// payloads a paged pool loads on demand, one cluster at a time by
 /// word range. [`Memory`](PayloadSource::Memory) keeps the whole
 /// stream resident; the file source reads each demanded range from a
-/// stream file (little-endian `u32` words, as
-/// [`write_file`](PayloadSource::write_file) writes them) so the
-/// stream itself need not fit in RAM.
+/// stream file (header, then little-endian `u32` words, as
+/// [`write_file`](PayloadSource::write_file) writes them) so after
+/// arming the stream itself need not stay resident. File reads are
+/// synchronous blocking IO (`seek` + `read_exact` under the source
+/// mutex, in the caller's frame): hosts that cannot pay a demanded
+/// cluster's read inside the frame stay resident or prefetch.
 #[derive(Debug)]
 pub enum PayloadSource {
     /// The whole flat stream, resident.
@@ -125,7 +157,12 @@ pub enum PayloadSource {
     /// A stream file read by word range on demand. Unavailable on
     /// wasm32 (no filesystem behind the viewport there).
     #[cfg(not(target_arch = "wasm32"))]
-    File(std::sync::Mutex<std::fs::File>),
+    File {
+        /// The stream file, its payload past the header.
+        stream: std::sync::Mutex<std::fs::File>,
+        /// Words the validated header counts.
+        words: usize,
+    },
 }
 
 impl PayloadSource {
@@ -135,21 +172,98 @@ impl PayloadSource {
         Self::Memory(words)
     }
 
-    /// Opens the stream file at `path` for reads by word range.
+    /// Opens the stream file at `path` for reads by word range,
+    /// validating its header whole: the magic and format version,
+    /// the payload size the header counts against the file's, and
+    /// the payload checksum streamed over the file. A file without
+    /// our magic is foreign
+    /// ([`std::io::ErrorKind::InvalidData`]); a stale version, a size
+    /// disagreement or a checksum mismatch means ours but unusable
+    /// ([`std::io::ErrorKind::Unsupported`]: rewrite it from the
+    /// resident stream). The whole-file checksum is the price of
+    /// trusting a file that outlives the process that wrote it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_file(path: &std::path::Path) -> std::io::Result<Self> {
-        Ok(Self::File(std::sync::Mutex::new(std::fs::File::open(
-            path,
-        )?)))
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(path)?;
+        let mut header = [0u8; HEADER_BYTES];
+        file.read_exact(&mut header)?;
+        let fields: Vec<u32> = header
+            .chunks_exact(WORD_BYTES)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .collect();
+        if fields[0] != FILE_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a payload stream file",
+            ));
+        }
+        let words = fields[2] as usize;
+        let counted = HEADER_BYTES as u64 + words as u64 * WORD_BYTES as u64;
+        let ours = fields[1] == FILE_VERSION && counted == file.metadata()?.len();
+        let mut hash = CHECKSUM_OFFSET;
+        if ours {
+            file.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
+            let mut chunk = [0u8; CHECKSUM_CHUNK];
+            let mut rest = words * WORD_BYTES;
+            while rest > 0 {
+                let take = rest.min(CHECKSUM_CHUNK);
+                file.read_exact(&mut chunk[..take])?;
+                for &byte in &chunk[..take] {
+                    hash ^= u32::from(byte);
+                    hash = hash.wrapping_mul(CHECKSUM_PRIME);
+                }
+                rest -= take;
+            }
+        }
+        if !ours || hash != fields[3] {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "stale payload stream file",
+            ));
+        }
+        Ok(Self::File {
+            stream: std::sync::Mutex::new(file),
+            words,
+        })
     }
 
-    /// Writes `words` as a stream file at `path` (little-endian
-    /// `u32`s, creating or truncating), for
-    /// [`open_file`](Self::open_file).
+    /// Writes `words` as a stream file at `path` (header counting
+    /// and checksumming the little-endian `u32` payload), for
+    /// [`open_file`](Self::open_file): the bytes land in a temporary
+    /// sibling (`path` with `.tmp` appended) renamed into place, so
+    /// `path` itself is never truncated mid-write. Callers write
+    /// only missing or own-stale paths — a foreign file (see
+    /// [`open_file`](Self::open_file)) is theirs, never this one's.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn write_file(path: &std::path::Path, words: &[u32]) -> std::io::Result<()> {
-        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        std::fs::write(path, bytes)
+        let Ok(count) = u32::try_from(words.len()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stream word count overflows u32",
+            ));
+        };
+        let mut hash = CHECKSUM_OFFSET;
+        for word in words {
+            for byte in word.to_le_bytes() {
+                hash ^= u32::from(byte);
+                hash = hash.wrapping_mul(CHECKSUM_PRIME);
+            }
+        }
+        let mut bytes: Vec<u8> = [FILE_MAGIC, FILE_VERSION, count, hash]
+            .iter()
+            .flat_map(|field| field.to_le_bytes())
+            .collect();
+        bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let temporary = std::path::PathBuf::from(temporary);
+        std::fs::write(&temporary, bytes)?;
+        if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Words in the stream, whole words only (`0` for an unreadable
@@ -159,11 +273,7 @@ impl PayloadSource {
         match self {
             Self::Memory(words) => words.len(),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::File(file) => {
-                let file = file.lock().unwrap_or_else(|e| e.into_inner());
-                let bytes = file.metadata().map_or(0, |m| m.len());
-                usize::try_from(bytes / (WORD_BYTES as u64)).unwrap_or(usize::MAX)
-            }
+            Self::File { words, .. } => *words,
         }
     }
 
@@ -186,13 +296,16 @@ impl PayloadSource {
         match self {
             Self::Memory(words) => words.get(start..end).map(<[u32]>::to_vec),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::File(file) => {
+            Self::File { stream, .. } => {
                 use std::io::{Read, Seek, SeekFrom};
-                let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-                file.seek(SeekFrom::Start((start * WORD_BYTES) as u64))
+                let mut stream = stream.lock().unwrap_or_else(|e| e.into_inner());
+                stream
+                    .seek(SeekFrom::Start(
+                        HEADER_BYTES as u64 + (start * WORD_BYTES) as u64,
+                    ))
                     .ok()?;
                 let mut bytes = vec![0u8; count * WORD_BYTES];
-                file.read_exact(&mut bytes).ok()?;
+                stream.read_exact(&mut bytes).ok()?;
                 Some(
                     bytes
                         .chunks_exact(WORD_BYTES)

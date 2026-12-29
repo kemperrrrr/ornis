@@ -8,8 +8,10 @@
 //! The flat index stream the clusters load from need not squat in
 //! RAM: `ORNIS_MESHLET_POOL_FILE` points the pool at a stream file
 //! read by range on demand ([`PayloadSource`]), written through on
-//! first arm when absent or stale-sized; any failure keeps the
-//! stream resident instead.
+//! first arm when absent or stale (its header counts and checksums
+//! the stream whole, so a same-sized foreign or stale file is never
+//! mistaken for this DAG's; a foreign file without the header is
+//! left untouched); any failure keeps the stream resident instead.
 
 use glam::{Mat4, Vec3};
 use ornis_render::{
@@ -66,8 +68,9 @@ fn pool_file_path() -> Option<std::path::PathBuf> {
 }
 
 /// The payload source for an armed pool: the env-named stream file
-/// when it opens (written through from `flat` on first arm) and
-/// holds exactly `flat`'s words, the resident stream otherwise.
+/// when it opens (written through from `flat` on first arm) and its
+/// validated header counts exactly `flat`'s words, the resident
+/// stream otherwise.
 pub(super) fn pool_source(flat: Vec<u32>) -> PayloadSource {
     let Some(path) = pool_file_path() else {
         return PayloadSource::memory(flat);
@@ -84,15 +87,25 @@ pub(super) fn pool_source(flat: Vec<u32>) -> PayloadSource {
     }
 }
 
-/// Opens the stream file at `path`, (re)writing it from `words`
-/// when missing or stale-sized; [`None`] on any failure, or when
-/// the file does not hold exactly `words`.
+/// The stream file at `path` for `words`: reused when its
+/// validated header counts exactly `words` (the open already
+/// streamed the payload checksum, so same-sized foreign bytes or
+/// another tessellation's stream never pass for this one);
+/// (re)written when missing or stale-headed — ours by magic but
+/// wrong-sized, wrong-version or corrupt, replaced by rename.
+/// [`None`] when the file is foreign (no header of ours: left
+/// untouched), unusable, or still miscounts after writing, so the
+/// caller keeps the stream resident.
 fn pool_source_file(path: &std::path::Path, words: &[u32]) -> Option<PayloadSource> {
-    let fresh = PayloadSource::open_file(path)
-        .ok()
-        .filter(|source| source.word_count() == words.len());
-    if let Some(source) = fresh {
-        return Some(source);
+    match PayloadSource::open_file(path) {
+        Ok(source) if source.word_count() == words.len() => return Some(source),
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+            ) => {}
+        Err(_) => return None,
     }
     PayloadSource::write_file(path, words).ok()?;
     let source = PayloadSource::open_file(path).ok()?;
@@ -103,7 +116,10 @@ impl ViewportFrame {
     /// Streams this frame's residency demand into the paged pool
     /// (#385), before `sync_camera` prepares the batch: every
     /// instance's object-space eye widens into a demand the tracker
-    /// loads (evicting the least-recently demanded first). Demand
+    /// loads (evicting the least-recently demanded first; a
+    /// file-backed load reads synchronously — seek + `read_exact`
+    /// under the source lock — inside this call, so the frame pays
+    /// its demanded clusters' IO). Demand
     /// the budget cannot meet, instances the demand cannot cover
     /// (non-uniform scale — `DagView` assumes uniform), or a load
     /// that does not take, falls back to the whole DAG for the
@@ -223,4 +239,59 @@ fn uniform_scale(model: Mat4) -> bool {
     );
     let (lx, ly, lz) = (x.length(), y.length(), z.length());
     lx > 0.0 && (ly - lx).abs() <= SCALE_TOLERANCE * lx && (lz - lx).abs() <= SCALE_TOLERANCE * lx
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    /// A per-test stream path in the temp dir.
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ornis-pool-{}-{name}.bin", std::process::id()))
+    }
+
+    #[test]
+    fn foreign_file_is_left_untouched() {
+        let path = temp_path("foreign");
+        let _ = std::fs::remove_file(&path);
+        // Exactly the byte size a valid stream of these words would
+        // occupy (header plus payload), other bytes: size alone must
+        // never pass for the stream.
+        let words = [10, 11, 12, 13];
+        let foreign = vec![0xABu8; 16 + words.len() * 4];
+        std::fs::write(&path, &foreign).expect("the foreign file writes");
+        assert!(
+            pool_source_file(&path, &words).is_none(),
+            "a foreign file is no stream source"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("the foreign file reads"),
+            foreign,
+            "and is left untouched"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stale_stream_is_rewritten_not_reused() {
+        let path = temp_path("stale");
+        let _ = std::fs::remove_file(&path);
+        let first = vec![10, 11, 12, 13];
+        let second = vec![20, 21, 22, 23];
+        PayloadSource::write_file(&path, &first).expect("the first stream writes");
+        let source = pool_source_file(&path, &second).expect("the stale stream rewrites");
+        assert_eq!(source.word_count(), second.len());
+        assert_eq!(source.words(0, second.len()).as_deref(), Some(&second[..]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn missing_stream_is_written() {
+        let path = temp_path("missing");
+        let _ = std::fs::remove_file(&path);
+        let words = vec![5, 6, 7];
+        let source = pool_source_file(&path, &words).expect("the missing stream writes");
+        assert_eq!(source.words(0, words.len()).as_deref(), Some(&words[..]));
+        let _ = std::fs::remove_file(&path);
+    }
 }

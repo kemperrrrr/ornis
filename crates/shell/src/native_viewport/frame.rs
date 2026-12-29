@@ -133,7 +133,10 @@ impl ViewportFrame {
     /// arms it; a refused DAG logs and the instances draw as before.
     /// `ORNIS_MESHLET_POOL_BYTES` instead arms the DAG paged (its
     /// indices stream per frame, see `pool`); a refused paged DAG
-    /// falls back to the whole upload.
+    /// falls back to the whole upload. Arming the pool builds the
+    /// DAG's flat stream once (the stream file is written from and
+    /// verified against it); afterwards only resident clusters'
+    /// payloads stay in RAM.
     fn arm_meshlet_culling(&mut self) {
         self.pool = None;
         if !ornis_render::meshlet_culling_from_env() {
