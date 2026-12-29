@@ -480,21 +480,57 @@ fn posed_dag_walk_occludes() {
         let snapshot = occluded
             .read_meshlet_snapshot(&device, &queue)
             .expect("a snapshot read back");
-        let far_draws = snapshot.pairs.iter().any(|pair| pair.object == 1);
+        // The snapshot reads back after the late phase: its lists hold
+        // only the pairs the late phase listed, `deferred` the pairs the
+        // early phase deferred (see `read_meshlet_snapshot`). A pair the
+        // early phase listed draws and is then reset away, so what each
+        // frame drew is read off the deferred list against the
+        // reference's survivors of the unoccluded walk.
+        let (oracle, ties) = oracle_pairs(&fixture, &posed, instances, vp, occluded.height);
+        let kept: BTreeSet<MeshletPair> = oracle.iter().copied().collect();
+        let tie_set: BTreeSet<MeshletPair> = ties.iter().copied().collect();
+        let deferred: BTreeSet<MeshletPair> = snapshot.deferred.iter().copied().collect();
+        let late: BTreeSet<MeshletPair> = snapshot.pairs.iter().copied().collect();
+        let far_kept = kept.iter().filter(|pair| pair.object == 1).count();
         match index {
-            0 => assert!(far_draws, "frame 0: no pyramid yet, the far sphere draws"),
-            1 => assert!(!far_draws, "frame 1: the pyramid hides the far sphere"),
+            0 => {
+                assert!(far_kept > 0, "frame 0: the far sphere faces the camera");
+                assert!(
+                    deferred.is_empty(),
+                    "frame 0: no pyramid yet, nothing is deferred"
+                );
+            }
+            1 => {
+                let far_deferred = kept
+                    .iter()
+                    .filter(|pair| pair.object == 1 && deferred.contains(pair))
+                    .count();
+                assert_eq!(
+                    far_deferred, far_kept,
+                    "frame 1: the pyramid hides the far sphere"
+                );
+                assert!(
+                    late.iter().all(|pair| pair.object != 1),
+                    "frame 1: the late phase drops the far sphere"
+                );
+            }
             _ => {
                 assert!(
-                    far_draws,
+                    late.iter().any(|pair| pair.object == 1),
                     "frame 2: the late phase brings the far sphere back"
                 );
-                let (oracle, ties) = oracle_pairs(&fixture, &posed, instances, vp, occluded.height);
-                assert_pairs_match(
-                    &snapshot.pairs.into_iter().collect(),
-                    &oracle,
-                    &ties,
-                    "the unoccluded-again walk",
+                assert!(
+                    late.is_subset(&deferred),
+                    "frame 2: the late phase lists deferred pairs only"
+                );
+                let stray: Vec<MeshletPair> = late
+                    .union(&deferred)
+                    .filter(|pair| !kept.contains(pair) && !tie_set.contains(pair))
+                    .copied()
+                    .collect();
+                assert!(
+                    stray.is_empty(),
+                    "frame 2: pairs off the reference: {stray:?}"
                 );
             }
         }
