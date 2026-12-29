@@ -124,16 +124,15 @@ fn staged_palette_refreshes_the_shared_dag_records() {
     );
     assert_pairs_match(&pairs, &kept, &ties, "palette-refreshed records");
     // A staged mesh that is not the shared one refreshes nothing:
-    // staging the entry over different soup leaves the posed
-    // records standing for the shared mesh.
-    let mut other_soup = sphere_soup(1.0, 64, 48);
-    other_soup
-        .0
-        .iter_mut()
-        .for_each(|position| position[0] *= 1.5);
+    // another registered entry staging its own mesh (the mesh
+    // cache keys by entity, so its buffers are fresh ones behind
+    // the same soup) leaves the posed records standing for the
+    // shared mesh.
+    let other_entity = Entity::new(8);
+    renderer.share_entry_cluster_dag(other_entity, fixture.dag.clone());
     let other = animated_entry(
-        entity,
-        &other_soup,
+        other_entity,
+        &soup,
         &fixture.joints,
         &fixture.weights,
         stretch_palette(),
