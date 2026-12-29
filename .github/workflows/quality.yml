@@ -157,7 +157,6 @@ jobs:
         with:
           components: rustfmt, clippy
 
-
       # `upgrade-check` no longer needs cargo-edit: it parses
       # `cargo outdated --workspace --format json` (cargo-outdated is
       # installed below), so it really runs here instead of SKIPping.

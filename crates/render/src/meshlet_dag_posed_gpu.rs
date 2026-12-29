@@ -519,6 +519,16 @@ fn posed_dag_walk_occludes() {
                     late.iter().any(|pair| pair.object == 1),
                     "frame 2: the late phase brings the far sphere back"
                 );
+                let mut far_missing: Vec<MeshletPair> = Vec::new();
+                for pair in &kept {
+                    if pair.object == 1 && !tie_set.contains(pair) && !late.contains(pair) {
+                        far_missing.push(*pair);
+                    }
+                }
+                assert!(
+                    far_missing.is_empty(),
+                    "frame 2: far pairs the late phase did not bring back: {far_missing:?}"
+                );
                 assert!(
                     late.is_subset(&deferred),
                     "frame 2: the late phase lists deferred pairs only"

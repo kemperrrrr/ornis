@@ -9,12 +9,12 @@ use glam::Mat4;
 use ornis_animation::SkinningMode;
 use ornis_core::Entity;
 
-use super::meshlet_dag_gpu::bench_device;
+use super::meshlet_dag_gpu::{bench_device, frame_under};
 use super::meshlet_dag_posed_gpu::{
     assert_pairs_match, gate_renderer, oracle_pairs, posed_fixture, rendered_pairs, stretch_palette,
 };
 use super::meshlet_draw_gpu::camera_vp;
-use super::{InstanceData, MaterialIdx};
+use super::{InstanceData, MaterialIdx, MeshletDrawStatus};
 use crate::antialias::MotionValidity;
 use crate::extraction::{CustomLod, CustomMeshEntry, MeshPose, SkinInfluences};
 use crate::mesh::sphere_soup;
@@ -85,7 +85,7 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         renderer.set_shared_cluster_dag(&device, &staged_mesh.mesh, &fixture.dag),
         "the bind DAG takes"
     );
-    let (kept, ties) = oracle_pairs(
+    let (bind_kept, bind_ties) = oracle_pairs(
         &fixture,
         fixture.dag.lods(),
         &instances,
@@ -99,7 +99,7 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         &instances,
         vp,
     );
-    assert_pairs_match(&pairs, &kept, &ties, "bind records");
+    assert_pairs_match(&pairs, &bind_kept, &bind_ties, "bind records");
     // Register the DAG, then stage the stretch: staging refreshes.
     renderer.share_entry_cluster_dag(entity, fixture.dag.clone());
     let stretch = stretch_palette();
@@ -110,6 +110,10 @@ fn staged_palette_refreshes_the_shared_dag_records() {
     let staged = renderer.stage_custom_meshes_at(&device, &queue, &[entry(stretch)], &[], 0);
     let staged_mesh = staged.into_iter().next().expect("the entry stages again");
     let (kept, ties) = oracle_pairs(&fixture, &posed, &instances, vp, renderer.height);
+    assert_ne!(
+        kept, bind_kept,
+        "the stretching palette moves the reference cut on this instance"
+    );
     let (pairs, _) = rendered_pairs(
         (&device, &queue),
         &renderer,
@@ -118,4 +122,46 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         vp,
     );
     assert_pairs_match(&pairs, &kept, &ties, "palette-refreshed records");
+    // A staged mesh that is not the shared one refreshes nothing:
+    // staging the entry over different soup leaves the posed
+    // records standing for the shared mesh.
+    let mut other_soup = sphere_soup(1.0, 64, 48);
+    other_soup
+        .0
+        .iter_mut()
+        .for_each(|position| position[0] *= 1.5);
+    let other = animated_entry(
+        entity,
+        &other_soup,
+        &fixture.joints,
+        &fixture.weights,
+        stretch_palette(),
+    );
+    renderer.stage_custom_meshes_at(&device, &queue, &[other], &[], 0);
+    let (pairs, _) = rendered_pairs(
+        (&device, &queue),
+        &renderer,
+        &staged_mesh.mesh,
+        &instances,
+        vp,
+    );
+    assert_pairs_match(&pairs, &kept, &ties, "records untouched by the unshared staging");
+    // Fail-closed: a posed refit that refuses (here a palette too
+    // short for the skin's joints) drops the shared meshlets, so
+    // the frame draws unculled instead of under the previous
+    // pose's bounds.
+    let short = entry(vec![Mat4::IDENTITY.to_cols_array_2d(); 1]);
+    let staged = renderer.stage_custom_meshes_at(&device, &queue, &[short], &[], 0);
+    let short_mesh = staged.into_iter().next().expect("the entry stages");
+    frame_under(
+        (&device, &queue),
+        &renderer,
+        (&short_mesh.mesh, &instances),
+        vp,
+    );
+    assert_ne!(
+        renderer.meshlet_draw_status(),
+        MeshletDrawStatus::Drawn,
+        "a refused posed refresh drops the shared records"
+    );
 }
