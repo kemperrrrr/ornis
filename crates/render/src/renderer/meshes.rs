@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1040) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant, the attach motion staging and the animated DAG entry registration and refresh are the renderer's mesh seam"
+// qual:allow(srp, file_length=1050) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant, the attach motion staging and the animated DAG entry registration and refresh are the renderer's mesh seam"
 //! Custom and skinned mesh upload, staging, and draw recording (color and shadow entries) for `Renderer3D`.
 mod validation;
 pub(crate) use validation::validate_rows;
@@ -386,6 +386,10 @@ struct RefreshedPose {
     joints: Vec<[u32; 4]>,
     /// The bind influences' weights uploaded.
     weights: Vec<[f32; 4]>,
+    /// The bind vertex positions uploaded: the mesh cache can
+    /// rewrite them in the same buffers at the same vertex count,
+    /// so an unchanged palette over moved bind positions refits.
+    positions: Vec<[f32; POSITION_COMPONENTS]>,
 }
 
 impl Renderer3D {
@@ -1098,6 +1102,7 @@ impl Renderer3D {
         stored.palette == pose.palette
             && stored.joints == pose.joints
             && stored.weights == pose.weights
+            && stored.positions == pose.positions
     }
 
     /// Records `pose` as the pose `entity`'s shared records were
@@ -1105,6 +1110,22 @@ impl Renderer3D {
     fn store_entry_dag_pose(&self, entity: Entity, pose: RefreshedPose) {
         if let Some(registered) = write_lock(&self.entry_cluster_dags).get_mut(&entity) {
             registered.refreshed = Some(pose);
+        }
+    }
+
+    /// Forgets every registration's refreshed pose: the shared
+    /// records changed under them (a setter re-shared them or the
+    /// fail-closed drop removed them), so each entry's next staging
+    /// refits instead of trusting a pose uploaded into records that
+    /// no longer stand. Called from the share/drop seam
+    /// (`share_meshlets` / `drop_shared_meshlets` in `share.rs`)
+    /// after the meshlet-state lock is released — the refresh never
+    /// holds the registration lock across a setter, so the locks
+    /// never nest.
+    pub(super) fn clear_refreshed_poses(&self) {
+        let mut registrations = write_lock(&self.entry_cluster_dags);
+        for registered in registrations.values_mut() {
+            registered.refreshed = None;
         }
     }
 
@@ -1175,10 +1196,16 @@ impl Renderer3D {
                 );
                 continue;
             }
+            let positions: Vec<[f32; POSITION_COMPONENTS]> = entry
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position)
+                .collect();
             let pose = RefreshedPose {
                 palette: palette.to_vec(),
                 joints: influences.joints.clone(),
                 weights: influences.weights.clone(),
+                positions,
             };
             if self.entry_dag_current(entry.entity, &pose) {
                 continue;
@@ -1204,11 +1231,6 @@ impl Renderer3D {
                 self.drop_stale_shared_meshlets(&staged.mesh, "a joint overflows the u16 lanes");
                 continue;
             }
-            let positions: Vec<[f32; POSITION_COMPONENTS]> = entry
-                .vertices
-                .iter()
-                .map(|vertex| vertex.position)
-                .collect();
             let skin = DagSkin {
                 joints: &joints,
                 weights: &influences.weights,
@@ -1217,7 +1239,7 @@ impl Renderer3D {
                 device,
                 &staged.mesh,
                 &dag,
-                &positions,
+                &pose.positions,
                 &skin,
                 palette,
             ) {

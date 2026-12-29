@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=320) reason: "the shared meshlet uploads, the paged pool slots and the paged-share guards the animated refresh reads are one sharing seam"
+// qual:allow(srp, file_length=330) reason: "the shared meshlet uploads, the paged pool slots and the paged-share guards the animated refresh reads are one sharing seam"
 //! The uploads of the shared batch's meshlets: their sharing, and a
 //! cluster DAG's clusters as meshlets (#385).
 
@@ -168,14 +168,23 @@ impl Renderer3D {
     /// whether any stood: frames of `mesh` then draw through the
     /// instance path until a setter shares meshlets for it again
     /// (the animated refresh's fail-closed arm — never leave a
-    /// previous pose's bounds culling a frame they do not bound).
+    /// previous pose's bounds culling a frame they do not bound),
+    /// and every registration's refreshed pose is forgotten with
+    /// them, so a later re-share refits instead of resurrecting the
+    /// dropped pose from the cache.
     pub(crate) fn drop_shared_meshlets(&self, mesh: &Mesh) -> bool {
-        let mut state = self.meshlet_state();
-        let shared = state.shared.as_ref().is_some_and(|shared| shared.of(mesh));
-        if shared {
-            state.shared = None;
+        let stood = {
+            let mut state = self.meshlet_state();
+            let stood = state.shared.as_ref().is_some_and(|shared| shared.of(mesh));
+            if stood {
+                state.shared = None;
+            }
+            stood
+        };
+        if stood {
+            self.clear_refreshed_poses();
         }
-        shared
+        stood
     }
 
     /// Whether the meshlet culling of a cluster DAG shared with
@@ -227,7 +236,10 @@ impl Renderer3D {
     /// as the meshlets of `mesh` when it fits the mesh; whether it did.
     /// When it does not, the previous meshlets stay: a refused upload
     /// changes nothing (frames of another mesh keep the instance draw,
-    /// `MeshletDrawStatus::OtherMesh`).
+    /// `MeshletDrawStatus::OtherMesh`). A successful share forgets
+    /// every entry registration's refreshed pose (see
+    /// `clear_refreshed_poses` in `meshes.rs`): the records the pose
+    /// was uploaded into no longer stand.
     pub(in crate::renderer) fn share_meshlets(
         &self,
         mesh: &Mesh,
@@ -245,6 +257,7 @@ impl Renderer3D {
             stream_uniform: None,
             pool: None,
         });
+        self.clear_refreshed_poses();
         true
     }
 

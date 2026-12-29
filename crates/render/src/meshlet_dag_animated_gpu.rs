@@ -170,4 +170,26 @@ fn staged_palette_refreshes_the_shared_dag_records() {
         MeshletDrawStatus::Drawn,
         "a refused posed refresh drops the shared records"
     );
+    // Cache invalidation: re-share the bind DAG and stage the same
+    // stretching palette again — the pose the dropped records were
+    // refreshed from must not be resurrected from the cache over
+    // the bind share; staging refits posed.
+    assert!(
+        renderer.set_shared_cluster_dag(&device, &staged_mesh.mesh, &fixture.dag),
+        "the bind DAG takes again"
+    );
+    renderer.stage_custom_meshes_at(&device, &queue, &[entry(stretch_palette())], &[], 0);
+    let (pairs, _) = rendered_pairs(
+        (&device, &queue),
+        &renderer,
+        &staged_mesh.mesh,
+        &instances,
+        vp,
+    );
+    assert_pairs_match(
+        &pairs,
+        &kept,
+        &ties,
+        "refreshed again after the drop and the bind re-share",
+    );
 }
