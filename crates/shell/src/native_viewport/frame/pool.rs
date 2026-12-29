@@ -9,9 +9,11 @@
 //! RAM: `ORNIS_MESHLET_POOL_FILE` points the pool at a stream file
 //! read by range on demand ([`PayloadSource`]), written through on
 //! first arm when absent or stale (its header counts and checksums
-//! the stream whole, so a same-sized foreign or stale file is never
-//! mistaken for this DAG's; a foreign file without the header is
-//! left untouched); any failure keeps the stream resident instead.
+//! the stream, and the pool compares the payload whole against the
+//! resident stream before reusing it, so a same-sized foreign or
+//! stale file is never mistaken for this DAG's; a foreign file
+//! without the header is left untouched); any failure keeps the
+//! stream resident instead.
 
 use glam::{Mat4, Vec3};
 use ornis_render::{
@@ -68,9 +70,9 @@ fn pool_file_path() -> Option<std::path::PathBuf> {
 }
 
 /// The payload source for an armed pool: the env-named stream file
-/// when it opens (written through from `flat` on first arm) and its
-/// validated header counts exactly `flat`'s words, the resident
-/// stream otherwise.
+/// when it opens (written through from `flat` on first arm), its
+/// validated header counts exactly `flat`'s words and its payload
+/// compares equal to `flat` whole, the resident stream otherwise.
 pub(super) fn pool_source(flat: Vec<u32>) -> PayloadSource {
     let Some(path) = pool_file_path() else {
         return PayloadSource::memory(flat);
@@ -87,18 +89,25 @@ pub(super) fn pool_source(flat: Vec<u32>) -> PayloadSource {
     }
 }
 
-/// The stream file at `path` for `words`: reused when its
-/// validated header counts exactly `words` (the open already
-/// streamed the payload checksum, so same-sized foreign bytes or
-/// another tessellation's stream never pass for this one);
-/// (re)written when missing or stale-headed — ours by magic but
-/// wrong-sized, wrong-version or corrupt, replaced by rename.
-/// [`None`] when the file is foreign (no header of ours: left
-/// untouched), unusable, or still miscounts after writing, so the
-/// caller keeps the stream resident.
+/// The stream file at `path` for `words`: reused only when it
+/// provably holds `words` — its validated header (magic, version,
+/// count, checksum) counts exactly `words` AND its payload compares
+/// equal to `words` whole (the resident stream is at hand at arm,
+/// so the comparison costs one read of the file; the header alone
+/// cannot tell this DAG's stream from another same-sized one's).
+/// (Re)written when missing or stale — ours by magic but
+/// wrong-sized, wrong-version, corrupt or holding another stream,
+/// replaced by rename. [`None`] when the file is foreign (no
+/// header of ours: left untouched), unusable, or still mismatches
+/// after writing, so the caller keeps the stream resident.
 fn pool_source_file(path: &std::path::Path, words: &[u32]) -> Option<PayloadSource> {
     match PayloadSource::open_file(path) {
-        Ok(source) if source.word_count() == words.len() => return Some(source),
+        Ok(source) if source.word_count() == words.len() => {
+            match source.words(0, words.len()) {
+                Some(held) if held.as_slice() == words => return Some(source),
+                _ => {}
+            }
+        }
         Ok(_) => {}
         Err(error)
             if matches!(
