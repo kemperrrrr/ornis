@@ -348,7 +348,7 @@ pub use msaa_edge::{DeferredSample, SampleCoverage, shade_mask, shade_mask_for};
 /// The cluster DAG's residency surface (#385): hosts driving a paged
 /// pool (`Renderer3D::arm_sphere_paged_meshlet_culling`) track the
 /// frame's demand with it.
-pub use ornis_assets::cluster_dag::{ClusterDag, DagView, ResidencyTracker, demand};
+pub use ornis_assets::cluster_dag::{ClusterDag, DagView, PayloadSource, ResidencyTracker, demand};
 pub use ornis_core::{OPENPBR_MATERIAL_SIZE, OPENPBR_MATERIAL_VEC4_COUNT, OpenPBRMaterial};
 /// Unified explicit-ordering edge error (Phase A, audit §4.2); the same type
 /// `ornis_core` re-exports for systems.

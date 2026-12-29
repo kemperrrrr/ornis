@@ -616,6 +616,11 @@ pub struct Renderer3D {
     /// Meshlet culling of the shared batch in the g-buffer pass (#235;
     /// see [`set_meshlet_culling`](Self::set_meshlet_culling)).
     meshlet_draw: std::sync::Mutex<meshlet_draw::MeshletDraw>,
+    /// Cluster DAGs hosts registered for skinned entries (the
+    /// animated stage of #385): staging refreshes the shared
+    /// records of a registered entry from its frame palette while
+    /// its staged mesh is the shared one.
+    entry_cluster_dags: std::sync::RwLock<HashMap<Entity, meshes::RegisteredDag>>,
     /// Culling debug overlay switch and pipelines (#241; see
     /// [`set_cull_debug`](Self::set_cull_debug)).
     cull_debug: std::sync::Mutex<cull_debug::CullDebug>,
@@ -1632,6 +1637,10 @@ mod meshlet_dag_gpu;
 #[cfg(test)]
 #[path = "../meshlet_dag_posed_gpu.rs"]
 mod meshlet_dag_posed_gpu;
+
+#[cfg(test)]
+#[path = "../meshlet_dag_animated_gpu.rs"]
+mod meshlet_dag_animated_gpu;
 
 #[cfg(test)]
 #[path = "../mannequin_dag_gpu.rs"]

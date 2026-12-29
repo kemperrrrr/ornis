@@ -68,7 +68,8 @@ pub struct ViewportFrame {
     /// per-frame residency demand is computed from them (`pool`).
     instances: Vec<ornis_render::InstanceData>,
     /// Host state of the paged meshlet pool, when it armed the sphere
-    /// paged (`ORNIS_MESHLET_POOL_BYTES`, #385).
+    /// paged (`ORNIS_MESHLET_POOL_BYTES`; payloads stream from
+    /// `ORNIS_MESHLET_POOL_FILE` when set, #385).
     pool: Option<PoolState>,
     version: u64,
     size: (u32, u32),
@@ -132,7 +133,10 @@ impl ViewportFrame {
     /// arms it; a refused DAG logs and the instances draw as before.
     /// `ORNIS_MESHLET_POOL_BYTES` instead arms the DAG paged (its
     /// indices stream per frame, see `pool`); a refused paged DAG
-    /// falls back to the whole upload.
+    /// falls back to the whole upload. Arming the pool builds the
+    /// DAG's flat stream once (the stream file is written from and
+    /// verified against it); afterwards only resident clusters'
+    /// payloads stay in RAM.
     fn arm_meshlet_culling(&mut self) {
         self.pool = None;
         if !ornis_render::meshlet_culling_from_env() {
@@ -146,8 +150,9 @@ impl ViewportFrame {
                 self.mesh_params.1,
                 budget,
             ) {
-                Some((dag, flat)) => {
-                    self.pool = Some(PoolState::new(dag, flat, budget));
+                Some((dag, flat, ranges)) => {
+                    let source = pool::pool_source(flat);
+                    self.pool = Some(PoolState::new(dag, ranges, source, budget));
                     return;
                 }
                 None => {

@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=330) reason: "the shared meshlet uploads, the paged pool slots and the paged-share guards the animated refresh reads are one sharing seam"
 //! The uploads of the shared batch's meshlets: their sharing, and a
 //! cluster DAG's clusters as meshlets (#385).
 
@@ -95,12 +96,17 @@ impl Renderer3D {
     /// [`arm_sphere_meshlet_culling`](Self::arm_sphere_meshlet_culling)
     /// at radius 1.0 (the placeholder sphere's), but the DAG's indices
     /// stream through a pool of `budget_bytes` instead of uploading
-    /// whole. On success returns the DAG and its flat index stream
+    /// whole. On success returns the DAG, its flat index stream
     /// (the [`meshlet_indices`] of its meshlets at the mesh's levels)
-    /// — the host drives the pool from them per frame
-    /// ([`Self::load_shared_cluster`] under a `ResidencyTracker`);
-    /// [`None`] when the DAG was refused (the culling stays armed, as
-    /// for the whole upload).
+    /// and each cluster's word range in that stream (first word,
+    /// word count, in cluster order) — the host drives the pool from
+    /// them per frame ([`Self::load_shared_cluster`] under a
+    /// `ResidencyTracker`, or [`Self::load_shared_cluster_words`]
+    /// when the words come from a non-resident source such as a
+    /// [`PayloadSource`](ornis_assets::cluster_dag::PayloadSource)
+    /// file); [`None`] when the DAG was refused (the culling stays
+    /// armed, as for the whole upload).
+    #[allow(clippy::type_complexity)]
     pub fn arm_sphere_paged_meshlet_culling(
         &self,
         device: &wgpu::Device,
@@ -108,16 +114,22 @@ impl Renderer3D {
         sectors: u32,
         stacks: u32,
         budget_bytes: u64,
-    ) -> Option<(ClusterDag, Vec<u32>)> {
+    ) -> Option<(ClusterDag, Vec<u32>, Vec<(u32, u32)>)> {
         self.set_indirect_draw(true);
         self.set_meshlet_culling(true);
         let dag = sphere_cluster_dag(1.0, sectors, stacks);
-        self.set_shared_paged_cluster_dag(device, mesh, &dag, budget_bytes)
-            .then(|| {
-                let levels = mesh.lods.len().max(1);
-                let set = cluster_dag_meshlets(&dag, levels)?;
-                Some((dag, meshlet_indices(&set)))
-            })?
+        if !self.set_shared_paged_cluster_dag(device, mesh, &dag, budget_bytes) {
+            return None;
+        }
+        let set = cluster_dag_meshlets(&dag, mesh.lods.len().max(1))?;
+        let mut ranges = Vec::with_capacity(set.meshlets.len());
+        for meshlet in &set.meshlets {
+            ranges.push((
+                meshlet.triangle_offset * TRIANGLE_CORNERS,
+                meshlet.triangle_count * TRIANGLE_CORNERS,
+            ));
+        }
+        Some((dag, meshlet_indices(&set), ranges))
     }
 
     /// Whether the meshlet culling is on (the armed state, whatever
@@ -137,6 +149,42 @@ impl Renderer3D {
             .shared
             .as_ref()
             .is_some_and(|shared| shared.of(mesh))
+    }
+
+    /// Whether the meshlets shared for the batch are paged (their
+    /// indices stream through the pool
+    /// [`set_shared_paged_cluster_dag`](Self::set_shared_paged_cluster_dag)
+    /// installed): a posed re-upload uploads them whole and would
+    /// silently reset the pool, so the animated refresh skips paged
+    /// geometry instead of re-sharing over it.
+    pub(crate) fn shared_is_paged(&self) -> bool {
+        self.meshlet_state()
+            .shared
+            .as_ref()
+            .is_some_and(|shared| shared.pool.is_some())
+    }
+
+    /// Drops the shared meshlets when they are `mesh`'s, returning
+    /// whether any stood: frames of `mesh` then draw through the
+    /// instance path until a setter shares meshlets for it again
+    /// (the animated refresh's fail-closed arm — never leave a
+    /// previous pose's bounds culling a frame they do not bound),
+    /// and every registration's refreshed pose is forgotten with
+    /// them, so a later re-share refits instead of resurrecting the
+    /// dropped pose from the cache.
+    pub(crate) fn drop_shared_meshlets(&self, mesh: &Mesh) -> bool {
+        let stood = {
+            let mut state = self.meshlet_state();
+            let stood = state.shared.as_ref().is_some_and(|shared| shared.of(mesh));
+            if stood {
+                state.shared = None;
+            }
+            stood
+        };
+        if stood {
+            self.clear_refreshed_poses();
+        }
+        stood
     }
 
     /// Whether the meshlet culling of a cluster DAG shared with
@@ -188,7 +236,10 @@ impl Renderer3D {
     /// as the meshlets of `mesh` when it fits the mesh; whether it did.
     /// When it does not, the previous meshlets stay: a refused upload
     /// changes nothing (frames of another mesh keep the instance draw,
-    /// `MeshletDrawStatus::OtherMesh`).
+    /// `MeshletDrawStatus::OtherMesh`). A successful share forgets
+    /// every entry registration's refreshed pose (see
+    /// `clear_refreshed_poses` in `meshes.rs`): the records the pose
+    /// was uploaded into no longer stand.
     pub(in crate::renderer) fn share_meshlets(
         &self,
         mesh: &Mesh,
@@ -206,6 +257,7 @@ impl Renderer3D {
             stream_uniform: None,
             pool: None,
         });
+        self.clear_refreshed_poses();
         true
     }
 
@@ -263,6 +315,47 @@ impl Renderer3D {
         flat_indices: &[u32],
         cluster: u32,
     ) -> bool {
+        let Some(words) = self
+            .shared_cluster_range(cluster)
+            .and_then(|(start, count)| flat_indices.get(start..start + count))
+        else {
+            return false;
+        };
+        self.load_cluster_words(queue, cluster, words)
+    }
+
+    /// [`Self::load_shared_cluster`] with the cluster's words already
+    /// sourced: a host whose flat stream is not resident (a
+    /// [`PayloadSource`](ornis_assets::cluster_dag::PayloadSource)
+    /// file, say) reads the cluster's range itself and hands the
+    /// words here. Whether the cluster is resident afterwards, as
+    /// for [`Self::load_shared_cluster`]; `false` also when `words`
+    /// is not the cluster's word count.
+    pub fn load_shared_cluster_words(
+        &self,
+        queue: &wgpu::Queue,
+        cluster: u32,
+        words: &[u32],
+    ) -> bool {
+        self.load_cluster_words(queue, cluster, words)
+    }
+
+    /// The word range (first word, word count) of `cluster` in the
+    /// shared set's flat index stream, or [`None`] when nothing is
+    /// shared or the cluster is outside the set.
+    fn shared_cluster_range(&self, cluster: u32) -> Option<(usize, usize)> {
+        let state = self.meshlet_state();
+        let meshlet = state.shared.as_ref()?.set.meshlets.get(cluster as usize)?;
+        let start = meshlet.triangle_offset as usize * TRIANGLE_CORNERS as usize;
+        let count = meshlet.triangle_count as usize * TRIANGLE_CORNERS as usize;
+        Some((start, count))
+    }
+
+    /// Loads `cluster`'s `words` into its pool slot and patches its
+    /// draw template (the shared core of
+    /// [`Self::load_shared_cluster`] and
+    /// [`Self::load_shared_cluster_words`]).
+    fn load_cluster_words(&self, queue: &wgpu::Queue, cluster: u32, words: &[u32]) -> bool {
         let mut state = self.meshlet_state();
         let Some(shared) = state.shared.as_mut() else {
             return false;
@@ -270,12 +363,10 @@ impl Renderer3D {
         let Some(meshlet) = shared.set.meshlets.get(cluster as usize) else {
             return false;
         };
-        let start = meshlet.triangle_offset as usize * TRIANGLE_CORNERS as usize;
-        let count = meshlet.triangle_count as usize * TRIANGLE_CORNERS as usize;
-        let Some(words) = flat_indices.get(start..start + count) else {
+        if words.len() != meshlet.triangle_count as usize * TRIANGLE_CORNERS as usize {
             return false;
-        };
-        let Ok(word_count) = u32::try_from(count) else {
+        }
+        let Ok(word_count) = u32::try_from(words.len()) else {
             return false;
         };
         let Some(pool) = shared.pool.as_mut() else {

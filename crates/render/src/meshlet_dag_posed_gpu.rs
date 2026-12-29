@@ -17,9 +17,9 @@ use glam::{Mat4, Quat, Vec3};
 use ornis_assets::cluster_dag::{ClusterDag, ClusterLod, DagAttributes, DagSkin, JointMatrix};
 
 use super::meshlet_dag_gpu::{bench_device, frame_under};
-use super::meshlet_draw_gpu::{camera_vp, field, lit_renderer};
+use super::meshlet_draw_gpu::{EYE, TARGET, camera_vp, field, lit_renderer};
 use super::triangle_cull::{CUSTOM_CULL_MODE, CUSTOM_FRONT_FACE};
-use super::{InstanceData, MeshletDrawStatus, Renderer3D};
+use super::{InstanceData, MaterialIdx, MeshletDrawStatus, Renderer3D};
 use crate::mesh::{Mesh, create_sphere_lods, sphere_lod_chain, sphere_soup};
 use crate::meshlet_cull::{
     CLUSTER_LOD_THRESHOLD, DagWalkMode, MeshletPair, MeshletReferenceInput, MeshletView,
@@ -34,20 +34,20 @@ const BACKFACE: bool = matches!(CUSTOM_CULL_MODE, Some(wgpu::Face::Back))
 
 /// The gate's skinned sphere DAG and its skinning lanes: joint 0 on
 /// the `x < 0` hemisphere, joint 1 on the rest.
-struct PosedFixture {
+pub(super) struct PosedFixture {
     /// The DAG under its two-bone skinning.
-    dag: ClusterDag,
+    pub(super) dag: ClusterDag,
     /// The mesh positions.
-    positions: Vec<[f32; 3]>,
+    pub(super) positions: Vec<[f32; 3]>,
     /// Per-vertex dominant joints.
-    joints: Vec<[u16; 4]>,
+    pub(super) joints: Vec<[u16; 4]>,
     /// Per-vertex skinning weights.
-    weights: Vec<[f32; 4]>,
+    pub(super) weights: Vec<[f32; 4]>,
 }
 
 impl PosedFixture {
     /// The fixture's skinning lanes.
-    fn skin(&self) -> DagSkin<'_> {
+    pub(super) fn skin(&self) -> DagSkin<'_> {
         DagSkin {
             joints: &self.joints,
             weights: &self.weights,
@@ -56,7 +56,7 @@ impl PosedFixture {
 }
 
 /// The skinned sphere DAG of the gate.
-fn posed_fixture() -> PosedFixture {
+pub(super) fn posed_fixture() -> PosedFixture {
     let (positions, indices) = sphere_soup(1.0, 64, 48);
     let joints: Vec<[u16; 4]> = positions
         .iter()
@@ -92,7 +92,7 @@ fn posed_fixture() -> PosedFixture {
 
 /// The gate's instances: the field's uniform prefix (see the
 /// residency gate in [`super::meshlet_dag_gpu`]).
-fn posed_instances() -> Vec<InstanceData> {
+pub(super) fn posed_instances() -> Vec<InstanceData> {
     field().into_iter().take(9).collect()
 }
 
@@ -103,7 +103,7 @@ fn posed_mesh(device: &wgpu::Device) -> Mesh {
 
 /// The stretching pose: joint 0 identity; joint 1 stretched and
 /// turned, so its hemisphere's posed errors grow by the stretch.
-fn stretch_palette() -> Vec<JointMatrix> {
+pub(super) fn stretch_palette() -> Vec<JointMatrix> {
     vec![
         Mat4::IDENTITY.to_cols_array_2d(),
         Mat4::from_scale_rotation_translation(
@@ -120,7 +120,7 @@ fn stretch_palette() -> Vec<JointMatrix> {
 /// kernel to decide either way: the view the renderer stages (the
 /// backface cone test and the LOD scale), its screen off because
 /// the gate turns the kernel's pixel test off.
-fn oracle_pairs(
+pub(super) fn oracle_pairs(
     fixture: &PosedFixture,
     lods: &[ClusterLod],
     instances: &[InstanceData],
@@ -157,7 +157,11 @@ fn oracle_pairs(
 
 /// A lit renderer armed for the gate: indirect meshlet draws, the
 /// DAG path under `walk` and the pixel test off.
-fn gate_renderer(device: &wgpu::Device, queue: &wgpu::Queue, walk: DagWalkMode) -> Renderer3D {
+pub(super) fn gate_renderer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    walk: DagWalkMode,
+) -> Renderer3D {
     let renderer = lit_renderer(device, queue);
     renderer.set_indirect_draw(true);
     renderer.set_meshlet_culling(true);
@@ -169,7 +173,7 @@ fn gate_renderer(device: &wgpu::Device, queue: &wgpu::Queue, walk: DagWalkMode) 
 /// Four frames of `instances` over `mesh` through `renderer` under
 /// `vp`: the pairs the last culling kept (read back from the draw
 /// records) and the last frame's pixels.
-fn rendered_pairs(
+pub(super) fn rendered_pairs(
     gpu: (&wgpu::Device, &wgpu::Queue),
     renderer: &Renderer3D,
     mesh: &Mesh,
@@ -195,7 +199,7 @@ fn rendered_pairs(
 /// The GPU's `gpu` pairs against the reference's `kept` pairs and
 /// its `ties`: off the ties the kernel keeps exactly the pairs the
 /// reference does.
-fn assert_pairs_match(
+pub(super) fn assert_pairs_match(
     gpu: &BTreeSet<MeshletPair>,
     kept: &[MeshletPair],
     ties: &[MeshletPair],
@@ -396,4 +400,149 @@ fn posed_dag_walk_matches_the_posed_oracle() {
         drift.is_empty(),
         "the walk and the flat path differ off ties: {drift:?}"
     );
+}
+
+/// A uniformly scaled, unrotated instance at `translation` (see
+/// the field's `placed` in `meshlet_draw_gpu`).
+fn placed_at(translation: Vec3, scale: f32) -> InstanceData {
+    let model =
+        Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, translation);
+    InstanceData {
+        model_matrix: model,
+        normal_matrix: model.inverse().transpose(),
+        material_index: MaterialIdx::from_raw(0),
+    }
+}
+
+/// Posed LOD selection (#385) through the walk under Hi-Z
+/// occlusion: beside a far sphere, a near occluder first builds
+/// the previous frame's pyramid, then hides the far sphere (the
+/// walk defers its pairs and the late phase drops them), and
+/// moving it aside brings the far sphere back through the late
+/// list — the image matches the unoccluded render every frame.
+#[test]
+fn posed_dag_walk_occludes() {
+    let name = "posed_dag_walk_occludes";
+    let Some((device, queue)) = bench_device(name) else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let fixture = posed_fixture();
+    let skin = fixture.skin();
+    let palette = stretch_palette();
+    let posed = fixture
+        .dag
+        .posed_lods(&fixture.positions, &skin, &palette)
+        .expect("the pose inputs are valid");
+    let mesh = posed_mesh(&device);
+    let vp = camera_vp();
+    let eye = Vec3::from(EYE);
+    let target = Vec3::from(TARGET);
+    let axis = (target - eye).normalize();
+    let in_front = eye.lerp(target, 0.5);
+    let aside = in_front + axis.cross(Vec3::Y).normalize() * 6.0;
+    let frames: [Vec<InstanceData>; 3] = [
+        vec![placed_at(in_front, 1.6), placed_at(Vec3::ZERO, 1.0)],
+        vec![placed_at(in_front, 1.6), placed_at(Vec3::ZERO, 1.0)],
+        vec![placed_at(aside, 1.6), placed_at(Vec3::ZERO, 1.0)],
+    ];
+    let arm = |occlusion: bool| {
+        let renderer = gate_renderer(&device, &queue, DagWalkMode::Walk);
+        renderer.set_occlusion_culling(occlusion);
+        assert!(
+            renderer.set_shared_cluster_dag_posed(
+                &device,
+                &mesh,
+                &fixture.dag,
+                &fixture.positions,
+                &skin,
+                &palette
+            ),
+            "the posed DAG takes"
+        );
+        renderer
+    };
+    let plain = arm(false);
+    let occluded = arm(true);
+    for (index, instances) in frames.iter().enumerate() {
+        let pixels_plain = frame_under(gpu, &plain, (&mesh, instances), vp);
+        let pixels_occluded = frame_under(gpu, &occluded, (&mesh, instances), vp);
+        assert_eq!(
+            pixels_occluded, pixels_plain,
+            "frame {index}: occlusion changes no pixel"
+        );
+        assert_eq!(
+            occluded.meshlet_draw_status(),
+            MeshletDrawStatus::Drawn,
+            "frame {index}: the walk draws"
+        );
+        assert!(occluded.meshlet_dag_walked(), "frame {index}: the walk ran");
+        let snapshot = occluded
+            .read_meshlet_snapshot(&device, &queue)
+            .expect("a snapshot read back");
+        // The snapshot reads back after the late phase: its lists hold
+        // only the pairs the late phase listed, `deferred` the pairs the
+        // early phase deferred (see `read_meshlet_snapshot`). A pair the
+        // early phase listed draws and is then reset away, so what each
+        // frame drew is read off the deferred list against the
+        // reference's survivors of the unoccluded walk.
+        let (oracle, ties) = oracle_pairs(&fixture, &posed, instances, vp, occluded.height);
+        let kept: BTreeSet<MeshletPair> = oracle.iter().copied().collect();
+        let tie_set: BTreeSet<MeshletPair> = ties.iter().copied().collect();
+        let deferred: BTreeSet<MeshletPair> = snapshot.deferred.iter().copied().collect();
+        let late: BTreeSet<MeshletPair> = snapshot.pairs.iter().copied().collect();
+        let far_kept = kept.iter().filter(|pair| pair.object == 1).count();
+        match index {
+            0 => {
+                assert!(far_kept > 0, "frame 0: the far sphere faces the camera");
+                assert!(
+                    deferred.is_empty(),
+                    "frame 0: no pyramid yet, nothing is deferred"
+                );
+            }
+            1 => {
+                let far_deferred = kept
+                    .iter()
+                    .filter(|pair| pair.object == 1 && deferred.contains(pair))
+                    .count();
+                assert_eq!(
+                    far_deferred, far_kept,
+                    "frame 1: the pyramid hides the far sphere"
+                );
+                assert!(
+                    late.iter().all(|pair| pair.object != 1),
+                    "frame 1: the late phase drops the far sphere"
+                );
+            }
+            _ => {
+                assert!(
+                    late.iter().any(|pair| pair.object == 1),
+                    "frame 2: the late phase brings the far sphere back"
+                );
+                let mut far_missing: Vec<MeshletPair> = Vec::new();
+                for pair in &kept {
+                    if pair.object == 1 && !tie_set.contains(pair) && !late.contains(pair) {
+                        far_missing.push(*pair);
+                    }
+                }
+                assert!(
+                    far_missing.is_empty(),
+                    "frame 2: far pairs the late phase did not bring back: {far_missing:?}"
+                );
+                assert!(
+                    late.is_subset(&deferred),
+                    "frame 2: the late phase lists deferred pairs only"
+                );
+                let stray: Vec<MeshletPair> = late
+                    .union(&deferred)
+                    .filter(|pair| !kept.contains(pair) && !tie_set.contains(pair))
+                    .copied()
+                    .collect();
+                assert!(
+                    stray.is_empty(),
+                    "frame 2: pairs off the reference: {stray:?}"
+                );
+            }
+        }
+    }
 }

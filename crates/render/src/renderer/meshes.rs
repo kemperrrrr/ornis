@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=900) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant and the attach motion staging are the renderer's mesh seam"
+// qual:allow(srp, file_length=1050) reason: "one staging module: custom/skinned mesh uploads, the instance slot map, every draw-recording variant, the attach motion staging and the animated DAG entry registration and refresh are the renderer's mesh seam"
 //! Custom and skinned mesh upload, staging, and draw recording (color and shadow entries) for `Renderer3D`.
 mod validation;
 pub(crate) use validation::validate_rows;
@@ -7,8 +7,16 @@ use super::gbuffer::GbufferResolveSlot;
 use super::shadows::CUBE_FACE_COUNT;
 use super::*;
 use crate::antialias::MotionValidity;
+use crate::extraction::MeshPose;
 use crate::ik::{AttachPalette, AttachStage};
+use ornis_assets::cluster_dag::{ClusterDag, DagSkin};
 use ornis_core::Entity;
+/// Skin influence lanes per vertex: the width of the joint/weight
+/// rows the bind upload and the animated DAG refresh convert
+/// through (`DagSkin` lanes).
+const INFLUENCE_LANES: usize = 4;
+/// XYZ components of one bind position row.
+const POSITION_COMPONENTS: usize = 3;
 /// Upload one inline `MeshDesc::Custom` soup as its own [`Mesh`].
 ///
 /// Per-entity path: each Custom entity owns its vertex/index buffers (the
@@ -355,6 +363,33 @@ fn resolve_attach_targets(
         ));
     }
     (staged, motion)
+}
+
+/// One entry's registered cluster DAG (see
+/// [`Renderer3D::share_entry_cluster_dag`]): the DAG behind an `Arc`
+/// (a refresh clones the pointer per frame, never the DAG), and the
+/// pose inputs the shared records were last refreshed from — an
+/// unchanged palette and influences skip the refit entirely.
+pub(super) struct RegisteredDag {
+    /// The registered DAG.
+    dag: std::sync::Arc<ClusterDag>,
+    /// Pose inputs of the last successful refresh, when one took.
+    refreshed: Option<RefreshedPose>,
+}
+
+/// The pose inputs one successful refresh uploaded, compared whole:
+/// any palette, joint or weight change refits the records.
+struct RefreshedPose {
+    /// The frame palette uploaded.
+    palette: Vec<[[f32; 4]; 4]>,
+    /// The bind influences' joints uploaded (raw, pre-narrowing).
+    joints: Vec<[u32; 4]>,
+    /// The bind influences' weights uploaded.
+    weights: Vec<[f32; 4]>,
+    /// The bind vertex positions uploaded: the mesh cache can
+    /// rewrite them in the same buffers at the same vertex count,
+    /// so an unchanged palette over moved bind positions refits.
+    positions: Vec<[f32; POSITION_COMPONENTS]>,
 }
 
 impl Renderer3D {
@@ -1003,7 +1038,216 @@ impl Renderer3D {
             let slots: std::collections::HashMap<Entity, u32> = ik_slots.into_iter().collect();
             *write_lock(&self.previous_ik_slots) = slots;
         }
+        // Animated DAG hosts (#385): entries that registered a
+        // cluster DAG refresh the shared records from this frame's
+        // palettes before any draw reads them.
+        self.refresh_entry_cluster_dags(device, entries, &staged, &staged_entries);
         staged
+    }
+
+    /// Registers `dag` as the cluster DAG of the skinned entry
+    /// `entity` (the animated host stage of #385): every later
+    /// staging of that entry refreshes the shared records from the
+    /// entry's frame palette while its staged mesh is the mesh the
+    /// DAG is shared for, so the culling's cut follows the pose.
+    /// Registration alone changes nothing: until a host shares the
+    /// DAG for the entry's mesh (the bind setter or its posed
+    /// sibling) the refreshes are no-ops. The registration lives
+    /// until [`remove_entry_cluster_dag`](Self::remove_entry_cluster_dag):
+    /// hosts drop it with the entity (the renderer owns no
+    /// entity-lifecycle hook, and a subset staging must not drop
+    /// entries it merely did not stage this frame), and a staged
+    /// mesh that is not the shared one — or a paged shared geometry —
+    /// is skipped, never refreshed into another mesh's records.
+    // qual:api — public host seam; the animated present path registers its skinned entries here.
+    pub fn share_entry_cluster_dag(&self, entity: Entity, dag: ClusterDag) {
+        let registered = RegisteredDag {
+            dag: std::sync::Arc::new(dag),
+            refreshed: None,
+        };
+        write_lock(&self.entry_cluster_dags).insert(entity, registered);
+    }
+
+    /// Drops `entity`'s registered cluster DAG (see
+    /// [`Self::share_entry_cluster_dag`]): staging stops refreshing
+    /// its records (and forgets the pose they were last refreshed
+    /// from); the shared meshlets stay as last refreshed.
+    /// Whether one was registered.
+    // qual:api — public host seam paired with share_entry_cluster_dag; hosts drop registrations here.
+    #[must_use]
+    pub fn remove_entry_cluster_dag(&self, entity: Entity) -> bool {
+        write_lock(&self.entry_cluster_dags)
+            .remove(&entity)
+            .is_some()
+    }
+
+    /// The DAG registered for `entity`, if any: an `Arc` clone,
+    /// taken and released before any setter call (the setters lock
+    /// the meshlet state, a different lock) — a refresh never clones
+    /// the DAG itself.
+    fn entry_cluster_dag(&self, entity: Entity) -> Option<std::sync::Arc<ClusterDag>> {
+        read_lock(&self.entry_cluster_dags)
+            .get(&entity)
+            .map(|registered| registered.dag.clone())
+    }
+
+    /// Whether `entity`'s shared records were last refreshed from
+    /// exactly `pose` (see [`RefreshedPose`]): an unchanged pose
+    /// skips the refit.
+    fn entry_dag_current(&self, entity: Entity, pose: &RefreshedPose) -> bool {
+        let registered = read_lock(&self.entry_cluster_dags);
+        let Some(stored) = registered.get(&entity).and_then(|r| r.refreshed.as_ref()) else {
+            return false;
+        };
+        stored.palette == pose.palette
+            && stored.joints == pose.joints
+            && stored.weights == pose.weights
+            && stored.positions == pose.positions
+    }
+
+    /// Records `pose` as the pose `entity`'s shared records were
+    /// last refreshed from (see [`RefreshedPose`]).
+    fn store_entry_dag_pose(&self, entity: Entity, pose: RefreshedPose) {
+        if let Some(registered) = write_lock(&self.entry_cluster_dags).get_mut(&entity) {
+            registered.refreshed = Some(pose);
+        }
+    }
+
+    /// Forgets every registration's refreshed pose: the shared
+    /// records changed under them (a setter re-shared them or the
+    /// fail-closed drop removed them), so each entry's next staging
+    /// refits instead of trusting a pose uploaded into records that
+    /// no longer stand. Called from the share/drop seam
+    /// (`share_meshlets` / `drop_shared_meshlets` in `share.rs`)
+    /// after the meshlet-state lock is released — the refresh never
+    /// holds the registration lock across a setter, so the locks
+    /// never nest.
+    pub(super) fn clear_refreshed_poses(&self) {
+        let mut registrations = write_lock(&self.entry_cluster_dags);
+        for registered in registrations.values_mut() {
+            registered.refreshed = None;
+        }
+    }
+
+    /// Drops `mesh`'s shared meshlets when they still stand, logging
+    /// the drop once (after it the shared mesh no longer matches, so
+    /// refreshes stop reaching here): the fail-closed arm of
+    /// [`refresh_entry_cluster_dags`](Self::refresh_entry_cluster_dags)
+    /// — a pose this frame cannot upload posed must not leave the
+    /// previous pose's bounds culling this frame's geometry.
+    fn drop_stale_shared_meshlets(&self, mesh: &Mesh, reason: &str) {
+        if self.drop_shared_meshlets(mesh) {
+            eprintln!("render: DAG refresh refused ({reason}); shared meshlets dropped");
+        }
+    }
+
+    /// Refreshes the shared DAG records of staged entries that
+    /// registered one (the animated host stage of #385, called by
+    /// `stage_custom_meshes_at` once per frame before any draw):
+    /// an entry staging a GPU palette whose staged mesh is the
+    /// shared mesh gets its registered DAG re-uploaded posed (bind
+    /// positions, influences and frame palette from the entry), so
+    /// the batch prepared next culls for this frame's pose. Staged
+    /// meshes pair with entries by staging index (an entity staged
+    /// twice refreshes each of its meshes from its own entry), a
+    /// pose unchanged since the last successful refresh skips the
+    /// refit, and a paged shared geometry is skipped: a posed
+    /// re-upload uploads its indices whole and would silently reset
+    /// the pool, so paged hosts stay bind-culled until posed
+    /// sharing preserves the pool.
+    /// Fail-closed per entry: a palette-less entry (CPU blend or
+    /// GPU-IK, whose palette never reaches the host), a non-bind
+    /// pose, influences disagreeing with the vertices or past the
+    /// DAG skin lanes' `u16` joints, or a refused posed upload
+    /// drops the shared meshlets (logged once, at the drop) instead
+    /// of leaving the previous pose's bounds culling this frame's
+    /// geometry — the mesh draws unculled until a setter shares it
+    /// again. Falling back to bind records would be no safer: they
+    /// bound the bind pose, not this frame's.
+    fn refresh_entry_cluster_dags(
+        &self,
+        device: &wgpu::Device,
+        entries: &[CustomMeshEntry],
+        staged: &[StagedCustomMesh],
+        staged_entries: &[usize],
+    ) {
+        for (staged, entry_index) in staged.iter().zip(staged_entries.iter()) {
+            let entry = &entries[*entry_index];
+            let Some(dag) = self.entry_cluster_dag(entry.entity) else {
+                continue;
+            };
+            if !self.shared_meshlets_match(&staged.mesh) || self.shared_is_paged() {
+                continue;
+            }
+            let MeshPose::Bind(influences) = &entry.pose else {
+                self.drop_stale_shared_meshlets(&staged.mesh, "the pose is not bind");
+                continue;
+            };
+            let Some(palette) = entry.joint_palette.as_deref() else {
+                self.drop_stale_shared_meshlets(&staged.mesh, "no host palette this frame");
+                continue;
+            };
+            if influences.joints.len() != entry.vertices.len()
+                || influences.weights.len() != entry.vertices.len()
+            {
+                self.drop_stale_shared_meshlets(
+                    &staged.mesh,
+                    "influences disagree with the vertices",
+                );
+                continue;
+            }
+            let positions: Vec<[f32; POSITION_COMPONENTS]> = entry
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position)
+                .collect();
+            let pose = RefreshedPose {
+                palette: palette.to_vec(),
+                joints: influences.joints.clone(),
+                weights: influences.weights.clone(),
+                positions,
+            };
+            if self.entry_dag_current(entry.entity, &pose) {
+                continue;
+            }
+            let narrow = |joint: &[u32; INFLUENCE_LANES]| -> Option<[u16; INFLUENCE_LANES]> {
+                Some([
+                    u16::try_from(joint[0]).ok()?,
+                    u16::try_from(joint[1]).ok()?,
+                    u16::try_from(joint[2]).ok()?,
+                    u16::try_from(joint[3]).ok()?,
+                ])
+            };
+            let mut joints = Vec::with_capacity(influences.joints.len());
+            let mut bounded = true;
+            for joint in &influences.joints {
+                let Some(lanes) = narrow(joint) else {
+                    bounded = false;
+                    break;
+                };
+                joints.push(lanes);
+            }
+            if !bounded {
+                self.drop_stale_shared_meshlets(&staged.mesh, "a joint overflows the u16 lanes");
+                continue;
+            }
+            let skin = DagSkin {
+                joints: &joints,
+                weights: &influences.weights,
+            };
+            if self.set_shared_cluster_dag_posed(
+                device,
+                &staged.mesh,
+                &dag,
+                &pose.positions,
+                &skin,
+                palette,
+            ) {
+                self.store_entry_dag_pose(entry.entity, pose);
+            } else {
+                self.drop_stale_shared_meshlets(&staged.mesh, "the posed upload refused");
+            }
+        }
     }
 
     /// Records every entry's morph compute pre-pass into `encoder`.

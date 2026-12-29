@@ -105,8 +105,6 @@
 //! hierarchy's posed LOD spheres) refit in `refit::errors`, so LOD
 //! selection follows the pose ([`ClusterDag::posed_lods`](crate::cluster_dag::ClusterDag::posed_lods)).
 
-use std::ops::Range;
-
 use crate::meshlets::{Meshlet, MeshletSet, weld};
 
 mod bvh;
@@ -130,7 +128,8 @@ pub use input::{DagAttributes, DagSkin};
 pub use provenance::{DagProvenance, DagReduction};
 pub use refit::{JointMatrix, PosedSphere};
 pub use residency::{
-    DEMAND_MARGIN, ResidencyPlan, ResidencyTracker, demand, payload_bytes, total_payload_bytes,
+    DEMAND_MARGIN, PayloadSource, ResidencyPlan, ResidencyTracker, demand, payload_bytes,
+    total_payload_bytes,
 };
 pub use select::DagView;
 
@@ -391,7 +390,7 @@ impl ClusterDag {
     /// The clusters at level `level`, or [`None`] past the last level.
     // qual:api — public accessor of the levels; the renderer's upload of #385 reads it in a later step.
     #[must_use]
-    pub fn level(&self, level: usize) -> Option<Range<u32>> {
+    pub fn level(&self, level: usize) -> Option<std::ops::Range<u32>> {
         self.clusters.levels.get(level).cloned()
     }
 

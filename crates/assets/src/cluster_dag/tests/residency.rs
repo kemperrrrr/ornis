@@ -196,6 +196,100 @@ fn tracker_follows_a_shifting_demand() {
 }
 
 #[test]
+fn memory_source_serves_word_ranges() {
+    let source = PayloadSource::memory(vec![10, 11, 12, 13]);
+    assert_eq!(source.word_count(), 4);
+    assert_eq!(source.words(1, 2).as_deref(), Some(&[11, 12][..]));
+    assert_eq!(source.words(4, 0), Some(Vec::new()));
+    assert_eq!(source.words(3, 2), None, "past the end");
+    assert_eq!(source.words(usize::MAX, 1), None, "the range overflows");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_source_round_trips_word_ranges() {
+    let words: Vec<u32> = (0..100).map(|i| i * 7 + 1).collect();
+    let file_name = format!("ornis-payload-{}-roundtrip.bin", std::process::id());
+    let path = std::env::temp_dir().join(file_name);
+    let _ = std::fs::remove_file(&path);
+    PayloadSource::write_file(&path, &words).expect("the stream file writes");
+    let source = PayloadSource::open_file(&path).expect("the stream file opens");
+    assert_eq!(source.word_count(), words.len());
+    assert_eq!(source.words(10, 5).as_deref(), Some(&words[10..15]));
+    assert_eq!(source.words(99, 1).as_deref(), Some(&words[99..100]));
+    assert_eq!(source.words(100, 1), None, "past the end");
+    assert_eq!(source.words(0, 101), None, "past the end");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_source_rejects_a_foreign_file() {
+    let path =
+        std::env::temp_dir().join(format!("ornis-payload-{}-foreign.bin", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let foreign = [1u8, 2, 3, 4, 5, 6];
+    std::fs::write(&path, foreign).expect("the foreign file writes");
+    let rejected = PayloadSource::open_file(&path);
+    assert_eq!(
+        rejected.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData,
+        "no header of ours: foreign"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("the foreign file reads"),
+        foreign,
+        "and is left untouched"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_source_rejects_a_corrupt_payload() {
+    let words: Vec<u32> = (0..8).collect();
+    let path =
+        std::env::temp_dir().join(format!("ornis-payload-{}-corrupt.bin", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    PayloadSource::write_file(&path, &words).expect("the stream file writes");
+    let mut bytes = std::fs::read(&path).expect("the stream file reads");
+    let last = bytes.len() - 1;
+    bytes[last] = bytes[last].wrapping_add(1);
+    std::fs::write(&path, &bytes).expect("the corruption writes");
+    let rejected = PayloadSource::open_file(&path);
+    assert_eq!(
+        rejected.unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported,
+        "our header, wrong checksum: rewrite it"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_source_rejects_a_resized_stream() {
+    use std::io::Write;
+    let words = vec![1, 2, 3];
+    let path =
+        std::env::temp_dir().join(format!("ornis-payload-{}-resized.bin", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    PayloadSource::write_file(&path, &words).expect("the stream file writes");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("the stream file reopens");
+    file.write_all(&[0]).expect("the extra byte writes");
+    drop(file);
+    let rejected = PayloadSource::open_file(&path);
+    assert_eq!(
+        rejected.unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported,
+        "the header counts a size the file no longer has"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn tracker_ignores_demand_outside_the_dag() {
     let dag = sphere_dag();
     let mut tracker = ResidencyTracker::new(total_payload_bytes(&dag));
