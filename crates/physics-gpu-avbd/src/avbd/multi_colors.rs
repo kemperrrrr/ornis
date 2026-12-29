@@ -158,12 +158,12 @@ impl WgpuAvbdMultiSolver {
             self.write_color_systems(&slots, slot, color.systems, color.rows, color.indices);
             // A compacted colour dispatches exactly its vertex list; the
             // identity list keeps the whole-roster dispatch of M0-M3.
-            let lanes = if color.indices.is_empty() {
-                color.systems.len() as u32
+            let count = if color.indices.is_empty() {
+                color.systems.len()
             } else {
-                color.indices.len() as u32
+                color.indices.len()
             };
-            groups.push(multi_workgroups(lanes, limit)?);
+            groups.push(multi_workgroups(count as u32, limit)?);
         }
         for _ in 0..iters {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -176,7 +176,10 @@ impl WgpuAvbdMultiSolver {
             }
             self.encode_dual_dispatch(&mut cpass, &slots, metadata)?;
         }
-        Ok(())
+        // End-of-step gear phase: the final poses are in the pose buffer after
+        // the last primal dispatch, so the phase memory advances in the same
+        // submission and comes back with the dual-scene readback.
+        self.encode_gear_phase_pass(encoder, &slots, metadata)
     }
 
     /// Run `iters` fused colour iterations in **one** submission.

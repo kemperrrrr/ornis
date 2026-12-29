@@ -27,7 +27,7 @@ pub fn avbd_scene_dual_wgsl() -> &'static str {
     include_str!("../avbd_scene_dual_generated.wgsl")
 }
 
-fn dual_workgroups(items: u32, size: u32, limit: u32) -> Result<u32, GpuDispatchError> {
+pub(super) fn dual_workgroups(items: u32, size: u32, limit: u32) -> Result<u32, GpuDispatchError> {
     let required = items.div_ceil(size);
     if required > limit {
         return Err(GpuDispatchError::WorkgroupLimit {
@@ -182,6 +182,7 @@ impl WgpuAvbdMultiSolver {
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
         self.encode_dual(encoder, slots, metadata)?;
+        self.encode_gear_phase_pass(encoder, slots, metadata)?;
         self.encode_dual_state_readback(encoder, metadata)
     }
 

@@ -56,6 +56,7 @@
 #![warn(missing_docs)]
 
 use ornis_gpu_shader::GpuStruct;
+use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::StorageAccess;
@@ -2932,6 +2933,9 @@ struct GearSide {
     axis: [f32; 3],
     ra: [f32; 3],
     rb: [f32; 3],
+    /// Raw coordinate measured from the coordinated record (no phase unwrap).
+    raw: f32,
+    /// Continuous coordinate unwrapped against the step-start phase memory.
     coord: f32,
 }
 
@@ -2944,6 +2948,7 @@ impl GearSide {
         axis: [0.0; 3],
         ra: [0.0; 3],
         rb: [0.0; 3],
+        raw: 0.0,
         coord: 0.0,
     };
 
@@ -2955,8 +2960,8 @@ impl GearSide {
     /// reference), and an angular side is unwrapped against the gear's
     /// step-start phase memory so a multi-turn hinge never jumps by `2*PI`.
     #[inline(always)]
-    fn load<S: StorageAccess>(
-        poses: &Storage<f32, 0, 6, ReadWrite>,
+    fn load<P: StorageAccess, S: StorageAccess>(
+        poses: &Storage<f32, 0, 6, P>,
         scene: &Storage<f32, 0, 7, S>,
         joints_off: u32,
         gear_base: u32,
@@ -3012,6 +3017,7 @@ impl GearSide {
             axis,
             ra,
             rb,
+            raw,
             coord,
         }
     }
@@ -4566,6 +4572,77 @@ pub fn cs_main_scene_dual(
             &scene,
             lane,
             count.field_u32::<DUAL_JOINTS_OFF_SLOT>(),
+        );
+    }
+}
+
+/// Advance one phase channel like the CPU `advance_gear_channel`: angular
+/// sides accumulate the wrapped raw delta, linear sides store the raw value.
+#[inline(always)]
+fn gear_phase_advance(prev_cont: f32, prev_raw: f32, side: GearSide) -> f32 {
+    if side.angular != 0 {
+        prev_cont + wrap_pi(side.raw - prev_raw)
+    } else {
+        side.raw
+    }
+}
+
+/// Advance one gear record's phase memory from the final pose buffer.
+///
+/// Mirrors CPU `update_gear_mem`: each side's raw coordinate is measured
+/// from its coordinated joint record at the live poses; angular sides
+/// accumulate `prev_cont + wrap_pi(raw - prev_raw)`, prismatic sides store
+/// the raw value. Non-gear records are untouched.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the device gear-phase parity tests cover it"
+fn gear_phase_lane(
+    poses: &Storage<f32, 0, 6, ReadOnly>,
+    scene: &Storage<f32, 0, 7, ReadWrite>,
+    joints_off: u32,
+    index: u32,
+) {
+    let base = joints_off + index * SCENE_JOINT_WORDS;
+    if scene.load(base + SCENE_JOINT_KIND) as u32 == JOINT_KIND_GEAR {
+        let first = GearSide::load(poses, scene, joints_off, base, 0);
+        let second = GearSide::load(poses, scene, joints_off, base, 1);
+        let prev_raw0 = scene.load(base + SCENE_JOINT_PHASE_RAW);
+        let prev_raw1 = scene.load(base + SCENE_JOINT_PHASE_RAW + 1);
+        let prev_cont0 = scene.load(base + SCENE_JOINT_PHASE_CONT);
+        let prev_cont1 = scene.load(base + SCENE_JOINT_PHASE_CONT + 1);
+        scene.store(base + SCENE_JOINT_PHASE_RAW, first.raw);
+        scene.store(base + SCENE_JOINT_PHASE_RAW + 1, second.raw);
+        scene.store(
+            base + SCENE_JOINT_PHASE_CONT,
+            gear_phase_advance(prev_cont0, prev_raw0, first),
+        );
+        scene.store(
+            base + SCENE_JOINT_PHASE_CONT + 1,
+            gear_phase_advance(prev_cont1, prev_raw1, second),
+        );
+    }
+}
+
+/// Advance gear phase memory for every Gear record in the packed scene.
+///
+/// Lane `i < joints` recomputes the coordinated sides' raw coordinates from
+/// the final device poses and writes the new step phase (`PHASE_RAW` /
+/// `PHASE_CONT`) into the gear record, mirroring CPU `update_gear_mem`
+/// without a host round trip. Non-gear lanes are no-ops. Dispatched after
+/// all solver iterations and before scene readback, in the same submission.
+#[gpu_entry(compute(threads(64)))]
+// qual:api — wasm export declared by `#[gpu_entry]`.
+pub fn cs_main_scene_gear_phase(
+    #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
+    #[gpu(storage_buffer, group = 0, binding = 6, read_only)] poses: Storage<f32, ReadOnly>,
+    #[gpu(storage_buffer, group = 0, binding = 7)] scene: Storage<f32, ReadWrite>,
+) {
+    let lane = global_invocation_lane::<0>();
+    if lane < count.field_u32::<1>() {
+        gear_phase_lane(
+            &poses,
+            &scene,
+            count.field_u32::<DUAL_JOINTS_OFF_SLOT>(),
+            lane,
         );
     }
 }

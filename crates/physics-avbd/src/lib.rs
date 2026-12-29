@@ -429,9 +429,12 @@ struct AvbdJoint {
     /// referenced joint: hinge twists wrap to `[-PI, PI]`, so a multi-turn
     /// drive would teleport the ratio residual by `2*PI` (measured:
     /// violent snap when arm A crosses PI, chaos-dependent recovery).
-    /// Refreshed once per step in `update_gear_mem`; `gear_sides` unwraps
-    /// the live raw coordinate against it (per-step motion is always a
-    /// fraction of PI, so the unwrap stays correct all step).
+    /// Holds the step-start phase while a step runs: the CPU path refreshes
+    /// it at the end of the previous step (`update_gear_mem`), the device
+    /// path advances it in the packed scene with `cs_main_scene_gear_phase`
+    /// and applies the readback. `gear_sides` unwraps the live raw coordinate
+    /// against it (per-step motion is always a fraction of PI, so the unwrap
+    /// stays correct all step).
     gear_mem: Option<([f32; 2], [f32; 2])>,
     /// SixDof per-axis config in body A's assembly frame (linear X/Y/Z).
     six_lin: [AxisConfig; ANGULAR_OFFSET],
@@ -1453,10 +1456,10 @@ impl AvbdEngine {
         six_match
     }
 
-    /// Whether one gear's references and phase memory match the packed record
-    /// at `base` (both immutable during a sweep: the kernel only writes the
-    /// gear's own dual, so a mismatch means the readback scene is not the
-    /// staged one).
+    /// Whether one gear's immutable references and ratio match the packed
+    /// record at `base`. The phase pair is mutable device state: the
+    /// end-of-step gear-phase kernel advances it before readback, so it is
+    /// applied to `gear_mem` instead of validated against the staged value.
     #[cfg(feature = "gpu")]
     fn gpu_gear_metadata_matches(
         joint: &AvbdJoint,
@@ -1471,16 +1474,6 @@ impl AvbdEngine {
         for (side, referenced) in joint.gb.iter().copied().enumerate() {
             matches &= scene.words[base + ornis_gpu_avbd::SCENE_JOINT_GB as usize + side]
                 == referenced as f32;
-        }
-        if let Some((raw, cont)) = joint.gear_mem {
-            for side in 0..2 {
-                matches &= scene.words
-                    [base + ornis_gpu_avbd::SCENE_JOINT_PHASE_RAW as usize + side]
-                    == raw[side];
-                matches &= scene.words
-                    [base + ornis_gpu_avbd::SCENE_JOINT_PHASE_CONT as usize + side]
-                    == cont[side];
-            }
         }
         matches
     }
@@ -1609,6 +1602,20 @@ impl AvbdEngine {
                         scene.words[base + ornis_gpu_avbd::SCENE_JOINT_SACC as usize + lane];
                 }
             }
+            if joint.kind == AvbdJointKind::Gear {
+                let phase_raw = ornis_gpu_avbd::SCENE_JOINT_PHASE_RAW as usize;
+                let phase_cont = ornis_gpu_avbd::SCENE_JOINT_PHASE_CONT as usize;
+                joint.gear_mem = Some((
+                    [
+                        scene.words[base + phase_raw],
+                        scene.words[base + phase_raw + 1],
+                    ],
+                    [
+                        scene.words[base + phase_cont],
+                        scene.words[base + phase_cont + 1],
+                    ],
+                ));
+            }
         }
         Ok(())
     }
@@ -1686,7 +1693,10 @@ impl AvbdEngine {
     fn step_inner(&mut self, emit: bool) {
         self.begin_step_state();
         self.wake_joint_motion();
-        self.update_gear_mem();
+        // Gears added after the previous step (or the very first step) need
+        // their phase memory initialized before the solver reads it; refreshed
+        // gears already hold the step-start phase.
+        self.init_missing_gear_mem();
         let event_start = self.contact_events.len();
         self.integrate_torques();
         self.motor_impulse();
@@ -1700,8 +1710,14 @@ impl AvbdEngine {
         self.decay_warmstart_duals();
         self.apply_warmstart_poses();
         self.begin_deformables_and_soft_contacts();
-        self.run_solver_iterations();
-        self.project_sixdof_swing_locks();
+        let gear_phase_on_device = self.run_solver_iterations();
+        let pose_projected = self.project_sixdof_swing_locks();
+        if !gear_phase_on_device || pose_projected {
+            // CPU steps (and a device step whose final poses were touched by
+            // the host-side SixDof projection) advance the phase memory here,
+            // so the next step starts from the final poses of this one.
+            self.update_gear_mem();
+        }
         self.finalize_bdf1_velocities();
         self.update_sleep_bookkeeping();
         self.finalize_step_events(emit, event_start, ccd_hits, trigger_now);
@@ -1871,17 +1887,32 @@ impl AvbdEngine {
         self.generate_soft_contacts();
     }
 
-    fn run_solver_iterations(&mut self) {
+    /// Run this step's solver iterations. Returns whether the device path
+    /// already advanced the gear phase memory on the device (`true` only for
+    /// `IterationPlan::Device`).
+    fn run_solver_iterations(&mut self) -> bool {
         #[cfg(feature = "gpu")]
         {
             match self.choose_iteration_plan() {
-                IterationPlan::Device => self.gpu_refresh_soft_gaps(),
-                IterationPlan::HostDual => self.run_host_dual_iterations(),
-                IterationPlan::Cpu => self.cpu_iterations(),
+                IterationPlan::Device => {
+                    self.gpu_refresh_soft_gaps();
+                    true
+                }
+                IterationPlan::HostDual => {
+                    self.run_host_dual_iterations();
+                    false
+                }
+                IterationPlan::Cpu => {
+                    self.cpu_iterations();
+                    false
+                }
             }
         }
         #[cfg(not(feature = "gpu"))]
-        self.cpu_iterations();
+        {
+            self.cpu_iterations();
+            false
+        }
     }
 
     #[cfg(feature = "gpu")]
@@ -1954,17 +1985,24 @@ impl AvbdEngine {
         }
     }
 
-    fn project_sixdof_swing_locks(&mut self) {
+    /// Project locked SixDof swing axes on the host after the solver.
+    ///
+    /// Returns whether any body orientation changed: a device step's gear
+    /// phase was computed from the solver poses before this projection, so
+    /// the caller refreshes it when a projection moved a body.
+    fn project_sixdof_swing_locks(&mut self) -> bool {
+        let mut changed = false;
         for ji in 0..self.joints.len() {
-            self.project_one_sixdof_swing(ji);
+            changed |= self.project_one_sixdof_swing(ji);
         }
+        changed
     }
 
-    fn project_one_sixdof_swing(&mut self, ji: usize) {
+    fn project_one_sixdof_swing(&mut self, ji: usize) -> bool {
         let Some((target, e, b_dynamic)) =
             resolve_sixdof_swing_target(&self.joints[ji], &self.bodies)
         else {
-            return;
+            return false;
         };
         let j = &self.joints[ji];
         let projected = project_swing_orientation(
@@ -1973,7 +2011,11 @@ impl AvbdEngine {
             j.q_ref,
             (e, b_dynamic),
         );
+        if self.bodies[target].orientation == projected {
+            return false;
+        }
         self.bodies[target].orientation = projected;
+        true
     }
 
     fn finalize_bdf1_velocities(&mut self) {
@@ -4111,6 +4153,14 @@ mod contact_scene_tests {
     const GROUND_HALF: f32 = 0.5;
     const BOX_HALF: f32 = 0.4;
     const STACK_PITCH: f32 = 0.81;
+    /// Steps the gear phase oracles run to cross a full turn.
+    const GEAR_PHASE_ORACLE_STEPS: usize = 60;
+    /// Arm half extents of the motorized two-hinge gear fixture.
+    const GEAR_ARM_HALF: Vec3 = Vec3::new(0.6, 0.1, 0.1);
+    /// Motor torque of the motorized two-hinge gear fixture.
+    const GEAR_MOTOR_TORQUE: f32 = 40.0;
+    /// Gear ratio of the motorized two-hinge gear fixture.
+    const GEAR_RATIO: f32 = 1.5;
     const DUAL_TEST_ABS_TOL: f32 = 1e-3;
     const DUAL_TEST_REL_TOL: f32 = 1e-4;
     const DUAL_TEST_ANG_ABS_TOL: f32 = 0.02;
@@ -4231,6 +4281,148 @@ mod contact_scene_tests {
             assert_eq!(actual.lam_a, expected.lam_a);
             assert_eq!(actual.pen_a, expected.pen_a);
         }
+    }
+
+    // qual:allow(complexity, error_handling) reason: "test helper unwraps the validated gear side coordinate"
+    fn gear_side_raw(engine: &AvbdEngine, r: usize) -> f32 {
+        let side = &engine.joints[r];
+        AvbdEngine::joint_coordinate(side, &engine.bodies[side.a], &engine.bodies[side.b])
+            .expect("gear side coordinate")
+    }
+
+    // qual:test_helper — motorized two-hinge gear fixture shared by the phase oracles.
+    // qual:allow(complexity, error_handling) reason: "test fixture expects its joints to be accepted"
+    fn motorized_gear_hinges(speed: f32) -> (AvbdEngine, [usize; 2], usize) {
+        let mut cpu = AvbdEngine::new(glam::Vec3::new(0.0, GRAVITY_Y, 0.0));
+        let ground = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
+            glam::Vec3::new(0.0, GROUND_Y, 0.0),
+            glam::Vec3::new(GROUND_EXTENT, GROUND_HALF, GROUND_EXTENT),
+            0.0,
+        ));
+        let arm_a = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
+            glam::Vec3::new(0.0, 1.0, 0.0),
+            GEAR_ARM_HALF,
+            1.0,
+        ));
+        let arm_b = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
+            glam::Vec3::new(2.0, 1.0, 0.0),
+            GEAR_ARM_HALF,
+            1.0,
+        ));
+        let hinge = |engine: &mut AvbdEngine, body| {
+            engine
+                .add_joint(
+                    ground,
+                    body,
+                    JointKind::Revolute {
+                        local_anchor_a: glam::Vec3::ZERO,
+                        local_anchor_b: glam::Vec3::ZERO,
+                        local_axis_a: glam::Vec3::Y,
+                        local_axis_b: glam::Vec3::Y,
+                        limit: None,
+                        motor: Some(ornis_physics_core::joint::RevoluteMotor {
+                            target_speed: speed,
+                            max_torque: GEAR_MOTOR_TORQUE,
+                        }),
+                    },
+                )
+                .expect("hinge joint")
+        };
+        let first = hinge(&mut cpu, arm_a);
+        let second = hinge(&mut cpu, arm_b);
+        let gear = cpu
+            .add_joint(
+                arm_a,
+                arm_b,
+                JointKind::Gear {
+                    joint_a: first,
+                    joint_b: second,
+                    ratio: GEAR_RATIO,
+                },
+            )
+            .expect("gear joint");
+        (cpu, [first.index(), second.index()], gear.index())
+    }
+
+    // qual:allow(complexity, error_handling) reason: "test oracle expects the device phase record it asserts on"
+    // qual:allow(srp, max_parameters=6) reason: "the gear index, measured coordinates, side kinds, step and prior memory are the oracle inputs"
+    fn assert_gear_phase_step(
+        gpu: &AvbdEngine,
+        gear: usize,
+        final_raw: [f32; 2],
+        angular: [bool; 2],
+        step: usize,
+        prev_mem: Option<([f32; 2], [f32; 2])>,
+    ) -> ([f32; 2], [f32; 2]) {
+        let gpu_mem = gpu.joints[gear].gear_mem.expect("device phase");
+        for side in 0..2 {
+            assert!(
+                (gpu_mem.0[side] - final_raw[side]).abs() <= 1e-4,
+                "step {step} phase raw[{side}] {} vs final pose {}",
+                gpu_mem.0[side],
+                final_raw[side]
+            );
+            if !angular[side] {
+                assert!(
+                    (gpu_mem.1[side] - gpu_mem.0[side]).abs() <= 1e-4,
+                    "step {step} linear gear side {side} must keep raw coordinate, got {gpu_mem:?}"
+                );
+            }
+        }
+        if let Some((prev_raw, prev_cont)) = prev_mem {
+            for side in 0..2 {
+                if angular[side] {
+                    let expected =
+                        prev_cont[side] + super::rows::wrap_pi(final_raw[side] - prev_raw[side]);
+                    assert!(
+                        (gpu_mem.1[side] - expected).abs() <= 1e-4,
+                        "step {step} phase cont[{side}] {} vs CPU advance {expected}",
+                        gpu_mem.1[side]
+                    );
+                    assert!(
+                        (gpu_mem.1[side] - prev_cont[side]).abs() < std::f32::consts::PI,
+                        "step {step} phase cont[{side}] jumped"
+                    );
+                }
+            }
+        }
+        gpu_mem
+    }
+
+    // qual:test_helper — steps a CPU/device pair and checks the phase invariant every step.
+    fn step_gear_phase_oracle(
+        cpu: &mut AvbdEngine,
+        gpu: &mut AvbdEngine,
+        gear: usize,
+        referenced: [usize; 2],
+        angular: [bool; 2],
+    ) {
+        let mut prev_mem: Option<([f32; 2], [f32; 2])> = None;
+        for step in 0..GEAR_PHASE_ORACLE_STEPS {
+            cpu.step(super::DT_STEP);
+            gpu.step(super::DT_STEP);
+            let final_raw = [
+                gear_side_raw(gpu, referenced[0]),
+                gear_side_raw(gpu, referenced[1]),
+            ];
+            prev_mem = Some(assert_gear_phase_step(
+                gpu, gear, final_raw, angular, step, prev_mem,
+            ));
+        }
+    }
+
+    // qual:test_helper — pose records staged from the engine's current bodies.
+    fn staged_poses(engine: &AvbdEngine) -> Vec<ornis_physics_gpu_avbd::GpuAvbdPose> {
+        engine
+            .bodies
+            .iter()
+            .map(|body| {
+                ornis_physics_gpu_avbd::GpuAvbdPose::new(
+                    body.position.to_array(),
+                    body.orientation.to_array(),
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -4462,44 +4654,221 @@ mod contact_scene_tests {
         let Some((device, queue)) = device() else {
             return;
         };
+        let (mut cpu, sides, gi) = motorized_gear_hinges(12.0);
+        let mut gpu = cpu.clone();
+        let solver = std::sync::Arc::new(
+            ornis_physics_gpu_avbd::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device, queue, 8, 1024, 4096,
+            )
+            .expect("multi solver"),
+        );
+        gpu.set_gpu_multi_solver(Some(solver));
+        step_gear_phase_oracle(&mut cpu, &mut gpu, gi, sides, [true, true]);
+        assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "gear must stay on device: {:?} {:?}",
+            gpu.gpu_last_fallback_reason(),
+            gpu.gpu_last_fallback_error()
+        );
+        let (_, cont) = cpu.joints[gi]
+            .gear_mem
+            .expect("phase memory refreshes every step");
+        assert!(
+            cont[0].abs() > std::f32::consts::TAU,
+            "fixture must cross a full turn, got {cont:?}"
+        );
+        let gpu_mem = gpu.joints[gi]
+            .gear_mem
+            .expect("device phase applies on readback");
+        assert!(
+            gpu_mem.1[0].abs() > std::f32::consts::TAU,
+            "device phase must cross a full turn, got {gpu_mem:?}"
+        );
+        for h in 0..cpu.body_count() {
+            let error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
+            assert!(error < 0.05, "body {h} drifted {error}");
+        }
+    }
+
+    /// Mixed Gear scene: one gear ties a motor-driven hinge to a prismatic
+    /// slider (angular + linear sides), and an unrelated ball joint shares the
+    /// scene. The device step advances both gear phases on the device, the
+    /// continuous angular coordinate crosses a full turn, the linear side stays
+    /// raw, and the trajectory tracks the CPU with no fallback.
+    #[test]
+    fn gear_phase_matches_cpu_for_mixed_revolute_prismatic_scene_on_device() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
         let mut cpu = AvbdEngine::new(glam::Vec3::new(0.0, -9.81, 0.0));
         let ground = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
             glam::Vec3::new(0.0, -0.5, 0.0),
             glam::Vec3::new(4.0, 0.5, 4.0),
             0.0,
         ));
-        let arm_a = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
+        let arm = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
             glam::Vec3::new(0.0, 1.0, 0.0),
             glam::Vec3::new(0.6, 0.1, 0.1),
             1.0,
         ));
-        let arm_b = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
-            glam::Vec3::new(2.0, 1.0, 0.0),
-            glam::Vec3::new(0.6, 0.1, 0.1),
+        let slider = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
+            glam::Vec3::new(2.0, 2.0, 0.0),
+            glam::Vec3::splat(0.2),
             1.0,
         ));
-        let hinge = |engine: &mut AvbdEngine, body| {
+        let ball_a = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
+            glam::Vec3::new(-5.0, 1.0, 0.0),
+            glam::Vec3::splat(0.2),
+            1.0,
+        ));
+        let ball_b = cpu.add_body(ornis_physics_core::body::RigidBody::new_box(
+            glam::Vec3::new(-4.0, 1.0, 0.0),
+            glam::Vec3::splat(0.2),
+            1.0,
+        ));
+        let hinge = cpu
+            .add_joint(
+                ground,
+                arm,
+                JointKind::Revolute {
+                    local_anchor_a: glam::Vec3::new(0.0, 1.5, 0.0),
+                    local_anchor_b: glam::Vec3::ZERO,
+                    local_axis_a: glam::Vec3::Y,
+                    local_axis_b: glam::Vec3::Y,
+                    limit: None,
+                    motor: Some(ornis_physics_core::joint::RevoluteMotor {
+                        target_speed: 8.0,
+                        max_torque: 40.0,
+                    }),
+                },
+            )
+            .expect("hinge joint");
+        let slider_joint = cpu
+            .add_joint(
+                ground,
+                slider,
+                JointKind::Prismatic {
+                    local_anchor_a: glam::Vec3::new(0.0, 1.5, 0.0),
+                    local_anchor_b: glam::Vec3::new(0.0, -1.0, 0.0),
+                    local_axis_a: glam::Vec3::X,
+                    local_axis_b: glam::Vec3::X,
+                    limit: None,
+                    motor: None,
+                },
+            )
+            .expect("slider joint");
+        let gear = cpu
+            .add_joint(
+                arm,
+                slider,
+                JointKind::Gear {
+                    joint_a: hinge,
+                    joint_b: slider_joint,
+                    ratio: 2.0,
+                },
+            )
+            .expect("gear joint");
+        cpu.add_joint(
+            ball_a,
+            ball_b,
+            JointKind::Ball {
+                local_anchor_a: glam::Vec3::ZERO,
+                local_anchor_b: glam::Vec3::ZERO,
+            },
+        )
+        .expect("ball joint");
+        let mut gpu = cpu.clone();
+        let solver = std::sync::Arc::new(
+            ornis_physics_gpu_avbd::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device, queue, 16, 1024, 8192,
+            )
+            .expect("multi solver"),
+        );
+        gpu.set_gpu_multi_solver(Some(solver));
+        let gi = gear.index();
+        let sides = [hinge.index(), slider_joint.index()];
+        step_gear_phase_oracle(&mut cpu, &mut gpu, gi, sides, [true, false]);
+        assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "mixed gear scene must stay on device: {:?} {:?}",
+            gpu.gpu_last_fallback_reason(),
+            gpu.gpu_last_fallback_error()
+        );
+        let cpu_mem = cpu.joints[gi].gear_mem.expect("cpu phase");
+        let gpu_mem = gpu.joints[gi].gear_mem.expect("device phase");
+        assert!(
+            cpu_mem.1[0].abs() > std::f32::consts::TAU,
+            "fixture must cross a full turn on CPU, got {cpu_mem:?}"
+        );
+        assert!(
+            gpu_mem.1[0].abs() > std::f32::consts::TAU,
+            "angular gear side must cross a full turn, got {gpu_mem:?}"
+        );
+        for h in 0..cpu.body_count() {
+            let error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
+            assert!(error < 0.05, "body {h} drifted {error}");
+        }
+    }
+
+    /// Device gear-phase kernel oracle: on a mixed scene (one revolute/revolute
+    /// gear crossing ±π, one revolute/prismatic gear, plus an unrelated ball
+    /// joint), one device sweep advances both gears' phase memory exactly like
+    /// CPU `update_gear_mem`, leaves non-gear records untouched, and wraps the
+    /// angular channel across the ±π boundary.
+    #[test]
+    // qual:allow(complexity, max_function_lines=180) reason: "custom poses, phase seeds, one device sweep and the per-gear phase assertions are one kernel oracle"
+    fn device_gear_phase_kernel_matches_cpu_across_pi_wraps_and_mixed_sides() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut cpu = AvbdEngine::new(Vec3::ZERO);
+        let ground = cpu.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 0.0));
+        let arms: Vec<_> = [1.0f32, 2.0, 3.0]
+            .into_iter()
+            .map(|x| {
+                cpu.add_body(RigidBody::new_box(
+                    Vec3::new(x, 0.0, 0.0),
+                    Vec3::splat(0.2),
+                    1.0,
+                ))
+            })
+            .collect();
+        let (arm_a, arm_b, slide) = (arms[0], arms[1], arms[2]);
+        let hinge = |engine: &mut AvbdEngine, a, b| {
             engine
                 .add_joint(
-                    ground,
-                    body,
+                    a,
+                    b,
                     JointKind::Revolute {
-                        local_anchor_a: glam::Vec3::ZERO,
-                        local_anchor_b: glam::Vec3::ZERO,
-                        local_axis_a: glam::Vec3::Y,
-                        local_axis_b: glam::Vec3::Y,
+                        local_anchor_a: Vec3::ZERO,
+                        local_anchor_b: Vec3::ZERO,
+                        local_axis_a: Vec3::Y,
+                        local_axis_b: Vec3::Y,
                         limit: None,
-                        motor: Some(ornis_physics_core::joint::RevoluteMotor {
-                            target_speed: 12.0,
-                            max_torque: 40.0,
-                        }),
+                        motor: None,
                     },
                 )
                 .expect("hinge joint")
         };
-        let first = hinge(&mut cpu, arm_a);
-        let second = hinge(&mut cpu, arm_b);
-        let gear = cpu
+        let first = hinge(&mut cpu, ground, arm_a);
+        let second = hinge(&mut cpu, arm_a, arm_b);
+        let slider = cpu
+            .add_joint(
+                ground,
+                slide,
+                JointKind::Prismatic {
+                    local_anchor_a: Vec3::ZERO,
+                    local_anchor_b: Vec3::ZERO,
+                    local_axis_a: Vec3::X,
+                    local_axis_b: Vec3::X,
+                    limit: None,
+                    motor: None,
+                },
+            )
+            .expect("slider joint");
+        let angular_gear = cpu
             .add_joint(
                 arm_a,
                 arm_b,
@@ -4509,7 +4878,137 @@ mod contact_scene_tests {
                     ratio: 1.5,
                 },
             )
-            .expect("gear joint");
+            .expect("angular gear");
+        let mixed_gear = cpu
+            .add_joint(
+                arm_a,
+                slide,
+                JointKind::Gear {
+                    joint_a: first,
+                    joint_b: slider,
+                    ratio: 2.0,
+                },
+            )
+            .expect("mixed gear");
+        cpu.add_joint(
+            arm_a,
+            slide,
+            JointKind::Ball {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+            },
+        )
+        .expect("ball joint");
+        // Custom poses: first twist near +π, second twist near -π (relative
+        // to A's frame), slider moved 0.7 m off its assembly reference.
+        cpu.bodies[arm_a.index()].orientation = Quat::from_rotation_y(3.0);
+        cpu.bodies[arm_b.index()].orientation = Quat::IDENTITY;
+        cpu.bodies[slide.index()].position = Vec3::new(3.7, 0.0, 0.0);
+        let gi_angular = angular_gear.index();
+        let gi_mixed = mixed_gear.index();
+        cpu.joints[gi_angular].gear_mem = Some(([-3.0, 3.0], [10.0, -10.0]));
+        cpu.joints[gi_mixed].gear_mem = Some(([-3.0, 0.2], [5.0, 123.0]));
+        let (mut systems, rows, scene) = cpu
+            .gpu_avbd_multi_scene_systems(DT_STEP)
+            .expect("gear scene");
+        assert_eq!(scene.joints, 6, "3 coordinated joints + 2 gears + ball");
+        // Disable every primal solve: the sweep must leave the uploaded poses
+        // untouched so the phase kernel reads the custom fixture poses.
+        for system in &mut systems {
+            system.disable_solve();
+        }
+        let poses = staged_poses(&cpu);
+        let solver = ornis_physics_gpu_avbd::WgpuAvbdMultiSolver::new_with_scene_capacity(
+            device, queue, 16, 256, 4096,
+        )
+        .expect("multi solver");
+        solver.upload(&systems, &rows).expect("systems upload");
+        solver.upload_poses(&poses);
+        let scene_id = solver.upload_scene(&scene).expect("scene upload");
+        let active = cpu.gpu_active_bodies();
+        let mut applied = cpu.clone();
+        let device_rows: [ornis_physics_gpu_avbd::GpuAvbdRow; 0] = [];
+        let updated = solver
+            .sweep_body_deltas_dual_staged_scene(
+                &mut applied.bodies,
+                ornis_physics_gpu_avbd::GpuAvbdStagedInput::new(&systems, &device_rows, &poses),
+                scene_id,
+                &active,
+                DT_STEP,
+            )
+            .expect("device gear phase sweep");
+        let mut expected = cpu.clone();
+        expected.update_gear_mem();
+        let word = |scene: &ornis_physics_gpu_avbd::GpuContactScene,
+                    joint: usize,
+                    offset: u32,
+                    side: usize| {
+            scene.words[scene.joints_off
+                + joint * ornis_gpu_avbd::SCENE_JOINT_WORDS as usize
+                + offset as usize
+                + side]
+        };
+        for gi in [gi_angular, gi_mixed] {
+            let (exp_raw, exp_cont) = expected.joints[gi].gear_mem.expect("cpu phase");
+            for side in 0..2 {
+                let actual_raw = word(&updated, gi, ornis_gpu_avbd::SCENE_JOINT_PHASE_RAW, side);
+                let actual_cont = word(&updated, gi, ornis_gpu_avbd::SCENE_JOINT_PHASE_CONT, side);
+                assert!(
+                    (actual_raw - exp_raw[side]).abs() <= 1e-4,
+                    "gear {gi} raw[{side}]: device {actual_raw} vs CPU {}",
+                    exp_raw[side]
+                );
+                assert!(
+                    (actual_cont - exp_cont[side]).abs() <= 1e-4,
+                    "gear {gi} cont[{side}]: device {actual_cont} vs CPU {}",
+                    exp_cont[side]
+                );
+            }
+        }
+        // The angular gear fixture crosses the ±π seam: both raw sides sit
+        // near opposite ends of the wrap window and the seed is on the other
+        // side, so a raw-coordinate kernel would snap by 2*PI.
+        let (angular_raw, angular_cont) = expected.joints[gi_angular].gear_mem.expect("cpu phase");
+        assert!(
+            angular_raw[0] > 2.9 && angular_raw[1] < -2.9,
+            "{angular_raw:?}"
+        );
+        assert!(
+            (angular_raw[0] - (-3.0)).abs() > std::f32::consts::PI,
+            "fixture must cross ±π: raw {} vs seed -3.0",
+            angular_raw[0]
+        );
+        assert!(
+            (angular_cont[0] - 10.0).abs() < std::f32::consts::PI,
+            "wrapped angular advance must stay within π: {}",
+            angular_cont[0]
+        );
+        // Non-gear record: the ball's phase tail stays untouched.
+        let ball_index = 5usize;
+        for offset in [
+            ornis_gpu_avbd::SCENE_JOINT_PHASE_RAW,
+            ornis_gpu_avbd::SCENE_JOINT_PHASE_CONT,
+        ] {
+            for side in 0..2 {
+                let actual = word(&updated, ball_index, offset, side);
+                let staged = word(&scene, ball_index, offset, side);
+                assert_eq!(
+                    actual, staged,
+                    "non-gear phase word mutated at {offset}+{side}"
+                );
+            }
+        }
+    }
+
+    /// Forced device failure on a gear scene: the submission fails before the
+    /// readback applies, the CPU sweep finishes the step, and the CPU phase
+    /// memory stays exactly consistent with the CPU-only trajectory.
+    #[test]
+    fn gear_phase_stays_consistent_when_device_step_falls_back() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let (mut cpu, sides, gi) = motorized_gear_hinges(12.0);
         let mut gpu = cpu.clone();
         let solver = std::sync::Arc::new(
             ornis_physics_gpu_avbd::WgpuAvbdMultiSolver::new_with_scene_capacity(
@@ -4517,28 +5016,35 @@ mod contact_scene_tests {
             )
             .expect("multi solver"),
         );
-        gpu.set_gpu_multi_solver(Some(solver));
-        for _ in 0..60 {
-            cpu.step(super::DT_STEP);
-            gpu.step(super::DT_STEP);
-        }
+        gpu.set_gpu_multi_solver(Some(solver.clone()));
+        solver.fail_after_submit_once();
+        cpu.step(super::DT_STEP);
+        gpu.step(super::DT_STEP);
+        assert_eq!(gpu.gpu_fallback_steps(), 1);
         assert_eq!(
-            gpu.gpu_fallback_steps(),
-            0,
-            "gear must stay on device: {:?} {:?}",
             gpu.gpu_last_fallback_reason(),
-            gpu.gpu_last_fallback_error()
+            Some(super::GpuFallbackReason::Dispatch)
         );
-        let (_, cont) = cpu.joints[gear.index()]
+        assert_cpu_fallback_eq(&cpu, &gpu);
+        assert_eq!(
+            gpu.joints[gi].gear_mem, cpu.joints[gi].gear_mem,
+            "fallback step must leave the CPU phase memory authoritative"
+        );
+        // The next step runs on the device and advances the phase from the
+        // final device poses.
+        cpu.step(super::DT_STEP);
+        gpu.step(super::DT_STEP);
+        assert_eq!(gpu.gpu_fallback_steps(), 1, "no new fallback");
+        let gpu_mem = gpu.joints[gi]
             .gear_mem
-            .expect("phase memory refreshes every step");
-        assert!(
-            cont[0].abs() > std::f32::consts::TAU,
-            "fixture must cross a full turn, got {cont:?}"
-        );
-        for h in 0..cpu.body_count() {
-            let error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
-            assert!(error < 0.05, "body {h} drifted {error}");
+            .expect("device phase applies on readback");
+        for (side, referenced) in sides.into_iter().enumerate() {
+            let final_raw = gear_side_raw(&gpu, referenced);
+            assert!(
+                (gpu_mem.0[side] - final_raw).abs() <= 1e-4,
+                "device phase raw[{side}] {} vs final pose {final_raw}",
+                gpu_mem.0[side]
+            );
         }
     }
 

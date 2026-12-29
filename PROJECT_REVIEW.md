@@ -494,8 +494,9 @@ active-100k) и #112.
   локально то же самое — `cargo xtask quality --ci`.
 - **Остаток по solver-треку:** GPU AVBD rung 3 (residual, поза, contact и
   Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring/Wheel/SixDof/Gear/Motor
-  joint rows (лимиты включительно; gear фаза обновляется на хосте раз за шаг,
-  ряд и dual — на устройстве), оба
+  joint rows (лимиты включительно; ряд, dual и фаза Gear обновляются на
+  устройстве — `cs_main_scene_gear_phase` в той же submission, readback
+  применяет фазу в `gear_mem`; при CPU-фолбэке фаза считается на CPU), оба
   dual-update из device scene на устройстве;
   device-resident loop всего `ITERS`-шага ✅ (#296): все colours, duals и
   итерации идут одной submission, позы и dual state читаются один раз за

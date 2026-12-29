@@ -35,8 +35,10 @@ use ornis_macros::WgslStruct;
 
 mod multi_colors;
 mod multi_dual;
+mod multi_gear_phase;
 
 pub use multi_dual::{AVBD_SCENE_DUAL_ENTRY, avbd_scene_dual_wgsl};
+pub use multi_gear_phase::{AVBD_SCENE_GEAR_PHASE_ENTRY, avbd_scene_gear_phase_wgsl};
 
 use crate::math::{ANGULAR_OFFSET, SPATIAL_DOF, solve_6x6, world_inertia};
 use crate::runtime::{GpuBodyState, GpuDispatchError};
@@ -2081,6 +2083,7 @@ pub struct WgpuAvbdMultiSolver {
     queue: std::sync::Arc<wgpu::Queue>,
     pipeline: wgpu::ComputePipeline,
     scene_dual_pipeline: wgpu::ComputePipeline,
+    scene_gear_phase_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     scene_dual_layout: wgpu::BindGroupLayout,
     /// Owning staging state: the sweep writes `sys_buf`/`row_buf` and maps the
@@ -2619,6 +2622,24 @@ impl WgpuAvbdMultiSolver {
                 compilation_options: Default::default(),
                 cache: None,
             });
+        // The gear-phase kernel reads the same count uniform (joints slot),
+        // poses and packed scene as the scene dual, with the same access
+        // modes (poses read-only, scene read-write), so it shares that layout
+        // and bind group.
+        let gear_phase_shader = compile_avbd_shader(
+            &device,
+            "physics_avbd_scene_gear_phase",
+            avbd_scene_gear_phase_wgsl(),
+        );
+        let scene_gear_phase_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("physics_avbd_scene_gear_phase_pipeline"),
+                layout: Some(&scene_dual_pipeline_layout),
+                module: &gear_phase_shader,
+                entry_point: Some(AVBD_SCENE_GEAR_PHASE_ENTRY),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         // Normalise the caps ONCE, and store the normalised values: `upload`,
         // `solve` and `can_stage` must all compare against the same number, or
         // a caller passing `max_bodies = 8` for a 9-body scene passes the
@@ -2698,6 +2719,7 @@ impl WgpuAvbdMultiSolver {
             queue,
             pipeline,
             scene_dual_pipeline,
+            scene_gear_phase_pipeline,
             bind_group_layout,
             scene_dual_layout,
             color_slots: std::sync::Mutex::new(color_slots),
