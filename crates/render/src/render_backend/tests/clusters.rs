@@ -221,20 +221,20 @@ fn pixel_at(pixels: &[u8], px: i32, py: i32) -> (u8, u8, u8) {
     (pixels[offset], pixels[offset + 1], pixels[offset + 2])
 }
 
-/// The flag is off by default and round-trips through the setter.
+/// The flag is on by default (#234) and round-trips through the setter.
 #[test]
 fn clustered_flag_roundtrips() {
-    assert!(!RenderBackendConfig::default().clustered_lights);
+    assert!(RenderBackendConfig::default().clustered_lights);
     let Some((device, _queue)) = try_device() else {
         eprintln!("no GPU adapter; skipping clustered flag roundtrip");
         return;
     };
     let renderer = Renderer3D::new(&device, &probe_config(), 1);
-    assert!(!renderer.clustered_lights_enabled());
-    renderer.set_clustered_lights(true);
     assert!(renderer.clustered_lights_enabled());
     renderer.set_clustered_lights(false);
     assert!(!renderer.clustered_lights_enabled());
+    renderer.set_clustered_lights(true);
+    assert!(renderer.clustered_lights_enabled());
 }
 
 /// Records of the assignment-parity scene: two head directionals (kind only
@@ -558,9 +558,9 @@ fn hundred_point_lights_reach_the_frame() {
 }
 
 /// With ≤8 lights every light fits the uniform window, the cluster
-/// span is zero, and the clustered-on frame is byte-identical to the
-/// clustered-off frame (the same shader binary, the same storage
-/// records — only data differs).
+/// span is zero, assignment is skipped, and the clustered-on frame is
+/// byte-identical to the clustered-off frame (the same shader binary,
+/// the same storage records — only data differs).
 #[test]
 fn clustered_window_is_bit_identical_below_eight_lights() {
     let Some((device, queue)) = try_device() else {
@@ -578,8 +578,9 @@ fn clustered_window_is_bit_identical_below_eight_lights() {
         .collect();
     let config = probe_config();
     let off = Renderer3D::new(&device, &config, 1);
+    off.set_clustered_lights(false);
     let on = Renderer3D::new(&device, &config, 1);
-    on.set_clustered_lights(true);
+    assert!(on.clustered_lights_enabled());
     let pixels_off = render_scene_pixels(&device, &queue, &off, &lights, FramePath::Legacy);
     let pixels_on = render_scene_pixels(&device, &queue, &on, &lights, FramePath::Legacy);
     assert_eq!(
@@ -588,7 +589,90 @@ fn clustered_window_is_bit_identical_below_eight_lights() {
         "the parity scene must fit the uniform window"
     );
     assert_eq!(on.cluster_light_stats().clustered, 0);
+    assert_eq!(
+        on.cluster_dispatch_count(),
+        0,
+        "≤8 lights must skip cs_main dispatch"
+    );
+    assert_eq!(
+        on.cluster_readback_polls(),
+        0,
+        "≤8 lights must skip occupancy readback polling"
+    );
     assert_eq!(pixels_off, pixels_on, "≤8 lights: bit-identical frames");
+}
+
+/// Frames with zero clustered lights (≤8 lights or directional-only >8)
+/// skip the assignment dispatch and occupancy readback even after an
+/// earlier clustered frame populated the grid, without leaking stale
+/// spans or occupancy stats (#234).
+#[test]
+fn zero_clustered_lights_skip_dispatch_and_clear_stale_grid() {
+    let Some((device, queue)) = try_device() else {
+        eprintln!("no GPU adapter; skipping zero-clustered-lights skip gate");
+        return;
+    };
+    let config = probe_config();
+    let renderer = Renderer3D::new(&device, &config, 1);
+    let _ = render_scene_pixels(&device, &queue, &renderer, &light_grid(), FramePath::Legacy);
+    let dispatches_after_grid = renderer.cluster_dispatch_count();
+    let polls_after_grid = renderer.cluster_readback_polls();
+    assert!(dispatches_after_grid > 0);
+    assert_eq!(polls_after_grid, 1);
+    assert_eq!(renderer.cluster_light_stats().clustered, 120);
+
+    let few_points: Vec<LightDesc> = (0..4)
+        .map(|i| LightDesc::Point {
+            position: glam::Vec3::new(grid_axis(i, 4), LIGHT_Y, 0.0),
+            intensity: LIGHT_INTENSITY,
+            color: LIGHT_COLORS[i as usize % LIGHT_COLORS.len()],
+            range: ornis_core::units::Meters::new(LIGHT_RANGE),
+            shadow: ShadowCast::Disabled,
+        })
+        .collect();
+    let pixels_after =
+        render_scene_pixels(&device, &queue, &renderer, &few_points, FramePath::Legacy);
+    assert_eq!(
+        renderer.cluster_dispatch_count(),
+        dispatches_after_grid,
+        "dropping to ≤8 lights must skip cs_main dispatch"
+    );
+    assert_eq!(
+        renderer.cluster_readback_polls(),
+        polls_after_grid,
+        "dropping to ≤8 lights must skip occupancy readback polling"
+    );
+    assert_eq!(
+        renderer.cluster_light_stats(),
+        crate::renderer::ClusterLightStats::default(),
+        "stale occupancy must not leak after dropping to zero clustered lights"
+    );
+
+    let off = Renderer3D::new(&device, &config, 1);
+    off.set_clustered_lights(false);
+    let pixels_off = render_scene_pixels(&device, &queue, &off, &few_points, FramePath::Legacy);
+    assert_eq!(
+        pixels_after, pixels_off,
+        "stale cluster grid must not leak into a ≤8-light frame"
+    );
+
+    let directionals: Vec<LightDesc> = (0..10)
+        .map(|_| LightDesc::Directional {
+            direction: ornis_core::units::UnitVec3::normalize(glam::Vec3::new(0.3, -1.0, 0.2))
+                .expect("direction"),
+            intensity: 1.0,
+            color: [1.0, 1.0, 1.0],
+            shadow: ShadowCast::Disabled,
+        })
+        .collect();
+    let _ = render_scene_pixels(&device, &queue, &renderer, &directionals, FramePath::Legacy);
+    assert_eq!(renderer.light_upload_stats().dropped_lights, 2);
+    assert_eq!(renderer.cluster_light_stats().clustered, 0);
+    assert_eq!(
+        renderer.cluster_dispatch_count(),
+        dispatches_after_grid,
+        "directional-only overflow has zero clustered lights and must skip dispatch"
+    );
 }
 
 /// One packed assignment-gate record from the raw fields (#130): color

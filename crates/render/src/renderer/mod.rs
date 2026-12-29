@@ -730,12 +730,18 @@ pub struct Renderer3D {
     /// Clustered-lighting GPU state (#130): the light storage, grid and
     /// index-list buffers plus the assignment compute pass. Bound by
     /// every lit pass; the assignment runs only while
-    /// [`clustered_enabled`](Self::clustered_lights_enabled) is set.
+    /// [`clustered_enabled`](Self::clustered_lights_enabled) and
+    /// [`has_clustered_lights`](Self::has_clustered_lights) are both set.
     clusters: ClusteredLights,
-    /// Opt-in switch for clustered point/spot lighting (see
-    /// [`set_clustered_lights`](Self::set_clustered_lights)); default
-    /// off — frames are bit-identical to the legacy window loop.
+    /// Switch for clustered point/spot lighting (see
+    /// [`set_clustered_lights`](Self::set_clustered_lights)); default on
+    /// (#234) — frames with no clustered lights skip the assignment pass
+    /// and stay bit-identical to the legacy window loop.
     clustered_enabled: std::sync::atomic::AtomicBool,
+    /// Whether the last [`set_lights`](Self::set_lights) call uploaded at
+    /// least one clustered light beyond the uniform window. When `false`,
+    /// the assignment compute pass and occupancy readback are skipped.
+    has_clustered_lights: std::sync::atomic::AtomicBool,
     /// Upload side of the cluster report (`clustered`/`dropped`) of the
     /// last [`set_lights`](Self::set_lights) call; the occupancy fields are
     /// read from the cluster readback. Read via

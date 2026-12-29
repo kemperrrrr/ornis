@@ -42,6 +42,9 @@ pub(crate) struct ClusteredLights {
     /// Delayed occupancy readback of the grid (#306): one frame copies, a
     /// later frame publishes; never waits on the GPU.
     readback: ClusterStatsReadback,
+    /// Test-only: assignment compute dispatches recorded so far.
+    #[cfg(test)]
+    dispatches: std::sync::atomic::AtomicU32,
 }
 
 /// One storage/uniform buffer of the assignment pass (test-visible
@@ -150,6 +153,8 @@ impl ClusteredLights {
             pipeline,
             bind_group,
             readback: ClusterStatsReadback::new(device),
+            #[cfg(test)]
+            dispatches: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -270,6 +275,9 @@ impl ClusteredLights {
     /// thread, index-list spans only after their atomic claim). A frame's
     /// first dispatch also arms the occupancy readback of the grid.
     pub(crate) fn dispatch(&self, encoder: &mut wgpu::CommandEncoder) {
+        #[cfg(test)]
+        self.dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         encoder.clear_buffer(&self.counters_buffer, 0, None);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -299,6 +307,12 @@ impl ClusteredLights {
     #[cfg(test)]
     pub(crate) fn readback_poll_count(&self) -> u32 {
         self.readback.poll_count()
+    }
+
+    /// Test-only: assignment dispatches recorded so far.
+    #[cfg(test)]
+    pub(crate) fn dispatch_count(&self) -> u32 {
+        self.dispatches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Read `bytes` of one cluster buffer back (`None` when the map
