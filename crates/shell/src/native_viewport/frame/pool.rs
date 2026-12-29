@@ -102,11 +102,11 @@ pub(super) fn pool_source(flat: Vec<u32>) -> PayloadSource {
 /// after writing, so the caller keeps the stream resident.
 fn pool_source_file(path: &std::path::Path, words: &[u32]) -> Option<PayloadSource> {
     match PayloadSource::open_file(path) {
-        Ok(source) if source.word_count() == words.len() => {
-            match source.words(0, words.len()) {
-                Some(held) if held.as_slice() == words => return Some(source),
-                _ => {}
-            }
+        Ok(source)
+            if source.word_count() == words.len()
+                && source.words(0, words.len()).is_some_and(|held| held == words) =>
+        {
+            return Some(source);
         }
         Ok(_) => {}
         Err(error)
