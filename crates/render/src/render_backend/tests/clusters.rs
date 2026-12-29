@@ -24,14 +24,14 @@ const GRID_ROWS: u32 = 8;
 /// Light-grid spacing in meters (x and z).
 const GRID_SPACING: f32 = 3.5;
 /// Light height above the ground plane.
-const LIGHT_Y: f32 = 1.2;
+pub(super) const LIGHT_Y: f32 = 1.2;
 /// Light cutoff radius: covers the ground below, clears the cell
 /// midpoints.
-const LIGHT_RANGE: f32 = 2.4;
+pub(super) const LIGHT_RANGE: f32 = 2.4;
 /// Light radiometric intensity.
-const LIGHT_INTENSITY: f32 = 6.0;
+pub(super) const LIGHT_INTENSITY: f32 = 6.0;
 /// Three-color cycle so every light has a dominant channel.
-const LIGHT_COLORS: [[f32; 3]; 3] = [[1.0, 0.1, 0.1], [0.1, 1.0, 0.1], [0.1, 0.1, 1.0]];
+pub(super) const LIGHT_COLORS: [[f32; 3]; 3] = [[1.0, 0.1, 0.1], [0.1, 1.0, 0.1], [0.1, 0.1, 1.0]];
 /// Channel-dominance margin (post-tonemap sRGB bytes) for the
 /// under-light pixel check.
 const DOMINANCE_MARGIN: i32 = 40;
@@ -59,7 +59,7 @@ const PARITY_EYE: glam::Vec3 = glam::Vec3::new(0.0, 2.5, 9.0);
 pub(super) const HEAD_COUNT: u32 = 2;
 
 /// The 128-light grid: colored point lights over the origin plane.
-fn light_grid() -> Vec<LightDesc> {
+pub(super) fn light_grid() -> Vec<LightDesc> {
     let mut lights = Vec::new();
     for row in 0..GRID_ROWS {
         for col in 0..GRID_COLS {
@@ -80,7 +80,7 @@ fn light_grid() -> Vec<LightDesc> {
 
 /// World coordinate of grid slot `i` of `count` (centered, `spacing`
 /// apart).
-fn grid_axis(i: u32, count: u32) -> f32 {
+pub(super) fn grid_axis(i: u32, count: u32) -> f32 {
     (i as f32 - (count - 1) as f32 * NDC_HALF) * GRID_SPACING
 }
 
@@ -106,7 +106,7 @@ fn project_pixel(view_proj: &glam::Mat4, p: glam::Vec3) -> (i32, i32) {
 }
 
 /// Offscreen config matching the probe target.
-fn probe_config() -> wgpu::SurfaceConfiguration {
+pub(super) fn probe_config() -> wgpu::SurfaceConfiguration {
     wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -122,7 +122,7 @@ fn probe_config() -> wgpu::SurfaceConfiguration {
 
 /// Which frame API the probe records through.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FramePath {
+pub(super) enum FramePath {
     /// The legacy all-in-one [`Renderer3D::render_scene`].
     Legacy,
     /// The plan API (`RenderFrame3D::render_schedule_with_custom`).
@@ -131,7 +131,7 @@ enum FramePath {
 
 /// Render the plane scene with `lights` through `renderer` on `path`
 /// and read the RGBA8 pixels back.
-fn render_scene_pixels(
+pub(super) fn render_scene_pixels(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &Renderer3D,
@@ -554,124 +554,6 @@ fn hundred_point_lights_reach_the_frame() {
     assert!(
         r.max(g).max(b) < DARK_CEILING,
         "cell midpoint must stay dark: {r}/{g}/{b}"
-    );
-}
-
-/// With ≤8 lights every light fits the uniform window, the cluster
-/// span is zero, assignment is skipped, and the clustered-on frame is
-/// byte-identical to the clustered-off frame (the same shader binary,
-/// the same storage records — only data differs).
-#[test]
-fn clustered_window_is_bit_identical_below_eight_lights() {
-    let Some((device, queue)) = try_device() else {
-        eprintln!("no GPU adapter; skipping cluster parity window");
-        return;
-    };
-    let lights: Vec<LightDesc> = (0..6)
-        .map(|i| LightDesc::Point {
-            position: glam::Vec3::new(grid_axis(i, 6), LIGHT_Y, 0.0),
-            intensity: LIGHT_INTENSITY,
-            color: LIGHT_COLORS[i as usize % LIGHT_COLORS.len()],
-            range: ornis_core::units::Meters::new(LIGHT_RANGE),
-            shadow: ShadowCast::Disabled,
-        })
-        .collect();
-    let config = probe_config();
-    let off = Renderer3D::new(&device, &config, 1);
-    off.set_clustered_lights(false);
-    let on = Renderer3D::new(&device, &config, 1);
-    assert!(on.clustered_lights_enabled());
-    let pixels_off = render_scene_pixels(&device, &queue, &off, &lights, FramePath::Legacy);
-    let pixels_on = render_scene_pixels(&device, &queue, &on, &lights, FramePath::Legacy);
-    assert_eq!(
-        off.light_upload_stats().dropped_lights,
-        0,
-        "the parity scene must fit the uniform window"
-    );
-    assert_eq!(on.cluster_light_stats().clustered, 0);
-    assert_eq!(
-        on.cluster_dispatch_count(),
-        0,
-        "≤8 lights must skip cs_main dispatch"
-    );
-    assert_eq!(
-        on.cluster_readback_polls(),
-        0,
-        "≤8 lights must skip occupancy readback polling"
-    );
-    assert_eq!(pixels_off, pixels_on, "≤8 lights: bit-identical frames");
-}
-
-/// Frames with zero clustered lights (≤8 lights or directional-only >8)
-/// skip the assignment dispatch and occupancy readback even after an
-/// earlier clustered frame populated the grid, without leaking stale
-/// spans or occupancy stats (#234).
-#[test]
-fn zero_clustered_lights_skip_dispatch_and_clear_stale_grid() {
-    let Some((device, queue)) = try_device() else {
-        eprintln!("no GPU adapter; skipping zero-clustered-lights skip gate");
-        return;
-    };
-    let config = probe_config();
-    let renderer = Renderer3D::new(&device, &config, 1);
-    let _ = render_scene_pixels(&device, &queue, &renderer, &light_grid(), FramePath::Legacy);
-    let dispatches_after_grid = renderer.cluster_dispatch_count();
-    let polls_after_grid = renderer.cluster_readback_polls();
-    assert!(dispatches_after_grid > 0);
-    assert_eq!(polls_after_grid, 1);
-    assert_eq!(renderer.cluster_light_stats().clustered, 120);
-
-    let few_points: Vec<LightDesc> = (0..4)
-        .map(|i| LightDesc::Point {
-            position: glam::Vec3::new(grid_axis(i, 4), LIGHT_Y, 0.0),
-            intensity: LIGHT_INTENSITY,
-            color: LIGHT_COLORS[i as usize % LIGHT_COLORS.len()],
-            range: ornis_core::units::Meters::new(LIGHT_RANGE),
-            shadow: ShadowCast::Disabled,
-        })
-        .collect();
-    let pixels_after =
-        render_scene_pixels(&device, &queue, &renderer, &few_points, FramePath::Legacy);
-    assert_eq!(
-        renderer.cluster_dispatch_count(),
-        dispatches_after_grid,
-        "dropping to ≤8 lights must skip cs_main dispatch"
-    );
-    assert_eq!(
-        renderer.cluster_readback_polls(),
-        polls_after_grid,
-        "dropping to ≤8 lights must skip occupancy readback polling"
-    );
-    assert_eq!(
-        renderer.cluster_light_stats(),
-        crate::renderer::ClusterLightStats::default(),
-        "stale occupancy must not leak after dropping to zero clustered lights"
-    );
-
-    let off = Renderer3D::new(&device, &config, 1);
-    off.set_clustered_lights(false);
-    let pixels_off = render_scene_pixels(&device, &queue, &off, &few_points, FramePath::Legacy);
-    assert_eq!(
-        pixels_after, pixels_off,
-        "stale cluster grid must not leak into a ≤8-light frame"
-    );
-
-    let directionals: Vec<LightDesc> = (0..10)
-        .map(|_| LightDesc::Directional {
-            direction: ornis_core::units::UnitVec3::normalize(glam::Vec3::new(0.3, -1.0, 0.2))
-                .expect("direction"),
-            intensity: 1.0,
-            color: [1.0, 1.0, 1.0],
-            shadow: ShadowCast::Disabled,
-        })
-        .collect();
-    let _ = render_scene_pixels(&device, &queue, &renderer, &directionals, FramePath::Legacy);
-    assert_eq!(renderer.light_upload_stats().dropped_lights, 2);
-    assert_eq!(renderer.cluster_light_stats().clustered, 0);
-    assert_eq!(
-        renderer.cluster_dispatch_count(),
-        dispatches_after_grid,
-        "directional-only overflow has zero clustered lights and must skip dispatch"
     );
 }
 

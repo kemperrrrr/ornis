@@ -1259,8 +1259,12 @@ impl Renderer3D {
             }
         }
         let has_clustered = clustered_on && !cluster_records.is_empty();
-        self.has_clustered_lights
-            .store(has_clustered, std::sync::atomic::Ordering::Relaxed);
+        let was_clustered = self
+            .has_clustered_lights
+            .swap(has_clustered, std::sync::atomic::Ordering::Relaxed);
+        if was_clustered && !has_clustered {
+            self.clusters.reset_occupancy();
+        }
         let params = ClusterParams {
             light_count: head.len() as u32 + cluster_records.len() as u32,
             head_count: head.len() as u32,

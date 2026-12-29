@@ -4,8 +4,9 @@
 > частично. Фазы 1–3 — кластерное освещение (#130, `renderer/clusters.rs`
 > + `clusters/{wgsl,gpu,cpu}.rs`; включается флагом
 > `RenderBackendConfig::clustered_lights` /
-> `Renderer3D::set_clustered_lights`, по умолчанию выключено — кадр
-> бит-в-бит как legacy-окно на 8 источников). Фаза 4 — бюджетный атлас
+> `Renderer3D::set_clustered_lights`, с #234 включено по умолчанию; при
+> нуле кластеризованных источников проход `cs_main` и readback пропускаются,
+> а кадр бит-в-бит как legacy-окно на 8 источников). Фаза 4 — бюджетный атлас
 > теней point/spot (#161, `renderer/shadow_atlas.rs`; вид тайлов атласа
 > ещё открыт в #161), фаза 5 — CSM (#121), профилировщик пассов — #162.
 > Фаза 6 в #306: `ShadingDebug::ClusterHeat`, статистика заполнения

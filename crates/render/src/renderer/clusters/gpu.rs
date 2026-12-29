@@ -303,6 +303,12 @@ impl ClusteredLights {
         self.readback.occupancy()
     }
 
+    /// Drops stale published occupancy and invalidates in-flight readbacks
+    /// from before a zero-clustered-lights gap (#234).
+    pub(crate) fn reset_occupancy(&self) {
+        self.readback.reset_occupancy();
+    }
+
     /// Test-only: reaps run so far (one per frame on the render path).
     #[cfg(test)]
     pub(crate) fn readback_poll_count(&self) -> u32 {
