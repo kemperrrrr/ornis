@@ -1258,10 +1258,17 @@ impl Renderer3D {
                 light.position[2] = position.z;
             }
         }
+        let has_clustered = clustered_on && !cluster_records.is_empty();
+        let was_clustered = self
+            .has_clustered_lights
+            .swap(has_clustered, std::sync::atomic::Ordering::Relaxed);
+        if was_clustered && !has_clustered {
+            self.clusters.reset_occupancy();
+        }
         let params = ClusterParams {
             light_count: head.len() as u32 + cluster_records.len() as u32,
             head_count: head.len() as u32,
-            clustered: u32::from(clustered_on),
+            clustered: u32::from(has_clustered),
             _pad: 0,
         };
         self.clusters
@@ -1351,14 +1358,15 @@ impl Renderer3D {
         *read_lock(&self.last_light_stats)
     }
 
-    /// Opt into (or out of) clustered point/spot lighting (#130).
+    /// Opt into (or out of) clustered point/spot lighting (#130, #234).
     /// Takes effect at the next [`set_lights`](Self::set_lights) call,
     /// which moves point/spot lights beyond the uniform window
-    /// ([`MAX_LIGHTS`]) into the cluster storage; every lit pass then
-    /// dispatches the per-cluster assignment compute pass first. Off
-    /// (the default) keeps every frame bit-identical to the legacy
-    /// uniform window: the shading window multiplies the cluster span
-    /// by this flag, so not even a stale grid can leak a light.
+    /// ([`MAX_LIGHTS`]) into the cluster storage; lit passes then dispatch
+    /// the per-cluster assignment compute pass only while at least one
+    /// clustered light is uploaded. On by default: frames with no
+    /// clustered lights skip the compute pass and stay bit-identical to
+    /// the legacy uniform window (`ClusterParams::clustered` zeroes the
+    /// span, so not even a stale grid can leak a light).
     pub fn set_clustered_lights(&self, enabled: bool) {
         self.clustered_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -1369,6 +1377,15 @@ impl Renderer3D {
     pub fn clustered_lights_enabled(&self) -> bool {
         self.clustered_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether both clustering is enabled and the last upload placed at
+    /// least one light in the cluster tail.
+    fn clusters_active(&self) -> bool {
+        self.clustered_lights_enabled()
+            && self
+                .has_clustered_lights
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Opt into the budgeted point/spot shadow atlas (#161).
@@ -1459,7 +1476,7 @@ impl Renderer3D {
     /// the first readback lands, and are zeroed while clustering is off.
     pub fn cluster_light_stats(&self) -> ClusterLightStats {
         let mut stats = *read_lock(&self.last_cluster_stats);
-        if self.clustered_lights_enabled() {
+        if self.clusters_active() {
             let occupancy = self.clusters.occupancy();
             stats.max_per_cluster = occupancy.max_per_cluster;
             stats.mean_per_cluster = occupancy.mean_per_cluster;
@@ -1470,35 +1487,35 @@ impl Renderer3D {
 
     /// Reap the cluster occupancy readback for one frame: exactly one
     /// non-blocking device poll, no wait loop. Called by the frame entry
-    /// points before any pass records; a slot whose map is not done yet
-    /// stays pending until a later frame.
+    /// points before any pass records; a no-op while clustering is off or
+    /// the last upload had no clustered lights.
     pub(crate) fn poll_cluster_stats(&self, device: &wgpu::Device) {
-        if self
-            .clustered_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.clusters_active() {
             self.clusters.poll_readback(device);
         }
     }
 
     /// Test-only: cluster-stats reaps run so far, one per frame on the
-    /// render path.
+    /// render path while clustered lights are present.
     #[cfg(test)]
     pub(crate) fn cluster_readback_polls(&self) -> u32 {
         self.clusters.readback_poll_count()
     }
 
+    /// Test-only: cluster assignment dispatches recorded so far.
+    #[cfg(test)]
+    pub(crate) fn cluster_dispatch_count(&self) -> u32 {
+        self.clusters.dispatch_count()
+    }
+
     /// Record the cluster assignment pass on `encoder` while clustering
-    /// is enabled; a no-op otherwise. Called by every lit pass — a frame
-    /// that records both the deferred lighting and a forward pass
-    /// dispatches twice; the second run rewrites identical results (the
-    /// span cursor resets per dispatch), so no frame-state guard is
-    /// needed.
+    /// is enabled and the last upload had at least one clustered light; a
+    /// no-op otherwise. Called by every lit pass — a frame that records
+    /// both the deferred lighting and a forward pass dispatches twice; the
+    /// second run rewrites identical results (the span cursor resets per
+    /// dispatch), so no frame-state guard is needed.
     pub(super) fn dispatch_light_clusters(&self, encoder: &mut wgpu::CommandEncoder) {
-        if self
-            .clustered_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.clusters_active() {
             self.clusters.dispatch(encoder);
         }
     }

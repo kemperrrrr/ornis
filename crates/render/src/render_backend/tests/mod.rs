@@ -4,6 +4,7 @@ use super::*;
 
 mod clusters;
 mod clusters_readback;
+mod clusters_skip;
 mod csm_submit;
 mod custom_mesh;
 mod golden;
@@ -61,8 +62,8 @@ fn default_config_matches_documented_defaults() {
         "occlusion culling defaults off (opt-in on the indirect path)"
     );
     assert!(
-        !config.clustered_lights,
-        "clustered lighting defaults off (the default frame is bit-identical)"
+        config.clustered_lights,
+        "clustered lighting defaults on (#234); frames with no clustered lights skip assignment"
     );
     assert_eq!(config.material_anisotropy, AnisotropyLevel::DEFAULT);
     assert_eq!(config.material_anisotropy.get(), 16);

@@ -24,14 +24,14 @@ const GRID_ROWS: u32 = 8;
 /// Light-grid spacing in meters (x and z).
 const GRID_SPACING: f32 = 3.5;
 /// Light height above the ground plane.
-const LIGHT_Y: f32 = 1.2;
+pub(super) const LIGHT_Y: f32 = 1.2;
 /// Light cutoff radius: covers the ground below, clears the cell
 /// midpoints.
-const LIGHT_RANGE: f32 = 2.4;
+pub(super) const LIGHT_RANGE: f32 = 2.4;
 /// Light radiometric intensity.
-const LIGHT_INTENSITY: f32 = 6.0;
+pub(super) const LIGHT_INTENSITY: f32 = 6.0;
 /// Three-color cycle so every light has a dominant channel.
-const LIGHT_COLORS: [[f32; 3]; 3] = [[1.0, 0.1, 0.1], [0.1, 1.0, 0.1], [0.1, 0.1, 1.0]];
+pub(super) const LIGHT_COLORS: [[f32; 3]; 3] = [[1.0, 0.1, 0.1], [0.1, 1.0, 0.1], [0.1, 0.1, 1.0]];
 /// Channel-dominance margin (post-tonemap sRGB bytes) for the
 /// under-light pixel check.
 const DOMINANCE_MARGIN: i32 = 40;
@@ -59,7 +59,7 @@ const PARITY_EYE: glam::Vec3 = glam::Vec3::new(0.0, 2.5, 9.0);
 pub(super) const HEAD_COUNT: u32 = 2;
 
 /// The 128-light grid: colored point lights over the origin plane.
-fn light_grid() -> Vec<LightDesc> {
+pub(super) fn light_grid() -> Vec<LightDesc> {
     let mut lights = Vec::new();
     for row in 0..GRID_ROWS {
         for col in 0..GRID_COLS {
@@ -80,7 +80,7 @@ fn light_grid() -> Vec<LightDesc> {
 
 /// World coordinate of grid slot `i` of `count` (centered, `spacing`
 /// apart).
-fn grid_axis(i: u32, count: u32) -> f32 {
+pub(super) fn grid_axis(i: u32, count: u32) -> f32 {
     (i as f32 - (count - 1) as f32 * NDC_HALF) * GRID_SPACING
 }
 
@@ -106,7 +106,7 @@ fn project_pixel(view_proj: &glam::Mat4, p: glam::Vec3) -> (i32, i32) {
 }
 
 /// Offscreen config matching the probe target.
-fn probe_config() -> wgpu::SurfaceConfiguration {
+pub(super) fn probe_config() -> wgpu::SurfaceConfiguration {
     wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -122,7 +122,7 @@ fn probe_config() -> wgpu::SurfaceConfiguration {
 
 /// Which frame API the probe records through.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FramePath {
+pub(super) enum FramePath {
     /// The legacy all-in-one [`Renderer3D::render_scene`].
     Legacy,
     /// The plan API (`RenderFrame3D::render_schedule_with_custom`).
@@ -131,7 +131,7 @@ enum FramePath {
 
 /// Render the plane scene with `lights` through `renderer` on `path`
 /// and read the RGBA8 pixels back.
-fn render_scene_pixels(
+pub(super) fn render_scene_pixels(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &Renderer3D,
@@ -221,20 +221,20 @@ fn pixel_at(pixels: &[u8], px: i32, py: i32) -> (u8, u8, u8) {
     (pixels[offset], pixels[offset + 1], pixels[offset + 2])
 }
 
-/// The flag is off by default and round-trips through the setter.
+/// The flag is on by default (#234) and round-trips through the setter.
 #[test]
 fn clustered_flag_roundtrips() {
-    assert!(!RenderBackendConfig::default().clustered_lights);
+    assert!(RenderBackendConfig::default().clustered_lights);
     let Some((device, _queue)) = try_device() else {
         eprintln!("no GPU adapter; skipping clustered flag roundtrip");
         return;
     };
     let renderer = Renderer3D::new(&device, &probe_config(), 1);
-    assert!(!renderer.clustered_lights_enabled());
-    renderer.set_clustered_lights(true);
     assert!(renderer.clustered_lights_enabled());
     renderer.set_clustered_lights(false);
     assert!(!renderer.clustered_lights_enabled());
+    renderer.set_clustered_lights(true);
+    assert!(renderer.clustered_lights_enabled());
 }
 
 /// Records of the assignment-parity scene: two head directionals (kind only
@@ -555,40 +555,6 @@ fn hundred_point_lights_reach_the_frame() {
         r.max(g).max(b) < DARK_CEILING,
         "cell midpoint must stay dark: {r}/{g}/{b}"
     );
-}
-
-/// With ≤8 lights every light fits the uniform window, the cluster
-/// span is zero, and the clustered-on frame is byte-identical to the
-/// clustered-off frame (the same shader binary, the same storage
-/// records — only data differs).
-#[test]
-fn clustered_window_is_bit_identical_below_eight_lights() {
-    let Some((device, queue)) = try_device() else {
-        eprintln!("no GPU adapter; skipping cluster parity window");
-        return;
-    };
-    let lights: Vec<LightDesc> = (0..6)
-        .map(|i| LightDesc::Point {
-            position: glam::Vec3::new(grid_axis(i, 6), LIGHT_Y, 0.0),
-            intensity: LIGHT_INTENSITY,
-            color: LIGHT_COLORS[i as usize % LIGHT_COLORS.len()],
-            range: ornis_core::units::Meters::new(LIGHT_RANGE),
-            shadow: ShadowCast::Disabled,
-        })
-        .collect();
-    let config = probe_config();
-    let off = Renderer3D::new(&device, &config, 1);
-    let on = Renderer3D::new(&device, &config, 1);
-    on.set_clustered_lights(true);
-    let pixels_off = render_scene_pixels(&device, &queue, &off, &lights, FramePath::Legacy);
-    let pixels_on = render_scene_pixels(&device, &queue, &on, &lights, FramePath::Legacy);
-    assert_eq!(
-        off.light_upload_stats().dropped_lights,
-        0,
-        "the parity scene must fit the uniform window"
-    );
-    assert_eq!(on.cluster_light_stats().clustered, 0);
-    assert_eq!(pixels_off, pixels_on, "≤8 lights: bit-identical frames");
 }
 
 /// One packed assignment-gate record from the raw fields (#130): color

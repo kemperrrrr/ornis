@@ -135,6 +135,12 @@ impl ReadbackSequence {
         self.latest = seq;
         true
     }
+
+    /// Marks every readback armed so far as stale so late completions
+    /// cannot overwrite occupancy published after a clustering gap (#234).
+    fn invalidate(&mut self) {
+        self.latest = self.next;
+    }
 }
 
 /// The two-slot state machine of the readback, without GPU objects.
@@ -206,6 +212,11 @@ impl Slots {
         debug_assert!(matches!(self.slots[index], SlotState::Ready { .. }));
         self.slots[index] = SlotState::Free;
     }
+
+    /// Invalidates all readbacks armed so far (see [`ReadbackSequence::invalidate`]).
+    fn invalidate(&mut self) {
+        self.sequence.invalidate();
+    }
 }
 
 /// Owns the flag until the submit callback runs or the encoder drops it.
@@ -267,6 +278,17 @@ impl ClusterStatsReadback {
             .published
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drops stale published occupancy and invalidates in-flight readbacks
+    /// from before a zero-clustered-lights gap (#234).
+    pub(crate) fn reset_occupancy(&self) {
+        let mut slots = lock(&self.slots);
+        slots.invalidate();
+        *self
+            .published
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = ClusterOccupancy::default();
     }
 
     /// Records a copy of `grid` into a free slot and arms its map for the
@@ -584,6 +606,31 @@ mod tests {
         );
         // Slot 0 is the newer frame and published; slot 1 was dropped.
         assert_eq!(published, occupancy(1));
+    }
+
+    /// A pending readback from before a zero-clustered-lights gap is freed
+    /// without publishing stale occupancy when clustering resumes (#234).
+    #[test]
+    fn invalidated_pending_readback_does_not_publish_after_gap() {
+        let mut slots = Slots::default();
+        let (_a, stale_flag) = slots.arm().expect("pre-gap arm");
+        slots.invalidate();
+        stale_flag.store(MAP_OK, Ordering::Release);
+        let mut published = ClusterOccupancy::default();
+        reap_slots(&mut slots, |_| Some(occupancy(42)), &mut published);
+        assert_eq!(published, ClusterOccupancy::default());
+        assert!(
+            slots
+                .slots
+                .iter()
+                .all(|slot| matches!(slot, SlotState::Free)),
+            "stale slot must be freed"
+        );
+        slots.begin_cycle();
+        let (_b, fresh_flag) = slots.arm().expect("post-gap arm");
+        fresh_flag.store(MAP_OK, Ordering::Release);
+        reap_slots(&mut slots, |_| Some(occupancy(7)), &mut published);
+        assert_eq!(published, occupancy(7));
     }
 
     /// One readback per frame: a second dispatch of the same frame skips.

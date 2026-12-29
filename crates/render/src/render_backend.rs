@@ -54,11 +54,11 @@ pub struct RenderBackendConfig {
     /// [`crate::renderer::Renderer3D::set_occlusion_culling`]; takes effect
     /// only with [`Self::indirect_draw`]. `false` by default.
     pub occlusion_culling: bool,
-    /// Opt-in clustered point/spot lighting (#130): point/spot lights
-    /// beyond the uniform window
-    /// ([`crate::renderer::MAX_LIGHTS`]) reach pixels through a
-    /// per-cluster GPU assignment instead of being dropped;
-    /// `false` (default) keeps every frame bit-identical to the legacy
+    /// Clustered point/spot lighting (#130): point/spot lights beyond the
+    /// uniform window ([`crate::renderer::MAX_LIGHTS`]) reach pixels
+    /// through a per-cluster GPU assignment instead of being dropped.
+    /// `true` by default (#234); frames with no clustered lights skip the
+    /// assignment compute pass and stay bit-identical to the legacy
     /// uniform window.
     pub clustered_lights: bool,
     /// CPU culling of the shared instance batch (#337), applied through
@@ -305,7 +305,7 @@ impl Default for RenderBackendConfig {
             max_materials: 64,
             indirect_draw: false,
             occlusion_culling: false,
-            clustered_lights: false,
+            clustered_lights: true,
             frame_culling: FrameCulling::default(),
             detail_culling: DetailCulling::OFF,
             material_anisotropy: AnisotropyLevel::DEFAULT,
