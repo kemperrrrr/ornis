@@ -8,6 +8,9 @@ name: Lock bump (temporary)
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/lock-bump.yml
 
 permissions:
   contents: write
