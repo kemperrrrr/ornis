@@ -51,7 +51,7 @@ $$\tau = \rho_0 \cdot d \cdot e^{\max(u_0, u_1)} \cdot \frac{1 - e^{-\Delta}}{\D
 
 ```bash
 ORNIS_REQUIRE_GPU=1 ORNIS_FOG_BENCH_ITERS=60 ORNIS_FOG_BENCH_SIZE=1024 \
-  cargo test --release -p ornis-render-tests --test gpu -- height_fog::fog_pass_ab_cost --nocapture --test-threads=1
+  cargo test --release -p ornis-render-tests --test gpu -- height_fog_bench::fog_pass_ab_cost --nocapture --test-threads=1
 ```
 
 ## Оставлено на фазу 2
