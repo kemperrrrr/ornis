@@ -102,6 +102,7 @@ use self::materials::MaterialKey;
 use self::materials::deduped_material_index;
 use self::skinning::bind_pose_entry;
 mod ik;
+mod ik_reuse;
 use self::ik::gpu_ik_entry;
 use self::skinning::gpu_joint_palette;
 use self::skinning::palette_ready;
@@ -1378,32 +1379,37 @@ fn extract_with_stats(
         &pending_attaches,
     );
     extracted.sample = ornis_animation::pack_sample_scene(store);
-    for slice in &extracted.sample.slices {
-        let mut shared = None;
-        for mesh in &extracted.custom_meshes {
-            if mesh
-                .ik
-                .as_ref()
-                .is_some_and(|entry| entry.root == slice.root)
-            {
-                shared = mesh.ik.clone();
-                break;
-            }
-        }
-        let Some(shared) = shared else {
-            continue;
-        };
-        let mut entry = (*shared).clone();
-        entry.sample_from_gpu = true;
-        entry.sample_joint_offset = slice.joint_offset;
-        let shared = crate::ik::Shared::new(entry);
-        for mesh in &mut extracted.custom_meshes {
-            if mesh.ik.as_ref().is_some_and(|ik| ik.root == slice.root) {
-                mesh.ik = Some(crate::ik::Shared::clone(&shared));
-            }
+    mark_sampled_ik_roots(&mut extracted);
+    end_frame(extracted, stats, geometry)
+}
+
+/// Marks every IK root that the sample scene packed this frame.
+///
+/// The lookup is by root, so a crowd of thousands of meshes stays linear in
+/// the mesh count. A root whose meshes share one entry is marked in place.
+fn mark_sampled_ik_roots(extracted: &mut FrameUpload) {
+    let mut meshes_of: std::collections::HashMap<Entity, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, mesh) in extracted.custom_meshes.iter().enumerate() {
+        if let Some(entry) = mesh.ik.as_ref() {
+            meshes_of.entry(entry.root).or_default().push(index);
         }
     }
-    end_frame(extracted, stats, geometry)
+    for slice in &extracted.sample.slices {
+        let Some(indices) = meshes_of.get(&slice.root) else {
+            continue;
+        };
+        let Some(shared) = extracted.custom_meshes[indices[0]].ik.as_mut() else {
+            continue;
+        };
+        let entry = crate::ik::Shared::make_mut(shared);
+        entry.sample_from_gpu = true;
+        entry.sample_joint_offset = slice.joint_offset;
+        let marked = crate::ik::Shared::clone(shared);
+        for &index in indices.iter().skip(1) {
+            extracted.custom_meshes[index].ik = Some(crate::ik::Shared::clone(&marked));
+        }
+    }
 }
 
 /// Appends the attached objects' records to every admitted GPU-IK entry and

@@ -57,11 +57,6 @@ use crate::mesh::LodLevel;
 use crate::morph::VERTEX_WORDS;
 use crate::skinning::PALETTE_BYTE_SIZE;
 
-/// Bytes of one pre-IK local (`IkJointLocal`, 12 words).
-const LOCAL_BYTES: u64 = ornis_animation::SAMPLE_JOINT_WORDS as u64 * WORD_BYTES;
-/// Bytes per storage word.
-const WORD_BYTES: u64 = 4;
-
 /// Triangles below which a custom draw is not culled: a dispatch per tiny
 /// mesh costs more than its triangles.
 pub const MIN_CULLED_TRIANGLES: u32 = 256;
@@ -529,8 +524,7 @@ impl Renderer3D {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = buffers;
     }
 
-    /// Records the clip sample pass and copies its locals into each IK
-    /// root that opted into GPU sample.
+    /// Records the clip sample pass and copies its locals into the IK crowd.
     fn render_sample_prepass(
         &self,
         device: &wgpu::Device,
@@ -552,39 +546,21 @@ impl Renderer3D {
             .clone()
     }
 
-    /// Copies each admitted root's GPU locals into the matching IK draw.
+    /// Copies the sample locals of the whole scene into the shared IK locals.
     fn copy_sample_locals(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        customs: &[CustomGbufferDraw<'_>],
+        _customs: &[CustomGbufferDraw<'_>],
         buffers: &crate::sample::SampleBuffers,
     ) {
-        let draws = Self::ik_draws(customs);
-        for slice in &buffers.slices {
-            Self::copy_one_sample_slice(encoder, &draws, buffers, slice);
+        let crowd = self
+            .ik_buffer_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .crowd();
+        if let Some(crowd) = crowd {
+            crowd.copy_sample_locals(encoder, &buffers.locals);
         }
-    }
-
-    /// Copies one root's locals when its IK draw reads the GPU sample.
-    fn copy_one_sample_slice(
-        encoder: &mut wgpu::CommandEncoder,
-        draws: &[&crate::ik::IkDraw],
-        buffers: &crate::sample::SampleBuffers,
-        slice: &ornis_animation::SampleRootSlice,
-    ) {
-        let Some(draw) = draws
-            .iter()
-            .find(|draw| draw.sample_from_gpu && draw.root == slice.root)
-        else {
-            return;
-        };
-        encoder.copy_buffer_to_buffer(
-            &buffers.locals,
-            u64::from(slice.joint_offset) * LOCAL_BYTES,
-            draw.buffers.locals(),
-            0,
-            u64::from(slice.joints) * LOCAL_BYTES,
-        );
     }
 
     /// Records every entry's IK compute pre-pass into `encoder` (issue
@@ -632,17 +608,41 @@ impl Renderer3D {
         // ragdoll chain runs on the device first copies its pose GPU→GPU
         // into the side-data region, so the solve blends it without a CPU
         // round-trip.
-        for ik in &draws {
+        self.record_staged_ik(device, encoder, &draws, &palette, &per_object);
+        self.record_solved_history(device, encoder, &draws, &palette, &per_object, role);
+    }
+
+    /// Records the crowd solve when this frame uploaded one, otherwise the
+    /// per-draw solve and attach passes used by the single-draw tests.
+    fn record_staged_ik(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        draws: &[&crate::ik::IkDraw],
+        palette: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
+    ) {
+        let crowd = self
+            .ik_buffer_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .crowd();
+        if let Some(crowd) = crowd {
+            crowd.record_ragdoll(encoder);
+            self.ik_compute
+                .record_crowd(device, encoder, &crowd, palette, per_object);
+            return;
+        }
+        for ik in draws {
             ik.record_ragdoll_source(encoder);
         }
         self.ik_compute
-            .record_solves(device, encoder, &draws, &palette, &per_object);
+            .record_solves(device, encoder, draws, palette, per_object);
         // Compose the skinned attached objects' node deltas into their
         // palettes, after every solve (the target palette's root may be any
         // record of the dispatch). The normal matrix follows the patched skin.
         self.ik_compute
-            .record_attaches(device, encoder, &draws, &palette, &per_object);
-        self.record_solved_history(device, encoder, &draws, &palette, &per_object, role);
+            .record_attaches(device, encoder, draws, palette, per_object);
     }
 
     /// Pass 1: every history read, before any solve writes.

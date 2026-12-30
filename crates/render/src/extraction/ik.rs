@@ -86,6 +86,11 @@ pub(super) fn gpu_ik_entry(
     let plan = request.admit().ok()?;
     let stack = stack?;
     let pose = pose?;
+    if let Some(entry) =
+        super::ik_reuse::reuse_static(store, skin.skeleton, skeleton, stack, pose, ragdoll_gpu)
+    {
+        return Some(entry);
+    }
     let mut entry = crate::ik::IkEntry::default();
     pack_ik_joint_locals(&pose.locals, &mut entry.locals);
     pack_ik_skeleton(skeleton, &mut entry.skeleton).ok()?;
@@ -198,6 +203,7 @@ pub(super) fn gpu_ik_entry(
     entry.scratch_words = node_offset + entry.nodes.len() as u32;
     entry.root_count = 1;
     entry.root = skin.skeleton;
+    super::ik_reuse::remember(skin.skeleton, &entry);
     Some(entry)
 }
 

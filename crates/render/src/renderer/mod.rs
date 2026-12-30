@@ -44,6 +44,7 @@ mod frame_cull;
 mod gbuffer;
 mod ibl_bind;
 mod ies;
+mod ik_crowd;
 mod lights;
 mod mesh_cache;
 mod meshes;
