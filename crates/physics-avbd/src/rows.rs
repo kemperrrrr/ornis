@@ -1171,13 +1171,13 @@ fn append_corners_from_list(
         if fresh.len() >= MAX_POINTS {
             break;
         }
-        let (pa, pb) = if is_a {
-            (world, world + normal * (planes.plane_b - normal.dot(world)))
+        let (ra_l, rb_l) = if is_a {
+            let pb = world + normal * (planes.plane_b - normal.dot(world));
+            (corner, inv_b * (pb - b.position))
         } else {
-            (world + normal * (planes.plane_a - normal.dot(world)), world)
+            let pa = world + normal * (planes.plane_a - normal.dot(world));
+            (inv_a * (pa - a.position), corner)
         };
-        let ra_l = inv_a * (pa - a.position);
-        let rb_l = inv_b * (pb - b.position);
         if !fresh.iter().any(|(ea, eb)| {
             (ea - ra_l).length() < POINT_MATCH_DIST && (eb - rb_l).length() < POINT_MATCH_DIST
         }) {
