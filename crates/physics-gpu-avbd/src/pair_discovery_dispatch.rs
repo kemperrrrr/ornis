@@ -33,6 +33,7 @@ impl GpuPairDiscovery {
         pin_count: u32,
     ) -> Result<std::sync::MutexGuard<'_, PinEdgesState>, GpuPairDiscoveryError> {
         let mut state = self
+            .resources
             .pin_edges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -45,16 +46,16 @@ impl GpuPairDiscovery {
             )?;
             let buf = create_storage_buffer(&self.device, "physics_avbd_bp_pin_edges", bytes);
             let buffers = DiscoveryBuffers {
-                ro: &self.ro_buf,
-                rw: &self.rw_buf,
-                occupancy: &self.occupancy_buf,
-                grid: &self.grid_buf,
+                ro: &self.resources.ro_buf,
+                rw: &self.resources.rw_buf,
+                occupancy: &self.resources.occupancy_buf,
+                grid: &self.resources.grid_buf,
                 pin: &buf,
             };
             let bind_group = create_bind_group(
                 &self.device,
                 SHADER_ENTRIES[NARROW_PIPELINE_INDEX],
-                &self.narrow_bind_group_layout,
+                &self.resources.narrow_bind_group_layout,
                 &buffers,
                 &self.layout,
                 ENTRY_BINDINGS[NARROW_PIPELINE_INDEX],
@@ -66,37 +67,11 @@ impl GpuPairDiscovery {
         Ok(state)
     }
 
-    pub(super) fn validate_counts(
-        &self,
-        input: &GpuPairDiscoveryInput,
-    ) -> Result<(u32, u32), GpuPairDiscoveryError> {
-        let bodies =
-            u32::try_from(input.bodies.len()).map_err(|_| GpuPairDiscoveryError::Capacity {
-                resource: "body count",
-                needed: input.bodies.len() as u64,
-                capacity: self.max_bodies as u64,
-            })?;
-        if bodies > self.max_bodies {
-            return Err(GpuPairDiscoveryError::Capacity {
-                resource: "body count",
-                needed: bodies as u64,
-                capacity: self.max_bodies as u64,
-            });
-        }
-        let pin_count =
-            u32::try_from(input.pin_edges.len()).map_err(|_| GpuPairDiscoveryError::Capacity {
-                resource: "pin edge count",
-                needed: input.pin_edges.len() as u64,
-                capacity: u32::MAX as u64,
-            })?;
-        Ok((bodies, pin_count))
-    }
-
     pub(super) fn check_workgroup_limits(&self, bodies: u32) -> Result<(), GpuPairDiscoveryError> {
         let actual = self.device.limits().max_compute_workgroups_per_dimension;
         for required in [
             workgroups(bodies.max(1)),
-            workgroups(self.cells + COUNTER_HEADER),
+            workgroups(self.layout.cells + COUNTER_HEADER),
         ] {
             if required > actual {
                 return Err(GpuDispatchError::WorkgroupLimit { required, actual }.into());
@@ -111,11 +86,12 @@ impl GpuPairDiscovery {
     pub(super) fn discover_inner(
         &self,
         input: &GpuPairDiscoveryInput,
+        counts: (u32, u32),
     ) -> Result<GpuPairDiscoveryOutput, GpuPairDiscoveryError> {
-        let (bodies, pin_count) = self.validate_counts(input)?;
+        let (bodies, pin_count) = counts;
         self.check_workgroup_limits(bodies)?;
         let pin_state = self.ensure_pin_edges(pin_count)?;
-        let table_words = existing_table_words(input.existing.len(), self.capacity)?;
+        let table_words = existing_table_words(input.existing.len(), self.layout.capacity)?;
         let layout = &self.layout;
         let mut staging = self
             .staging
@@ -158,7 +134,7 @@ impl GpuPairDiscovery {
         // Grid descriptor from the same pass that stages the bodies: 3D
         // origin, cell width and per-axis cell counts. Every spatial query
         // (binning, candidate scan, narrowphase) stays on the device.
-        let max_cells = u64::from(self.cells);
+        let max_cells = u64::from(self.layout.cells);
         let min_width = (2.0f32 * max_reach + GEN_MARGIN).max(GEN_MARGIN);
         let origin_x = lo0 - max_reach - GEN_MARGIN;
         let origin_y = lo1 - max_reach - GEN_MARGIN;
@@ -207,17 +183,17 @@ impl GpuPairDiscovery {
         uniforms[P_ORIGIN_Y] = origin_y.to_bits();
         uniforms[P_ORIGIN_Z] = origin_z.to_bits();
         uniforms[P_CELL_WIDTH] = width.to_bits();
-        uniforms[P_CELLS] = self.cells;
-        uniforms[P_SLOT_CAP] = self.slot_cap;
+        uniforms[P_CELLS] = self.layout.cells;
+        uniforms[P_SLOT_CAP] = self.layout.slot_cap;
         uniforms[P_MAX_REACH] = max_reach.to_bits();
-        uniforms[P_DISCOVERED_CAP] = self.capacity;
+        uniforms[P_DISCOVERED_CAP] = self.layout.capacity;
         uniforms[P_DIM_X] = dim_x;
         uniforms[P_DIM_Y] = dim_y;
         uniforms[P_DIM_Z] = dim_z;
         staging.upload[..UNIFORM_WORDS as usize * 4]
             .copy_from_slice(bytemuck::cast_slice(&uniforms));
         self.queue
-            .write_buffer(&self.ro_buf, 0, &staging.upload[..bodies_end]);
+            .write_buffer(&self.resources.ro_buf, 0, &staging.upload[..bodies_end]);
         staging.pin_words.clear();
         staging
             .pin_words
@@ -240,7 +216,7 @@ impl GpuPairDiscovery {
             );
             pack_existing_table(&input.existing, table_words, existing_words)?;
             self.queue.write_buffer(
-                &self.ro_buf,
+                &self.resources.ro_buf,
                 layout.existing,
                 &staging.upload[existing_start..existing_start + existing_len],
             );
@@ -248,14 +224,14 @@ impl GpuPairDiscovery {
         }
 
         let body_groups = workgroups(bodies.max(1));
-        let clear_groups = workgroups(self.cells + COUNTER_HEADER);
+        let clear_groups = workgroups(self.layout.cells + COUNTER_HEADER);
         let record_bytes = DISCOVERED_WORDS as u64 * 4;
         // Size the readback window to the scene's observed density: the first
         // call over a scene reads up to two records per body, later calls
         // track the previous count plus headroom. A scene whose discoveries
         // outgrow the window takes the tail path below, which is correct for
         // any count and re-adapts the window on the next call.
-        let window = self.capacity.min(match staging.last_count {
+        let window = self.layout.capacity.min(match staging.last_count {
             None => bodies.saturating_mul(2).max(64),
             Some(last) => last.saturating_add((last / 4).max(64)).max(64),
         });
@@ -273,33 +249,33 @@ impl GpuPairDiscovery {
                 label: Some("physics_avbd_bp_pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines[0]);
-            pass.set_bind_group(0, &self.clear_group, &[]);
+            pass.set_pipeline(&self.resources.pipelines[0]);
+            pass.set_bind_group(0, &self.resources.clear_group, &[]);
             pass.dispatch_workgroups(clear_groups, 1, 1);
-            pass.set_pipeline(&self.pipelines[1]);
-            pass.set_bind_group(0, &self.insert_group, &[]);
+            pass.set_pipeline(&self.resources.pipelines[1]);
+            pass.set_bind_group(0, &self.resources.insert_group, &[]);
             pass.dispatch_workgroups(body_groups, 1, 1);
-            pass.set_pipeline(&self.pipelines[NARROW_PIPELINE_INDEX]);
+            pass.set_pipeline(&self.resources.pipelines[NARROW_PIPELINE_INDEX]);
             pass.set_bind_group(0, &pin_state.bind_group, &[]);
             pass.dispatch_workgroups(body_groups, 1, 1);
         }
         encoder.copy_buffer_to_buffer(
-            &self.rw_buf,
+            &self.resources.rw_buf,
             layout.discovered,
-            &self.readback,
+            &self.resources.readback,
             0,
             window_bytes,
         );
         encoder.copy_buffer_to_buffer(
-            &self.rw_buf,
+            &self.resources.rw_buf,
             layout.counters,
-            &self.readback,
+            &self.resources.readback,
             readback_counters,
             COUNTER_HEADER as u64 * 4,
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let mapped_view = self.readback.slice(..tail_offset);
+        let mapped_view = self.resources.readback.slice(..tail_offset);
         await_map(&self.device, &mapped_view)?;
         let (mut out, count, candidate_count, overflow) = {
             let mapped = mapped_view
@@ -310,23 +286,23 @@ impl GpuPairDiscovery {
             let count = counters[COUNTER_DISCOVERED as usize];
             let candidate_count = counters[COUNTER_CANDIDATES as usize];
             let overflow = counters[COUNTER_OVERFLOW as usize];
-            let mut out = Vec::with_capacity(count.min(self.capacity) as usize);
+            let mut out = Vec::with_capacity(count.min(self.layout.capacity) as usize);
             if overflow == 0 && count <= window {
                 let records: &[f32] = bytemuck::cast_slice(&mapped[..split]);
                 decode_sorted(records, 0, count as usize, &mut out);
             }
             (out, count, candidate_count, overflow)
         };
-        self.readback.unmap();
-        staging.last_count = Some(count.min(self.capacity));
+        self.resources.readback.unmap();
+        staging.last_count = Some(count.min(self.layout.capacity));
         if overflow != 0 {
             return Err(GpuPairDiscoveryError::Overflow {
                 candidates: candidate_count,
                 discovered: count,
-                capacity: self.capacity,
+                capacity: self.layout.capacity,
             });
         }
-        let count = count.min(self.capacity) as usize;
+        let count = count.min(self.layout.capacity) as usize;
         if count > window as usize {
             let tail = count - window as usize;
             let tail_bytes = tail as u64 * record_bytes;
@@ -336,14 +312,14 @@ impl GpuPairDiscovery {
                     label: Some("physics_avbd_bp_tail_encode"),
                 });
             encoder.copy_buffer_to_buffer(
-                &self.rw_buf,
+                &self.resources.rw_buf,
                 layout.discovered + window_bytes,
-                &self.readback,
+                &self.resources.readback,
                 tail_offset,
                 tail_bytes,
             );
             self.queue.submit(Some(encoder.finish()));
-            let all_view = self.readback.slice(..tail_offset + tail_bytes);
+            let all_view = self.resources.readback.slice(..tail_offset + tail_bytes);
             await_map(&self.device, &all_view)?;
             {
                 let mapped = all_view
@@ -361,7 +337,7 @@ impl GpuPairDiscovery {
                     out.push(decode_record(all, (key & 0xFFFF_FFFF) as usize));
                 }
             }
-            self.readback.unmap();
+            self.resources.readback.unmap();
         }
         Ok(GpuPairDiscoveryOutput {
             pairs: out,

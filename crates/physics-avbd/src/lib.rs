@@ -144,7 +144,9 @@ mod rows;
 mod sleep;
 
 #[cfg(feature = "gpu")]
-pub use gpu_pairs::GpuPairFallbackReason;
+pub use gpu_pairs::{
+    GpuPairDiscoveryMode, GpuPairDiscoveryStats, GpuPairFallbackReason, PairDiscoveryChoice,
+};
 
 pub use deform::{ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc};
 use deform::{ContactCsr, SoftContact};
@@ -155,6 +157,7 @@ pub use parity::{ParityChannel, ParityError, ParityLimits, ParityViolation};
 mod gpu_tests {
     mod avbd_deform_tests;
     mod avbd_tests;
+    mod pair_discovery_adaptive_tests;
     mod pair_discovery_edge_tests;
     mod pair_discovery_tests;
 }
@@ -696,24 +699,10 @@ pub struct AvbdEngine {
     /// through [`AvbdEngine::set_gpu_profile`]. Never a physics input.
     #[cfg(feature = "gpu")]
     gpu_profile: Option<ornis_physics_gpu_avbd::GpuStepProfile>,
-    /// Opt-in device-side broadphase/narrowphase pair generator
-    /// ([`AvbdEngine::set_gpu_pair_discovery`]); default off.
+    /// Opt-in device-side broadphase/narrowphase pair generator, its
+    /// diagnostics and adaptive path selection; default off.
     #[cfg(feature = "gpu")]
-    gpu_pair_discovery: Option<std::sync::Arc<ornis_physics_gpu_avbd::GpuPairDiscovery>>,
-    /// Completed steps where an attached device pair generator declined work.
-    #[cfg(feature = "gpu")]
-    gpu_pair_fallback_steps: u64,
-    /// Completed steps where the device pair generator produced the pairs.
-    #[cfg(feature = "gpu")]
-    gpu_pair_device_steps: u64,
-    /// Last decline reason for device pair discovery.
-    #[cfg(feature = "gpu")]
-    gpu_pair_last_fallback_reason: Option<GpuPairFallbackReason>,
-    /// Broadphase candidates and discovered pairs from the last device pass.
-    #[cfg(feature = "gpu")]
-    gpu_pair_last_candidates: u64,
-    #[cfg(feature = "gpu")]
-    gpu_pair_last_discovered: u64,
+    gpu_pair_state: gpu_pairs::GpuPairState,
     /// Steps whose CPU sweep used the exhaustive O(n²) broadphase due to
     /// non-finite coordinates; always observable, even without `gpu`.
     cpu_exhaustive_broadphase_steps: u64,
@@ -2202,17 +2191,7 @@ impl AvbdEngine {
             #[cfg(feature = "gpu")]
             gpu_profile: None,
             #[cfg(feature = "gpu")]
-            gpu_pair_discovery: None,
-            #[cfg(feature = "gpu")]
-            gpu_pair_fallback_steps: 0,
-            #[cfg(feature = "gpu")]
-            gpu_pair_device_steps: 0,
-            #[cfg(feature = "gpu")]
-            gpu_pair_last_fallback_reason: None,
-            #[cfg(feature = "gpu")]
-            gpu_pair_last_candidates: 0,
-            #[cfg(feature = "gpu")]
-            gpu_pair_last_discovered: 0,
+            gpu_pair_state: gpu_pairs::GpuPairState::default(),
             cpu_exhaustive_broadphase_steps: 0,
         }
     }

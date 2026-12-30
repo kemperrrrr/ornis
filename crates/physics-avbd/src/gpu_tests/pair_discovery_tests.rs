@@ -178,10 +178,10 @@ fn non_finite_positions_fall_back_to_cpu_with_observable_counter() {
         Err(GpuPairFallbackReason::NonFinitePosition)
     );
     engine.step(1.0 / 60.0);
-    assert_eq!(engine.gpu_pair_fallback_steps(), 1);
-    assert_eq!(engine.gpu_pair_device_steps(), 0);
+    assert_eq!(engine.gpu_pair_stats().fallback_steps, 1);
+    assert_eq!(engine.gpu_pair_stats().device_steps, 0);
     assert_eq!(
-        engine.gpu_pair_last_fallback_reason(),
+        engine.gpu_pair_stats().last_fallback_reason,
         Some(GpuPairFallbackReason::NonFinitePosition)
     );
     assert_eq!(engine.cpu_exhaustive_broadphase_steps(), 1);
@@ -295,10 +295,14 @@ fn stacked_boxes_match_cpu_reference_over_180_steps() {
         assert_pair_parity(&mut gpu, &solver, &format!("stack step {step}"));
         assert_trajectory_parity(&cpu, &gpu, step, 3e-4);
     }
-    assert_eq!(gpu.gpu_pair_device_steps(), STEPS as u64);
-    assert_eq!(gpu.gpu_pair_fallback_steps(), 0);
-    assert_eq!(gpu.gpu_pair_last_fallback_reason(), None);
-    let (candidates, discovered) = gpu.gpu_pair_last_counts();
+    assert_eq!(gpu.gpu_pair_stats().device_steps, STEPS as u64);
+    assert_eq!(gpu.gpu_pair_stats().fallback_steps, 0);
+    assert_eq!(gpu.gpu_pair_stats().last_fallback_reason, None);
+    let crate::GpuPairDiscoveryStats {
+        last_candidates: candidates,
+        last_discovered: discovered,
+        ..
+    } = gpu.gpu_pair_stats();
     assert!(discovered > 0 && candidates >= discovered);
 }
 
@@ -322,8 +326,8 @@ fn mixed_scene_matches_cpu_reference_over_180_steps() {
         assert_trajectory_parity(&cpu, &gpu, step, 3e-4);
         assert_pair_parity(&mut gpu, &solver, &format!("mixed 180 step {step}"));
     }
-    assert_eq!(gpu.gpu_pair_device_steps(), STEPS as u64);
-    assert_eq!(gpu.gpu_pair_fallback_steps(), 0);
+    assert_eq!(gpu.gpu_pair_stats().device_steps, STEPS as u64);
+    assert_eq!(gpu.gpu_pair_stats().fallback_steps, 0);
 }
 
 /// Dense 3D lattice (`side` cells per axis at spacing 0.95): many bodies share
@@ -467,12 +471,18 @@ fn gpu_pair_discovery_ab_1k_4k_10k() {
                 gpu_full_times.push(start.elapsed().as_secs_f64() * 1000.0);
             }
             assert_eq!(
-                cpu.gpu_pair_fallback_steps(),
+                cpu.gpu_pair_stats().fallback_steps,
                 0,
                 "A/B {n} {label}: unexpected fallback ({:?})",
-                cpu.gpu_pair_last_fallback_reason()
+                cpu.gpu_pair_stats().last_fallback_reason
             );
             cpu.set_gpu_pair_discovery(None);
+            super::pair_discovery_adaptive_tests::measure_auto_pairs(
+                &mut cpu,
+                &solver,
+                (n, label, &contacts_cpu),
+                iterations,
+            );
             let mut gpu_discover_times = Vec::new();
             for _ in 0..iterations {
                 let start = Instant::now();
@@ -521,9 +531,9 @@ fn unsupported_shape_falls_back_to_cpu_with_observable_counter() {
         Err(GpuPairFallbackReason::UnsupportedShape)
     );
     engine.step(1.0 / 60.0);
-    assert_eq!(engine.gpu_pair_fallback_steps(), 1);
+    assert_eq!(engine.gpu_pair_stats().fallback_steps, 1);
     assert_eq!(
-        engine.gpu_pair_last_fallback_reason(),
+        engine.gpu_pair_stats().last_fallback_reason,
         Some(GpuPairFallbackReason::UnsupportedShape)
     );
     assert_eq!(engine.cpu_exhaustive_broadphase_steps(), 0);

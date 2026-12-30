@@ -208,8 +208,8 @@ fn pin_joints_suppress_contacts_and_exceed_max_bodies_without_fallback() {
         gpu.step(1.0 / 60.0);
         assert_trajectory_parity(&cpu, &gpu, step, 3e-4);
     }
-    assert_eq!(gpu.gpu_pair_device_steps(), 10);
-    assert_eq!(gpu.gpu_pair_fallback_steps(), 0);
+    assert_eq!(gpu.gpu_pair_stats().device_steps, 10);
+    assert_eq!(gpu.gpu_pair_stats().fallback_steps, 0);
 }
 
 /// Removing a body mid-simulation (swap-remove reordering stored pair endpoints)
@@ -262,8 +262,8 @@ fn remove_body_preserves_device_discovery_parity() {
         assert_pair_parity(&mut gpu, &solver, &format!("post-remove step {step}"));
         assert_trajectory_parity(&cpu, &gpu, step, 3e-4);
     }
-    assert_eq!(gpu.gpu_pair_device_steps(), 30);
-    assert_eq!(gpu.gpu_pair_fallback_steps(), 0);
+    assert_eq!(gpu.gpu_pair_stats().device_steps, 30);
+    assert_eq!(gpu.gpu_pair_stats().fallback_steps, 0);
 }
 
 /// Packing more than `DEFAULT_SLOT_CAP` (16) bodies into a single spatial grid
@@ -302,10 +302,10 @@ fn dense_cell_overflow_falls_back_with_observable_counter() {
 
     cpu.step(1.0 / 60.0);
     gpu.step(1.0 / 60.0);
-    assert_eq!(gpu.gpu_pair_device_steps(), 0);
-    assert_eq!(gpu.gpu_pair_fallback_steps(), 1);
+    assert_eq!(gpu.gpu_pair_stats().device_steps, 0);
+    assert_eq!(gpu.gpu_pair_stats().fallback_steps, 1);
     assert_eq!(
-        gpu.gpu_pair_last_fallback_reason(),
+        gpu.gpu_pair_stats().last_fallback_reason,
         Some(GpuPairFallbackReason::Overflow)
     );
     assert_trajectory_parity(&cpu, &gpu, 0, 1e-7);
@@ -401,8 +401,12 @@ fn readback_tail_path_matches_cpu_reference() {
         let mut cpu = engine.clone();
         cpu.step(1.0 / 60.0);
         gpu.step(1.0 / 60.0);
-        assert_eq!(gpu.gpu_pair_device_steps(), 1, "{label}: device step");
-        assert_eq!(gpu.gpu_pair_fallback_steps(), 0, "{label}: no fallback");
+        assert_eq!(gpu.gpu_pair_stats().device_steps, 1, "{label}: device step");
+        assert_eq!(
+            gpu.gpu_pair_stats().fallback_steps,
+            0,
+            "{label}: no fallback"
+        );
         assert_trajectory_parity(&cpu, &gpu, 0, 3e-4);
     }
 }
@@ -441,8 +445,8 @@ fn device_discoveries_keep_canonical_order_through_merge() {
         }
         cpu.step(1.0 / 60.0);
         gpu.step(1.0 / 60.0);
-        assert_eq!(gpu.gpu_pair_device_steps(), step as u64 + 1);
-        assert_eq!(gpu.gpu_pair_fallback_steps(), 0);
+        assert_eq!(gpu.gpu_pair_stats().device_steps, step as u64 + 1);
+        assert_eq!(gpu.gpu_pair_stats().fallback_steps, 0);
         let order_cpu: Vec<(usize, usize)> = cpu.pairs.iter().map(|p| (p.a, p.b)).collect();
         let order_gpu: Vec<(usize, usize)> = gpu.pairs.iter().map(|p| (p.a, p.b)).collect();
         assert!(!order_cpu.is_empty(), "step {step}: stored pairs expected");
