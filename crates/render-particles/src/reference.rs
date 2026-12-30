@@ -1,5 +1,5 @@
 // qual:allow(srp, file_length=745) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
-// qual:allow(srp, max_independent_clusters=4) reason: "the field math, the bounce, the facing normal and the trail ring are independent helpers of one reference"
+// qual:allow(srp, max_independent_clusters=3) reason: "the field math, the bounce, the facing normal and the trail ring are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
 //! A plain Rust mirror of the shader arithmetic with the same shared constants

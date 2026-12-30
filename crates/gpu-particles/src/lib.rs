@@ -348,9 +348,8 @@ pub struct StepDesc {
     /// Force field evaluated at the particle position.
     pub field: crate::simulate::FieldDesc,
     /// Fractional part, in `0..1`, of the evolution shift `evolution · time`,
-    /// where `time` is the simulation time at the start of this step. The
-    /// whole lattice cells are in [`crate::simulate::FieldDesc::evolution_cell`].
-    /// Every particle of the step sees the same field.
+    /// where `time` is the simulation time at the start of this step; whole cells
+    /// are in [`crate::simulate::FieldDesc::evolution_cell`]. Shared by all particles.
     pub evolution_fraction: f32,
     /// Camera eye, for the sort key.
     pub camera: Vec3,

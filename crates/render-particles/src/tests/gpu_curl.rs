@@ -212,22 +212,25 @@ fn gpu_curl_noise_is_deterministic_and_follows_the_simulation_clock() {
     );
 }
 
-/// Runs a burst of particles from simulation time `start` on the GPU and
+/// Late simulation start, beyond `2^17` seconds.
+const LATE_START: f64 = 131_072.375;
+/// Number of frames simulated by the late parity test.
+const LATE_FRAMES: u32 = 12;
+
+/// Runs a burst of particles from a late simulation time on the GPU and
 /// returns their positions sorted by birth.
 fn late_gpu_run(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     placed: &crate::EmitterInstance,
     settings: ParticleSettings,
-    start: f64,
-    frames: u32,
 ) -> Vec<Vec3> {
     let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(device);
     let (_depth, depth_view) = depth_texture(device);
     let mut state = ParticleState::default();
-    state.start_clock_at(start);
-    for _ in 0..frames {
+    crate::gpu::start_clock_at(&mut state, LATE_START);
+    for _ in 0..LATE_FRAMES {
         state.update(std::slice::from_ref(placed), settings);
         super::submit_frame(
             device,
@@ -269,7 +272,6 @@ fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
     };
     let placed = instance(emitter);
     let camera = particle_camera(&camera_uniform());
-    let frames = 12;
     for evolution in [0.75_f32, -0.9] {
         let settings = ParticleSettings {
             dt: 1.0 / 60.0,
@@ -283,9 +285,10 @@ fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
             },
             ..Default::default()
         };
-        let start = 131_072.375;
-        let actual = late_gpu_run(&device, &queue, &placed, settings, start, frames);
-        let again = late_gpu_run(&device, &queue, &placed, settings, start, frames);
+        let start = LATE_START;
+        let frames = LATE_FRAMES;
+        let actual = late_gpu_run(&device, &queue, &placed, settings);
+        let again = late_gpu_run(&device, &queue, &placed, settings);
         assert_eq!(actual, again, "late run is deterministic");
 
         let clean = placed.emitter.sanitized();
@@ -301,7 +304,7 @@ fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
         let mut runtime = crate::EmitterRuntime::default();
         let mut expected: Vec<crate::reference::SimParticle> = Vec::new();
         let mut time = start;
-        for _ in 0..frames {
+        for _ in 0..LATE_FRAMES {
             for particle in &mut expected {
                 crate::reference::integrate_at_time(particle, &env, time);
             }
