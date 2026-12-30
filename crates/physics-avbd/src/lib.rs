@@ -155,6 +155,7 @@ pub use parity::{ParityChannel, ParityError, ParityLimits, ParityViolation};
 mod gpu_tests {
     mod avbd_deform_tests;
     mod avbd_tests;
+    mod pair_discovery_edge_tests;
     mod pair_discovery_tests;
 }
 #[cfg(test)]
@@ -1742,12 +1743,7 @@ impl AvbdEngine {
         self.begin_deformables_and_soft_contacts();
         let gear_phase_on_device = self.run_solver_iterations();
         let pose_projected = self.project_sixdof_swing_locks();
-        if !gear_phase_on_device || pose_projected {
-            // CPU steps (and a device step whose final poses were touched by
-            // the host-side SixDof projection) advance the phase memory here,
-            // so the next step starts from the final poses of this one.
-            self.update_gear_mem();
-        }
+        self.maybe_update_gear_mem(gear_phase_on_device, pose_projected);
         self.finalize_bdf1_velocities();
         self.update_sleep_bookkeeping();
         self.finalize_step_events(emit, event_start, ccd_hits, trigger_now);
@@ -3333,33 +3329,50 @@ impl AvbdEngine {
     /// CPU-only `step`, ignoring any attached GPU dispatch. Used as the
     /// non-recursive core `step` runs today, and as the explicit reference
     /// kernel; **not** a GPU fallback in GPU-only mode.
+    fn maybe_update_gear_mem(&mut self, gear_phase_on_device: bool, pose_projected: bool) {
+        if !gear_phase_on_device || pose_projected {
+            // CPU steps (and a device step whose final poses were touched by
+            // the host-side SixDof projection) advance the phase memory here,
+            // so the next step starts from the final poses of this one.
+            self.update_gear_mem();
+        }
+    }
+
     pub fn step_cpu(&mut self, dt: f32) {
         let count = compute_substep_count(&mut self.time_debt, dt);
-        if count == 0 {
-            return;
-        }
         self.run_substeps(count);
     }
 
     fn run_substeps(&mut self, count: usize) {
+        let fell_back = (0..count).fold(false, |acc, idx| {
+            acc | self.run_one_substep(idx + 1 == count)
+        });
+        self.record_gpu_step_fallback(fell_back);
+    }
+
+    fn run_one_substep(&mut self, last: bool) -> bool {
         #[cfg(feature = "gpu")]
-        let mut fell_back = false;
-        for idx in 0..count {
-            let last = idx + 1 == count;
-            #[cfg(feature = "gpu")]
-            {
-                self.gpu_step_fell_back = false;
-            }
-            self.step_inner(last);
-            #[cfg(feature = "gpu")]
-            {
-                fell_back |= self.gpu_step_fell_back;
-            }
+        {
+            self.gpu_step_fell_back = false;
         }
+        self.step_inner(last);
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_step_fell_back
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
+    fn record_gpu_step_fallback(&mut self, fell_back: bool) {
         #[cfg(feature = "gpu")]
         if fell_back {
             self.gpu_fallback_steps += 1;
         }
+        #[cfg(not(feature = "gpu"))]
+        let _ = fell_back;
     }
 
     fn push_joint(&mut self, joint: AvbdJoint) -> JointHandle {
