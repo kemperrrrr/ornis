@@ -87,6 +87,7 @@ pub use math::{
     clamp_psd_2, det_3, frobenius_sq, identity_3, invert_3, mat_mul_3, psd_project_3, transpose_3,
 };
 pub mod aba;
+pub mod broadphase;
 
 /// Body count uniform: the count and three pad words.
 pub struct BodyCount;
