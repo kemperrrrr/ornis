@@ -1,28 +1,25 @@
-// qual:allow(srp, file_length=672) reason: "one host dispatcher: allocation, staging, pipeline encoding and readback share the same buffer capacities and ABI"
-//! Host dispatcher for the device-side AVBD broadphase/narrowphase pair
-//! generation (`ornis-gpu-avbd::broadphase`).
-//!
-//! One [`GpuPairDiscovery::discover`] call stages the body/bounds/pin/existing
-//! pair records, encodes the entire grid → candidate → narrowphase → canonical
-//! sort pipeline in one command buffer, and reads back only the compacted
-//! discovered pair list. No host-side broadphase or narrowphase work runs for
-//! supported scenes; overflow is reported as a typed error so the engine can
-//! fall back to the CPU reference with an observable counter.
+//! Public input/output/error types and bind-group metadata of the device pair
+//! discovery dispatcher.
 
 use glam::Vec3;
 use ornis_gpu_avbd::broadphase as shader;
 use ornis_gpu_avbd::broadphase::BODY_WORDS;
+use ornis_gpu_avbd::broadphase::MAX_POINTS;
 
 use crate::runtime::GpuDispatchError;
 
-/// Word count of a uniform block (8 `u32`).
-pub(super) const UNIFORM_WORDS: u32 = 8;
-/// Workgroup size of all broadphase kernels except `init`.
+/// Word count of a uniform block (16 `u32`).
+pub(super) const UNIFORM_WORDS: u32 = 16;
+/// Workgroup size of the broadphase kernels.
 pub(super) const WORKGROUP: u32 = 64;
 /// Boolean marker staged as a normal float with odd low mantissa bit.
 const FLAG_TRUE: f32 = f32::from_bits(0x3F80_0001);
 /// Maximum number of linear probes in the existing-pair hash table.
 pub(super) const EXISTING_PROBES: usize = 8;
+/// Hash-table slots reserved per staged existing pair: the table is a power
+/// of two at least `EXISTING_PROBES` times the pair count, so the existing
+/// section holds one slot per probe of every discovered-pair slot.
+pub(super) const EXISTING_SLOTS_PER_PAIR: u32 = EXISTING_PROBES as u32;
 
 /// Failure returned by [`GpuPairDiscovery::discover`].
 #[derive(Debug, Clone, thiserror::Error)]
@@ -36,7 +33,7 @@ pub enum GpuPairDiscoveryError {
         "GPU pair discovery overflow: {candidates} candidates, {discovered} discoveries, capacity {capacity}"
     )]
     Overflow {
-        /// Candidates emitted before overflow.
+        /// Candidates examined before overflow.
         candidates: u32,
         /// Discoveries compacted before overflow.
         discovered: u32,
@@ -52,12 +49,6 @@ pub enum GpuPairDiscoveryError {
         needed: u64,
         /// Allocated size.
         capacity: u64,
-    },
-    /// The sorted key buffer contained a sentinel inside the live prefix.
-    #[error("sorted discovery slot {slot} has sentinel key")]
-    MalformedSortKey {
-        /// Sorted slot index.
-        slot: u32,
     },
 }
 
@@ -93,9 +84,9 @@ pub struct GpuPairBody {
 }
 
 impl GpuPairBody {
-    /// Pack into the 24-word device layout asserted against the shader.
-    pub fn to_words(&self) -> [f32; BODY_WORDS as usize] {
-        let mut words = [0.0f32; BODY_WORDS as usize];
+    /// Write the 24-word device layout asserted against the shader straight
+    /// into `words`.
+    pub fn write_words(&self, words: &mut [f32; BODY_WORDS as usize]) {
         words[shader::BODY_POS as usize..shader::BODY_POS as usize + 3]
             .copy_from_slice(&self.position.to_array());
         words[shader::BODY_RADIUS as usize] = self.bound_radius;
@@ -117,7 +108,6 @@ impl GpuPairBody {
         } else {
             0.0
         };
-        words
     }
 }
 
@@ -138,7 +128,8 @@ pub struct GpuExistingPair {
 pub struct GpuPairDiscoveryInput {
     /// Staged body records, index-aligned with engine handles.
     pub bodies: Vec<GpuPairBody>,
-    /// Canonical `(a, b)` pin-joint edges to exclude from contact pairs.
+    /// Canonical `(a, b)` pin-joint edges to exclude from contact pairs,
+    /// sorted by `(a, b)`.
     pub pin_edges: Vec<(u32, u32)>,
     /// Existing persistent pairs in stored endpoint order.
     pub existing: Vec<GpuExistingPair>,
@@ -149,8 +140,48 @@ pub struct GpuPairDiscoveryInput {
 pub struct GpuPairDiscoveryOutput {
     /// Canonical discovered pairs.
     pub pairs: Vec<GpuDiscoveredPair>,
-    /// Candidate pairs emitted by the broadphase before narrowphase.
+    /// Candidate pairs examined by the fused scan before narrowphase.
     pub candidates: u32,
+}
+
+/// Inline contact levers of one discovered pair, capped at [`MAX_POINTS`].
+///
+/// Derefs to the populated prefix of the inline array, so `len()`/`iter()`/
+/// slicing work like a `Vec` without one heap allocation per pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuContactPoints {
+    points: [(Vec3, Vec3); MAX_POINTS as usize],
+    len: u8,
+}
+
+impl GpuContactPoints {
+    pub(super) fn new() -> Self {
+        Self {
+            points: [(Vec3::ZERO, Vec3::ZERO); MAX_POINTS as usize],
+            len: 0,
+        }
+    }
+
+    /// Contact levers `(ra_local, rb_local)` actually produced.
+    pub fn as_slice(&self) -> &[(Vec3, Vec3)] {
+        &self.points[..self.len as usize]
+    }
+
+    pub(super) fn push(&mut self, ra: Vec3, rb: Vec3) {
+        let index = self.len as usize;
+        if index < MAX_POINTS as usize {
+            self.points[index] = (ra, rb);
+            self.len += 1;
+        }
+    }
+}
+
+impl std::ops::Deref for GpuContactPoints {
+    type Target = [(Vec3, Vec3)];
+
+    fn deref(&self) -> &[(Vec3, Vec3)] {
+        self.as_slice()
+    }
 }
 
 /// One canonical discovered pair returned by the device narrowphase.
@@ -175,7 +206,7 @@ pub struct GpuDiscoveredPair {
     /// Signed separation distance (negative on penetration).
     pub signed: f32,
     /// Local contact levers `(ra_local, rb_local)`.
-    pub points: Vec<(Vec3, Vec3)>,
+    pub points: GpuContactPoints,
 }
 
 pub(super) fn next_power_of_two(n: u32) -> u32 {
@@ -196,18 +227,16 @@ pub(super) fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLay
 }
 
 /// `(binding, read_only)` of each generated WGSL entry, in pipeline order.
-pub(super) const ENTRY_BINDINGS: [&[(u32, bool)]; 6] = [
-    &[(1, false), (2, true)],                        // init
-    &[(1, false), (2, true), (3, false)],            // insert
-    &[(1, false), (2, true), (3, true), (4, false)], // candidates
+pub(super) const ENTRY_BINDINGS: [&[(u32, bool)]; 3] = [
+    &[(1, false), (7, false)],                        // clear
+    &[(1, false), (2, true), (3, false), (7, false)], // insert
     &[
         (1, false),
         (2, true),
+        (3, true),
         (4, true),
         (5, true),
-        (6, true),
-        (7, false),
+        (6, false),
+        (7, true),
     ], // narrow
-    &[(1, false), (4, false), (7, true)],            // sort_init
-    &[(4, false)],                                   // sort
 ];

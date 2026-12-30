@@ -21,7 +21,7 @@ pub(super) fn sat_axis(
     bb2: [f32; 3],
     ha: [f32; 3],
     hb: [f32; 3],
-    out: &Storage<f32, 0, 7, ReadWrite>,
+    out: &Storage<f32, 0, 6, ReadWrite>,
     base: u32,
 ) {
     let ea =
@@ -43,7 +43,7 @@ pub(super) fn sat_axis(
 #[allow(clippy::too_many_arguments)]
 // qual:allow(complexity, magic_numbers) reason: "candidate axis indices and record offsets of the SAT query"
 pub(super) fn separating_axis(
-    out: &Storage<f32, 0, 7, ReadWrite>,
+    out: &Storage<f32, 0, 6, ReadWrite>,
     base: u32,
     a_pos: [f32; 3],
     a_rot: [f32; 4],
@@ -126,7 +126,7 @@ pub(super) fn support_face(
 /// aliases SROA locals of separate inlined copies.
 // qual:allow(complexity, magic_numbers) reason: "witness record offsets of the box-box distance query"
 pub(super) fn box_box(
-    out: &Storage<f32, 0, 7, ReadWrite>,
+    out: &Storage<f32, 0, 6, ReadWrite>,
     base: u32,
     gap: f32,
     normal: [f32; 3],

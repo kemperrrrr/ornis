@@ -34,7 +34,7 @@ pub(super) fn support_plane(
 #[inline(always)]
 // qual:allow(complexity, magic_numbers) reason: "manifold slot cap and lever word stride of the contact record"
 pub(super) fn push_point(
-    out: &Storage<f32, 0, 7, ReadWrite>,
+    out: &Storage<f32, 0, 6, ReadWrite>,
     base: u32,
     ra_l: [f32; 3],
     rb_l: [f32; 3],
@@ -81,7 +81,7 @@ pub(super) fn push_point(
 #[allow(clippy::too_many_arguments)]
 // qual:allow(complexity, magic_numbers) reason: "corner loop bound and lever word stride of the contact patch"
 pub(super) fn append_corners(
-    out: &Storage<f32, 0, 7, ReadWrite>,
+    out: &Storage<f32, 0, 6, ReadWrite>,
     base: u32,
     pos_a: [f32; 3],
     rot_a: [f32; 4],
@@ -152,7 +152,7 @@ pub(super) fn append_corners(
 #[inline(always)]
 // qual:allow(complexity, magic_numbers) reason: "contact patch bounds and lever word stride of the manifold expansion"
 pub(super) fn expand_contact_points(
-    out: &Storage<f32, 0, 7, ReadWrite>,
+    out: &Storage<f32, 0, 6, ReadWrite>,
     base: u32,
     pos_a: [f32; 3],
     rot_a: [f32; 4],
