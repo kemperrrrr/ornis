@@ -37,6 +37,9 @@ pub enum GpuPairFallbackReason {
     CapacityExceeded,
     /// A grid, candidate or discovery buffer overflowed.
     Overflow,
+    /// Device bitonic sort returned a sentinel or out-of-range origin inside
+    /// the live discovered prefix.
+    MalformedSortKey,
     /// Device command encoding, submission or readback failed.
     Dispatch,
 }
@@ -47,7 +50,7 @@ impl GpuPairFallbackReason {
             GpuPairDiscoveryError::Overflow { .. } => Self::Overflow,
             GpuPairDiscoveryError::Capacity { .. } => Self::CapacityExceeded,
             GpuPairDiscoveryError::Dispatch(_) => Self::Dispatch,
-            GpuPairDiscoveryError::MalformedSortKey { .. } => Self::Dispatch,
+            GpuPairDiscoveryError::MalformedSortKey { .. } => Self::MalformedSortKey,
         }
     }
 }
@@ -172,34 +175,44 @@ impl AvbdEngine {
         let Some(solver) = self.gpu_pair_discovery.clone() else {
             return self.generate_pairs();
         };
-        if let Err(reason) = self.gpu_pair_scene_supported() {
-            self.gpu_pair_last_fallback_reason = Some(reason);
-            self.gpu_pair_fallback_steps += 1;
-            return self.generate_pairs();
+        match self.try_discover_pairs_on_device(&solver) {
+            Ok(output) => self.commit_gpu_pair_output(output),
+            Err(reason) => self.fallback_gpu_pairs_to_cpu(reason),
         }
-        let input = match self.gpu_pair_stage_input() {
-            Ok(input) => input,
-            Err(reason) => {
-                self.gpu_pair_last_fallback_reason = Some(reason);
-                self.gpu_pair_fallback_steps += 1;
-                return self.generate_pairs();
-            }
-        };
-        match solver.discover(&input) {
-            Ok(output) => {
-                self.gpu_pair_last_fallback_reason = None;
-                self.gpu_pair_device_steps += 1;
-                self.gpu_pair_last_candidates = output.candidates as u64;
-                self.gpu_pair_last_discovered = output.pairs.len() as u64;
-                self.merge_gpu_discoveries(output.pairs)
-            }
-            Err(error) => {
-                self.gpu_pair_last_fallback_reason =
-                    Some(GpuPairFallbackReason::from_error(&error));
-                self.gpu_pair_fallback_steps += 1;
-                self.generate_pairs()
-            }
-        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn try_discover_pairs_on_device(
+        &self,
+        solver: &GpuPairDiscovery,
+    ) -> Result<ornis_physics_gpu_avbd::GpuPairDiscoveryOutput, GpuPairFallbackReason> {
+        self.gpu_pair_scene_supported()?;
+        let input = self.gpu_pair_stage_input()?;
+        solver
+            .discover(&input)
+            .map_err(|error| GpuPairFallbackReason::from_error(&error))
+    }
+
+    #[cfg(feature = "gpu")]
+    fn commit_gpu_pair_output(
+        &mut self,
+        output: ornis_physics_gpu_avbd::GpuPairDiscoveryOutput,
+    ) -> BTreeSet<(usize, usize)> {
+        self.gpu_pair_last_fallback_reason = None;
+        self.gpu_pair_device_steps += 1;
+        self.gpu_pair_last_candidates = output.candidates as u64;
+        self.gpu_pair_last_discovered = output.pairs.len() as u64;
+        self.merge_gpu_discoveries(output.pairs)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn fallback_gpu_pairs_to_cpu(
+        &mut self,
+        reason: GpuPairFallbackReason,
+    ) -> BTreeSet<(usize, usize)> {
+        self.gpu_pair_last_fallback_reason = Some(reason);
+        self.gpu_pair_fallback_steps += 1;
+        self.generate_pairs()
     }
 
     /// Pack body, pin-joint and existing-pair records for one device pass.
@@ -272,5 +285,39 @@ impl AvbdEngine {
         discovered.sort_by_key(|d| (d.ia, d.ib));
         let pair_index = self.pair_index();
         self.merge_discovered_pairs(discovered, &pair_index)
+    }
+}
+
+#[cfg(test)]
+mod fallback_reason_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_sort_key_maps_to_distinct_fallback_reason() {
+        let err = GpuPairDiscoveryError::MalformedSortKey { slot: 128 };
+        assert_eq!(
+            GpuPairFallbackReason::from_error(&err),
+            GpuPairFallbackReason::MalformedSortKey
+        );
+        assert_ne!(
+            GpuPairFallbackReason::from_error(&err),
+            GpuPairFallbackReason::Dispatch
+        );
+        assert_eq!(
+            GpuPairFallbackReason::from_error(&GpuPairDiscoveryError::Overflow {
+                candidates: 1,
+                discovered: 2,
+                capacity: 1,
+            }),
+            GpuPairFallbackReason::Overflow
+        );
+        assert_eq!(
+            GpuPairFallbackReason::from_error(&GpuPairDiscoveryError::Capacity {
+                resource: "test",
+                needed: 2,
+                capacity: 1,
+            }),
+            GpuPairFallbackReason::CapacityExceeded
+        );
     }
 }
