@@ -285,6 +285,7 @@ impl Renderer3D {
             color_grading_settings: std::sync::RwLock::new(
                 crate::color_grading::ColorGrading::default(),
             ),
+            screen_fade: std::sync::RwLock::new(crate::ScreenFade::OFF),
             auto_exposure: crate::auto_exposure::AutoExposure::new(device),
             exposure_mode: std::sync::RwLock::new(crate::auto_exposure::ExposureMode::default()),
             frame_dt_seconds: std::sync::RwLock::new(

@@ -20,6 +20,7 @@
 #![no_std]
 #![warn(missing_docs)]
 
+mod fade;
 mod tone;
 
 use ornis_gpu_quad::standard_quad;
@@ -187,12 +188,13 @@ impl GpuStruct for ExposureParams {
 /// slot 4 `[gain g, b, vignette intensity, vignette softness]`;
 /// slot 5 `[grain amount, grain seed, chromatic aberration, reserved]`;
 /// slot 6 `[LUT domain min r, g, b, LUT edge length]`;
-/// slot 7 `[LUT domain scale r, g, b, reserved]`.
+/// slot 7 `[LUT domain scale r, g, b, reserved]`, slot 8 `[fade r, g, b, alpha]`.
 pub struct GradeParams;
 
 impl GpuStruct for GradeParams {
     const ID: u32 = 2;
     const FIELD_TAGS: &'static [u8] = &[
+        ornis_gpu_shader::TYPE_TAG_VEC4,
         ornis_gpu_shader::TYPE_TAG_VEC4,
         ornis_gpu_shader::TYPE_TAG_VEC4,
         ornis_gpu_shader::TYPE_TAG_VEC4,
@@ -600,7 +602,8 @@ pub fn fs_main(
         g = graded.y;
         b = graded.z;
     }
-    fragment_store_at::<0>(r, g, b, 1.0);
+    let faded = fade::apply_screen_fade(Vec3::new(r, g, b), &grade_params);
+    fragment_store_at::<0>(faded.x, faded.y, faded.z, 1.0);
 }
 
 #[cfg(test)]

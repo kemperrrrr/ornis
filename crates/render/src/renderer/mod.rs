@@ -647,6 +647,8 @@ pub struct Renderer3D {
     /// Current color-grade settings, packed into the uniform on every
     /// composite.
     color_grading_settings: std::sync::RwLock<crate::color_grading::ColorGrading>,
+    /// Fullscreen transition fade applied at the end of the HDR composite (#502).
+    screen_fade: std::sync::RwLock<crate::ScreenFade>,
     /// GPU auto-exposure (histogram + adapt compute) and the shared exposure
     /// uniform the composite reads (see [`crate::auto_exposure`]); the manual
     /// path writes the constant multiplier into the same uniform.
@@ -968,6 +970,20 @@ impl Renderer3D {
     /// is set: a disabled chain is the master ACES path bit for bit.
     pub fn set_color_grading(&self, settings: crate::color_grading::ColorGrading) {
         *write_lock(&self.color_grading_settings) = settings;
+    }
+
+    /// Current fullscreen transition fade applied by the HDR composite.
+    // qual:api — public screen-switching API; in-tree callers are tests or examples.
+    pub fn screen_fade(&self) -> crate::ScreenFade {
+        *read_lock(&self.screen_fade)
+    }
+
+    /// Replace the fullscreen transition fade applied by future composites.
+    ///
+    /// [`ScreenFade::OFF`](crate::ScreenFade::OFF) disables the fade branch so
+    /// the rendered frame stays bit-identical.
+    pub fn set_screen_fade(&self, fade: crate::ScreenFade) {
+        *write_lock(&self.screen_fade) = fade;
     }
 
     /// Measured frame delta time (seconds) used by the auto-exposure

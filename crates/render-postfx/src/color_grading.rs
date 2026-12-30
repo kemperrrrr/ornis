@@ -353,6 +353,15 @@ impl ColorGrading {
     /// [`grade_pixel`]: Self::grade_pixel
     #[must_use]
     pub fn pack(&self) -> GradeUniform {
+        self.pack_with_fade(crate::screen_fade::ScreenFade::OFF)
+    }
+
+    /// Pack the settings together with a fullscreen [`ScreenFade`](crate::ScreenFade).
+    ///
+    /// When `fade` is [`ScreenFade::OFF`](crate::ScreenFade::OFF), the fade slot is all
+    /// zeros and the shader skips the blend branch.
+    #[must_use]
+    pub fn pack_with_fade(&self, fade: crate::screen_fade::ScreenFade) -> GradeUniform {
         let wb = white_balance_gains(self.white_balance);
         let inv_gamma = self.gamma.map(|gamma| {
             if gamma.is_finite() {
@@ -415,6 +424,7 @@ impl ColorGrading {
             ],
             lut_domain: [domain_min[0], domain_min[1], domain_min[2], lut_size],
             lut_range: [domain_scale[0], domain_scale[1], domain_scale[2], 0.0],
+            fade: fade.to_uniform(),
         }
     }
 
@@ -1055,6 +1065,8 @@ pub struct GradeUniform {
     pub lut_domain: [f32; 4],
     /// `[LUT domain scale r, g, b, reserved]` (reciprocal of `max - min`).
     pub lut_range: [f32; 4],
+    /// `[fade linear r, g, b, alpha]` (zero alpha skips the fade branch).
+    pub fade: [f32; 4],
 }
 
 #[cfg(test)]
@@ -1398,8 +1410,8 @@ LUT_3D_SIZE 2
     }
 
     #[test]
-    fn pack_layout_is_eight_vec4_slots() {
-        assert_eq!(std::mem::size_of::<GradeUniform>(), 128);
+    fn pack_layout_is_nine_vec4_slots() {
+        assert_eq!(std::mem::size_of::<GradeUniform>(), 144);
         assert_eq!(std::mem::offset_of!(GradeUniform, flags), 0);
         assert_eq!(std::mem::offset_of!(GradeUniform, white_balance), 16);
         assert_eq!(std::mem::offset_of!(GradeUniform, lift_saturation), 32);
@@ -1408,7 +1420,13 @@ LUT_3D_SIZE 2
         assert_eq!(std::mem::offset_of!(GradeUniform, extras), 80);
         assert_eq!(std::mem::offset_of!(GradeUniform, lut_domain), 96);
         assert_eq!(std::mem::offset_of!(GradeUniform, lut_range), 112);
+        assert_eq!(std::mem::offset_of!(GradeUniform, fade), 128);
         let packed = ColorGrading::default().pack();
+        assert_eq!(
+            packed.fade,
+            [0.0, 0.0, 0.0, 0.0],
+            "default fade is disabled"
+        );
         assert_eq!(packed.flags[0], 0.0, "default grading is disabled");
         assert_eq!(packed.white_balance[3], 1.0, "neutral contrast");
         assert_eq!(packed.lut_domain, [0.0, 0.0, 0.0, 1.0], "no LUT");

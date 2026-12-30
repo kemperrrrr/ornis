@@ -55,6 +55,7 @@ use std::sync::Mutex;
 use glam::Vec3;
 use ornis_core::{ComponentChanges, Resources, SmartStore, System, SystemAccess};
 
+use crate::ScreenFade;
 use crate::antialias::MotionValidity;
 use crate::color_grading::ColorGrading;
 use crate::extraction::{
@@ -1434,6 +1435,7 @@ impl System for RenderSubmit {
             .reads::<Mutex<crate::camera::OrbitCamera>>()
             .reads::<RenderLights>()
             .reads::<ColorGrading>()
+            .reads::<ScreenFade>()
             .reads::<crate::particles::ParticleForces>()
             .reads::<ornis_core::Gravity>()
             .reads::<crate::particles::ParticleTexture>()
@@ -1616,6 +1618,12 @@ impl System for RenderSubmit {
         if let Some(grading) = resources.get::<ColorGrading>() {
             fs.renderer.set_color_grading(grading.clone());
         }
+        fs.renderer.set_screen_fade(
+            resources
+                .get::<ScreenFade>()
+                .copied()
+                .unwrap_or(ScreenFade::OFF),
+        );
         // Explicit weight overwrites only `ibl_weight`. `None` leaves the
         // automatic 0/1 that `set_image_based_light` stored. The cube
         // textures and `ibl_max_mip` stay.
