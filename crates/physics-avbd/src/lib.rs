@@ -3322,6 +3322,8 @@ impl AvbdEngine {
     }
 
     pub fn step_cpu(&mut self, dt: f32) {
+        #[cfg(feature = "gpu")]
+        let _foreground = ornis_wgpu_backend::calibration::calibration_foreground();
         let count = compute_substep_count(&mut self.time_debt, dt);
         self.run_substeps(count);
     }

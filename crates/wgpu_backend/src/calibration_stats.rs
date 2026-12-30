@@ -105,6 +105,30 @@ fn bootstrap(logs: &[f64]) -> (f64, f64) {
     (percentile(&medians, LOW), percentile(&medians, HIGH))
 }
 
+/// Two-sided 95% critical values of Student's t distribution for 1..=16
+/// degrees of freedom.
+const STUDENT_T: [f64; 16] = [
+    12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
+    2.145, 2.131, 2.120,
+];
+const NORMAL_95: f64 = 1.96;
+
+/// Percentile bootstrap does not extrapolate beyond the observed samples.
+/// With three samples even their whole range covers the median only 75% of
+/// the time. Extend the interval by a small-sample t interval of log ratios.
+fn small_sample_interval(logs: &[f64], boot: (f64, f64)) -> (f64, f64) {
+    let n = logs.len();
+    if n < 2 || n > STUDENT_T.len() + 1 {
+        return boot;
+    }
+    let count = n as f64;
+    let mean = logs.iter().sum::<f64>() / count;
+    let variance = logs.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (count - 1.0);
+    let critical = STUDENT_T.get(n - 2).copied().unwrap_or(NORMAL_95);
+    let margin = critical * (variance / count).sqrt();
+    (boot.0.min(mean - margin), boot.1.max(mean + margin))
+}
+
 impl CalibrationSpread {
     /// Compute spread from paired CPU and GPU block medians.
     pub fn from_timings(cpu: &[f64], gpu: &[f64]) -> Self {
@@ -113,7 +137,7 @@ impl CalibrationSpread {
             .zip(gpu)
             .map(|(&c, &g)| (c.max(1.0) / g.max(1.0)).ln())
             .collect();
-        let (low, high) = bootstrap(&logs);
+        let (low, high) = small_sample_interval(&logs, bootstrap(&logs));
         Self {
             iterations: logs.len(),
             cpu_iqr_ns: iqr(cpu),
@@ -157,5 +181,16 @@ pub fn resolve(cpu_ns: f64, gpu_ns: f64, spread: Option<CalibrationSpread>) -> C
             }
         }
         winner => winner,
+    }
+}
+
+/// Whether the confidence interval permits the alternative path to beat the
+/// resolved decision by more than the equivalence margin.
+pub(super) fn decision_may_lose(decision: CalibrationWinner, spread: CalibrationSpread) -> bool {
+    match decision {
+        CalibrationWinner::Gpu => spread.ratio_low < EQUIVALENCE_LOW,
+        CalibrationWinner::Cpu => spread.ratio_high > EQUIVALENCE_HIGH,
+        CalibrationWinner::Tie => false,
+        CalibrationWinner::Uncertain => true,
     }
 }

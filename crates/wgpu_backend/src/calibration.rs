@@ -39,6 +39,9 @@ pub use stats::{CalibrationSpread, CalibrationWinner};
 #[path = "calibration_correct.rs"]
 mod correct;
 pub use correct::{MAX_ONLINE_CORRECTIONS, OnlineCorrection};
+#[path = "calibration_foreground.rs"]
+mod foreground;
+pub use foreground::{CalibrationForegroundGuard, calibration_foreground};
 #[path = "calibration_online.rs"]
 mod online;
 pub use online::{CalibrationMonitor, MonitorAction, MonitorPass};
@@ -260,6 +263,19 @@ impl CalibrationSample {
     /// Whether this sample remained uncertain after all measurements.
     pub fn is_unstable(&self) -> bool {
         self.spread.is_some() && self.winner() == CalibrationWinner::Uncertain
+    }
+
+    /// Whether another path could be more than 5% faster than the resolved
+    /// decision. An uncertain result whose decision is already safe does not
+    /// require another calibration.
+    pub fn needs_recalibration(&self) -> bool {
+        if !self.is_unstable() {
+            return false;
+        }
+        let Some(spread) = self.spread else {
+            return false;
+        };
+        stats::decision_may_lose(self.decision(), spread)
     }
 }
 
