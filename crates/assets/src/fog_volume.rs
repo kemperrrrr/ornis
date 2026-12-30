@@ -857,9 +857,11 @@ Scene(
         assert!((env_fog.density - 0.15).abs() < 1e-6);
         assert_eq!(env_fog.color, [0.3, 0.4, 0.5]);
 
-        let mut scene = Scene::default();
-        scene.name = "volumes".to_owned();
-        scene.format = crate::SCENE_FORMAT_CURRENT;
+        let mut scene = Scene {
+            name: "volumes".to_owned(),
+            format: crate::SCENE_FORMAT_CURRENT,
+            ..Scene::default()
+        };
         let global_vol = FogVolumeDesc {
             mode: FogVolumeMode::Global,
             priority: 0.0,
