@@ -2475,13 +2475,22 @@ fn apply_scene_sky(
 }
 
 /// Applies the scene `Fog` component, if any. Missing or disabled leaves the
-/// renderer on the master path (zero GPU commands).
-fn apply_scene_fog(renderer: &crate::renderer::Renderer3D, resources: &Resources) {
+/// renderer on the master path (zero GPU commands and no lock write when
+/// already disabled).
+pub(crate) fn apply_scene_fog(renderer: &crate::renderer::Renderer3D, resources: &Resources) {
     let Some(store) = resources.get::<SmartStore>() else {
-        renderer.set_fog(crate::frame_passes::FogState::Disabled);
+        if renderer.is_fog_enabled() {
+            renderer.set_fog(crate::frame_passes::FogState::Disabled);
+        }
         return;
     };
     let desc = first_fog_desc(store);
+    if !desc.enabled {
+        if renderer.is_fog_enabled() {
+            renderer.set_fog(crate::frame_passes::FogState::Disabled);
+        }
+        return;
+    }
     let lights = resources
         .get::<RenderLights>()
         .map(|l| l.lights.as_slice())
@@ -2490,10 +2499,14 @@ fn apply_scene_fog(renderer: &crate::renderer::Renderer3D, resources: &Resources
 }
 
 fn first_fog_desc(store: &SmartStore) -> ornis_assets::scene::FogDesc {
-    store
-        .read_lane::<ornis_assets::scene::FogDesc>()
-        .and_then(|lane| lane.iter().next().cloned())
-        .unwrap_or_default()
+    let Some(lane) = store.read_lane::<ornis_assets::scene::FogDesc>() else {
+        return ornis_assets::scene::FogDesc::default();
+    };
+    let mut entries: Vec<_> = lane.entities.iter().copied().zip(lane.iter()).collect();
+    entries.sort_by_key(|(entity, _)| *entity);
+    let ordered: Vec<ornis_assets::scene::FogDesc> =
+        entries.into_iter().map(|(_, desc)| desc.clone()).collect();
+    ornis_assets::scene::select_fog(&ordered)
 }
 
 fn first_sky_desc(store: &SmartStore) -> ornis_assets::scene::SkyDesc {
@@ -2529,3 +2542,67 @@ mod dynamic_tests;
 #[cfg(test)]
 #[path = "gpu_resources_window_camera_tests.rs"]
 mod window_camera_tests;
+
+#[cfg(test)]
+mod fog_wiring_tests {
+    use super::*;
+    use ornis_assets::scene::{FogDesc, select_fog};
+
+    #[test]
+    fn first_fog_desc_matches_select_fog_in_entity_order() {
+        let mut store = SmartStore::new();
+        let e0 = ornis_core::Entity::new(1);
+        let e1 = ornis_core::Entity::new(2);
+        let first = FogDesc {
+            enabled: true,
+            density: 0.11,
+            ..FogDesc::default()
+        };
+        let second = FogDesc {
+            enabled: true,
+            density: 0.44,
+            ..FogDesc::default()
+        };
+        // Insert out of entity order to verify sorting matches Scene::environment().
+        store.insert(e1, second.clone());
+        store.insert(e0, first.clone());
+        assert_eq!(first_fog_desc(&store), select_fog(&[first, second]));
+    }
+
+    #[test]
+    fn apply_scene_fog_disabled_desc_leaves_renderer_off() {
+        let Ok((device, _queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
+            return;
+        };
+        let cfg = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            width: 32,
+            height: 32,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let renderer = crate::renderer::Renderer3D::new(&device, &cfg, 1);
+        let mut store = SmartStore::new();
+        store.insert(
+            ornis_core::Entity::new(0),
+            FogDesc {
+                enabled: false,
+                density: 0.3,
+                height_falloff: 0.5,
+                ..FogDesc::default()
+            },
+        );
+        let mut resources = Resources::new();
+        resources.insert(store);
+        apply_scene_fog(&renderer, &resources);
+        assert!(!renderer.is_fog_enabled());
+        assert_eq!(
+            renderer.fog_state(),
+            crate::frame_passes::FogState::Disabled
+        );
+    }
+}

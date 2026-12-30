@@ -663,6 +663,9 @@ pub struct Renderer3D {
     fog: FogPipeline,
     /// Dynamic per-frame fog state driven by scene `Fog` component or host API.
     fog_state: std::sync::RwLock<crate::frame_passes::FogState>,
+    /// Lock-free fast-path flag mirroring `fog_state` so disabled frames avoid
+    /// taking the `RwLock`.
+    fog_enabled: std::sync::atomic::AtomicBool,
     /// Opt-in skybox pipeline. Idle until [`set_sky`](Self::set_sky).
     sky: sky::SkyPipeline,
     /// Authored sky source and bake cache. Default is off.

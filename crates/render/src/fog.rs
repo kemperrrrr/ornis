@@ -31,17 +31,6 @@ const RGB_CHANNELS: usize = 3;
 /// Elevation angle above the horizon used when sampling sky colour for fog.
 const HORIZON_SAMPLE_Y: f32 = 0.05;
 
-/// Analytical optical depth of exponential height fog along a ray from
-/// `camera_y` to `world_y` of Euclidean length `distance`.
-///
-/// Integrates `density * exp(-height_falloff * (y(s) - base_height))` for
-/// `s in [0, distance]`. When `height_falloff <= 0`, degrades identically to
-/// classic uniform distance fog `density * distance`.
-///
-/// Uses the symmetric identity
-/// `(exp(u0) - exp(u1)) / (u0 - u1) = exp(max(u0, u1)) * (1 - exp(-|u0 - u1|)) / |u0 - u1|`
-/// so the inner exponent is always `<= 0` and switches to `1 - t/2 + t^2/6`
-/// when `|u0 - u1| < 1e-4`.
 /// Vertical span of one view ray used by the height-fog integral.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeightFogRay {

@@ -292,6 +292,7 @@ impl Renderer3D {
             ),
             fog,
             fog_state: std::sync::RwLock::new(crate::frame_passes::FogState::Disabled),
+            fog_enabled: std::sync::atomic::AtomicBool::new(false),
             sky,
             sky_state: super::sky::SkyState::default(),
             ao_passes,

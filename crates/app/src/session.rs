@@ -3103,7 +3103,7 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
     let mut cameras: Vec<CameraDesc> = Vec::new();
     let mut ambient = None;
     let mut sky = None;
-    let mut fog = None;
+    let mut fogs: Vec<ornis_assets::scene::FogDesc> = Vec::new();
     for entity in alive {
         if let Some(light) = lights_lane.as_ref().and_then(|lane| lane.get(*entity)) {
             lights.push(light.clone());
@@ -3121,10 +3121,8 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
                 .as_ref()
                 .and_then(|lane| lane.get(*entity).cloned());
         }
-        if fog.is_none() {
-            fog = fog_lane
-                .as_ref()
-                .and_then(|lane| lane.get(*entity).cloned());
+        if let Some(fog) = fog_lane.as_ref().and_then(|lane| lane.get(*entity)) {
+            fogs.push(fog.clone());
         }
     }
     drop(lights_lane);
@@ -3139,7 +3137,7 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
         // The one camera rule, shared with `Scene::environment_checked`.
         camera: select_active_camera(&cameras),
         sky: sky.unwrap_or_default(),
-        fog: fog.unwrap_or_default(),
+        fog: ornis_assets::scene::select_fog(&fogs),
     }
 }
 

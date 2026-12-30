@@ -25,6 +25,7 @@ mod gbuffer_parity;
 mod hdr_composite_parity;
 mod height_fog;
 mod height_fog_bench;
+mod height_fog_composite;
 mod ibl_split_sum;
 mod ik_parity;
 mod large_world;

@@ -3160,12 +3160,20 @@ fn first_sky(scene: &Scene) -> SkyDesc {
         .unwrap_or_default()
 }
 
+/// Shared selection rule for scene `Fog` components across native, runner,
+/// editor session, and wasm: picks the first component in entity order (or
+/// the disabled default when none is present).
+#[must_use]
+pub fn select_fog(fogs: &[FogDesc]) -> FogDesc {
+    fogs.first().cloned().unwrap_or_default()
+}
+
 /// First `Fog` component, or the off default.
 fn first_fog(scene: &Scene) -> FogDesc {
     scene
         .component_values::<FogDesc>("Fog")
         .ok()
-        .and_then(|values| values.into_iter().next())
+        .map(|values| select_fog(&values))
         .unwrap_or_default()
 }
 

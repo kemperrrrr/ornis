@@ -14,11 +14,11 @@ use ornis_render::{
     create_sphere, fog_state_from_desc, sky_horizon_color,
 };
 
-const SIZE: (u32, u32) = (common::SIZE, common::SIZE);
+pub(super) const SIZE: (u32, u32) = (common::SIZE, common::SIZE);
 const FORMAT_UNORM: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const FORMAT_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub(super) const FORMAT_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+pub(super) fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     match ornis_render::gpu_test::device(wgpu::Features::empty(), false) {
         Ok(pair) => Some(pair),
         Err(error) => {
@@ -28,7 +28,7 @@ fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     }
 }
 
-fn surface(format: wgpu::TextureFormat) -> wgpu::SurfaceConfiguration {
+pub(super) fn surface(format: wgpu::TextureFormat) -> wgpu::SurfaceConfiguration {
     wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         format,
@@ -42,7 +42,7 @@ fn surface(format: wgpu::TextureFormat) -> wgpu::SurfaceConfiguration {
     }
 }
 
-fn make_vp(eye: glam::Vec3, target: glam::Vec3, fov_deg: f32) -> glam::Mat4 {
+pub(super) fn make_vp(eye: glam::Vec3, target: glam::Vec3, fov_deg: f32) -> glam::Mat4 {
     let view = CameraView {
         eye,
         target,
@@ -60,7 +60,7 @@ fn aces_u8(v: f32) -> u8 {
     (mapped.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn pixel(rgba: &[u8], x: u32, y: u32) -> [u8; 4] {
+pub(super) fn pixel(rgba: &[u8], x: u32, y: u32) -> [u8; 4] {
     let i = ((y * SIZE.0 + x) * 4) as usize;
     [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
 }
@@ -72,7 +72,7 @@ fn unproject_world(inv_vp: glam::Mat4, px: u32, py: u32, depth: f32) -> glam::Ve
     world.truncate() / world.w
 }
 
-fn tex(
+pub(super) fn tex(
     device: &wgpu::Device,
     label: &'static str,
     format: wgpu::TextureFormat,
@@ -165,7 +165,7 @@ fn run_direct_fog(
     common::read_back(device, queue, &target_tex)
 }
 
-fn try_sphere_setup(
+pub(super) fn try_sphere_setup(
     eye: glam::Vec3,
 ) -> Option<(wgpu::Device, wgpu::Queue, ornis_render::Mesh, Renderer3D)> {
     let (device, queue) = try_device()?;
@@ -202,7 +202,7 @@ fn direct_fog_at(
     (rgba, vp)
 }
 
-fn render_plan(
+pub(super) fn render_plan(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &Renderer3D,
@@ -302,7 +302,7 @@ fn height_fog_below_and_above_layer_matches_cpu_integral() {
 }
 
 #[test]
-fn zero_density_and_disabled_fog_are_bit_identical_to_master() {
+fn disabled_fog_and_fog_desc_off_match_no_fog_path() {
     let Some((device, queue, mesh, renderer)) = try_sphere_setup(glam::Vec3::new(0.0, 0.0, 4.0))
     else {
         return;

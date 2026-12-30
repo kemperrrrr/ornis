@@ -1800,7 +1800,7 @@ impl<M: CompositeMode, O: FrameResource> FramePass for Composite<M, O> {
         };
         let dt = frame.renderer.frame_dt_seconds();
         let writes_target = std::any::TypeId::of::<O>() == std::any::TypeId::of::<Target>();
-        let record = || {
+        let mut record = || {
             if let Some(outline) = &self.outline
                 && !frame.renderer.external_output()
             {
@@ -1828,21 +1828,9 @@ impl<M: CompositeMode, O: FrameResource> FramePass for Composite<M, O> {
                     return;
                 }
             }
-            let fog_hdr = inputs.hdr;
-            let fog_depth = inputs.depth;
             frame
                 .renderer
                 .render_composite(frame.device, frame.queue, frame.encoder, inputs, dt);
-            if let FogState::Enabled(settings) = frame.renderer.fog_state()
-                && let Some(depth) = fog_depth
-            {
-                frame.renderer.render_fog(
-                    frame.device,
-                    frame.queue,
-                    frame.encoder,
-                    crate::renderer::FogInputs::from_settings(fog_hdr, depth, target, settings),
-                );
-            }
         };
         if writes_target {
             record();
