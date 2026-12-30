@@ -2633,13 +2633,6 @@ fn copy_fog_volumes(
     dst.truncate(src.len());
 }
 
-fn copy_fog_lights(
-    dst: &mut Vec<ornis_assets::scene::LightDesc>,
-    src: &[ornis_assets::scene::LightDesc],
-) {
-    dst.clone_from_slice(src);
-}
-
 fn publish_fog_context(
     textured: Option<&GpuTexturedMaterials>,
     window_frame: Option<&WindowFrame>,
@@ -2653,7 +2646,7 @@ fn publish_fog_context(
         if fog.volumes.is_empty() {
             data.fog_lights.clear();
         } else {
-            copy_fog_lights(&mut data.fog_lights, lights);
+            data.fog_lights.clone_from_slice(lights);
         }
     }
     if let Some(textured) = textured {
@@ -2663,7 +2656,7 @@ fn publish_fog_context(
         if fog.volumes.is_empty() {
             state.fog_lights.clear();
         } else {
-            copy_fog_lights(&mut state.fog_lights, lights);
+            state.fog_lights.clone_from_slice(lights);
         }
     }
 }

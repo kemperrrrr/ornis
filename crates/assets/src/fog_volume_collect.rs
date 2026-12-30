@@ -54,22 +54,19 @@ pub fn collect_store_fog_volumes_into(
     let global_lane = store.read_lane::<GlobalTransform>();
     let local_lane = store.read_lane::<TransformDesc>();
 
+    let lanes = StoreLanes {
+        id_lane: id_lane.as_deref(),
+        extra_ids,
+        global_lane: global_lane.as_deref(),
+        local_lane: local_lane.as_deref(),
+    };
     let mut written = 0usize;
     if let Some(lane) = volume_lane.as_ref() {
         for (&entity, desc) in lane.entities.iter().zip(lane.iter()) {
             if !entity_included(entity, filter) {
                 continue;
             }
-            write_placed(
-                out,
-                written,
-                entity,
-                desc.clone(),
-                id_lane.as_deref(),
-                extra_ids,
-                global_lane.as_deref(),
-                local_lane.as_deref(),
-            );
+            write_placed(out, written, entity, desc.clone(), &lanes);
             written += 1;
         }
     }
@@ -86,15 +83,20 @@ pub fn collect_store_fog_volumes_into(
                 written,
                 entity,
                 FogVolumeDesc::from_legacy_fog(desc),
-                id_lane.as_deref(),
-                extra_ids,
-                global_lane.as_deref(),
-                local_lane.as_deref(),
+                &lanes,
             );
             written += 1;
         }
     }
     out.truncate(written);
+}
+
+/// Lanes and id table consulted while placing store volumes.
+struct StoreLanes<'a> {
+    id_lane: Option<&'a ComponentStore<SceneEntityId>>,
+    extra_ids: Option<&'a HashMap<Entity, String>>,
+    global_lane: Option<&'a ComponentStore<GlobalTransform>>,
+    local_lane: Option<&'a ComponentStore<TransformDesc>>,
 }
 
 /// Writes one placed volume into slot `index` of `out`, reusing the slot's
@@ -104,20 +106,17 @@ fn write_placed(
     index: usize,
     entity: Entity,
     volume: FogVolumeDesc,
-    id_lane: Option<&ComponentStore<SceneEntityId>>,
-    extra_ids: Option<&HashMap<Entity, String>>,
-    global_lane: Option<&ComponentStore<GlobalTransform>>,
-    local_lane: Option<&ComponentStore<TransformDesc>>,
+    lanes: &StoreLanes<'_>,
 ) {
-    let world_pose = resolve_store_pose(entity, global_lane, local_lane);
+    let world_pose = resolve_store_pose(entity, lanes.global_lane, lanes.local_lane);
     if let Some(slot) = out.get_mut(index) {
         slot.stable_id.clear();
-        resolve_store_id(entity, id_lane, extra_ids, &mut slot.stable_id);
+        resolve_store_id(entity, lanes.id_lane, lanes.extra_ids, &mut slot.stable_id);
         slot.world_pose = world_pose;
         slot.volume = volume;
     } else {
         let mut stable_id = String::new();
-        resolve_store_id(entity, id_lane, extra_ids, &mut stable_id);
+        resolve_store_id(entity, lanes.id_lane, lanes.extra_ids, &mut stable_id);
         out.push(PlacedFogVolume {
             stable_id,
             world_pose,
