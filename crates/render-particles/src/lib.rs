@@ -532,6 +532,15 @@ impl ParticleField {
             } => (strength, octaves as f32, frequency),
         }
     }
+
+    /// Sanitized temporal evolution rate of the turbulence; fields other
+    /// than turbulence do not evolve.
+    pub(crate) fn evolution_rate(self) -> f32 {
+        match self.sanitized() {
+            Self::Turbulence { evolution, .. } => evolution,
+            Self::None | Self::Attractor { .. } => 0.0,
+        }
+    }
 }
 
 /// How the particles of an emitter composite.
