@@ -185,6 +185,9 @@ pub mod reference;
 mod reference_colliders;
 
 pub mod gpu;
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub mod headless_test;
 pub mod shader;
 
 #[cfg(test)]
