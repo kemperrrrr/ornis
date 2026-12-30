@@ -137,8 +137,8 @@ pub struct FieldDesc {
     pub evolution: f32,
 }
 
-/// Acceleration of the force field at `position` and particle `time` (age
-/// in seconds).
+/// Acceleration of the force field at `position` and simulation `time` (in
+/// seconds since the first recorded step).
 ///
 /// [`FIELD_NONE`](ornis_gpu_abi::particles::FIELD_NONE) adds nothing; an
 /// attractor pulls toward its centre and turbulence curls a gradient-noise
@@ -597,6 +597,7 @@ pub fn cs_main_simulate(
     let (field_kind, field_x, field_y, field_z) = column::<{ COL_FIELD }>(params);
     let (field_strength, field_radius, field_frequency, field_evolution) =
         column::<{ COL_FIELD_PARAMS }>(params);
+    let (_, _, simulation_time, _) = column::<{ COL_ANGULAR }>(params);
     let (collision_mode, restitution, friction, _) = column::<{ COL_COLLISION }>(params);
     let collider_count = collider_budget(params);
     let (camera, forward) = camera_axes(params);
@@ -624,6 +625,7 @@ pub fn cs_main_simulate(
             },
             camera,
             forward,
+            time: simulation_time,
         };
         let next = integrate_particle(previous, step);
         // Whether the lifetime ran out before the collision response: the

@@ -847,6 +847,19 @@ pub struct ParticleState {
     trail: bool,
     /// Next parameter ring slot.
     next_slot: usize,
+    /// Simulation time of the current generation, in seconds: the sum of the
+    /// frame deltas of the generations recorded before it. Packed into the
+    /// frame block for the turbulence evolution.
+    simulation_time: f32,
+    /// Frame delta of the latest generation, sanitized like the reference.
+    simulation_dt: f32,
+    /// Frame delta of the generation that last took its simulation time,
+    /// added to [`Self::simulation_time`] when the next generation is
+    /// recorded for the first time.
+    timed_dt: f32,
+    /// Generation whose simulation time was already taken, so recording the
+    /// same generation again reuses its time instead of advancing the clock.
+    timed: Option<u64>,
     /// Packed sprite atlas of the frame; `None` uses the single
     /// `Self::texture` view (or its white fallback).
     pub atlas: Option<ParticleSpriteAtlas>,
@@ -924,6 +937,11 @@ impl ParticleState {
             return;
         }
         self.settings = settings;
+        self.simulation_dt = if settings.dt.is_finite() {
+            settings.dt.max(0.0)
+        } else {
+            0.0
+        };
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -1124,6 +1142,13 @@ impl ParticleState {
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
+        if self.timed != Some(self.generation) {
+            if self.timed.is_some() {
+                self.simulation_time += self.timed_dt;
+            }
+            self.timed = Some(self.generation);
+            self.timed_dt = self.simulation_dt;
+        }
         let slot = self.next_slot;
         self.next_slot = (slot + 1) % UPLOAD_SLOTS;
         let mut frame = frame_params(
@@ -1350,6 +1375,11 @@ fn frame_params(
         params.set_column(abi::COL_TILE_TABLE + slot, *tile);
     }
     pack_field(&mut params, settings.field);
+    params.set_lane(
+        abi::COL_ANGULAR,
+        abi::LANE_SIMULATION_TIME,
+        state.simulation_time,
+    );
     // Draw mode of the frame block: `-1` draws every particle (the draw
     // blocks narrow it per style and blend mode); lane 1 is the index count
     // of the frame's shared mesh as a bitcast `u32`, `0` without one.
@@ -1894,6 +1924,75 @@ impl ParticleGpu {
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 impl ParticleState {
+    /// Records `steps` isolated simulation steps of the last recorded
+    /// generation into `encoder`: each step is the counter clear followed by
+    /// the simulate dispatch, reading the list half that generation read and
+    /// writing the other half, so every step does the same work on the same
+    /// input. Spawn, args, sort and draw are not recorded. With `timestamps`
+    /// (`(query set, begin index, end index)`) the encoder writes a timestamp
+    /// before the first and after the last step.
+    ///
+    /// Returns `false` when no generation was recorded yet.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn record_simulate_steps(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        steps: u32,
+        timestamps: Option<(&wgpu::QuerySet, u32, u32)>,
+    ) -> bool {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return false;
+        };
+        if self.recorded != Some(self.generation) {
+            return false;
+        }
+        let slot = (self.next_slot + UPLOAD_SLOTS - 1) % UPLOAD_SLOTS;
+        let compute = gpu.pipelines.compute_for(1);
+        let group = compute.group(
+            device,
+            &gpu.params,
+            &gpu.lists[self.parity],
+            &gpu.lists[1 - self.parity],
+            &gpu.counters,
+            &gpu.args,
+            &gpu.events,
+            ColliderSlice {
+                buffer: &gpu.colliders,
+                offset: slot as u64 * COLLIDER_BYTES,
+            },
+            depth,
+        );
+        let groups = capacity_groups(gpu.capacity);
+        let frame_offset = gpu.ring_offset(slot, FRAME_BLOCK) as u32;
+        if let Some((queries, begin, _)) = timestamps {
+            encoder.write_timestamp(queries, begin);
+        }
+        for _ in 0..steps {
+            dispatch_once(
+                encoder,
+                "particle bench clear",
+                &compute.clear,
+                &group,
+                frame_offset,
+                1,
+            );
+            dispatch_once(
+                encoder,
+                "particle bench simulate",
+                &compute.simulate,
+                &group,
+                frame_offset,
+                groups,
+            );
+        }
+        if let Some((queries, _, end)) = timestamps {
+            encoder.write_timestamp(queries, end);
+        }
+        true
+    }
+
     /// GPU resources of the last generation, if any.
     pub fn gpu(&self) -> Option<&ParticleGpu> {
         self.gpu.as_ref()

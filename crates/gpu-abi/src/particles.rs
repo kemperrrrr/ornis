@@ -232,11 +232,16 @@ pub const COL_FIELD: usize = 24;
 /// turbulence spatial frequency and `evolution` its temporal evolution rate;
 /// lanes the kind does not use are zero.
 pub const COL_FIELD_PARAMS: usize = 25;
-/// `(angular_speed_min, angular_speed_max, reserved, reserved)`.
+/// `(angular_speed_min, angular_speed_max, simulation_time, reserved)`.
 ///
 /// The spawn samples the particle's rotation speed uniformly from the range;
-/// lanes 2 and 3 are reserved and zero.
+/// lane 2 of the frame block is the simulation time in seconds (the sum of
+/// the frame deltas of the steps recorded before this one), which drives the
+/// turbulence evolution; lane 3 is reserved and zero. The emitter spawn
+/// blocks overlay the whole column and leave lanes 2 and 3 zero.
 pub const COL_ANGULAR: usize = 26;
+/// Lane of [`COL_ANGULAR`] that carries the simulation time in the frame block.
+pub const LANE_SIMULATION_TIME: usize = 2;
 /// `(spawn_offset, total_spawns, owner, reserved)`.
 ///
 /// `spawn_offset` is the cumulative spawn count of the emitters before this

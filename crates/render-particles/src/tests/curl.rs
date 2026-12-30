@@ -26,38 +26,42 @@ fn turbulence_at(
 
 #[test]
 fn curl_noise_is_divergence_free() {
-    let field = turbulence_at(Vec3::new(0.25, -0.5, 0.75), 3.0, 1.3, 3, 0.7);
-    let time = 0.8;
     let h = 1.0e-3;
-    let mut max_divergence = 0.0_f32;
-    let mut max_magnitude = 0.0_f32;
-    for point in [
-        Vec3::new(-0.7, 0.3, 0.4),
-        Vec3::new(0.2, -0.8, 1.1),
-        Vec3::new(1.4, 0.6, -0.9),
-        Vec3::new(-1.2, -1.5, 2.1),
-    ] {
-        let center = reference::field_acceleration_at(point, field, time);
-        max_magnitude = max_magnitude.max(center.length());
-        let dx = (reference::field_acceleration_at(point + Vec3::X * h, field, time).x
-            - reference::field_acceleration_at(point - Vec3::X * h, field, time).x)
-            / (2.0 * h);
-        let dy = (reference::field_acceleration_at(point + Vec3::Y * h, field, time).y
-            - reference::field_acceleration_at(point - Vec3::Y * h, field, time).y)
-            / (2.0 * h);
-        let dz = (reference::field_acceleration_at(point + Vec3::Z * h, field, time).z
-            - reference::field_acceleration_at(point - Vec3::Z * h, field, time).z)
-            / (2.0 * h);
-        max_divergence = max_divergence.max((dx + dy + dz).abs());
+    let mut overall = 0.0_f32;
+    for octaves in 1..=4 {
+        for (evolution, time) in [(0.0, 0.0), (0.9, 0.8), (0.9, 3.7)] {
+            let field = turbulence_at(Vec3::new(0.25, -0.5, 0.75), 3.0, 1.3, octaves, evolution);
+            let mut max_divergence = 0.0_f32;
+            let mut max_magnitude = 0.0_f32;
+            for point in sample_points() {
+                let center = reference::field_acceleration_at(point, field, time);
+                max_magnitude = max_magnitude.max(center.length());
+                let dx = (reference::field_acceleration_at(point + Vec3::X * h, field, time).x
+                    - reference::field_acceleration_at(point - Vec3::X * h, field, time).x)
+                    / (2.0 * h);
+                let dy = (reference::field_acceleration_at(point + Vec3::Y * h, field, time).y
+                    - reference::field_acceleration_at(point - Vec3::Y * h, field, time).y)
+                    / (2.0 * h);
+                let dz = (reference::field_acceleration_at(point + Vec3::Z * h, field, time).z
+                    - reference::field_acceleration_at(point - Vec3::Z * h, field, time).z)
+                    / (2.0 * h);
+                max_divergence = max_divergence.max((dx + dy + dz).abs());
+            }
+            std::println!(
+                "divergence octaves {octaves} evolution {evolution} time {time}: max|div| {max_divergence}, max|F| {max_magnitude}"
+            );
+            assert!(
+                max_magnitude > 0.05,
+                "the field is non-zero: {max_magnitude}"
+            );
+            assert!(
+                max_divergence < MAX_DIVERGENCE,
+                "curl noise has no divergence at octaves {octaves}, evolution {evolution}, time {time}: {max_divergence}"
+            );
+            overall = overall.max(max_divergence);
+        }
     }
-    assert!(
-        max_magnitude > 0.05,
-        "the field is non-zero: {max_magnitude}"
-    );
-    assert!(
-        max_divergence < 1.0e-2,
-        "curl noise has no divergence: {max_divergence}"
-    );
+    std::println!("divergence overall max|div| {overall}");
 }
 
 #[test]
@@ -111,7 +115,7 @@ fn curl_noise_exposes_octaves_and_time_evolution() {
 }
 
 #[test]
-fn turbulence_evolution_uses_the_particle_age() {
+fn turbulence_evolution_uses_the_simulation_time() {
     let field = turbulence_at(Vec3::ZERO, 2.0, 1.2, 2, 0.9);
     let settings = ParticleSettings {
         dt: 1.0 / 60.0,
@@ -119,16 +123,113 @@ fn turbulence_evolution_uses_the_particle_age() {
         field,
         ..Default::default()
     };
-    let env = reference::StepEnv::new(settings, Vec3::ZERO, Vec3::NEG_Z);
-    let mut young = super::free_particle(Vec3::new(0.4, -0.2, 0.7), Vec3::ZERO);
+    let mut env = reference::StepEnv::new(settings, Vec3::ZERO, Vec3::NEG_Z);
+    let young = super::free_particle(Vec3::new(0.4, -0.2, 0.7), Vec3::ZERO);
     let mut old = young;
     old.age = 3.0;
-    reference::integrate(&mut young, &env);
-    reference::integrate(&mut old, &env);
-    assert!(
-        (young.velocity - old.velocity).length() > 1.0e-4,
-        "different ages see different evolution: {} vs {}",
-        young.velocity,
-        old.velocity
+    let mut young_now = young;
+    let mut old_now = old;
+    reference::integrate(&mut young_now, &env);
+    reference::integrate(&mut old_now, &env);
+    assert_eq!(
+        young_now.velocity, old_now.velocity,
+        "particles of different ages see one field at one simulation time"
     );
+    env.time = 3.0;
+    let mut young_later = young;
+    reference::integrate(&mut young_later, &env);
+    assert!(
+        (young_later.velocity - young_now.velocity).length() > 1.0e-4,
+        "the simulation time changes the field: {} vs {}",
+        young_later.velocity,
+        young_now.velocity
+    );
+}
+
+/// Points of the divergence sample, away from the field centre.
+fn sample_points() -> [Vec3; 8] {
+    [
+        Vec3::new(-0.7, 0.3, 0.4),
+        Vec3::new(0.2, -0.8, 1.1),
+        Vec3::new(1.4, 0.6, -0.9),
+        Vec3::new(-1.2, -1.5, 2.1),
+        Vec3::new(0.9, 1.3, 0.2),
+        Vec3::new(-0.3, -0.4, -1.6),
+        Vec3::new(2.0, -0.1, 0.8),
+        Vec3::new(0.5, 2.2, -0.5),
+    ]
+}
+
+/// Largest numerical divergence accepted from the central differences.
+const MAX_DIVERGENCE: f32 = 2.0e-3;
+
+/// Counts of the twelve gradient directions of the CPU reference over the
+/// lattice sample, as shares. The reference keeps its own copy of the
+/// kernel's gradient choice, so the test checks that copy too.
+#[test]
+fn reference_gradient_directions_are_evenly_distributed() {
+    let (shares, worst) = gradient_direction_shares();
+    std::println!("reference gradient shares: {shares:?}, worst deviation {worst}");
+    assert!(
+        worst < 0.05,
+        "reference gradient directions are skewed: {shares:?}"
+    );
+}
+
+/// Lattice points per axis of the distribution sample.
+const SHARE_SIDE: i32 = 58;
+/// Potential channels of the curl noise.
+const SHARE_CHANNELS: u32 = 3;
+/// Gradient directions: three zero lanes times four sign pairs.
+const DIRECTIONS: usize = 12;
+
+/// Index `0..12` of a gradient: the zero lane times four plus the two sign
+/// bits of the other lanes.
+fn direction_index(g: Vec3) -> usize {
+    let zero = if g.x == 0.0 {
+        0
+    } else if g.y == 0.0 {
+        1
+    } else {
+        2
+    };
+    let lanes = [g.x, g.y, g.z];
+    let signs: Vec<bool> = lanes
+        .iter()
+        .enumerate()
+        .filter(|(lane, _)| *lane != zero)
+        .map(|(_, value)| *value == crate::reference_curl::DIAGONAL)
+        .collect();
+    let bits = signs
+        .iter()
+        .enumerate()
+        .fold(0usize, |bits, (bit, set)| bits | (usize::from(*set) << bit));
+    zero * 4 + bits
+}
+
+/// Shares of the twelve gradient directions over a lattice sample of
+/// `58^3` points in each of the three potential channels, and the largest
+/// relative deviation of one share from `1/12`.
+pub(crate) fn gradient_direction_shares() -> ([f64; 12], f64) {
+    let mut counts = [0u64; DIRECTIONS];
+    let mut total = 0u64;
+    let points = (0..SHARE_CHANNELS).flat_map(|channel| {
+        (0..SHARE_SIDE).flat_map(move |z| {
+            (0..SHARE_SIDE).flat_map(move |y| (0..SHARE_SIDE).map(move |x| (x, y, z, channel)))
+        })
+    });
+    for (x, y, z, channel) in points {
+        counts[direction_index(crate::reference_curl::gradient(
+            crate::reference_curl::lattice_hash(x, y, z, channel),
+        ))] += 1;
+        total += 1;
+    }
+    let expected = total as f64 / DIRECTIONS as f64;
+    let mut shares = [0.0f64; DIRECTIONS];
+    let mut worst = 0.0f64;
+    for (share, count) in shares.iter_mut().zip(counts.iter()) {
+        *share = *count as f64 / total as f64;
+        worst = worst.max((*count as f64 / expected - 1.0).abs());
+    }
+    (shares, worst)
 }

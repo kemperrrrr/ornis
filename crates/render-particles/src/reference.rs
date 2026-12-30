@@ -594,6 +594,10 @@ pub struct StepEnv {
     pub drag: f32,
     /// Force field evaluated at the particle position.
     pub field: ParticleField,
+    /// Simulation time at the start of the step, in seconds: the sum of the
+    /// frame deltas of the preceding steps, mirroring the kernel's
+    /// simulation-time lane.
+    pub time: f32,
     /// Camera eye.
     pub camera: Vec3,
     /// Camera forward axis.
@@ -609,21 +613,22 @@ impl StepEnv {
             wind: settings.wind,
             drag: settings.drag,
             field: settings.field,
+            time: 0.0,
             camera,
             forward,
         }
     }
 }
 
-/// Acceleration of `field` at `position` for `time = 0`: the static shape
-/// the kernel evaluates with a zero particle age.
+/// Acceleration of `field` at `position` for `time = 0`: the shape the
+/// kernel evaluates at simulation time zero.
 // qual:test_helper
 pub fn field_acceleration(position: Vec3, field: ParticleField) -> Vec3 {
     field_acceleration_at(position, field, 0.0)
 }
 
-/// Acceleration of `field` at `position` and particle `time` (age in
-/// seconds): the simulate kernel's field math.
+/// Acceleration of `field` at `position` and simulation `time` (seconds
+/// since the first step): the simulate kernel's field math.
 ///
 /// [`ParticleField::None`] adds nothing; an attractor pulls toward its centre
 /// with `strength / (1 + d²/radius²)` and turbulence curls a gradient-noise
@@ -691,7 +696,7 @@ fn turbulence(
 /// does after its collision response.
 pub fn integrate(particle: &mut SimParticle, env: &StepEnv) {
     let accel =
-        env.gravity + env.wind + field_acceleration_at(particle.position, env.field, particle.age);
+        env.gravity + env.wind + field_acceleration_at(particle.position, env.field, env.time);
     let vx = particle.velocity.x + (accel.x - particle.velocity.x * env.drag) * env.dt;
     let vy = particle.velocity.y + (accel.y - particle.velocity.y * env.drag) * env.dt;
     let vz = particle.velocity.z + (accel.z - particle.velocity.z * env.drag) * env.dt;
@@ -922,11 +927,14 @@ pub(super) fn simulate_core(
     let emitter = emitter.sanitized();
     let settings = settings.sanitized();
     let spawn_input = SpawnInput::new(&emitter, origin, direction, camera, forward);
-    let env = StepEnv::new(settings, camera, forward);
+    let mut env = StepEnv::new(settings, camera, forward);
     let mut runtime = EmitterRuntime::default();
     let mut list: Vec<SimParticle> = Vec::new();
     let mut events = EventRing::new(event_capacity);
+    let mut time = 0.0_f32;
     for _ in 0..frames {
+        env.time = time;
+        time += env.dt;
         events = EventRing::new(event_capacity);
         let mut next: Vec<SimParticle> = Vec::with_capacity(list.len());
         for particle in &list {

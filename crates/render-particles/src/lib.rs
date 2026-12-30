@@ -399,8 +399,8 @@ impl ParticleCollision {
 
 /// Default octave count when a turbulence asset omits the field.
 ///
-/// Matches the octave count of the former fixed turbulence so loaded scenes
-/// keep a comparable level of detail.
+/// Three is the chosen default level of detail: the former sine turbulence
+/// had no octaves, so this is not carried over from it.
 fn default_turbulence_octaves() -> u32 {
     3
 }
@@ -412,7 +412,7 @@ fn default_turbulence_octaves() -> u32 {
 /// pulls toward its centre with a distance falloff, turbulence curls a
 /// gradient-noise vector potential (divergence-free by construction) around
 /// it, damped by distance, with a configurable octave count and temporal
-/// evolution driven by the particle's age. [`ParticleField::None`] adds
+/// evolution driven by the simulation time. [`ParticleField::None`] adds
 /// nothing, so a frame without a field stays bit-identical. Values are
 /// sanitized on use ([`Self::sanitized`]): a broken scene value degrades to
 /// zero instead of poisoning the simulation.
@@ -446,7 +446,7 @@ pub enum ParticleField {
         #[serde(default = "default_turbulence_octaves")]
         octaves: u32,
         /// Scroll rate of the potential along its z axis per second of
-        /// particle age; `0` keeps the field static.
+        /// simulation time; `0` keeps the field static.
         #[serde(default)]
         evolution: f32,
     },

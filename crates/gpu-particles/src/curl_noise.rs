@@ -39,10 +39,9 @@ const FADE_CUBIC: f32 = 10.0;
 const FADE_DERIVATIVE: f32 = 30.0;
 
 /// Bit layout of a gradient hash: two sign bits, one axis selector and one
-/// sign bit for the third lane.
+/// sign bit for the third lane; the bits above them select the zero lane.
 const GRADIENT_Z_BIT: u32 = 4;
 const GRADIENT_AXIS_SHIFT: u32 = 3;
-const GRADIENT_AXIS_MASK: u32 = 3;
 
 /// Number of lattice corners of one 3D gradient-noise cell.
 const CORNER_COUNT: u32 = 8;
@@ -77,8 +76,21 @@ fn lattice_hash(x: i32, y: i32, z: i32, channel: u32) -> u32 {
     crate::rng::hash_u32(mixed)
 }
 
+/// Number of axes a gradient can have its zero lane on.
+const GRADIENT_AXES: u32 = 3;
+
+/// Axis (`0`, `1` or `2`) whose lane the gradient of `hash` zeroes.
+///
+/// The remainder of the hash above its three sign bits by three. The two
+/// bits at [`GRADIENT_AXIS_SHIFT`] alone would be skewed: their value `3`
+/// would repeat one axis, so that axis came up twice as often.
+#[inline(always)]
+fn gradient_axis(hash: u32) -> u32 {
+    (hash >> GRADIENT_AXIS_SHIFT) % GRADIENT_AXES
+}
+
 /// Unit gradient of hash `hash`: one zero lane and two diagonal `±1/√2`
-/// lanes (twelve directions, evenly mixed by the hash bits).
+/// lanes (twelve directions, one per zero lane and sign pair, picked uniformly).
 #[inline(always)]
 fn gradient(hash: u32) -> Vec3 {
     let sx = if hash & 1 != 0 { DIAGONAL } else { -DIAGONAL };
@@ -88,10 +100,14 @@ fn gradient(hash: u32) -> Vec3 {
     } else {
         -DIAGONAL
     };
-    let axis = (hash >> GRADIENT_AXIS_SHIFT) & GRADIENT_AXIS_MASK;
-    let gx = if axis == 0 { 0.0 } else { sx };
-    let gy = if axis == 1 { 0.0 } else { sy };
-    let gz = if axis >= 2 { 0.0 } else { sz };
+    let axis = gradient_axis(hash);
+    // Zero masks chosen by `if` on one comparison each. Matching on the
+    // axis itself turns into a switch whose default is `unreachable` (the
+    // axis is known to be `0..3`), and `bool as f32` into `uitofp i1`;
+    // the shader lowering accepts neither.
+    let gx = sx * if axis == 0 { 0.0 } else { 1.0 };
+    let gy = sy * if axis == 1 { 0.0 } else { 1.0 };
+    let gz = sz * if axis == GRADIENT_AXES - 1 { 0.0 } else { 1.0 };
     Vec3::new(gx, gy, gz)
 }
 
@@ -166,10 +182,11 @@ fn potential_and_curl(x: f32, y: f32, z: f32) -> (Vec3, Vec3) {
 /// gradient. `octaves` layers double the frequency and halve the amplitude
 /// each step, normalized by their weight sum so `strength` remains the
 /// amplitude budget. `evolution` scrolls the potential along its z axis by
-/// `evolution · time`; `time` is the particle's age in seconds, so the field
-/// evolves with the particle without any frame-global clock in the record.
+/// `evolution · time`; `time` is the simulation time in seconds (the sum of
+/// the frame steps recorded so far), so the whole field evolves as the
+/// simulation advances and every particle sees the same field at one instant.
 #[inline(always)]
-// qual:allow(srp, max_parameters=6) reason: "one parameter per field uniform lane plus the particle time"
+// qual:allow(srp, max_parameters=6) reason: "one parameter per field uniform lane plus the simulation time"
 pub(crate) fn turbulence(
     offset: Vec3,
     strength: f32,
@@ -224,4 +241,74 @@ pub(crate) fn turbulence(
         (falloff_scaled * curl_y + cross_y) * scale,
         (falloff_scaled * curl_z + cross_z) * scale,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::DIAGONAL;
+    use super::gradient;
+    use super::lattice_hash;
+
+    /// Lattice points per axis of the distribution sample.
+    const SIDE: i32 = 58;
+    /// Largest relative deviation of one direction's share from `1/12`.
+    const MAX_SHARE_DEVIATION: f64 = 0.05;
+
+    /// Index `0..12` of a gradient: the zero lane times four plus the two
+    /// sign bits of the other lanes.
+    fn direction_index(g: super::Vec3) -> usize {
+        let zero = if g.x == 0.0 {
+            0
+        } else if g.y == 0.0 {
+            1
+        } else {
+            2
+        };
+        let lanes = [g.x, g.y, g.z];
+        let mut signs = 0usize;
+        let mut seen = 0usize;
+        for (lane, value) in lanes.iter().enumerate() {
+            if lane == zero {
+                continue;
+            }
+            if *value == DIAGONAL {
+                signs |= 1 << seen;
+            }
+            seen += 1;
+        }
+        zero * 4 + signs
+    }
+
+    #[test]
+    fn gradient_directions_are_evenly_distributed() {
+        let mut counts = [0u64; 12];
+        let mut total = 0u64;
+        for channel in 0..3u32 {
+            for z in 0..SIDE {
+                for y in 0..SIDE {
+                    for x in 0..SIDE {
+                        let index = direction_index(gradient(lattice_hash(x, y, z, channel)));
+                        counts[index] += 1;
+                        total += 1;
+                    }
+                }
+            }
+        }
+        let expected = total as f64 / 12.0;
+        let worst = counts
+            .iter()
+            .map(|count| (*count as f64 / expected - 1.0).abs())
+            .fold(0.0_f64, f64::max);
+        let mut shares = [0.0f64; 12];
+        for (share, count) in shares.iter_mut().zip(counts.iter()) {
+            *share = *count as f64 / total as f64;
+        }
+        std::println!("kernel gradient shares: {shares:?}, worst deviation {worst}");
+        assert!(
+            worst < MAX_SHARE_DEVIATION,
+            "gradient directions are skewed: {shares:?}"
+        );
+    }
 }

@@ -17,12 +17,109 @@ use super::target_texture;
 use super::try_headless_device;
 use crate::reference::simulate;
 
+/// Largest GPU/CPU position drift accepted by the parity gate.
+///
+/// The measured drift on llvmpipe is below `1e-8` (about `7.5e-9`), so
+/// `1e-5` leaves three orders of magnitude of headroom while still catching
+/// a real divergence of the two implementations.
+const MAX_PARITY_DRIFT: f32 = 1.0e-5;
+
 #[test]
 fn gpu_parity_particles_follow_curl_noise() {
     // qual:allow(dry, fragment) reason: "the parity test opens the device, runs the frame loop and decodes the readback in one linear GPU sequence"
     let Some((device, queue)) = try_headless_device() else {
         return;
     };
+    let emitter = ParticleEmitter {
+        spawn_rate: 60.0,
+        lifetime: [5.0, 5.0],
+        speed: [0.5, 0.5],
+        size: [0.1, 0.1],
+        max_particles: 256,
+        seed: 13,
+        ..Default::default()
+    };
+    let placed = instance(emitter);
+    let camera = particle_camera(&camera_uniform());
+    let (_target, target_view) = target_texture(&device);
+    let (_depth, depth_view) = depth_texture(&device);
+    let frames = 8;
+    for octaves in 1..=4 {
+        let settings = ParticleSettings {
+            dt: 1.0 / 60.0,
+            gravity: Vec3::ZERO,
+            field: ParticleField::Turbulence {
+                center: Vec3::new(0.25, -0.5, 0.75),
+                strength: 2.5,
+                frequency: 1.2,
+                octaves,
+                evolution: 0.75,
+            },
+            ..Default::default()
+        };
+        let mut state = ParticleState::default();
+        run_frames(
+            &device,
+            &queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+            &placed,
+            settings,
+            frames,
+        );
+        let capacity = state.gpu().expect("particle gpu resources").capacity();
+        let (words, count) = read_list(&device, &queue, &state);
+        let mut records: Vec<(u32, Vec3)> = (0..count as usize)
+            .map(|index| {
+                let base = index * abi::RECORD_WORDS as usize;
+                (
+                    words[base + abi::BIRTH as usize].to_bits(),
+                    Vec3::new(words[base], words[base + 1], words[base + 2]),
+                )
+            })
+            .collect();
+        records.sort_by_key(|record| record.0);
+        let mut expected = simulate(
+            &placed.emitter,
+            placed.origin,
+            placed.direction,
+            settings,
+            camera.position,
+            camera.forward,
+            capacity,
+            frames,
+        );
+        expected.sort_by_key(|particle| particle.birth);
+        assert_eq!(records.len(), expected.len(), "live count matches");
+        assert!(!expected.is_empty(), "the emitter spawned");
+        let mut max_drift = 0.0_f32;
+        for (record, particle) in records.iter().zip(expected.iter()) {
+            assert_eq!(record.0, particle.birth, "same birth ids after sorting");
+            let drift = (record.1 - particle.position).length();
+            max_drift = max_drift.max(drift);
+            assert!(
+                drift < MAX_PARITY_DRIFT,
+                "octaves {octaves}: birth {} drifted by {drift}: {:?} vs {:?}",
+                record.0,
+                record.1,
+                particle.position
+            );
+        }
+        std::println!("parity octaves {octaves}: max drift {max_drift:e}");
+    }
+}
+
+/// Runs `frames` frames of the parity scene and returns the written list
+/// words with the live count.
+fn run_parity_scene(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frames: u32,
+    evolution: f32,
+    repeat_record: bool,
+) -> (Vec<f32>, u32) {
     let emitter = ParticleEmitter {
         spawn_rate: 60.0,
         lifetime: [5.0, 5.0],
@@ -40,63 +137,77 @@ fn gpu_parity_particles_follow_curl_noise() {
             center: Vec3::new(0.25, -0.5, 0.75),
             strength: 2.5,
             frequency: 1.2,
-            octaves: 2,
-            evolution: 0.75,
+            octaves: 3,
+            evolution,
         },
         ..Default::default()
     };
     let camera = particle_camera(&camera_uniform());
-    let (_target, target_view) = target_texture(&device);
-    let (_depth, depth_view) = depth_texture(&device);
-    let frames = 8;
-    // qual:allow(dry, fragment) reason: "the parity test opens the device, runs the frame loop and decodes the readback in one linear GPU sequence"
+    let (_target, target_view) = target_texture(device);
+    let (_depth, depth_view) = depth_texture(device);
     let mut state = ParticleState::default();
-    run_frames(
-        &device,
-        &queue,
-        &mut state,
-        &camera,
-        &depth_view,
-        &target_view,
-        &placed,
-        settings,
-        frames,
-    );
-    let capacity = state.gpu().expect("particle gpu resources").capacity();
-    let (words, count) = read_list(&device, &queue, &state);
-    let mut records: Vec<(u32, Vec3)> = (0..count as usize)
-        .map(|index| {
-            let base = index * abi::RECORD_WORDS as usize;
-            (
-                words[base + abi::BIRTH as usize].to_bits(),
-                Vec3::new(words[base], words[base + 1], words[base + 2]),
-            )
-        })
-        .collect();
-    // qual:allow(dry, fragment) reason: "the parity test sorts records and runs the CPU reference in one linear readback sequence"
-    records.sort_by_key(|record| record.0);
-    let mut expected = simulate(
-        &placed.emitter,
-        placed.origin,
-        placed.direction,
-        settings,
-        camera.position,
-        camera.forward,
-        capacity,
-        frames,
-    );
-    expected.sort_by_key(|particle| particle.birth);
-    assert_eq!(records.len(), expected.len(), "live count matches");
-    assert!(!expected.is_empty(), "the emitter spawned");
-    for (record, particle) in records.iter().zip(expected.iter()) {
-        assert_eq!(record.0, particle.birth, "same birth ids after sorting");
-        let drift = (record.1 - particle.position).length();
-        assert!(
-            drift < 2.0e-3,
-            "birth {} drifted by {drift}: {:?} vs {:?}",
-            record.0,
-            record.1,
-            particle.position
+    for _ in 0..frames {
+        state.update(std::slice::from_ref(&placed), settings);
+        super::submit_frame(
+            device,
+            queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
         );
+        if repeat_record {
+            super::submit_frame(
+                device,
+                queue,
+                &mut state,
+                &camera,
+                &depth_view,
+                &target_view,
+            );
+        }
     }
+    read_list(device, queue, &state)
+}
+
+#[test]
+fn gpu_curl_noise_is_deterministic_and_follows_the_simulation_clock() {
+    let Some((device, queue)) = try_headless_device() else {
+        return;
+    };
+    let frames = 12;
+    let (first, count) = run_parity_scene(&device, &queue, frames, 0.75, false);
+    let (second, second_count) = run_parity_scene(&device, &queue, frames, 0.75, false);
+    assert_eq!(count, second_count, "same live count on a rerun");
+    assert!(count > 0, "the emitter spawned");
+    let bits = |words: &[f32]| {
+        words
+            .iter()
+            .map(|word| word.to_bits())
+            .collect::<Vec<u32>>()
+    };
+    assert_eq!(
+        bits(&first),
+        bits(&second),
+        "two runs of the same evolving curl noise are bit-identical"
+    );
+
+    let (repeated, repeated_count) = run_parity_scene(&device, &queue, frames, 0.75, true);
+    assert_eq!(count, repeated_count, "same live count when recorded twice");
+    assert_eq!(
+        bits(&first),
+        bits(&repeated),
+        "recording a generation twice neither advances the simulation clock nor the list"
+    );
+
+    let (still, _) = run_parity_scene(&device, &queue, frames, 0.0, false);
+    let moved = first
+        .iter()
+        .zip(still.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        moved > 1.0e-4,
+        "evolution changes the trajectories against a static field: {moved}"
+    );
 }

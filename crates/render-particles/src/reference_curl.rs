@@ -1,4 +1,4 @@
-// qual:allow(srp, max_independent_clusters=4) reason: "one curl-noise field: the gradient-noise primitives, the hash finalizer, the potential/curl pair and the octave sum are one mirror of the kernel; the call graph sees the nested helpers separately"
+// qual:allow(srp, max_independent_clusters=3) reason: "one curl-noise field: the gradient-noise primitives, the hash finalizer, the potential/curl pair and the octave sum are one mirror of the kernel; the call graph sees the nested helpers separately"
 //! CPU reference of the curl-noise turbulence field.
 //!
 //! This mirrors the shader kernel's hash-lattice gradient noise and its
@@ -20,7 +20,7 @@ const LATTICE_Y: u32 = 0x85EB_CA77;
 const LATTICE_Z: u32 = 0xC2B2_AE3D;
 const CHANNEL: u32 = 0x27D4_EB2F;
 const NOISE_SEED: u32 = 0x6A09_E667;
-const DIAGONAL: f32 = 0.707_106_77;
+pub(crate) const DIAGONAL: f32 = 0.707_106_77;
 /// Same output scale as the kernel's `CURL_SCALE`.
 const CURL_SCALE: f32 = 0.25;
 
@@ -32,10 +32,9 @@ const FADE_CUBIC: f32 = 10.0;
 const FADE_DERIVATIVE: f32 = 30.0;
 
 /// Bit layout of a gradient hash: two sign bits, one axis selector and one
-/// sign bit for the third lane.
+/// sign bit for the third lane; the bits above them select the zero lane.
 const GRADIENT_Z_BIT: u32 = 4;
 const GRADIENT_AXIS_SHIFT: u32 = 3;
-const GRADIENT_AXIS_MASK: u32 = 3;
 
 /// Number of lattice corners of one 3D gradient-noise cell.
 const CORNER_COUNT: u32 = 8;
@@ -54,7 +53,7 @@ fn fade_derivative(t: f32) -> f32 {
     FADE_DERIVATIVE * t * t * one_minus * one_minus
 }
 
-fn lattice_hash(x: i32, y: i32, z: i32, channel: u32) -> u32 {
+pub(crate) fn lattice_hash(x: i32, y: i32, z: i32, channel: u32) -> u32 {
     let mixed = (x as u32).wrapping_mul(LATTICE_X)
         ^ (y as u32).wrapping_mul(LATTICE_Y)
         ^ (z as u32).wrapping_mul(LATTICE_Z)
@@ -74,9 +73,19 @@ fn rng_hash_u32(value: u32) -> u32 {
     x
 }
 
+/// Number of axes a gradient can have its zero lane on.
+const GRADIENT_AXES: u32 = 3;
+
+/// Axis (`0`, `1` or `2`) whose lane the gradient of `hash` zeroes,
+/// mirroring the kernel's `gradient_axis`: the remainder of the hash above
+/// its three sign bits by three.
+fn gradient_axis(hash: u32) -> u32 {
+    (hash >> GRADIENT_AXIS_SHIFT) % GRADIENT_AXES
+}
+
 // qual:allow(dry, duplicate) reason: "the host mirror keeps its own gradient so the GPU parity gate compares independent implementations"
 // qual:allow(dry, fragment) reason: "the host mirror keeps its own gradient so the GPU parity gate compares independent implementations"
-fn gradient(hash: u32) -> Vec3 {
+pub(crate) fn gradient(hash: u32) -> Vec3 {
     let sx = if hash & 1 != 0 { DIAGONAL } else { -DIAGONAL };
     let sy = if hash & 2 != 0 { DIAGONAL } else { -DIAGONAL };
     let sz = if hash & GRADIENT_Z_BIT != 0 {
@@ -84,10 +93,14 @@ fn gradient(hash: u32) -> Vec3 {
     } else {
         -DIAGONAL
     };
-    let axis = (hash >> GRADIENT_AXIS_SHIFT) & GRADIENT_AXIS_MASK;
-    let gx = if axis == 0 { 0.0 } else { sx };
-    let gy = if axis == 1 { 0.0 } else { sy };
-    let gz = if axis >= 2 { 0.0 } else { sz };
+    let axis = gradient_axis(hash);
+    // Zero masks chosen by `if` on one comparison each. Matching on the
+    // axis itself turns into a switch whose default is `unreachable` (the
+    // axis is known to be `0..3`), and `bool as f32` into `uitofp i1`;
+    // the shader lowering accepts neither.
+    let gx = sx * if axis == 0 { 0.0 } else { 1.0 };
+    let gy = sy * if axis == 1 { 0.0 } else { 1.0 };
+    let gz = sz * if axis == GRADIENT_AXES - 1 { 0.0 } else { 1.0 };
     Vec3::new(gx, gy, gz)
 }
 
@@ -149,7 +162,7 @@ fn potential_and_curl(x: f32, y: f32, z: f32) -> (Vec3, Vec3) {
 
 /// Fractal curl noise at `offset`, mirroring the kernel's `turbulence`.
 // qual:allow(dry, duplicate) reason: "the host mirror keeps its own octave sum so the GPU parity gate compares independent implementations"
-// qual:allow(srp, max_parameters=6) reason: "one parameter per field uniform lane plus the particle time"
+// qual:allow(srp, max_parameters=6) reason: "one parameter per field uniform lane plus the simulation time"
 pub(crate) fn turbulence(
     offset: Vec3,
     strength: f32,
