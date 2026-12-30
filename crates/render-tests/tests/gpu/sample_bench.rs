@@ -1,7 +1,7 @@
 //! Optional end-to-end sample frame bench (`ORNIS_SAMPLE_BENCH=1`).
 //!
 //! CPU frames run sample, skinning and extraction. GPU frames run sample,
-//! extraction, the sample dispatch, locals copies and FK into the palette.
+//! extraction, the sample dispatch, one locals copy and the IK crowd.
 //! Crowd roots have no `IkStack`, so CPU IK is a no-op and the GPU solve is FK.
 
 use super::common;
@@ -13,8 +13,13 @@ use ornis_render::ik::{IkBufferCache, IkCompute};
 use ornis_render::sample::SampleCompute;
 use ornis_render::skinning::PALETTE_BYTE_SIZE;
 
+/// Warmup frames before the timed submits.
+const WARMUP: u32 = 8;
+/// Timed submits. The printed times are the median.
+const TIMED: u32 = 9;
+
 /// Prints CPU and GPU frame microseconds and, when the adapter exposes
-/// timestamps, the sample+IK pass time.
+/// timestamps, the median sample+IK pass time.
 #[test]
 fn sample_frame_bench() {
     if std::env::var_os("ORNIS_SAMPLE_BENCH").is_none() {
@@ -51,8 +56,7 @@ fn bench_frames(
     let sample = SampleCompute::new(device);
     let ik = IkCompute::new(device);
     let mut gpu = BenchGpu::default();
-    // Warm the pipelines and the reused sample buffers before timing.
-    for _ in 0..2 {
+    for _ in 0..WARMUP {
         engine.run_frame(1.0 / 60.0);
         let store = engine.world().store().expect("store");
         let upload = extract_render_data(store);
@@ -60,22 +64,34 @@ fn bench_frames(
             let _ = time_gpu_pass(device, queue, &upload, &sample, &ik, &mut gpu, timer);
         }
     }
-    let started = std::time::Instant::now();
-    let frames = 4u32;
-    let mut pass_us = String::from("n/a");
-    for _ in 0..frames {
+    let mut walls = Vec::new();
+    let mut passes = Vec::new();
+    for _ in 0..TIMED {
+        let started = std::time::Instant::now();
         engine.run_frame(1.0 / 60.0);
         let store = engine.world().store().expect("store");
         let upload = extract_render_data(store);
-        if mode.is_gpu() {
-            pass_us = time_gpu_pass(device, queue, &upload, &sample, &ik, &mut gpu, timer);
+        if mode.is_gpu()
+            && let Some(pass) = time_gpu_pass(device, queue, &upload, &sample, &ik, &mut gpu, timer)
+        {
+            passes.push(pass);
         }
+        walls.push(started.elapsed().as_secs_f64() * 1e6);
     }
-    let us = started.elapsed().as_secs_f64() * 1e6 / f64::from(frames);
-    (us, pass_us)
+    let pass = if passes.is_empty() {
+        "n/a".into()
+    } else {
+        format!("{:.1}", median(&mut passes))
+    };
+    (median(&mut walls), pass)
 }
 
-/// Palette, per-object and IK buffers reused across bench frames.
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values[values.len() / 2]
+}
+
+/// Palette, per-object and IK crowd buffers reused across bench frames.
 #[derive(Default)]
 struct BenchGpu {
     cache: IkBufferCache,
@@ -91,17 +107,27 @@ fn time_gpu_pass(
     compute: &IkCompute,
     gpu: &mut BenchGpu,
     timer: Option<&PassTimer>,
-) -> String {
+) -> Option<f64> {
     let scene = &upload.sample;
     if scene.slices.is_empty() {
-        return "empty".into();
+        return None;
     }
     let buffers = sample.upload(device, queue, scene).expect("buffers");
+    gpu.cache.begin_frame();
+    for (slot, mesh) in upload.custom_meshes.iter().enumerate() {
+        let Some(entry) = mesh.ik.as_ref() else {
+            continue;
+        };
+        gpu.cache
+            .stage(device, queue, entry, &[slot as u32], Vec::new());
+    }
+    let crowd = gpu.cache.upload_crowd(device, queue).expect("crowd");
     let mut encoder = device.create_command_encoder(&Default::default());
     if let Some(timer) = timer {
         ornis_render::gpu_test::timestamp_bracket(&mut encoder, &timer.pipeline, &timer.queries, 0);
     }
     sample.record(device, &mut encoder, &buffers);
+    crowd.copy_sample_locals(&mut encoder, &buffers.locals);
     let meshes = upload.custom_meshes.len().max(1);
     if gpu
         .palette
@@ -128,34 +154,11 @@ fn time_gpu_pass(
     }
     let palette = gpu.palette.as_ref().expect("palette").0.clone();
     let per_object = gpu.per_object.as_ref().expect("per-object").clone();
-    let mut draws = Vec::new();
-    for (slot, mesh) in upload.custom_meshes.iter().enumerate() {
-        let Some(entry) = mesh.ik.as_ref() else {
-            continue;
-        };
-        let draw = gpu
-            .cache
-            .stage(device, queue, entry, &[slot as u32], Vec::new());
-        if let Some(slice) = scene.slices.iter().find(|slice| slice.root == entry.root) {
-            let bytes =
-                u64::from(slice.joints) * u64::from(ornis_animation::SAMPLE_JOINT_WORDS) * 4;
-            encoder.copy_buffer_to_buffer(
-                &buffers.locals,
-                u64::from(slice.joint_offset) * u64::from(ornis_animation::SAMPLE_JOINT_WORDS) * 4,
-                draw.buffers.locals(),
-                0,
-                bytes,
-            );
-        }
-        draws.push(draw);
-    }
-    let draw_refs: Vec<&ornis_render::ik::IkDraw> = draws.iter().collect();
-    compute.record_solves(device, &mut encoder, &draw_refs, &palette, &per_object);
+    compute.record_crowd(device, &mut encoder, &crowd, &palette, &per_object);
     if let Some(timer) = timer {
         ornis_render::gpu_test::timestamp_bracket(&mut encoder, &timer.pipeline, &timer.queries, 2);
         encoder.resolve_query_set(&timer.queries, 0..4, &timer.resolve, 0);
     }
-    let started = std::time::Instant::now();
     let submitted = queue.submit(Some(encoder.finish()));
     assert!(
         submitted.is_some(),
@@ -165,13 +168,12 @@ fn time_gpu_pass(
     device
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("poll");
-    let wall = started.elapsed().as_secs_f64() * 1e6;
     if let Some(timer) = timer
         && let Some(us) = timer.read_us(device, queue)
     {
-        return format!("{us:.1}");
+        return Some(us);
     }
-    format!("{wall:.1} (wall; timestamps unavailable)")
+    None
 }
 
 /// Timestamp brackets around the sample and IK dispatches.

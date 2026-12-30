@@ -6,8 +6,8 @@ use super::common;
 use super::sample_parity::{JOINTS, admit_gpu, player, sample_cpu, spawn_root, world};
 use glam::Mat4;
 use ornis_animation::{
-    CPU_GPU_TOLERANCE, ClipId, IkStack, JointPose, SampleMode, SkelInertia, SkelPlayer, SkelTree,
-    SkelTreePlayer, Skeleton, SkinnedMesh, pack_sample_scene, skinning_matrices,
+    CPU_GPU_TOLERANCE, ClipId, IkStack, SampleMode, SkelInertia, SkelPlayer, SkelTree,
+    SkelTreePlayer, Skeleton, SkinnedMesh, pack_sample_scene,
 };
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::units::{Clamped01, Seconds};
@@ -27,15 +27,7 @@ fn crowd_root_without_stack_reaches_the_palette() {
     let (mut cpu, cpu_root, _) = skinned_world(false);
     sample_cpu(&mut cpu);
     let store = cpu.world().store().expect("store");
-    let skeleton = store
-        .read_lane::<Skeleton>()
-        .and_then(|lane| lane.get(cpu_root).cloned())
-        .expect("skeleton");
-    let pose = store
-        .read_lane::<JointPose>()
-        .and_then(|lane| lane.get(cpu_root).cloned())
-        .expect("pose");
-    let reference = skinning_matrices(&pose.matrices, &skeleton.inverse_bind);
+    let reference = super::ik_parity::reference_palette(store, cpu_root);
 
     let (mut gpu, gpu_root, _) = skinned_world(false);
     admit_gpu(&mut gpu, gpu_root);
@@ -266,7 +258,7 @@ pub(crate) fn attach_mesh(store: &mut SmartStore, root: Entity) {
     );
 }
 
-fn assert_palette(gpu: &[Mat4], cpu: &[Mat4]) {
+pub(crate) fn assert_palette(gpu: &[Mat4], cpu: &[Mat4]) {
     assert_eq!(gpu.len(), cpu.len());
     for (index, (got, expected)) in gpu.iter().zip(cpu).enumerate() {
         let drift = (*got - *expected)

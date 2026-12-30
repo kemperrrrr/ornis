@@ -313,7 +313,7 @@ fn world(stack: IkStack, ragdoll: Option<RagdollBlend>) -> (ornis_core::Engine, 
 }
 
 /// The CPU reference palette of `root`: post-IK pose times bind inverse.
-fn reference_palette(store: &SmartStore, root: Entity) -> Vec<Mat4> {
+pub(crate) fn reference_palette(store: &SmartStore, root: Entity) -> Vec<Mat4> {
     let skeleton = store
         .read_lane::<Skeleton>()
         .and_then(|lane| lane.get(root).cloned())
