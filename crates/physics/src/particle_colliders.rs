@@ -89,83 +89,89 @@ pub fn collect_particle_colliders_near(
     max: usize,
     reference_points: &[Vec3],
 ) -> ColliderSnapshot {
-    if reference_points.is_empty() {
+    if reference_points.is_empty() || max == 0 || engine.body_count() <= max {
         return collect_particle_colliders(engine, max);
     }
 
+    // Collect every valid collider in handle order without measuring distances.
     let mut snapshot = ColliderSnapshot::default();
-    let mut candidates: Vec<(f32, usize, ParticleCollider)> = Vec::new();
-
-    for (index, body) in (0..engine.body_count())
-        .filter_map(|i| engine.get_body(BodyHandle::from(i)).map(|b| (i, b)))
-    {
-        if body.is_trigger {
-            snapshot.dropped = snapshot.dropped.saturating_add(1);
-            continue;
-        }
-        let shape = match &body.shape {
-            Shape::Sphere { radius } => ParticleColliderShape::Sphere { radius: *radius },
-            Shape::Box { half_extents } => ParticleColliderShape::Box {
-                half_extents: *half_extents,
-            },
-            Shape::HalfSpace { normal } => ParticleColliderShape::HalfSpace {
-                normal: body.orientation * normal.get(),
-            },
-            _ => {
-                snapshot.dropped = snapshot.dropped.saturating_add(1);
-                continue;
-            }
-        };
-        let collider = ParticleCollider {
-            shape,
-            position: body.position,
-            rotation: body.orientation,
-        };
-        let dist_sq = min_surface_distance_sq(&collider, reference_points);
-        candidates.push((dist_sq, index, collider));
+    for body in bodies(engine) {
+        snapshot.consider(body, usize::MAX);
     }
 
-    if candidates.len() > max {
-        let excess = (candidates.len() - max) as u32;
-        snapshot.dropped = snapshot.dropped.saturating_add(excess);
-        if max > 0 {
-            let cmp = |a: &(f32, usize, ParticleCollider), b: &(f32, usize, ParticleCollider)| {
-                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-            };
-            candidates.select_nth_unstable_by(max - 1, cmp);
-            candidates.truncate(max);
-            candidates.sort_unstable_by(cmp);
-        } else {
-            candidates.clear();
-        }
+    // When `snapshot.colliders.len() <= max`, the result is already the same
+    // as `collect_particle_colliders`.
+    if snapshot.colliders.len() > max {
+        retain_nearest(&mut snapshot, max, reference_points);
     }
-
-    // When `candidates.len() <= max`, `candidates` was collected in ascending
-    // handle order and keeps that order without sorting.
-    snapshot.colliders = candidates.into_iter().map(|(_, _, c)| c).collect();
     snapshot
 }
 
+/// Keeps the nearest collected colliders up to the budget, nearest first.
+fn retain_nearest(snapshot: &mut ColliderSnapshot, max: usize, points: &[Vec3]) {
+    let colliders = &snapshot.colliders;
+    let excess = (colliders.len() - max) as u32;
+    let mut nearest: Vec<(f32, usize)> = Vec::with_capacity(colliders.len());
+    for (index, collider) in colliders.iter().enumerate() {
+        nearest.push((min_surface_distance_sq(collider, points), index));
+    }
+    let cmp = |a: &(f32, usize), b: &(f32, usize)| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1));
+    nearest.select_nth_unstable_by(max - 1, cmp);
+    nearest.truncate(max);
+    nearest.sort_unstable_by(cmp);
+    snapshot.colliders = nearest.iter().map(|&(_, index)| colliders[index]).collect();
+    snapshot.dropped = snapshot.dropped.saturating_add(excess);
+}
+
+#[inline]
 fn min_surface_distance_sq(collider: &ParticleCollider, points: &[Vec3]) -> f32 {
     let mut best = f32::INFINITY;
-    for &p in points {
-        let d2 = match collider.shape {
-            ParticleColliderShape::Sphere { radius } => {
-                let d = ((p - collider.position).length() - radius.max(0.0)).max(0.0);
-                d * d
+    let position = collider.position;
+    match collider.shape {
+        ParticleColliderShape::Sphere { radius } => {
+            let radius = radius.max(0.0);
+            for &p in points {
+                let d = ((p - position).length() - radius).max(0.0);
+                let d2 = d * d;
+                if d2 < best {
+                    best = d2;
+                    if best == 0.0 {
+                        break;
+                    }
+                }
             }
-            ParticleColliderShape::Box { half_extents } => {
-                let local = collider.rotation.inverse() * (p - collider.position);
+        }
+        ParticleColliderShape::Box { half_extents } => {
+            let inverse = collider.rotation.inverse();
+            let axis_aligned = collider.rotation == Quat::IDENTITY;
+            for &p in points {
+                let delta = p - position;
+                let local = if axis_aligned && delta.is_finite() {
+                    delta
+                } else {
+                    inverse * delta
+                };
                 let clamped = local.clamp(-half_extents, half_extents);
-                (local - clamped).length_squared()
+                let d2 = (local - clamped).length_squared();
+                if d2 < best {
+                    best = d2;
+                    if best == 0.0 {
+                        break;
+                    }
+                }
             }
-            ParticleColliderShape::HalfSpace { normal } => {
-                let d = (p - collider.position).dot(normal).max(0.0);
-                d * d
+        }
+        ParticleColliderShape::HalfSpace { normal } => {
+            for &p in points {
+                let d = (p - position).dot(normal).max(0.0);
+                let d2 = d * d;
+                if d2 < best {
+                    best = d2;
+                    if best == 0.0 {
+                        break;
+                    }
+                }
             }
-        };
-        if d2 < best {
-            best = d2;
         }
     }
     best
@@ -385,5 +391,138 @@ mod tests {
         assert_eq!(snap_rev.colliders.len(), 64);
         assert_eq!(snap_rev.dropped, 7);
         assert_eq!(snap_rev.colliders[0].position, nearest_pos);
+    }
+
+    fn mixed_colliders(valid: usize) -> crate::Engine {
+        let mut engine = crate::Engine::new(SolverKind::SequentialImpulse, Vec3::ZERO);
+        for i in 0..valid {
+            if i % 8 == 0 {
+                let mut trigger = RigidBody::new_sphere(Vec3::ZERO, 0.5, 1.0);
+                trigger.is_trigger = true;
+                engine.add_body(trigger);
+                engine.add_body(RigidBody::new_capsule(
+                    Vec3::new(0.5, 0.0, 0.0),
+                    0.2,
+                    0.5,
+                    1.0,
+                ));
+            }
+            // Distances generally decrease, so handle order differs from distance order.
+            let x = (valid - i) as f32;
+            let body = match i % 3 {
+                0 => RigidBody::new_sphere(Vec3::new(x, 0.0, 0.0), 0.5, 1.0),
+                1 => {
+                    let mut body =
+                        RigidBody::new_box(Vec3::new(x, 2.0, 0.0), Vec3::new(0.5, 1.0, 0.25), 1.0);
+                    if i % 2 == 0 {
+                        body.orientation = Quat::from_rotation_z(0.4);
+                    }
+                    body
+                }
+                _ => RigidBody::new_box(Vec3::new(-x, 3.0, 1.0), Vec3::splat(0.25), 1.0),
+            };
+            engine.add_body(body);
+        }
+        engine
+    }
+
+    #[test]
+    fn near_matches_handle_order_for_64_valid_colliders_among_dropped_bodies() {
+        let mut engine = mixed_colliders(64);
+        let full = collect_particle_colliders(&engine, 64);
+        assert_eq!(full.colliders.len(), 64);
+        assert_eq!(full.dropped, 16);
+        let points = [Vec3::ZERO, Vec3::new(3.0, 1.0, 0.0)];
+        for max in [64, 65, usize::MAX] {
+            assert_eq!(collect_particle_colliders_near(&engine, max, &points), full);
+            assert_eq!(collect_particle_colliders_near(&engine, max, &[]), full);
+        }
+
+        engine.add_body(
+            RigidBody::try_new_halfspace(Vec3::ZERO, Vec3::Y, 0.0).expect("static floor"),
+        );
+        // 65 valid colliders now fit into 65, but exceed 64.
+        assert_eq!(
+            collect_particle_colliders_near(&engine, 65, &points),
+            collect_particle_colliders(&engine, 65)
+        );
+        let overflow = collect_particle_colliders_near(&engine, 64, &points);
+        assert_eq!(overflow.colliders.len(), 64);
+        assert_eq!(overflow.dropped, 17);
+        // The floor contains the origin, so it is among the nearest colliders.
+        assert!(
+            overflow
+                .colliders
+                .iter()
+                .take(2)
+                .any(|c| c.shape == ParticleColliderShape::HalfSpace { normal: Vec3::Y })
+        );
+        assert_eq!(
+            collect_particle_colliders_near(&engine, 0, &points),
+            collect_particle_colliders(&engine, 0)
+        );
+        assert_eq!(
+            collect_particle_colliders_near(&engine, 64, &[]),
+            collect_particle_colliders(&engine, 64)
+        );
+    }
+
+    /// Previous distance calculation, kept as an oracle for overflow selection.
+    fn reference_distance(collider: &ParticleCollider, points: &[Vec3]) -> f32 {
+        let mut best = f32::INFINITY;
+        for &p in points {
+            let delta = p - collider.position;
+            let d2 = match collider.shape {
+                ParticleColliderShape::Sphere { radius } => {
+                    let d = (delta.length() - radius.max(0.0)).max(0.0);
+                    d * d
+                }
+                ParticleColliderShape::Box { half_extents } => {
+                    let local = collider.rotation.inverse() * delta;
+                    let clamped = local.clamp(-half_extents, half_extents);
+                    (local - clamped).length_squared()
+                }
+                ParticleColliderShape::HalfSpace { normal } => {
+                    let d = delta.dot(normal).max(0.0);
+                    d * d
+                }
+            };
+            if d2 < best {
+                best = d2;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn near_overflow_matches_full_stable_sort_for_mixed_colliders() {
+        let mut engine = mixed_colliders(150);
+        // Symmetric spheres at equal distances check handle-order tie-breaking.
+        engine.add_body(RigidBody::new_sphere(Vec3::new(0.0, -0.25, 0.0), 0.25, 1.0));
+        engine.add_body(RigidBody::new_sphere(Vec3::new(0.0, 0.25, 0.0), 0.25, 1.0));
+        let all = collect_particle_colliders(&engine, usize::MAX);
+
+        for points in [
+            vec![Vec3::ZERO],
+            vec![Vec3::new(20.0, 2.0, 0.0), Vec3::new(-40.0, 3.0, 1.0)],
+        ] {
+            let mut ranked: Vec<(f32, ParticleCollider)> = all
+                .colliders
+                .iter()
+                .map(|&collider| (reference_distance(&collider, &points), collider))
+                .collect();
+            ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for max in [1, 2, 16, 64, 151] {
+                let actual = collect_particle_colliders_near(&engine, max, &points);
+                let expected: Vec<ParticleCollider> =
+                    ranked.iter().take(max).map(|&(_, c)| c).collect();
+                assert_eq!(actual.colliders, expected, "max={max}");
+                assert_eq!(
+                    actual.dropped,
+                    all.dropped + (all.colliders.len() - max) as u32,
+                    "max={max}"
+                );
+            }
+        }
     }
 }
