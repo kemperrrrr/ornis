@@ -166,3 +166,72 @@ fn native_session_scene_and_wasm_match_across_local_volumes_and_recycled_slots()
     };
     assert_all_paths_at(&mut world, Vec3::new(14.0, 0.0, 0.0), &expected_blend);
 }
+
+/// `SceneEnvironment::fog` is the environment snapshot blended at the active
+/// scene `Camera` position (documented in `docs/rendering/height-fog.md`),
+/// and it agrees with `Scene::fog_at` at that position and with the native
+/// renderer evaluating the same position.
+#[test]
+fn session_environment_fog_is_blended_at_the_active_scene_camera() {
+    let mut world = EditorSession::new();
+    let camera = world.spawn(Some("camera".to_owned()));
+    let cave = world.spawn(Some("cave".to_owned()));
+    let base = world.spawn(Some("base".to_owned()));
+    let camera_pos = Vec3::new(10.0, 0.0, 0.0);
+    {
+        let Some(store) = world.store_mut() else {
+            panic!("session store");
+        };
+        store.insert(
+            camera,
+            ornis_assets::scene::CameraDesc {
+                position: camera_pos,
+                active: true,
+                ..ornis_assets::scene::CameraDesc::default()
+            },
+        );
+    }
+    attach_volume(
+        &mut world,
+        base,
+        &global_vol(
+            0.0,
+            1.0,
+            FogOverrides {
+                enabled: FogParameter::overridden(true),
+                density: FogParameter::overridden(0.1),
+                ..FogOverrides::default()
+            },
+        ),
+        Vec3::ZERO,
+    );
+    attach_volume(
+        &mut world,
+        cave,
+        &local_box_vol(
+            5.0,
+            1.0,
+            [2.0, 2.0, 2.0],
+            4.0,
+            FogOverrides {
+                density: FogParameter::overridden(0.6),
+                ..FogOverrides::default()
+            },
+        ),
+        camera_pos,
+    );
+    refresh_environment_from_components(&mut world);
+    let env_fog = world.environment().expect("environment").fog.clone();
+    let scene = world.to_scene();
+    assert_eq!(env_fog, scene.fog_at(camera_pos));
+    assert!((env_fog.density - 0.6).abs() < 1e-6, "{env_fog:?}");
+    // Away from the camera the local volume fades out.
+    assert!((scene.fog_at(Vec3::ZERO).density - 0.1).abs() < 1e-6);
+    let Some(store) = world.store() else {
+        panic!("session store");
+    };
+    assert_eq!(
+        ornis_render::gpu_resources::scene_fog_at_for_test(store, camera_pos),
+        env_fog
+    );
+}
