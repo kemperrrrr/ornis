@@ -13,6 +13,96 @@ use ornis_physics_core::distance::box_box_signed_gap;
 use rustc_hash::FxHashMap;
 use std::f32::consts::TAU;
 
+/// Hooks for timing the phases of CPU pair discovery.
+trait PairDiscoveryTimer {
+    type Output;
+
+    fn lap(&mut self);
+
+    /// Complete the pass and release the discovery scratch data.
+    fn finish<I, S>(
+        self,
+        triggers: BTreeSet<(usize, usize)>,
+        count: usize,
+        resources: (I, S),
+    ) -> Self::Output;
+}
+
+/// Normal CPU path: no timing.
+struct NoTimer;
+
+impl PairDiscoveryTimer for NoTimer {
+    type Output = (BTreeSet<(usize, usize)>, usize);
+
+    #[inline(always)]
+    fn lap(&mut self) {}
+
+    #[inline(always)]
+    fn finish<I, S>(
+        self,
+        triggers: BTreeSet<(usize, usize)>,
+        count: usize,
+        resources: (I, S),
+    ) -> Self::Output {
+        drop(resources);
+        (triggers, count)
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "gpu")]
+const DISCOVERY_PHASES: usize = 5;
+
+/// Benchmark path: records the time between successive phases.
+#[cfg(test)]
+#[cfg(feature = "gpu")]
+struct RecordingTimer<'a> {
+    whole: std::time::Instant,
+    start: std::time::Instant,
+    phases: std::slice::IterMut<'a, f64>,
+}
+
+#[cfg(test)]
+#[cfg(feature = "gpu")]
+impl RecordingTimer<'_> {
+    fn milliseconds(start: std::time::Instant) -> f64 {
+        start.elapsed().as_secs_f64() / std::time::Duration::from_millis(1).as_secs_f64()
+    }
+
+    fn record(&mut self, elapsed: f64) {
+        if let Some(slot) = self.phases.next() {
+            *slot = elapsed;
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "gpu")]
+impl PairDiscoveryTimer for RecordingTimer<'_> {
+    type Output = f64;
+
+    fn lap(&mut self) {
+        let elapsed = Self::milliseconds(self.start);
+        self.record(elapsed);
+        self.start = std::time::Instant::now();
+    }
+
+    fn finish<I, S>(
+        mut self,
+        triggers: BTreeSet<(usize, usize)>,
+        _count: usize,
+        resources: (I, S),
+    ) -> Self::Output {
+        let (pair_index, spans) = resources;
+        let cleanup = std::time::Instant::now();
+        drop(triggers);
+        drop(pair_index);
+        drop(spans);
+        self.record(Self::milliseconds(cleanup));
+        Self::milliseconds(self.whole)
+    }
+}
+
 /// Midpoint / half-extent scale.
 const HALF: f32 = 0.5;
 /// Number of spatial axes in a point or vector.
@@ -679,48 +769,42 @@ impl AvbdEngine {
 
     #[inline]
     pub(super) fn generate_pairs_counted(&mut self) -> (BTreeSet<(usize, usize)>, usize) {
+        self.generate_pairs_with(NoTimer)
+    }
+
+    /// Shared CPU pipeline. The no-op timer is a zero-sized type, so the
+    /// normal path compiles without any timing code.
+    #[inline(always)]
+    fn generate_pairs_with<T: PairDiscoveryTimer>(&mut self, mut timer: T) -> T::Output {
         let pair_index = self.pair_index();
         let spans = self.sweep_spans();
         if spans.is_none() {
             self.cpu_exhaustive_broadphase_steps += 1;
         }
+        timer.lap();
         let mut discovered = self.collect_discovered_pairs(&pair_index, spans.as_deref());
+        timer.lap();
         discovered.sort_by_key(|d| (d.ia, d.ib));
         let count = discovered.len();
-        (self.merge_discovered_pairs(discovered, &pair_index), count)
+        timer.lap();
+        let triggers = self.merge_discovered_pairs(discovered, &pair_index);
+        timer.lap();
+        timer.finish(triggers, count, (pair_index, spans))
     }
 
     /// Test-only timing: total wall time and the phases index + sweep,
     /// discovery, sorting, merge and cleanup, all from the same pass (ms).
     #[cfg(test)]
     #[cfg(feature = "gpu")]
-    pub(super) fn generate_pairs_profiled(&mut self) -> (f64, [f64; 5]) {
-        use std::time::{Duration, Instant};
-        let millisecond = Duration::from_millis(1).as_secs_f64();
-        let ms = |t: Instant| t.elapsed().as_secs_f64() / millisecond;
-        let whole = Instant::now();
-        let start = Instant::now();
-        let pair_index = self.pair_index();
-        let spans = self.sweep_spans();
-        if spans.is_none() {
-            self.cpu_exhaustive_broadphase_steps += 1;
-        }
-        let prep = ms(start);
-        let start = Instant::now();
-        let mut discovered = self.collect_discovered_pairs(&pair_index, spans.as_deref());
-        let discover = ms(start);
-        let start = Instant::now();
-        discovered.sort_by_key(|d| (d.ia, d.ib));
-        let sort = ms(start);
-        let start = Instant::now();
-        let triggers = self.merge_discovered_pairs(discovered, &pair_index);
-        let merge = ms(start);
-        let start = Instant::now();
-        drop(triggers);
-        drop(pair_index);
-        drop(spans);
-        let cleanup = ms(start);
-        (ms(whole), [prep, discover, sort, merge, cleanup])
+    pub(super) fn generate_pairs_profiled(&mut self) -> (f64, [f64; DISCOVERY_PHASES]) {
+        let mut phases = [0.0; DISCOVERY_PHASES];
+        let now = std::time::Instant::now();
+        let total = self.generate_pairs_with(RecordingTimer {
+            whole: now,
+            start: now,
+            phases: phases.iter_mut(),
+        });
+        (total, phases)
     }
 
     /// Number of candidates emitted by the CPU sweep, counted outside timings.

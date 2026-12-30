@@ -160,6 +160,7 @@ mod gpu_tests {
     mod pair_discovery_adaptive_tests;
     mod pair_discovery_breakdown;
     mod pair_discovery_edge_tests;
+    mod pair_discovery_fallback_tests;
     mod pair_discovery_tests;
 }
 #[cfg(test)]

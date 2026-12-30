@@ -291,6 +291,7 @@ impl AvbdEngine {
         let state = &mut self.gpu_pair_state;
         state.stats.last_fallback_reason = Some(reason);
         state.stats.fallback_steps += 1;
+        state.adaptive.reset_after_fallback();
         state.record_choice(PairDiscoveryChoice::FallbackCpu);
         self.generate_cpu_pairs_recording()
     }
