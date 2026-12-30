@@ -156,7 +156,8 @@ fn entity_included(entity: Entity, filter: Option<&super::FogEntityFilter>) -> b
 /// slot generation: a slot index is unique among live entities and does not
 /// change while an entity lives, whereas the generation grows every time the
 /// slot is recycled, which could reorder equal-priority ties. The `~slot:`
-/// prefix sorts after ordinary scene ids, so runtime-only entities are applied after authored volumes
+/// prefix sorts after ordinary scene ids, so runtime-only entities are
+/// applied after authored volumes
 /// of the same priority and override them (volumes are applied in ascending
 /// order). Among runtime entities, the larger slot index wins. Ids sorting
 /// after the fallback keys, such as non-ASCII ids, are applied still later.

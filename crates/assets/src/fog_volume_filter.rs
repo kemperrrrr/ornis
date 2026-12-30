@@ -6,6 +6,11 @@ use ornis_core::{Entity, SmartStore};
 
 use super::PlacedFogVolume;
 
+/// Upper bound of the slot table, relative to the number of input entities.
+const SLOTS_PER_ENTITY: usize = 4;
+/// Minimum upper bound of the slot table, for small inputs.
+const MIN_SLOT_TABLE: usize = 64;
+
 /// Reusable set of entities indexed by slot, distinguishing generations.
 ///
 /// Build cost is linear in the number of filtered entities; each membership
@@ -25,7 +30,10 @@ impl FogEntityFilter {
         self.slots.clear();
         self.overflow.clear();
         // Bound memory by the input size even for arbitrary sparse handles.
-        let limit = entities.len().saturating_mul(4).saturating_add(64);
+        let limit = entities
+            .len()
+            .saturating_mul(SLOTS_PER_ENTITY)
+            .saturating_add(MIN_SLOT_TABLE);
         for &entity in entities {
             let slot = entity.id() as usize;
             if slot >= limit {
