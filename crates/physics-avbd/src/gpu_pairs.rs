@@ -1,0 +1,276 @@
+//! Device-side broadphase/narrowphase pair generation for [`AvbdEngine`].
+//!
+//! Opt-in through [`AvbdEngine::set_gpu_pair_discovery`]. Supported scenes
+//! (finite coordinates and `Sphere`/`Box` shapes only) run the whole
+//! discovery pipeline on the device in one submission; any scene or capacity
+//! the device cannot express falls back to the CPU reference with a typed
+//! reason and an observable counter. The canonical `(ia, ib)` merge in
+//! [`AvbdEngine::merge_discovered_pairs`] is shared by both paths.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use glam::Vec3;
+
+use ornis_physics_core::Shape;
+use ornis_physics_gpu_avbd::GpuDiscoveredPair;
+use ornis_physics_gpu_avbd::GpuExistingPair;
+use ornis_physics_gpu_avbd::GpuPairBody;
+use ornis_physics_gpu_avbd::GpuPairDiscovery;
+use ornis_physics_gpu_avbd::GpuPairDiscoveryError;
+use ornis_physics_gpu_avbd::GpuPairDiscoveryInput;
+
+use crate::AvbdEngine;
+use crate::Discovered;
+
+/// Why device pair discovery declined a step and used the CPU reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuPairFallbackReason {
+    /// A body position, orientation, velocity or shape parameter is non-finite.
+    ///
+    /// The CPU exhaustive O(n²) fallback is counted separately in
+    /// [`AvbdEngine::cpu_exhaustive_broadphase_steps`].
+    NonFinitePosition,
+    /// A shape has no exact device narrowphase (only `Sphere` and `Box`).
+    UnsupportedShape,
+    /// Body count or existing-pair table exceeds the device ABI/capacity.
+    CapacityExceeded,
+    /// A grid, candidate or discovery buffer overflowed.
+    Overflow,
+    /// Device command encoding, submission or readback failed.
+    Dispatch,
+}
+
+impl GpuPairFallbackReason {
+    fn from_error(error: &GpuPairDiscoveryError) -> Self {
+        match error {
+            GpuPairDiscoveryError::Overflow { .. } => Self::Overflow,
+            GpuPairDiscoveryError::Capacity { .. } => Self::CapacityExceeded,
+            GpuPairDiscoveryError::Dispatch(_) => Self::Dispatch,
+            GpuPairDiscoveryError::MalformedSortKey { .. } => Self::Dispatch,
+        }
+    }
+}
+
+impl AvbdEngine {
+    /// Attach (`Some`) or detach (`None`) the opt-in device pair generator.
+    ///
+    /// Supported scenes (finite poses and `Sphere`/`Box` shapes) generate
+    /// broadphase candidates, narrowphase witnesses, contact manifolds and the
+    /// canonical `(ia, ib)` ordering on the device in one submission, then
+    /// feed the same ordered merge as the CPU reference. Unsupported scenes
+    /// and capacity overflows are never silently degraded: they increment
+    /// [`Self::gpu_pair_fallback_steps`], record
+    /// [`Self::gpu_pair_last_fallback_reason`], and run the CPU reference.
+    ///
+    /// **Default stays off.** The device generator is independent of
+    /// [`Self::set_gpu_multi_solver`] and can be attached to either a CPU or
+    /// device solver step.
+    #[cfg(feature = "gpu")]
+    // qual:api
+    pub fn set_gpu_pair_discovery(&mut self, solver: Option<Arc<GpuPairDiscovery>>) {
+        self.gpu_pair_discovery = solver;
+    }
+
+    /// Completed steps where an attached device pair generator declined work
+    /// and the CPU reference ran instead.
+    #[cfg(feature = "gpu")]
+    // qual:api
+    pub fn gpu_pair_fallback_steps(&self) -> u64 {
+        self.gpu_pair_fallback_steps
+    }
+
+    /// Completed steps where the device pair generator produced the pairs.
+    #[cfg(feature = "gpu")]
+    // qual:api
+    pub fn gpu_pair_device_steps(&self) -> u64 {
+        self.gpu_pair_device_steps
+    }
+
+    /// Last reason the device pair generator declined work (diagnostic only).
+    #[cfg(feature = "gpu")]
+    // qual:api
+    pub fn gpu_pair_last_fallback_reason(&self) -> Option<GpuPairFallbackReason> {
+        self.gpu_pair_last_fallback_reason
+    }
+
+    /// Candidate pairs and discovered pairs from the last device pass.
+    #[cfg(feature = "gpu")]
+    // qual:api
+    pub fn gpu_pair_last_counts(&self) -> (u64, u64) {
+        (self.gpu_pair_last_candidates, self.gpu_pair_last_discovered)
+    }
+
+    /// Steps where the CPU broadphase had to use the exhaustive O(n²) scan
+    /// because a body coordinate was non-finite.
+    ///
+    /// This counter is always available (even without the `gpu` feature) so
+    /// the pathological fallback is never silent.
+    // qual:api
+    pub fn cpu_exhaustive_broadphase_steps(&self) -> u64 {
+        self.cpu_exhaustive_broadphase_steps
+    }
+
+    /// Whether the current scene can be staged for device pair discovery.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_pair_scene_supported(&self) -> Result<(), GpuPairFallbackReason> {
+        for body in &self.bodies {
+            if !body.position.is_finite()
+                || !body.velocity.is_finite()
+                || !body.orientation.to_array().iter().all(|v| v.is_finite())
+            {
+                return Err(GpuPairFallbackReason::NonFinitePosition);
+            }
+            match &body.shape {
+                Shape::Sphere { radius } if radius.is_finite() && *radius > 0.0 => {}
+                Shape::Box { half_extents } if half_extents.is_finite() => {}
+                Shape::Sphere { .. } | Shape::Box { .. } => {
+                    return Err(GpuPairFallbackReason::NonFinitePosition);
+                }
+                _ => return Err(GpuPairFallbackReason::UnsupportedShape),
+            }
+            if !body.friction.is_finite() || !body.friction_transverse.is_finite() {
+                return Err(GpuPairFallbackReason::NonFinitePosition);
+            }
+        }
+        if self.bodies.len() > ornis_gpu_avbd::broadphase::MAX_BODIES as usize {
+            return Err(GpuPairFallbackReason::CapacityExceeded);
+        }
+        Ok(())
+    }
+
+    /// Stage one body for the device narrowphase.
+    #[cfg(feature = "gpu")]
+    fn gpu_pair_body(&self, index: usize) -> Option<GpuPairBody> {
+        let body = &self.bodies[index];
+        let (shape_kind, shape_param, bound_radius) = match &body.shape {
+            Shape::Sphere { radius } => (0u32, Vec3::new(*radius, 0.0, 0.0), *radius),
+            Shape::Box { half_extents } => (1u32, *half_extents, half_extents.length()),
+            _ => return None,
+        };
+        Some(GpuPairBody {
+            position: body.position,
+            bound_radius,
+            orientation: body.orientation.to_array(),
+            velocity: body.velocity,
+            shape_kind,
+            shape_param,
+            collision_layer: body.collision_layer,
+            collision_mask: body.collision_mask,
+            is_trigger: body.is_trigger,
+            is_asleep: self.asleep.get(index).copied().unwrap_or(false),
+            friction: body.friction,
+            friction_transverse: body.friction_transverse,
+            has_friction_dir: body.friction_dir.is_some(),
+        })
+    }
+
+    /// Generate pairs on the device, or fall back to the CPU reference with
+    /// observable diagnostics. Returns the trigger overlaps for this step.
+    #[cfg(feature = "gpu")]
+    pub(super) fn generate_pairs_gpu_or_cpu(&mut self) -> BTreeSet<(usize, usize)> {
+        let Some(solver) = self.gpu_pair_discovery.clone() else {
+            return self.generate_pairs();
+        };
+        if let Err(reason) = self.gpu_pair_scene_supported() {
+            self.gpu_pair_last_fallback_reason = Some(reason);
+            self.gpu_pair_fallback_steps += 1;
+            return self.generate_pairs();
+        }
+        let input = match self.gpu_pair_stage_input() {
+            Ok(input) => input,
+            Err(reason) => {
+                self.gpu_pair_last_fallback_reason = Some(reason);
+                self.gpu_pair_fallback_steps += 1;
+                return self.generate_pairs();
+            }
+        };
+        match solver.discover(&input) {
+            Ok(output) => {
+                self.gpu_pair_last_fallback_reason = None;
+                self.gpu_pair_device_steps += 1;
+                self.gpu_pair_last_candidates = output.candidates as u64;
+                self.gpu_pair_last_discovered = output.pairs.len() as u64;
+                self.merge_gpu_discoveries(output.pairs)
+            }
+            Err(error) => {
+                self.gpu_pair_last_fallback_reason =
+                    Some(GpuPairFallbackReason::from_error(&error));
+                self.gpu_pair_fallback_steps += 1;
+                self.generate_pairs()
+            }
+        }
+    }
+
+    /// Pack body, pin-joint and existing-pair records for one device pass.
+    #[cfg(feature = "gpu")]
+    pub(super) fn gpu_pair_stage_input(
+        &self,
+    ) -> Result<GpuPairDiscoveryInput, GpuPairFallbackReason> {
+        let bodies = (0..self.bodies.len())
+            .map(|index| {
+                self.gpu_pair_body(index)
+                    .ok_or(GpuPairFallbackReason::UnsupportedShape)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut pin_edges: Vec<(u32, u32)> = self
+            .joints
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.kind,
+                    crate::AvbdJointKind::Ball
+                        | crate::AvbdJointKind::Revolute
+                        | crate::AvbdJointKind::Prismatic
+                        | crate::AvbdJointKind::Distance
+                        | crate::AvbdJointKind::Rope
+                        | crate::AvbdJointKind::Spring
+                        | crate::AvbdJointKind::Wheel
+                        | crate::AvbdJointKind::Motor
+                )
+            })
+            .map(|j| (j.a.min(j.b) as u32, j.a.max(j.b) as u32))
+            .collect();
+        pin_edges.sort_unstable();
+        pin_edges.dedup();
+        let existing = self
+            .pairs
+            .iter()
+            .map(|pair| GpuExistingPair {
+                a: pair.a as u32,
+                b: pair.b as u32,
+                normal: pair.n,
+            })
+            .collect();
+        Ok(GpuPairDiscoveryInput {
+            bodies,
+            pin_edges,
+            existing,
+        })
+    }
+
+    /// Feed canonically ordered device discoveries into the shared merge.
+    #[cfg(feature = "gpu")]
+    fn merge_gpu_discoveries(
+        &mut self,
+        records: Vec<GpuDiscoveredPair>,
+    ) -> BTreeSet<(usize, usize)> {
+        let mut discovered: Vec<Discovered> = records
+            .into_iter()
+            .map(|record| Discovered {
+                ia: record.ia as usize,
+                ib: record.ib as usize,
+                trigger: record.trigger,
+                exists: record.exists,
+                normal: record.normal,
+                mu: [record.mu1, record.mu2],
+                signed: record.signed,
+                fresh: record.points,
+                wake_vote: record.wake_vote,
+            })
+            .collect();
+        discovered.sort_by_key(|d| (d.ia, d.ib));
+        let pair_index = self.pair_index();
+        self.merge_discovered_pairs(discovered, &pair_index)
+    }
+}

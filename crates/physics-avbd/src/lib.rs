@@ -135,11 +135,16 @@
 
 mod assembly;
 mod deform;
+#[cfg(feature = "gpu")]
+mod gpu_pairs;
 mod joints_ext;
 mod pair_csr;
 mod parity;
 mod rows;
 mod sleep;
+
+#[cfg(feature = "gpu")]
+pub use gpu_pairs::GpuPairFallbackReason;
 
 pub use deform::{ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc};
 use deform::{ContactCsr, SoftContact};
@@ -150,6 +155,7 @@ pub use parity::{ParityChannel, ParityError, ParityLimits, ParityViolation};
 mod gpu_tests {
     mod avbd_deform_tests;
     mod avbd_tests;
+    mod pair_discovery_tests;
 }
 #[cfg(test)]
 mod contact_tests;
@@ -458,16 +464,16 @@ struct AvbdJoint {
 /// sequential merge needs, nothing it writes. Discovery is a pure
 /// function of the step-top state, so the thread schedule cannot leak
 /// into the pairs (the M2 Strong-Confluence claim for AVBD).
-struct Discovered {
-    ia: usize,
-    ib: usize,
-    trigger: bool,
-    exists: bool,
-    normal: Vec3,
-    mu: [f32; 2],
-    signed: f32,
-    fresh: Vec<(Vec3, Vec3)>,
-    wake_vote: bool,
+pub(crate) struct Discovered {
+    pub(crate) ia: usize,
+    pub(crate) ib: usize,
+    pub(crate) trigger: bool,
+    pub(crate) exists: bool,
+    pub(crate) normal: Vec3,
+    pub(crate) mu: [f32; 2],
+    pub(crate) signed: f32,
+    pub(crate) fresh: Vec<(Vec3, Vec3)>,
+    pub(crate) wake_vote: bool,
 }
 /// Why the device sweep declined a step and used the CPU instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -689,6 +695,27 @@ pub struct AvbdEngine {
     /// through [`AvbdEngine::set_gpu_profile`]. Never a physics input.
     #[cfg(feature = "gpu")]
     gpu_profile: Option<ornis_physics_gpu_avbd::GpuStepProfile>,
+    /// Opt-in device-side broadphase/narrowphase pair generator
+    /// ([`AvbdEngine::set_gpu_pair_discovery`]); default off.
+    #[cfg(feature = "gpu")]
+    gpu_pair_discovery: Option<std::sync::Arc<ornis_physics_gpu_avbd::GpuPairDiscovery>>,
+    /// Completed steps where an attached device pair generator declined work.
+    #[cfg(feature = "gpu")]
+    gpu_pair_fallback_steps: u64,
+    /// Completed steps where the device pair generator produced the pairs.
+    #[cfg(feature = "gpu")]
+    gpu_pair_device_steps: u64,
+    /// Last decline reason for device pair discovery.
+    #[cfg(feature = "gpu")]
+    gpu_pair_last_fallback_reason: Option<GpuPairFallbackReason>,
+    /// Broadphase candidates and discovered pairs from the last device pass.
+    #[cfg(feature = "gpu")]
+    gpu_pair_last_candidates: u64,
+    #[cfg(feature = "gpu")]
+    gpu_pair_last_discovered: u64,
+    /// Steps whose CPU sweep used the exhaustive O(n²) broadphase due to
+    /// non-finite coordinates; always observable, even without `gpu`.
+    cpu_exhaustive_broadphase_steps: u64,
 }
 
 impl AvbdEngine {
@@ -1703,6 +1730,9 @@ impl AvbdEngine {
         self.rope_impulse();
         self.snapshot_pre_velocities();
         let ccd_hits = self.run_ccd_clamp();
+        #[cfg(feature = "gpu")]
+        let trigger_now = self.generate_pairs_gpu_or_cpu();
+        #[cfg(not(feature = "gpu"))]
         let trigger_now = self.generate_pairs();
         self.wake_joint_motion();
         self.wake_fast_sleepers();
@@ -2175,6 +2205,19 @@ impl AvbdEngine {
             gpu_fallback_steps: 0,
             #[cfg(feature = "gpu")]
             gpu_profile: None,
+            #[cfg(feature = "gpu")]
+            gpu_pair_discovery: None,
+            #[cfg(feature = "gpu")]
+            gpu_pair_fallback_steps: 0,
+            #[cfg(feature = "gpu")]
+            gpu_pair_device_steps: 0,
+            #[cfg(feature = "gpu")]
+            gpu_pair_last_fallback_reason: None,
+            #[cfg(feature = "gpu")]
+            gpu_pair_last_candidates: 0,
+            #[cfg(feature = "gpu")]
+            gpu_pair_last_discovered: 0,
+            cpu_exhaustive_broadphase_steps: 0,
         }
     }
 

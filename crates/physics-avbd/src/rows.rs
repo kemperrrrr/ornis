@@ -565,7 +565,7 @@ impl AvbdEngine {
     /// stored order (not canonicalised) keeps every lookup bit-identical to
     /// the linear scans it replaces, including pairs whose endpoints were
     /// reordered by [`Self::remove_body`].
-    fn pair_index(&self) -> FxHashMap<(usize, usize), usize> {
+    pub(super) fn pair_index(&self) -> FxHashMap<(usize, usize), usize> {
         let mut index = FxHashMap::default();
         index.reserve(self.pairs.len());
         for (idx, pair) in self.pairs.iter().enumerate() {
@@ -647,9 +647,23 @@ impl AvbdEngine {
     pub(super) fn generate_pairs(&mut self) -> BTreeSet<(usize, usize)> {
         let pair_index = self.pair_index();
         let spans = self.sweep_spans();
+        if spans.is_none() {
+            self.cpu_exhaustive_broadphase_steps += 1;
+        }
         let mut discovered = self.collect_discovered_pairs(&pair_index, spans.as_deref());
         discovered.sort_by_key(|d| (d.ia, d.ib));
         self.merge_discovered_pairs(discovered, &pair_index)
+    }
+
+    /// Raw canonically ordered CPU discoveries, before the shared merge
+    /// applies stuck-point retention. Used by device parity tests.
+    #[cfg(test)]
+    pub(super) fn raw_discovered_pairs(&self) -> Vec<Discovered> {
+        let pair_index = self.pair_index();
+        let spans = self.sweep_spans();
+        let mut discovered = self.collect_discovered_pairs(&pair_index, spans.as_deref());
+        discovered.sort_by_key(|d| (d.ia, d.ib));
+        discovered
     }
 
     fn collect_discovered_pairs(
@@ -718,7 +732,7 @@ impl AvbdEngine {
             .collect()
     }
 
-    fn merge_discovered_pairs(
+    pub(super) fn merge_discovered_pairs(
         &mut self,
         discovered: Vec<Discovered>,
         pair_index: &FxHashMap<(usize, usize), usize>,
@@ -1014,7 +1028,10 @@ fn reject_box_prefilter(
         && signed > GEN_MARGIN + (b.velocity - a.velocity).length() * DT_STEP
 }
 
-fn query_pair_distance(a: &RigidBody, b: &RigidBody) -> ornis_physics_core::distance::Distance {
+pub(super) fn query_pair_distance(
+    a: &RigidBody,
+    b: &RigidBody,
+) -> ornis_physics_core::distance::Distance {
     shape_distance(
         ShapeRef {
             shape: &a.shape,

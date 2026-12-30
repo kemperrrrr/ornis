@@ -26,6 +26,8 @@ pub mod avbd_joint;
 #[cfg(feature = "gpu")]
 pub mod avbd_scene;
 #[cfg(feature = "gpu")]
+pub mod pair_discovery;
+#[cfg(feature = "gpu")]
 pub mod runtime;
 
 #[cfg(feature = "gpu")]
@@ -57,6 +59,11 @@ pub use avbd_joint::{GpuJoint, GpuJointKind, JOINT_A, JOINT_B, JOINT_WORDS};
 pub use avbd_scene::{
     ELEMENT_WORDS, GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError,
     GpuContactSide, GpuElement, GpuPairSides, PAIR_A, PAIR_B, PAIR_WORDS,
+};
+#[cfg(feature = "gpu")]
+pub use pair_discovery::{
+    GpuDiscoveredPair, GpuExistingPair, GpuPairBody, GpuPairDiscovery, GpuPairDiscoveryError,
+    GpuPairDiscoveryInput, GpuPairDiscoveryOutput,
 };
 #[cfg(feature = "gpu")]
 pub use runtime::{GPU_BODY_STRIDE, GpuBodyState, GpuDispatchError, await_map, wait_for_device};
