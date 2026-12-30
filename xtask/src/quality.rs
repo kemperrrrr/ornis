@@ -1448,11 +1448,13 @@ fn level1(stages: &mut StageList<'_>) {
     stages.run(
         "test-physics",
         "test (physics gpu)",
-        "cargo test -p ornis-physics -p ornis-physics-tests --features gpu --no-fail-fast -- --test-threads=1",
+        "cargo test -p ornis-physics -p ornis-physics-avbd -p ornis-physics-tests --features gpu --no-fail-fast -- --test-threads=1",
         stages.cargo(&[
             "test",
             "-p",
             "ornis-physics",
+            "-p",
+            "ornis-physics-avbd",
             "-p",
             "ornis-physics-tests",
             "--features",
