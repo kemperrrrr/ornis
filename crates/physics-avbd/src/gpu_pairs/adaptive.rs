@@ -36,8 +36,11 @@ pub enum PairDiscoveryChoice {
     /// Adaptive mode: the scene is dense but too small to offset device cost.
     SmallCpu,
     /// Adaptive mode: scenes containing boxes stay on CPU with a software
-    /// adapter, where CPU won every measured mixed scene.
+    /// adapter, where CPU won every measured mixed scene for this thread count.
     SoftwareMixedCpu,
+    /// Adaptive mode: sphere scenes stay on CPU with a software adapter,
+    /// where CPU won every measured sphere scene for this thread count.
+    SoftwareCpu,
     /// Adaptive mode: dense scene with enough pairs.
     DenseDevice,
     /// Adaptive mode: kept CPU inside the hysteresis band.
@@ -96,25 +99,22 @@ pub(super) struct PairThresholds {
     pub(super) to_cpu: u64,
 }
 
-/// Hardware adapter (Apple M1): all-sphere scenes already favour the device
-/// at 1 000 bodies (2 700 pairs). The lower anchor is 999 pairs, the measured
-/// 1 000-body chain.
-const HARDWARE_SPHERES: PairThresholds = PairThresholds {
-    to_gpu: 1_938,
-    to_cpu: 1_392,
-};
-/// Hardware adapter (Apple M1): mixed scenes favour CPU at 4 176 pairs and
-/// the device at 18 148 pairs.
-const HARDWARE_MIXED: PairThresholds = PairThresholds {
-    to_gpu: 11_121,
-    to_cpu: 6_815,
-};
-/// Software adapter (lavapipe): all-sphere scenes favour CPU at 2 700 pairs
-/// and the device at 11 520 pairs.
-const SOFTWARE_SPHERES: PairThresholds = PairThresholds {
-    to_gpu: 7_103,
-    to_cpu: 4_379,
-};
+const fn band(to_cpu: u64, to_gpu: u64) -> PairThresholds {
+    PairThresholds { to_gpu, to_cpu }
+}
+
+// Hardware adapter (Apple M1), 4 and 8 rayon threads.
+/// Spheres: CPU at 2 700 pairs, device at 11 520 pairs.
+const HARDWARE_SPHERES: PairThresholds = band(4_379, 7_103);
+/// Mixed: CPU at 4 176 pairs, device at 18 148 pairs.
+const HARDWARE_MIXED: PairThresholds = band(6_815, 11_121);
+// One rayon thread: every dense scene favours the device. The lower anchor
+// is 999 pairs, the measured 1 000-body chain.
+const SINGLE_SPHERES: PairThresholds = band(1_392, 1_938);
+const SINGLE_MIXED: PairThresholds = band(1_609, 2_592);
+/// Software adapter (lavapipe), 2–5 threads: CPU at 11 520 pairs, device at
+/// 30 492 pairs. With more threads every measured lavapipe scene favours CPU.
+const SOFTWARE_MEDIUM_SPHERES: PairThresholds = band(15_935, 22_043);
 
 /// Previous-pass observation and hysteresis state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -125,12 +125,32 @@ pub(super) struct AdaptiveState {
     on_device: bool,
 }
 
-fn thresholds(software: bool, mixed: bool) -> Option<PairThresholds> {
-    match (software, mixed) {
-        (true, true) => None,
-        (true, false) => Some(SOFTWARE_SPHERES),
-        (false, true) => Some(HARDWARE_MIXED),
-        (false, false) => Some(HARDWARE_SPHERES),
+const SINGLE_THREAD: usize = 1;
+const MEDIUM_THREADS: usize = 4;
+const MANY_THREADS: usize = 8;
+/// Largest pool size closer to 4 than to 8 on a logarithmic scale.
+const MEDIUM_THREADS_LIMIT: usize = 5;
+
+/// Nearest calibrated rayon pool size (1, 4 or 8) on a logarithmic scale.
+/// 2 is equidistant from 1 and 4 and uses the parallel profile.
+const fn calibrated_threads(threads: usize) -> usize {
+    if threads <= SINGLE_THREAD {
+        SINGLE_THREAD
+    } else if threads <= MEDIUM_THREADS_LIMIT {
+        MEDIUM_THREADS
+    } else {
+        MANY_THREADS
+    }
+}
+
+pub(crate) fn thresholds(software: bool, mixed: bool, threads: usize) -> Option<PairThresholds> {
+    match (software, mixed, calibrated_threads(threads)) {
+        (_, false, 1) => Some(SINGLE_SPHERES),
+        (_, true, 1) => Some(SINGLE_MIXED),
+        (false, false, _) => Some(HARDWARE_SPHERES),
+        (false, true, _) => Some(HARDWARE_MIXED),
+        (true, false, MEDIUM_THREADS) => Some(SOFTWARE_MEDIUM_SPHERES),
+        (true, _, _) => None,
     }
 }
 
@@ -140,8 +160,16 @@ impl AdaptiveState {
             self.on_device = false;
             return PairDiscoveryChoice::InitialCpu;
         };
-        let (next, choice) = match thresholds(self.software, boxes()) {
-            None => (false, PairDiscoveryChoice::SoftwareMixedCpu),
+        let mixed = boxes();
+        let threads = rayon::current_num_threads();
+        let (next, choice) = match thresholds(self.software, mixed, threads) {
+            None if pairs.saturating_mul(DENSITY_SCALE)
+                < bodies.max(1).saturating_mul(DENSITY_TO_CPU) =>
+            {
+                (false, PairDiscoveryChoice::SparseCpu)
+            }
+            None if mixed => (false, PairDiscoveryChoice::SoftwareMixedCpu),
+            None => (false, PairDiscoveryChoice::SoftwareCpu),
             Some(t) => decide(pairs, bodies, self.on_device, t),
         };
         self.on_device = next;
@@ -182,77 +210,111 @@ fn decide(
 }
 
 #[cfg(test)]
+pub(crate) fn test_thresholds(software: bool) -> Option<(usize, usize)> {
+    thresholds(software, false, rayon::current_num_threads())
+        .map(|t| (t.to_cpu as usize, t.to_gpu as usize))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn hysteresis_boundaries_hold_previous_path() {
         for software in [false, true] {
-            for mixed in [false, true] {
-                let Some(t) = thresholds(software, mixed) else {
-                    continue;
-                };
-                let mut state = AdaptiveState {
-                    software,
-                    mode: GpuPairDiscoveryMode::Auto,
-                    ..AdaptiveState::default()
-                };
-                assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::InitialCpu);
-                let bodies = 500;
-
-                state.observe((t.to_gpu - 1) as usize, bodies);
-                assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::HysteresisCpu);
-                state.observe(t.to_gpu as usize, bodies);
-                assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::DenseDevice);
-                state.observe((t.to_gpu - 1) as usize, bodies);
-                assert_eq!(
-                    state.choose(|| mixed),
-                    PairDiscoveryChoice::HysteresisDevice
-                );
-                state.observe(t.to_cpu as usize, bodies);
-                assert_eq!(
-                    state.choose(|| mixed),
-                    PairDiscoveryChoice::HysteresisDevice
-                );
-                state.observe((t.to_cpu - 1) as usize, bodies);
-                assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::SmallCpu);
-                state.observe(t.to_cpu as usize, bodies);
-                assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::HysteresisCpu);
+            for threads in [1, 4, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                pool.install(|| check_hysteresis(software, threads));
             }
+        }
+    }
+
+    fn check_hysteresis(software: bool, threads: usize) {
+        for mixed in [false, true] {
+            let Some(t) = thresholds(software, mixed, threads) else {
+                continue;
+            };
+            let mut state = AdaptiveState {
+                software,
+                mode: GpuPairDiscoveryMode::Auto,
+                ..AdaptiveState::default()
+            };
+            assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::InitialCpu);
+            let bodies = 500;
+
+            state.observe((t.to_gpu - 1) as usize, bodies);
+            assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::HysteresisCpu);
+            state.observe(t.to_gpu as usize, bodies);
+            assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::DenseDevice);
+            state.observe((t.to_gpu - 1) as usize, bodies);
+            assert_eq!(
+                state.choose(|| mixed),
+                PairDiscoveryChoice::HysteresisDevice
+            );
+            state.observe(t.to_cpu as usize, bodies);
+            assert_eq!(
+                state.choose(|| mixed),
+                PairDiscoveryChoice::HysteresisDevice
+            );
+            state.observe((t.to_cpu - 1) as usize, bodies);
+            assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::SmallCpu);
+            state.observe(t.to_cpu as usize, bodies);
+            assert_eq!(state.choose(|| mixed), PairDiscoveryChoice::HysteresisCpu);
         }
     }
 
     #[test]
     fn measured_scenes_select_the_faster_path() {
-        // (bodies, discovered pairs, mixed, GPU faster on M1, GPU faster on lavapipe)
-        let scenes: [(usize, usize, bool, bool, bool); 9] = [
-            (1_000, 2_700, false, true, false),
-            (1_000, 4_176, true, false, false),
-            (1_000, 999, false, false, false),
-            (4_096, 11_520, false, true, true),
-            (4_096, 18_148, true, true, false),
-            (4_096, 4_095, false, false, false),
-            (10_648, 30_492, false, true, true),
-            (10_648, 48_523, true, true, false),
-            (10_648, 10_647, false, false, false),
+        let c = false;
+        let g = true;
+        // (bodies, discovered pairs, mixed)
+        let scenes: [(usize, usize, bool); 9] = [
+            (1_000, 2_700, false),
+            (1_000, 4_176, true),
+            (1_000, 999, false),
+            (4_096, 11_520, false),
+            (4_096, 18_148, true),
+            (4_096, 4_095, false),
+            (10_648, 30_492, false),
+            (10_648, 48_523, true),
+            (10_648, 10_647, false),
         ];
-        for (bodies, pairs, mixed, m1, lavapipe) in scenes {
-            for software in [false, true] {
-                for was_device in [false, true] {
-                    let mut state = AdaptiveState {
-                        mode: GpuPairDiscoveryMode::Auto,
-                        software,
-                        previous: Some((pairs as u64, bodies as u64)),
-                        on_device: was_device,
-                    };
-                    let expected = if software { lavapipe } else { m1 };
-                    assert_eq!(
-                        state.choose(|| mixed).is_device(),
-                        expected,
-                        "bodies {bodies}, pairs {pairs}, mixed {mixed}, software {software}"
-                    );
+        // (software, rayon threads, GPU faster for each measured scene)
+        let parallel_m1 = [c, c, c, g, g, c, g, g, c];
+        let single = [g, g, c, g, g, c, g, g, c];
+        let profiles: [(bool, usize, [bool; 9]); 6] = [
+            (false, 1, single),
+            (false, 4, parallel_m1),
+            (false, 8, parallel_m1),
+            (true, 1, single),
+            (true, 4, [c, c, c, c, c, c, g, c, c]),
+            (true, 8, [c; 9]),
+        ];
+        for (software, threads, expected) in profiles {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                for (index, &(bodies, pairs, mixed)) in scenes.iter().enumerate() {
+                    for was_device in [false, true] {
+                        let mut state = AdaptiveState {
+                            mode: GpuPairDiscoveryMode::Auto,
+                            software,
+                            previous: Some((pairs as u64, bodies as u64)),
+                            on_device: was_device,
+                        };
+                        assert_eq!(
+                            state.choose(|| mixed).is_device(),
+                            expected[index],
+                            "software {software}, threads {threads}, bodies {bodies}, pairs {pairs}, mixed {mixed}"
+                        );
+                    }
                 }
-            }
+            });
         }
     }
 }

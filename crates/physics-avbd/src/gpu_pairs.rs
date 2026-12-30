@@ -25,6 +25,8 @@ use crate::Discovered;
 
 #[path = "gpu_pairs/adaptive.rs"]
 mod adaptive;
+#[cfg(test)]
+pub(crate) use adaptive::test_thresholds;
 
 pub use adaptive::{GpuPairDiscoveryMode, GpuPairDiscoveryStats, PairDiscoveryChoice};
 

@@ -109,8 +109,32 @@ fn discovered(engine: &mut AvbdEngine, dense: usize) -> usize {
     probe.raw_discovered_pairs().len()
 }
 
+/// Run a switching test in a rayon pool where the attached adapter actually
+/// switches to the device. A software adapter with many rayon threads keeps
+/// every measured scene up to 4 096 bodies on the CPU.
+fn in_switching_pool(test: impl FnOnce() + Send) {
+    let Some((device, _)) = device() else {
+        return;
+    };
+    let software = device.adapter_info().device_type == wgpu::DeviceType::Cpu;
+    drop(device);
+    if software {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(test);
+    } else {
+        test();
+    }
+}
+
 #[test]
 fn adaptive_discovery_switches_both_ways_and_matches_cpu() {
+    in_switching_pool(check_switches_both_ways);
+}
+
+fn check_switches_both_ways() {
     let Some((device, queue)) = device() else {
         return;
     };
@@ -230,17 +254,64 @@ fn check_boundary_pass(
 }
 
 #[test]
-fn adaptive_discovery_matches_cpu_around_hysteresis_thresholds() {
+fn adaptive_discovery_stays_on_cpu_with_parallel_software_adapter() {
     let Some((device, queue)) = device() else {
         return;
     };
     let solver =
         Arc::new(GpuPairDiscovery::new(device, queue, SIDE * SIDE * SIDE, 50_000).expect("solver"));
-    let (to_cpu, to_gpu) = if solver.software_adapter() {
-        (4_379usize, 7_103usize)
-    } else {
-        (1_392usize, 1_938usize)
+    let software = solver.software_adapter();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let mut cpu = lattice(0.95);
+        let mut auto = lattice(0.95);
+        cpu.ensure_scratch();
+        auto.ensure_scratch();
+        auto.set_adaptive_gpu_pair_discovery(solver);
+        both_pass(
+            &mut cpu,
+            &mut auto,
+            PairDiscoveryChoice::InitialCpu,
+            "parallel initial",
+        );
+        let expected = if software {
+            PairDiscoveryChoice::SoftwareCpu
+        } else {
+            PairDiscoveryChoice::DenseDevice
+        };
+        both_pass(&mut cpu, &mut auto, expected, "parallel dense");
+
+        // 1 000 spheres: after removing the per-candidate allocations, both
+        // adapters are faster on the CPU.
+        resize_dense(&mut cpu, 1_000);
+        resize_dense(&mut auto, 1_000);
+        let _ = cpu.generate_pairs();
+        let _ = auto.generate_pairs_gpu_or_cpu();
+        let expected = if software {
+            PairDiscoveryChoice::SoftwareCpu
+        } else {
+            PairDiscoveryChoice::SmallCpu
+        };
+        both_pass(&mut cpu, &mut auto, expected, "parallel 1000 spheres");
+    });
+}
+
+#[test]
+fn adaptive_discovery_matches_cpu_around_hysteresis_thresholds() {
+    in_switching_pool(check_hysteresis_thresholds);
+}
+
+fn check_hysteresis_thresholds() {
+    let Some((device, queue)) = device() else {
+        return;
     };
+    let solver =
+        Arc::new(GpuPairDiscovery::new(device, queue, SIDE * SIDE * SIDE, 50_000).expect("solver"));
+    let (to_cpu, to_gpu) = crate::gpu_pairs::test_thresholds(solver.software_adapter())
+        .expect("switching pool uses the device");
     let mut cpu = lattice(0.95);
     let mut auto = lattice(0.95);
     cpu.ensure_scratch();

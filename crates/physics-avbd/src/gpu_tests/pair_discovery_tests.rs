@@ -464,12 +464,9 @@ fn gpu_pair_discovery_ab_1k_4k_10k() {
 
             let iterations = if n >= 10_000 { 5 } else { 9 };
             let mid = iterations / 2;
-            let mut cpu_times = Vec::new();
-            for _ in 0..iterations {
-                let start = Instant::now();
-                let _ = cpu.generate_pairs();
-                cpu_times.push(start.elapsed().as_secs_f64() * 1000.0);
-            }
+            let cpu_samples =
+                super::pair_discovery_breakdown::CpuSamples::measure(&mut cpu, iterations);
+            let cpu_times = cpu_samples.totals();
             cpu.set_gpu_pair_discovery(Some(solver.clone()));
             let mut gpu_full_times = Vec::new();
             for _ in 0..iterations {
@@ -490,18 +487,13 @@ fn gpu_pair_discovery_ab_1k_4k_10k() {
                 (n, label, &contacts_cpu),
                 iterations,
             );
-            super::pair_discovery_breakdown::measure_cpu_breakdown(
-                &mut cpu,
-                (n, label),
-                iterations,
-            );
+            cpu_samples.report(&cpu, (n, label));
             let mut gpu_discover_times = Vec::new();
             for _ in 0..iterations {
                 let start = Instant::now();
                 let _ = solver.discover(&input);
                 gpu_discover_times.push(start.elapsed().as_secs_f64() * 1000.0);
             }
-            cpu_times.sort_by(f64::total_cmp);
             gpu_full_times.sort_by(f64::total_cmp);
             gpu_discover_times.sort_by(f64::total_cmp);
             eprintln!(

@@ -690,18 +690,21 @@ impl AvbdEngine {
         (self.merge_discovered_pairs(discovered, &pair_index), count)
     }
 
-    /// Test-only timing of the same phases as the CPU pair generation:
-    /// index + sweep, discovery, sorting, merge (milliseconds), and the number
-    /// of CPU sweep candidates.
+    /// Test-only timing: total wall time and the phases index + sweep,
+    /// discovery, sorting, merge and cleanup, all from the same pass (ms).
     #[cfg(test)]
     #[cfg(feature = "gpu")]
-    pub(super) fn generate_pairs_profiled(&mut self) -> ([f64; 4], usize) {
-        use std::time::Instant;
-        let millisecond = std::time::Duration::from_millis(1).as_secs_f64();
+    pub(super) fn generate_pairs_profiled(&mut self) -> (f64, [f64; 5]) {
+        use std::time::{Duration, Instant};
+        let millisecond = Duration::from_millis(1).as_secs_f64();
         let ms = |t: Instant| t.elapsed().as_secs_f64() / millisecond;
+        let whole = Instant::now();
         let start = Instant::now();
         let pair_index = self.pair_index();
         let spans = self.sweep_spans();
+        if spans.is_none() {
+            self.cpu_exhaustive_broadphase_steps += 1;
+        }
         let prep = ms(start);
         let start = Instant::now();
         let mut discovered = self.collect_discovered_pairs(&pair_index, spans.as_deref());
@@ -710,14 +713,26 @@ impl AvbdEngine {
         discovered.sort_by_key(|d| (d.ia, d.ib));
         let sort = ms(start);
         let start = Instant::now();
-        let _ = self.merge_discovered_pairs(discovered, &pair_index);
+        let triggers = self.merge_discovered_pairs(discovered, &pair_index);
         let merge = ms(start);
-        let candidates = spans.as_deref().map_or(0, |s| {
+        let start = Instant::now();
+        drop(triggers);
+        drop(pair_index);
+        drop(spans);
+        let cleanup = ms(start);
+        (ms(whole), [prep, discover, sort, merge, cleanup])
+    }
+
+    /// Number of candidates emitted by the CPU sweep, counted outside timings.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    pub(super) fn cpu_sweep_candidates(&self) -> usize {
+        let spans = self.sweep_spans();
+        spans.map_or(0, |s| {
             (0..s.len())
-                .map(|i| Self::sweep_neighbours(s, i).count())
+                .map(|i| Self::sweep_neighbours(&s, i).count())
                 .sum()
-        });
-        ([prep, discover, sort, merge], candidates)
+        })
     }
 
     /// Raw canonically ordered CPU discoveries, before the shared merge
