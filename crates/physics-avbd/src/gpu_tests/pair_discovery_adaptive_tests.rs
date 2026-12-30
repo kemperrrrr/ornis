@@ -55,6 +55,15 @@ fn rearrange(cpu: &mut AvbdEngine, auto: &mut AvbdEngine, dense: usize, spacing:
     }
 }
 
+fn switching_solver(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Arc<GpuPairDiscovery> {
+    Arc::new(GpuPairDiscovery::new(device, queue, SIDE * SIDE * SIDE, 50_000).expect("solver"))
+}
+
+fn attach_test_calibration(auto: &mut AvbdEngine, solver: Arc<GpuPairDiscovery>, use_device: bool) {
+    auto.set_adaptive_gpu_pair_discovery(solver);
+    auto.gpu_pair_state.inject_test_calibration(use_device);
+}
+
 fn assert_same_contacts(cpu: &AvbdEngine, auto: &AvbdEngine, label: &str) {
     let a: Vec<(usize, usize)> = cpu.pairs.iter().map(|p| (p.a, p.b)).collect();
     let b: Vec<(usize, usize)> = auto.pairs.iter().map(|p| (p.a, p.b)).collect();
@@ -138,13 +147,12 @@ fn check_switches_both_ways() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let solver =
-        Arc::new(GpuPairDiscovery::new(device, queue, SIDE * SIDE * SIDE, 50_000).expect("solver"));
+    let solver = switching_solver(device, queue);
     let mut cpu = lattice(5.0);
     let mut auto = lattice(5.0);
     cpu.ensure_scratch();
     auto.ensure_scratch();
-    auto.set_adaptive_gpu_pair_discovery(solver);
+    attach_test_calibration(&mut auto, solver, true);
 
     let full = SIDE * SIDE * SIDE;
     both_pass(
@@ -254,13 +262,12 @@ fn check_boundary_pass(
 }
 
 #[test]
-fn adaptive_discovery_stays_on_cpu_with_parallel_software_adapter() {
+fn adaptive_discovery_respects_cpu_only_calibration_in_parallel_pool() {
     let Some((device, queue)) = device() else {
         return;
     };
     let solver =
         Arc::new(GpuPairDiscovery::new(device, queue, SIDE * SIDE * SIDE, 50_000).expect("solver"));
-    let software = solver.software_adapter();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(8)
         .build()
@@ -270,31 +277,22 @@ fn adaptive_discovery_stays_on_cpu_with_parallel_software_adapter() {
         let mut auto = lattice(0.95);
         cpu.ensure_scratch();
         auto.ensure_scratch();
-        auto.set_adaptive_gpu_pair_discovery(solver);
+        attach_test_calibration(&mut auto, solver, false);
         both_pass(
             &mut cpu,
             &mut auto,
             PairDiscoveryChoice::InitialCpu,
             "parallel initial",
         );
-        let expected = if software {
-            PairDiscoveryChoice::SoftwareCpu
-        } else {
-            PairDiscoveryChoice::DenseDevice
-        };
+        let expected = PairDiscoveryChoice::CalibratedCpu;
         both_pass(&mut cpu, &mut auto, expected, "parallel dense");
 
-        // 1 000 spheres: after removing the per-candidate allocations, both
-        // adapters are faster on the CPU.
+        // 1 000 spheres: the calibration still selects CPU.
         resize_dense(&mut cpu, 1_000);
         resize_dense(&mut auto, 1_000);
         let _ = cpu.generate_pairs();
         let _ = auto.generate_pairs_gpu_or_cpu();
-        let expected = if software {
-            PairDiscoveryChoice::SoftwareCpu
-        } else {
-            PairDiscoveryChoice::SmallCpu
-        };
+        let expected = PairDiscoveryChoice::CalibratedCpu;
         both_pass(&mut cpu, &mut auto, expected, "parallel 1000 spheres");
     });
 }
@@ -308,15 +306,15 @@ fn check_hysteresis_thresholds() {
     let Some((device, queue)) = device() else {
         return;
     };
-    let solver =
-        Arc::new(GpuPairDiscovery::new(device, queue, SIDE * SIDE * SIDE, 50_000).expect("solver"));
-    let (to_cpu, to_gpu) = crate::gpu_pairs::test_thresholds(solver.software_adapter())
-        .expect("switching pool uses the device");
+    let solver = switching_solver(device, queue);
+
     let mut cpu = lattice(0.95);
     let mut auto = lattice(0.95);
     cpu.ensure_scratch();
     auto.ensure_scratch();
-    auto.set_adaptive_gpu_pair_discovery(solver);
+    attach_test_calibration(&mut auto, solver, true);
+    let (to_cpu, to_gpu) =
+        crate::gpu_pairs::test_thresholds(&auto).expect("injected calibration uses the device");
 
     let lower = search(&mut cpu, to_cpu);
     let upper = search(&mut cpu, to_gpu);

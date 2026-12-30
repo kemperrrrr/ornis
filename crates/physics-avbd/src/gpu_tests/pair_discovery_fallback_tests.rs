@@ -27,6 +27,7 @@ impl Scene {
         let solver = Arc::new(GpuPairDiscovery::new(device, queue, n + 1, n * 10).expect("solver"));
         let mut auto = cpu.clone();
         auto.set_adaptive_gpu_pair_discovery(solver);
+        auto.gpu_pair_state.inject_test_calibration(true);
         Some(Self {
             cpu,
             auto,
@@ -133,7 +134,7 @@ fn check_fallback_resets_hysteresis() {
 
     scene.auto.bodies[0].shape = original.clone();
     scene.cpu.bodies[0].shape = original;
-    scene.pass(C::HysteresisCpu, "hysteresis after fallback");
+    scene.pass(C::DeferredCpu, "hysteresis after fallback");
     scene.pass(C::HysteresisCpu, "still hysteresis");
     assert_eq!(scene.auto.gpu_pair_stats().fallback_steps, 1);
 

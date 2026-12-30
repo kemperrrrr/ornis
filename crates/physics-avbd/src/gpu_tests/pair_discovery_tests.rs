@@ -408,7 +408,7 @@ fn dense_3d_lattice_matches_cpu_reference() {
 /// and verifies exact canonical contact/trigger parity on every scene.
 #[test]
 #[ignore = "benchmark"]
-fn gpu_pair_discovery_ab_1k_4k_10k() {
+pub(super) fn gpu_pair_discovery_ab_1k_4k_10k() {
     eprintln!(
         "A/B environment: os {} arch {}, rayon threads {}, debug_assertions {}",
         std::env::consts::OS,

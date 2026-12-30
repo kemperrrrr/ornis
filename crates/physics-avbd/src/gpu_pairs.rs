@@ -25,8 +25,11 @@ use crate::Discovered;
 
 #[path = "gpu_pairs/adaptive.rs"]
 mod adaptive;
+#[path = "gpu_pairs/calibration.rs"]
+mod calibration;
 #[cfg(test)]
 pub(crate) use adaptive::test_thresholds;
+pub use calibration::PAIR_DISCOVERY_CALIBRATION_VERSION;
 
 pub use adaptive::{GpuPairDiscoveryMode, GpuPairDiscoveryStats, PairDiscoveryChoice};
 
@@ -45,12 +48,82 @@ impl GpuPairState {
         solver: Option<Arc<GpuPairDiscovery>>,
         mode: Option<GpuPairDiscoveryMode>,
     ) {
+        self.adaptive.disconnect();
         if let Some(solver) = &solver {
-            self.adaptive.software = solver.software_adapter();
             self.adaptive.mode = mode.unwrap_or_default();
+            if self.adaptive.mode == GpuPairDiscoveryMode::Auto {
+                let manager = calibration_manager();
+                let benchmark = Arc::new(calibration::PairBenchmark {
+                    solver: solver.clone(),
+                });
+                let device = solver.device_and_queue().0;
+                let subsystem = manager.register(
+                    benchmark,
+                    ornis_wgpu_backend::calibration::CalibrationAdapter::from_device(&device),
+                );
+                self.adaptive.connect(
+                    subsystem,
+                    ornis_wgpu_backend::calibration::GpuCapabilities::from_device(&device),
+                );
+            }
         }
         self.adaptive.clear_history();
         self.solver = solver;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_test_calibration(&mut self, use_device: bool) {
+        use ornis_wgpu_backend::calibration::{
+            Calibration, CalibrationAdapter, CalibrationBand, CalibrationKey, CalibrationSample,
+            ClassCalibration,
+        };
+        let band = use_device.then_some(CalibrationBand {
+            to_cpu: 1_392,
+            to_gpu: 1_938,
+        });
+        let samples = |density: u64| {
+            vec![CalibrationSample {
+                size: 1_000,
+                workload: 1_000 * density / 100,
+                items: 1_000,
+                cpu_ns: 1.0,
+                gpu_ns: 1.0,
+            }]
+        };
+        let classes = [
+            ("spheres", 270),
+            ("mixed", 418),
+            ("sparse", 100),
+            ("sparse_mixed", 100),
+        ]
+        .into_iter()
+        .map(|(name, density)| {
+            let class_band = if name.starts_with("sparse") {
+                None
+            } else {
+                band
+            };
+            (
+                name.to_owned(),
+                ClassCalibration {
+                    samples: samples(density),
+                    band: class_band,
+                },
+            )
+        })
+        .collect();
+        self.adaptive.injected = Some(Arc::new(Calibration {
+            key: CalibrationKey {
+                subsystem: "test".to_owned(),
+                version: 1,
+                adapter: CalibrationAdapter::default(),
+                cpu: "test".to_owned(),
+                logical_cpus: 1,
+                rayon_threads: 1,
+                debug_build: true,
+            },
+            classes,
+        }));
     }
 
     fn record_adaptive(&mut self, pairs: usize, bodies: usize) {
@@ -102,6 +175,44 @@ impl GpuPairFallbackReason {
     }
 }
 
+#[cfg(test)]
+static TEST_CALIBRATION: std::sync::OnceLock<ornis_wgpu_backend::calibration::CalibrationManager> =
+    std::sync::OnceLock::new();
+
+fn calibration_manager() -> ornis_wgpu_backend::calibration::CalibrationManager {
+    #[cfg(test)]
+    use ornis_wgpu_backend::calibration::CalibrationManager;
+    #[cfg(test)]
+    use ornis_wgpu_backend::calibration::cache::CalibrationCache;
+    #[cfg(test)]
+    {
+        if std::env::var_os("ORNIS_PROFILER_CONFIG").is_none() {
+            return TEST_CALIBRATION
+                .get_or_init(|| {
+                    let path = std::env::temp_dir()
+                        .join(format!("ornis-physics-calibration-{}", std::process::id()))
+                        .join("profiler_config.json");
+                    let _ = std::fs::remove_file(&path);
+                    CalibrationManager::new(CalibrationCache::new(path))
+                })
+                .clone();
+        }
+    }
+    ornis_wgpu_backend::calibration::global_calibration_manager()
+}
+
+#[cfg(test)]
+pub(crate) fn calibration_cache_path() -> std::path::PathBuf {
+    calibration_manager().cache().path().to_path_buf()
+}
+
+#[cfg(test)]
+pub(crate) fn recalibrate_for_benchmark(engine: &AvbdEngine) {
+    if let Some(subsystem) = &engine.gpu_pair_state.adaptive.calibration {
+        subsystem.recalibrate(rayon::current_num_threads());
+    }
+}
+
 impl AvbdEngine {
     /// Attach (`Some`) or detach (`None`) the opt-in device pair generator.
     ///
@@ -128,11 +239,71 @@ impl AvbdEngine {
     /// pairs run on the device. The first pass runs on the CPU and records
     /// the discovered pair count; later passes decide from the previous
     /// pass, with hysteresis between the two paths.
+    ///
+    /// Thresholds are measured on this device by running real CPU and GPU
+    /// pair discovery on synthetic scenes. Separate thresholds are stored for
+    /// dense spheres, dense mixed scenes, sparse spheres and sparse mixed
+    /// scenes, and for every exact rayon thread count. Results are cached in
+    /// the user's `profiler_config.json`.
+    ///
+    /// Hardware adapters and software adapters (including lavapipe), as well
+    /// as adapters reported as `wgpu::DeviceType::Other`, are all calibrated
+    /// by the same procedure; no adapter type has built-in thresholds.
+    ///
+    /// Loading the cache and calibration run in the background. Until a
+    /// calibration for the current configuration is ready, and whenever
+    /// calibration fails, adaptive mode runs on CPU. A previously unseen
+    /// thread count starts its own calibration.
+    ///
+    /// Before using the device, the engine checks the adapter, storage-buffer
+    /// limits, dispatcher capacity and scene support. If the device is
+    /// unavailable or declines a pass, CPU runs that pass, hysteresis is
+    /// reset, and the next adaptive pass also runs on CPU.
     #[cfg(feature = "gpu")]
     // qual:api
     pub fn set_adaptive_gpu_pair_discovery(&mut self, solver: Arc<GpuPairDiscovery>) {
         self.gpu_pair_state
             .attach(Some(solver), Some(GpuPairDiscoveryMode::Auto));
+    }
+
+    /// Change how the attached device pair generator chooses its path.
+    /// Manual CPU and manual GPU modes do not start calibration.
+    /// Returns false and changes nothing if no device generator is attached.
+    // qual:api
+    pub fn set_gpu_pair_discovery_mode(&mut self, mode: GpuPairDiscoveryMode) -> bool {
+        let Some(solver) = self.gpu_pair_state.solver.clone() else {
+            return false;
+        };
+        self.gpu_pair_state.attach(Some(solver), Some(mode));
+        true
+    }
+
+    /// Calibration handle for the current rayon thread count, or None when
+    /// adaptive calibration is not connected. Waiting on the handle is
+    /// intended only for command-line tools and tests.
+    // qual:api
+    pub fn gpu_pair_calibration_handle(
+        &self,
+    ) -> Option<ornis_wgpu_backend::calibration::CalibrationHandle> {
+        self.gpu_pair_state
+            .adaptive
+            .request_calibration(rayon::current_num_threads())
+    }
+
+    fn adaptive_scene_choice(&self, solver: &GpuPairDiscovery) -> adaptive::SceneChoice {
+        let (storage_buffers, max_buffer_bytes) = solver.storage_requirements();
+        adaptive::SceneChoice {
+            mixed: self
+                .bodies
+                .iter()
+                .any(|b| !matches!(b.shape, Shape::Sphere { .. })),
+            requirements: ornis_wgpu_backend::calibration::GpuRequirements {
+                storage_buffers,
+                max_buffer_bytes,
+                scene_supported: self.bodies.len() <= solver.max_bodies() as usize
+                    && self.gpu_pair_scene_supported().is_ok(),
+            },
+        }
     }
 
     /// Diagnostics of device and adaptive pair discovery: pass counters,
@@ -215,15 +386,22 @@ impl AvbdEngine {
         let Some(solver) = self.gpu_pair_state.solver.clone() else {
             return self.generate_pairs();
         };
-        if self.gpu_pair_state.adaptive.mode == GpuPairDiscoveryMode::Auto {
-            let bodies = &self.bodies;
-            let choice = self.gpu_pair_state.adaptive.choose(|| {
-                bodies
-                    .iter()
-                    .any(|b| !matches!(b.shape, Shape::Sphere { .. }))
-            });
+        if self.gpu_pair_state.adaptive.mode != GpuPairDiscoveryMode::Device {
+            let mut state = std::mem::take(&mut self.gpu_pair_state.adaptive);
+            let choice = state.choose(|| self.adaptive_scene_choice(&solver));
+            self.gpu_pair_state.adaptive = state;
             if choice.is_device() {
                 return self.run_device_pair_discovery(&solver, choice);
+            }
+            if choice == PairDiscoveryChoice::UnavailableCpu {
+                let reason = self.gpu_pair_scene_supported().err().unwrap_or(
+                    if self.bodies.len() > solver.max_bodies() as usize {
+                        GpuPairFallbackReason::CapacityExceeded
+                    } else {
+                        GpuPairFallbackReason::Dispatch
+                    },
+                );
+                return self.fallback_gpu_pairs_to_cpu(reason);
             }
             self.gpu_pair_state.stats.last_fallback_reason = None;
             self.gpu_pair_state.stats.adaptive_cpu_steps += 1;

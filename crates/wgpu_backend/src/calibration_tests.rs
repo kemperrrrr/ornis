@@ -1,0 +1,389 @@
+use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+fn sample(workload: u64, gpu_faster: bool) -> CalibrationSample {
+    CalibrationSample {
+        size: workload as usize,
+        workload,
+        items: workload,
+        cpu_ns: if gpu_faster { 20.0 } else { 10.0 },
+        gpu_ns: if gpu_faster { 10.0 } else { 20.0 },
+    }
+}
+
+fn key() -> CalibrationKey {
+    CalibrationKey {
+        subsystem: "test".to_owned(),
+        version: 1,
+        adapter: CalibrationAdapter::default(),
+        cpu: "cpu".to_owned(),
+        logical_cpus: 8,
+        rayon_threads: 1,
+        debug_build: false,
+    }
+}
+
+fn calibration() -> Calibration {
+    Calibration {
+        key: key(),
+        classes: [(
+            "work".to_owned(),
+            ClassCalibration::from_samples(vec![
+                sample(1_000, false),
+                sample(8_000, true),
+                sample(64_000, true),
+            ]),
+        )]
+        .into_iter()
+        .collect(),
+    }
+}
+
+fn select(
+    selector: &mut CalibratedSelector,
+    cal: Option<&Calibration>,
+    workload: u64,
+    threads: usize,
+) -> CalibratedChoice {
+    selector.choose(
+        Selection {
+            mode: AdaptiveExecution::Auto,
+            calibration: cal,
+            class: "work",
+            workload,
+            capabilities: Some(GpuCapabilities {
+                storage_buffers: 8,
+                max_buffer_bytes: 1_024,
+            }),
+            requirements: GpuRequirements {
+                storage_buffers: 7,
+                max_buffer_bytes: 512,
+                scene_supported: true,
+            },
+        },
+        threads,
+    )
+}
+
+#[test]
+fn crossover_and_hysteresis_are_derived_from_measurements() {
+    use CalibratedChoice as C;
+    let cal = calibration();
+    let band = cal.classes["work"].band.unwrap();
+    assert_eq!(
+        band,
+        CalibrationBand {
+            to_cpu: 2_000,
+            to_gpu: 4_000
+        }
+    );
+    let mut s = CalibratedSelector::default();
+    let sequence = [
+        (0, C::EmptyCpu),
+        (1_999, C::SmallCpu),
+        (2_000, C::HysteresisCpu),
+        (3_999, C::HysteresisCpu),
+        (4_000, C::Gpu),
+        (4_001, C::Gpu),
+        (3_999, C::HysteresisGpu),
+        (2_000, C::HysteresisGpu),
+        (1_999, C::SmallCpu),
+        (2_001, C::HysteresisCpu),
+    ];
+    for (workload, expected) in sequence {
+        assert_eq!(
+            select(&mut s, Some(&cal), workload, 1),
+            expected,
+            "{workload}"
+        );
+    }
+    assert_eq!(ClassCalibration::from_samples(vec![]).band, None);
+    assert_eq!(
+        ClassCalibration::from_samples(vec![sample(10, true), sample(100, false)]).band,
+        None
+    );
+    assert_eq!(
+        ClassCalibration::from_samples(vec![sample(1_000, true), sample(8_000, true)]).band,
+        Some(CalibrationBand {
+            to_cpu: 500,
+            to_gpu: 1_000
+        })
+    );
+}
+
+#[test]
+fn missing_calibration_fallback_and_thread_changes() {
+    use CalibratedChoice as C;
+    let cal = calibration();
+    let mut s = CalibratedSelector::default();
+    assert_eq!(select(&mut s, None, 8_000, 1), C::UncalibratedCpu);
+    assert_eq!(select(&mut s, Some(&cal), 8_000, 1), C::Gpu);
+    assert_eq!(select(&mut s, Some(&cal), 3_000, 1), C::HysteresisGpu);
+    assert_eq!(select(&mut s, None, 3_000, 2), C::UncalibratedCpu);
+    assert_eq!(select(&mut s, Some(&cal), 3_000, 1), C::HysteresisCpu);
+    assert_eq!(select(&mut s, Some(&cal), 8_000, 5), C::Gpu);
+    assert_eq!(select(&mut s, Some(&cal), 3_000, 6), C::HysteresisCpu);
+    assert_eq!(select(&mut s, Some(&cal), 8_000, 5), C::Gpu);
+
+    s.record_fallback();
+    assert!(!s.on_gpu());
+    assert_eq!(select(&mut s, Some(&cal), 8_000, 5), C::DeferredCpu);
+    assert_eq!(select(&mut s, Some(&cal), 3_000, 5), C::HysteresisCpu);
+    assert_eq!(select(&mut s, Some(&cal), 8_000, 5), C::Gpu);
+}
+
+#[test]
+fn manual_modes_and_capabilities() {
+    use CalibratedChoice as C;
+    let cal = calibration();
+    let caps = GpuCapabilities {
+        storage_buffers: 8,
+        max_buffer_bytes: 1_024,
+    };
+    let req = GpuRequirements {
+        storage_buffers: 8,
+        max_buffer_bytes: 1_024,
+        scene_supported: true,
+    };
+    let mut base = Selection {
+        mode: AdaptiveExecution::Cpu,
+        calibration: Some(&cal),
+        class: "work",
+        workload: 8_000,
+        capabilities: Some(caps),
+        requirements: req,
+    };
+    let mut s = CalibratedSelector::default();
+    assert_eq!(s.choose(base, 1), C::ManualCpu);
+    base.mode = AdaptiveExecution::Gpu;
+    base.calibration = None;
+    assert_eq!(s.choose(base, 1), C::ManualGpu);
+    base.capabilities = None;
+    assert_eq!(s.choose(base, 1), C::Unavailable(GpuUnavailable::NoAdapter));
+
+    base.mode = AdaptiveExecution::Auto;
+    base.calibration = Some(&cal);
+    base.capabilities = Some(GpuCapabilities {
+        storage_buffers: 7,
+        ..caps
+    });
+    assert_eq!(
+        s.choose(base, 1),
+        C::Unavailable(GpuUnavailable::StorageLimits)
+    );
+    base.capabilities = Some(GpuCapabilities {
+        max_buffer_bytes: 1_023,
+        ..caps
+    });
+    assert_eq!(
+        s.choose(base, 1),
+        C::Unavailable(GpuUnavailable::StorageLimits)
+    );
+    base.capabilities = Some(caps);
+    base.requirements.scene_supported = false;
+    assert_eq!(
+        s.choose(base, 1),
+        C::Unavailable(GpuUnavailable::UnsupportedScene)
+    );
+    assert!(!s.on_gpu());
+    base.requirements.scene_supported = true;
+    assert_eq!(s.choose(base, 1), C::DeferredCpu);
+    assert_eq!(s.choose(base, 1), C::Gpu);
+}
+
+struct TempCache(std::path::PathBuf);
+
+impl TempCache {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "ornis-calibration-test-{}-{}.json",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+    fn cache(&self) -> cache::CalibrationCache {
+        cache::CalibrationCache::new(&self.0)
+    }
+}
+
+impl Drop for TempCache {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn cache_requires_every_key_component_to_match() {
+    let temp = TempCache::new();
+    std::fs::write(
+        &temp.0,
+        r#"{"gpu_threshold":123,"gpu_dispatch_ns":1.0,"cpu_dispatch_ns":2.0,"calibrated_at":"legacy","unknown":true}"#,
+    )
+    .unwrap();
+    let cache = temp.cache();
+    let cal = calibration();
+    cache.store(&cal).unwrap();
+    assert_eq!(cache.load(&cal.key), Some(cal.clone()));
+
+    let mut changed = Vec::new();
+    let mut k = cal.key.clone();
+    k.subsystem = "other".into();
+    changed.push(k);
+    let mut k = cal.key.clone();
+    k.version += 1;
+    changed.push(k);
+    let mut k = cal.key.clone();
+    k.adapter.vendor += 1;
+    changed.push(k);
+    let mut k = cal.key.clone();
+    k.adapter.device += 1;
+    changed.push(k);
+    let mut k = cal.key.clone();
+    k.adapter.driver = "new driver".into();
+    changed.push(k);
+    let mut k = cal.key.clone();
+    k.adapter.driver_info = "new version".into();
+    changed.push(k);
+    let mut k = cal.key.clone();
+    k.cpu = "other cpu".into();
+    changed.push(k);
+    for threads in [2, 5, 6] {
+        let mut k = cal.key.clone();
+        k.rayon_threads = threads;
+        changed.push(k);
+    }
+    for k in changed {
+        assert_eq!(cache.load(&k), None, "{k:?}");
+    }
+
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&temp.0).unwrap()).unwrap();
+    assert_eq!(json["gpu_threshold"], 123);
+    assert_eq!(json["unknown"], true);
+    let legacy: crate::ProfilerConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(legacy.gpu_threshold, 123);
+
+    let mut newer = cal.clone();
+    newer.key.version += 1;
+    cache.store(&newer).unwrap();
+    assert_eq!(cache.load(&cal.key), None);
+    assert_eq!(cache.load(&newer.key), Some(newer.clone()));
+    cache.invalidate(&newer.key).unwrap();
+    assert_eq!(cache.load(&newer.key), None);
+
+    std::fs::write(&temp.0, "corrupt").unwrap();
+    assert_eq!(cache.load(&cal.key), None);
+}
+
+struct FakeBenchmark {
+    version: u32,
+    runs: Arc<AtomicUsize>,
+    gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+struct FakeKernel {
+    size: usize,
+}
+
+impl CalibrationKernel for FakeKernel {
+    fn run_cpu(&mut self) -> Result<CalibrationWork, String> {
+        Ok(CalibrationWork {
+            units: self.size as u64,
+            items: self.size as u64,
+        })
+    }
+    fn run_gpu(&mut self) -> Result<CalibrationWork, String> {
+        self.run_cpu()
+    }
+}
+
+impl CalibrationBenchmark for FakeBenchmark {
+    fn subsystem(&self) -> &'static str {
+        "fake"
+    }
+    fn version(&self) -> u32 {
+        self.version
+    }
+    fn classes(&self) -> &'static [&'static str] {
+        &["work"]
+    }
+    fn sizes(&self) -> &'static [usize] {
+        &[10, 100]
+    }
+    fn prepare(&self, _class: &str, size: usize) -> Result<Box<dyn CalibrationKernel>, String> {
+        let (lock, cv) = self.gate.as_ref();
+        let open = lock.lock().unwrap();
+        let _open = cv.wait_while(open, |open| !*open).unwrap();
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(FakeKernel { size }))
+    }
+}
+
+fn ready(handle: &CalibrationHandle) -> Arc<Calibration> {
+    match handle.wait(Duration::from_secs(10)) {
+        CalibrationStatus::Ready(cal) => cal,
+        other => panic!("calibration did not finish: {other:?}"),
+    }
+}
+
+#[test]
+fn background_calibration_reuses_cache_and_recalculates_changed_keys() {
+    let temp = TempCache::new();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let make = |version| -> Arc<dyn CalibrationBenchmark> {
+        Arc::new(FakeBenchmark {
+            version,
+            runs: runs.clone(),
+            gate: gate.clone(),
+        })
+    };
+    let manager = CalibrationManager::new(temp.cache());
+    let sub = manager.register(make(1), CalibrationAdapter::default());
+    let handle = sub.request(1).unwrap();
+    // The worker cannot finish while the gate is closed; starting still returns.
+    assert!(matches!(handle.status(), CalibrationStatus::Pending));
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    let first = ready(&handle);
+    assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+    // A new process-like manager reads the persisted result.
+    let manager = CalibrationManager::new(temp.cache());
+    let cached = ready(
+        &manager
+            .register(make(1), CalibrationAdapter::default())
+            .request(1)
+            .unwrap(),
+    );
+    assert_eq!(cached, first);
+    assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+    for threads in [2, 5, 6] {
+        let before = runs.load(Ordering::Relaxed);
+        let cal = ready(
+            &manager
+                .register(make(1), CalibrationAdapter::default())
+                .request(threads)
+                .unwrap(),
+        );
+        assert_eq!(cal.key.rayon_threads, threads);
+        assert_eq!(runs.load(Ordering::Relaxed), before + 2);
+    }
+    let newer = ready(
+        &manager
+            .register(make(2), CalibrationAdapter::default())
+            .request(1)
+            .unwrap(),
+    );
+    assert_eq!(newer.key.version, 2);
+    assert_eq!(temp.cache().load(&first.key), None);
+
+    let sub = manager.register(make(2), CalibrationAdapter::default());
+    let before = runs.load(Ordering::Relaxed);
+    ready(&sub.recalibrate(1));
+    assert_eq!(runs.load(Ordering::Relaxed), before + 2);
+}
