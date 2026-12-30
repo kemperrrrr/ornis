@@ -55,9 +55,10 @@ impl AvbdEngine {
     /// Attach (`Some`) or detach (`None`) the opt-in device pair generator.
     ///
     /// Supported scenes (finite poses and `Sphere`/`Box` shapes) generate
-    /// broadphase candidates, narrowphase witnesses, contact manifolds and the
-    /// canonical `(ia, ib)` ordering on the device in one submission, then
-    /// feed the same ordered merge as the CPU reference. Unsupported scenes
+    /// broadphase candidates, narrowphase witnesses and contact manifolds on
+    /// the device in one submission. The discovered records are read back once
+    /// and sorted into canonical `(ia, ib)` order on the host, then fed to the
+    /// same ordered merge as the CPU reference. Unsupported scenes
     /// and capacity overflows are never silently degraded: they increment
     /// [`Self::gpu_pair_fallback_steps`], record
     /// [`Self::gpu_pair_last_fallback_reason`], and run the CPU reference.
@@ -258,13 +259,27 @@ impl AvbdEngine {
         })
     }
 
-    /// Feed the already canonically ordered device discoveries into the
-    /// shared merge (`discover` returns `(ia, ib)`-sorted records).
+    /// Feed the device discoveries into the shared merge.
+    ///
+    /// Contract: `records` must already be in canonical `(ia, ib)` order,
+    /// strictly ascending with no duplicates, as guaranteed by
+    /// `GpuPairDiscovery::discover` (see `GpuPairDiscoveryOutput::pairs`).
+    /// The CPU path sorts its discoveries by `(ia, ib)` before the same merge,
+    /// and new pairs are appended to `self.pairs` in discovery order, so an
+    /// unordered input would change the stored pair order and break
+    /// CPU/GPU determinism. The merge does not sort again; the contract is
+    /// checked with a `debug_assert`.
     #[cfg(feature = "gpu")]
     fn merge_gpu_discoveries(
         &mut self,
         records: Vec<GpuDiscoveredPair>,
     ) -> BTreeSet<(usize, usize)> {
+        debug_assert!(
+            records
+                .windows(2)
+                .all(|w| (w[0].ia, w[0].ib) < (w[1].ia, w[1].ib)),
+            "device discoveries must arrive in strictly ascending canonical (ia, ib) order"
+        );
         let discovered: Vec<Discovered> = records
             .into_iter()
             .map(|record| Discovered {
