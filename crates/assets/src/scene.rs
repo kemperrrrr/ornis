@@ -27,7 +27,9 @@ use ornis_core::units::{
 
 pub use crate::fog_volume::{
     FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode, FogVolumeShape, PlacedFogVolume,
-    blend_fog_volumes, collect_scene_fog_volumes, collect_store_fog_volumes,
+    blend_fog_volumes, blend_fog_volumes_in_order, collect_scene_fog_volumes,
+    collect_scene_fog_volumes_into, collect_store_fog_volumes, collect_store_fog_volumes_into,
+    sort_fog_volume_order,
 };
 #[cfg(not(feature = "gltf"))]
 pub use crate::tri::{TriIndex, Triangle};
@@ -3190,7 +3192,7 @@ fn first_sky(scene: &Scene) -> SkyDesc {
 
 /// Display label for error messages: the stable id, or the name before ids
 /// are resolved.
-fn entity_label(entity: &EntityDesc) -> &str {
+pub(crate) fn entity_label(entity: &EntityDesc) -> &str {
     entity.id.as_deref().unwrap_or(&entity.name)
 }
 

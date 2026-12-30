@@ -52,6 +52,8 @@ pub(super) struct WindowFrameData {
     pub(super) sphere_count: u32,
     /// Placed fog volumes of the frame, evaluated per window camera position.
     pub(super) fog_volumes: Vec<ornis_assets::PlacedFogVolume>,
+    /// Frame order of `fog_volumes` by `(priority, stable_id)`, sorted once per frame.
+    pub(super) fog_order: Vec<usize>,
     /// Scene lights of the frame for directional sun inscattering.
     pub(super) fog_lights: Vec<ornis_assets::scene::LightDesc>,
 }
@@ -194,7 +196,13 @@ fn render_window_views(
         let gpu_vp = fs.renderer.adapt_world_view_proj(pass.view_proj, pass.eye);
         fs.renderer
             .set_camera(queue, &gpu_vp.to_cols_array_2d(), pass.eye.to_array());
-        super::apply_scene_fog_at(&fs.renderer, &data.fog_volumes, &data.fog_lights, pass.eye);
+        super::apply_scene_fog_at(
+            &fs.renderer,
+            &data.fog_volumes,
+            &data.fog_order,
+            &data.fog_lights,
+            pass.eye,
+        );
         let count = if pass.sees_all() {
             fs.renderer.upload_instances_with_motion_flags(
                 device,
@@ -339,11 +347,16 @@ pub(super) fn publish_window_frame(
         return;
     };
     let mut data = window_frame.0.lock().unwrap_or_else(|e| e.into_inner());
-    *data = WindowFrameData {
-        passes: passes.to_vec(),
-        sphere_count: batch.sphere_count,
-        ..WindowFrameData::default()
-    };
+    // Update in place instead of replacing the struct: the fog buffers
+    // published later by `publish_fog_context` keep their capacity across
+    // frames, and passes reuse theirs too.
+    data.passes.clear();
+    data.passes.extend_from_slice(passes);
+    data.sphere_count = batch.sphere_count;
+    data.instances.clear();
+    data.entities.clear();
+    data.motion.clear();
+    data.entity_layers.clear();
     if passes.iter().all(WindowCamera::sees_all) {
         return;
     }

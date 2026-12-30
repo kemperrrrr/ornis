@@ -1229,6 +1229,8 @@ struct FrameState<'a> {
     sky: WasmSky,
     /// Placed fog volumes of the active scene, blended per camera position.
     fog_volumes: Vec<ornis_assets::PlacedFogVolume>,
+    /// `(priority, stable_id)` order of `fog_volumes`, sorted once per scene change.
+    fog_order: Vec<usize>,
     /// Scene lights of the active scene for fog sun inscattering.
     fog_lights: Vec<ornis_assets::scene::LightDesc>,
     /// Gizmo tool state, drag and one-step undo.
@@ -1316,8 +1318,9 @@ impl<'a> FrameState<'a> {
             .upload_instances(&self.device, &self.queue, &gpu.extracted.instances);
         self.renderer
             .set_lights(&self.queue, live.scene.ambient, &gpu.lights);
-        self.fog_volumes = live.scene.fog_volumes();
-        self.fog_lights = live.scene.environment().lights;
+        ornis_assets::collect_scene_fog_volumes_into(&live.scene, &mut self.fog_volumes);
+        ornis_assets::sort_fog_volume_order(&self.fog_volumes, &mut self.fog_order);
+        self.fog_lights.clone_from(&gpu.lights);
         sync_scene_sky(
             &mut self.renderer,
             &self.device,
@@ -1328,6 +1331,7 @@ impl<'a> FrameState<'a> {
         sync_scene_fog_at(
             &self.renderer,
             &self.fog_volumes,
+            &self.fog_order,
             &self.fog_lights,
             live.scene.view_camera().position,
         );
@@ -1403,7 +1407,13 @@ impl<'a> FrameState<'a> {
                 &view_proj.to_cols_array_2d(),
                 cam_pos.to_array(),
             );
-            sync_scene_fog_at(&self.renderer, &self.fog_volumes, &self.fog_lights, cam_pos);
+            sync_scene_fog_at(
+                &self.renderer,
+                &self.fog_volumes,
+                &self.fog_order,
+                &self.fog_lights,
+                cam_pos,
+            );
             return;
         }
         let Some(orbit) = read_orbit_camera(self.render_world.engine()) else {
@@ -1415,7 +1425,13 @@ impl<'a> FrameState<'a> {
             &view_proj.to_cols_array_2d(),
             cam_pos.to_array(),
         );
-        sync_scene_fog_at(&self.renderer, &self.fog_volumes, &self.fog_lights, cam_pos);
+        sync_scene_fog_at(
+            &self.renderer,
+            &self.fog_volumes,
+            &self.fog_order,
+            &self.fog_lights,
+            cam_pos,
+        );
     }
 
     /// Mirrors a local `Selected` change upstream as one `select` command
@@ -1821,6 +1837,7 @@ struct LoopHandles {
     socket: InputSocket,
     sky: WasmSky,
     fog_volumes: Vec<ornis_assets::PlacedFogVolume>,
+    fog_order: Vec<usize>,
     fog_lights: Vec<ornis_assets::scene::LightDesc>,
 }
 
@@ -1937,6 +1954,8 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
     let initial_env = scene.environment();
     let initial_sky = WasmSky::new(initial_env.sky, sky_sun(&scene));
     let initial_fog_volumes = scene.fog_volumes();
+    let mut initial_fog_order = Vec::new();
+    ornis_assets::sort_fog_volume_order(&initial_fog_volumes, &mut initial_fog_order);
     let initial_fog_lights = initial_env.lights;
     let mut render_world = ReplicaGameWorld::from_scene_replica(&scene);
     // The active `Camera` component wins over the legacy root camera.
@@ -1948,6 +1967,7 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
     sync_scene_fog_at(
         &renderer,
         &initial_fog_volumes,
+        &initial_fog_order,
         &initial_fog_lights,
         scene.view_camera().position,
     );
@@ -1983,6 +2003,7 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
         socket: InputSocket::connect(),
         sky: initial_sky,
         fog_volumes: initial_fog_volumes,
+        fog_order: initial_fog_order,
         fog_lights: initial_fog_lights,
     };
 
@@ -2026,6 +2047,7 @@ fn spawn_render_loop(
         socket,
         sky,
         fog_volumes,
+        fog_order,
         fog_lights,
     } = handles;
 
@@ -2044,6 +2066,7 @@ fn spawn_render_loop(
         last_outline_flags: Vec::new(),
         sky,
         fog_volumes,
+        fog_order,
         fog_lights,
         gizmo: GizmoRuntime::default(),
         last_mode: EditorMode::Edit,
@@ -2191,6 +2214,7 @@ fn sync_scene_sky(
 fn sync_scene_fog_at(
     renderer: &Renderer3D,
     volumes: &[ornis_assets::PlacedFogVolume],
+    order: &[usize],
     lights: &[ornis_assets::scene::LightDesc],
     camera_pos: glam::Vec3,
 ) {
@@ -2200,7 +2224,7 @@ fn sync_scene_fog_at(
         }
         return;
     }
-    let desc = ornis_assets::blend_fog_volumes(volumes, camera_pos);
+    let desc = ornis_assets::blend_fog_volumes_in_order(volumes, order, camera_pos);
     renderer.set_fog(ornis_render::fog::fog_state_from_desc(&desc, lights));
 }
 

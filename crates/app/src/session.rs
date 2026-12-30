@@ -3145,8 +3145,13 @@ fn environment_from_store(
     let camera_pos = camera
         .as_ref()
         .map_or(CameraDesc::default().position, |c| c.position);
-    let alive_set: HashSet<Entity> = alive.iter().copied().collect();
-    let volumes = ornis_assets::collect_store_fog_volumes(store, Some(&alive_set), Some(scene_ids));
+    // `EnvironmentDesc::fog` is blended at the active scene `Camera` (the
+    // same rule as `Scene::environment`). The editor viewport orbit camera
+    // lives in the client render world and is not part of the session, so
+    // the snapshot cannot follow it; consumers that know the view position
+    // call `Scene::fog_at`. The rendered frame is unaffected: native and
+    // wasm blend per real camera position.
+    let volumes = ornis_assets::collect_store_fog_volumes(store, Some(alive), Some(scene_ids));
     EnvironmentDesc {
         ambient: select_ambient(&ambients).unwrap_or_default(),
         lights,

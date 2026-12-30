@@ -54,9 +54,8 @@ fn assert_all_paths_at(world: &mut EditorSession, camera_pos: Vec3, expected: &F
     let native = ornis_render::gpu_resources::scene_fog_at_for_test(store, camera_pos);
     assert_eq!(&native, expected, "native at {camera_pos:?}");
 
-    let alive_set: std::collections::HashSet<Entity> = world.alive.iter().copied().collect();
     let session_vols =
-        ornis_assets::collect_store_fog_volumes(store, Some(&alive_set), Some(&world.scene_ids));
+        ornis_assets::collect_store_fog_volumes(store, Some(&world.alive), Some(&world.scene_ids));
     let session_fog = blend_fog_volumes(&session_vols, camera_pos);
     assert_eq!(&session_fog, expected, "session at {camera_pos:?}");
 

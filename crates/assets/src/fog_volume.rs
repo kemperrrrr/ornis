@@ -23,11 +23,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::FogDesc;
 
-pub use crate::fog_volume_blend::{PlacedFogVolume, blend_fog_volumes};
+pub use crate::fog_volume_blend::{
+    PlacedFogVolume, blend_fog_volumes, blend_fog_volumes_in_order, sort_fog_volume_order,
+};
 
 #[path = "fog_volume_collect.rs"]
 mod collect;
-pub use collect::{collect_scene_fog_volumes, collect_store_fog_volumes};
+pub use collect::{
+    collect_scene_fog_volumes, collect_scene_fog_volumes_into, collect_store_fog_volumes,
+    collect_store_fog_volumes_into,
+};
 
 #[cfg(test)]
 #[path = "fog_volume_tests.rs"]

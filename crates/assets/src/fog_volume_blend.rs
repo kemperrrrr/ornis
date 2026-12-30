@@ -57,19 +57,43 @@ impl PlacedFogVolume {
 ///    overridden `bool` parameters (`enabled`, `use_sky_color`).
 #[must_use]
 pub fn blend_fog_volumes(volumes: &[PlacedFogVolume], camera_pos: Vec3) -> FogDesc {
-    let mut result = FogDesc::default();
-    if volumes.is_empty() {
-        return result;
-    }
     let mut order: Vec<usize> = (0..volumes.len()).collect();
-    order.sort_by(|&a, &b| {
+    sort_fog_volume_order(volumes, &mut order);
+    blend_fog_volumes_in_order(volumes, &order, camera_pos)
+}
+
+/// Orders `volumes` by `(priority, stable_id)` ascending, writing the
+/// permutation into `order`.
+///
+/// `order` is a reusable scratch buffer: its capacity is kept between calls,
+/// so sorting once per frame does not allocate after the first frame. The
+/// sort is unstable, which is deterministic because `(priority, stable_id)`
+/// is compared in full and equal keys belong to interchangeable entries.
+pub fn sort_fog_volume_order(volumes: &[PlacedFogVolume], order: &mut Vec<usize>) {
+    order.clear();
+    order.extend(0..volumes.len());
+    order.sort_unstable_by(|&a, &b| {
         volumes[a]
             .volume
             .priority
             .total_cmp(&volumes[b].volume.priority)
             .then_with(|| volumes[a].stable_id.cmp(&volumes[b].stable_id))
     });
-    for index in order {
+}
+
+/// Blends `volumes` at `camera_pos` in the order given by `order`, as
+/// produced by [`sort_fog_volume_order`].
+///
+/// Lets a frame sort once and blend the same ordering for every camera
+/// without allocating or sorting again.
+#[must_use]
+pub fn blend_fog_volumes_in_order(
+    volumes: &[PlacedFogVolume],
+    order: &[usize],
+    camera_pos: Vec3,
+) -> FogDesc {
+    let mut result = FogDesc::default();
+    for &index in order {
         let placed = &volumes[index];
         let t = placed.effective_weight(camera_pos);
         if t > 0.0 {

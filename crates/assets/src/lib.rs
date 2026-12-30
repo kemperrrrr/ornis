@@ -60,7 +60,9 @@ pub use collider::{ColliderDesc, collider_for};
 pub use error::AssetError;
 pub use fog_volume::{
     FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode, FogVolumeShape, PlacedFogVolume,
-    blend_fog_volumes, collect_scene_fog_volumes, collect_store_fog_volumes,
+    blend_fog_volumes, blend_fog_volumes_in_order, collect_scene_fog_volumes,
+    collect_scene_fog_volumes_into, collect_store_fog_volumes, collect_store_fog_volumes_into,
+    sort_fog_volume_order,
 };
 pub use handle::{Asset, Handle};
 #[cfg(feature = "gltf")]
