@@ -237,6 +237,9 @@ impl IkBufferCache {
         );
         IkDraw {
             buffers,
+            root: entry.root,
+            sample_from_gpu: entry.sample_from_gpu,
+            sample_joint_offset: entry.sample_joint_offset,
             root_count: entry.root_count,
             palette_slots: slots.to_vec(),
             ragdoll_words: entry.ragdoll.len() as u64,
@@ -290,7 +293,9 @@ impl IkBufferCache {
             }
         };
         write(&buffers.roots, roots);
-        write(&buffers.locals, &entry.locals);
+        if !entry.sample_from_gpu {
+            write(&buffers.locals, &entry.locals);
+        }
         write(&buffers.skeleton, &entry.skeleton);
         write(&buffers.effectors, &entry.effectors);
         // Palette slot list, then the ragdoll records: one side-data buffer
@@ -315,6 +320,12 @@ impl IkBufferCache {
 pub struct IkDraw {
     /// The root's cached buffers.
     pub buffers: Shared<IkBuffers>,
+    /// Skeleton root this draw solves.
+    pub root: ornis_core::Entity,
+    /// Whether the sample pass writes this root's locals.
+    pub sample_from_gpu: bool,
+    /// Joint offset of this root in the sample locals buffer.
+    pub sample_joint_offset: u32,
     /// Root records to dispatch.
     pub root_count: u32,
     /// Palette slots the solve writes, in slot order.

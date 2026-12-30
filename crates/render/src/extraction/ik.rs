@@ -77,6 +77,9 @@ pub(super) fn gpu_ik_entry(
     let pose = pose?;
     let mut entry = crate::ik::IkEntry::default();
     pack_ik_joint_locals(&pose.locals, &mut entry.locals);
+    if ornis_animation::sample_gpu_admitted(store, skin.skeleton) {
+        entry.sample_from_gpu = true;
+    }
     pack_ik_skeleton(skeleton, &mut entry.skeleton).ok()?;
     let effector_count = pack_effector_stream(store, skin.skeleton, stack, &mut entry.effectors);
     let globals = store.read_lane::<ornis_core::GlobalTransform>();

@@ -156,6 +156,9 @@ pub struct FrameUpload {
     /// several effects the first in extraction order wins (deterministic lane
     /// order); an explicit [`ParticleForces`] resource still wins over it.
     pub particle_forces: Option<ParticleForces>,
+    /// Packed GPU-sample scene of admitted roots (issue #636). Empty when
+    /// every root stays on the CPU sampler.
+    pub sample: ornis_animation::SampleScene,
 }
 /// Tessellation floor when no complete renderable entity asks for more
 /// (the `FrameUpload::default` `mesh_params`).
@@ -173,6 +176,7 @@ impl Default for FrameUpload {
             decals: Vec::new(),
             emitters: Vec::new(),
             particle_forces: None,
+            sample: ornis_animation::SampleScene::default(),
         }
     }
 }
@@ -1373,6 +1377,32 @@ fn extract_with_stats(
         &ik_members,
         &pending_attaches,
     );
+    extracted.sample = ornis_animation::pack_sample_scene(store);
+    for slice in &extracted.sample.slices {
+        let mut shared = None;
+        for mesh in &extracted.custom_meshes {
+            if mesh
+                .ik
+                .as_ref()
+                .is_some_and(|entry| entry.root == slice.root)
+            {
+                shared = mesh.ik.clone();
+                break;
+            }
+        }
+        let Some(shared) = shared else {
+            continue;
+        };
+        let mut entry = (*shared).clone();
+        entry.sample_from_gpu = true;
+        entry.sample_joint_offset = slice.joint_offset;
+        let shared = crate::ik::Shared::new(entry);
+        for mesh in &mut extracted.custom_meshes {
+            if mesh.ik.as_ref().is_some_and(|ik| ik.root == slice.root) {
+                mesh.ik = Some(crate::ik::Shared::clone(&shared));
+            }
+        }
+    }
     end_frame(extracted, stats, geometry)
 }
 

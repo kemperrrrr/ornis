@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=830) reason: "one staging module: the chain words, the partial uploads of the no-readback path, the solver and its device gate share one record contract"
+// qual:allow(srp, file_length=850) reason: "one staging module: the chain words, the partial uploads of the no-readback path, the solver and its device gate share one record contract"
 // qual:allow(srp, max_independent_clusters=5) reason: "staging, the device solver, the pose records and the round-trip tests are the groups of one contract"
 //! GPU ragdoll chain step: staging of one Featherstone chain and the device
 //! solver over `ornis_gpu_avbd::aba`'s `cs_main_chain`.
@@ -160,6 +160,10 @@ const PARAM_WORDS: usize = P_ORDER_BASE as usize;
 const WORD_BYTES: u64 = 4;
 /// Drive lanes of a state record: the animated rotation and the live weight.
 const DRIVE_LANES: std::ops::Range<u32> = S_ANIM..S_WEIGHT + 1;
+/// Weight lane of a state record, uploaded alone when `S_ANIM` comes from the GPU sample.
+const WEIGHT_LANES: std::ops::Range<u32> = S_WEIGHT..S_WEIGHT + 1;
+/// Words in one animation quaternion copied into `S_ANIM`.
+const ANIM_QUAT_WORDS: u64 = 4;
 /// One-shot impulse lanes of a state record: angular then linear.
 const IMPULSE_LANES: std::ops::Range<u32> = S_EXT_ANG..S_WORDS;
 /// Tether lanes of a constant record: target position then rotation.
@@ -873,6 +877,50 @@ impl WgpuAbaSolver {
         );
         self.queue
             .write_buffer(&self.state_buf, 0, bytemuck::cast_slice(&chain.state));
+    }
+
+    /// Copies skeleton-joint `anim_rotations` from a GPU sample buffer into
+    /// this chain's `S_ANIM` lanes. `joint_of[link]` is the skeleton joint of
+    /// that link; `joint_offset` is the root's first joint in `source`.
+    ///
+    /// The copy stays on the device: the host never reads the sample pose
+    /// back and never uploads those quaternions.
+    ///
+    /// # Panics
+    /// When `joint_of` is longer than [`Self::max_links`].
+    pub fn copy_anim_from(&self, source: &wgpu::Buffer, joint_offset: u32, joint_of: &[usize]) {
+        assert!(
+            joint_of.len() <= self.max_links,
+            "anim copy exceeds max_links"
+        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("physics_aba_anim_copy"),
+            });
+        for (link, joint) in joint_of.iter().enumerate() {
+            let src = (u64::from(joint_offset) + *joint as u64) * ANIM_QUAT_WORDS * WORD_BYTES;
+            let dst = (link as u64 * u64::from(S_WORDS) + u64::from(S_ANIM)) * WORD_BYTES;
+            encoder.copy_buffer_to_buffer(
+                source,
+                src,
+                &self.state_buf,
+                dst,
+                ANIM_QUAT_WORDS * WORD_BYTES,
+            );
+        }
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// Uploads only the per-tick blend weights (`S_WEIGHT`), leaving
+    /// `S_ANIM` and the simulated chain state on the device untouched.
+    ///
+    /// # Panics
+    /// When the chain exceeds [`Self::max_links`] or its state records miss
+    /// their word stride.
+    pub fn upload_drive_weights(&self, chain: &GpuAbaChain) {
+        Self::assert_state_records(chain, self.max_links);
+        self.write_record_lanes(&self.state_buf, &chain.state, S_WORDS, WEIGHT_LANES);
     }
 
     /// Uploads only the per-tick drive lanes (`S_ANIM` rotation and

@@ -61,6 +61,11 @@ pub struct IkEntry {
     /// Skeleton root the record belongs to: the per-root buffer cache key and
     /// the grouping identity across a root's meshes.
     pub root: ornis_core::Entity,
+    /// When set, the sample pass writes [`Self::locals`] on the GPU and the
+    /// host skips the per-frame pose upload.
+    pub sample_from_gpu: bool,
+    /// Joint offset of this root inside the sample locals buffer.
+    pub sample_joint_offset: u32,
 }
 
 impl IkEntry {
@@ -148,6 +153,8 @@ impl Default for IkEntry {
             scratch_words: 0,
             root_count: 0,
             root: ornis_core::Entity::new(0),
+            sample_from_gpu: false,
+            sample_joint_offset: 0,
         }
     }
 }

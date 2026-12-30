@@ -2301,10 +2301,13 @@ impl System for SkelSampleSystem {
             .reads_lane::<SkelTree>()
             .reads_lane::<IkStack>()
             .reads_lane::<IkMode>()
+            .reads_lane::<SampleMode>()
+            .reads_lane::<SampleGpuReady>()
             .reads_lane::<JointLimits>()
             .reads_lane::<SpineCurves>()
             .reads_lane::<SpineLut>()
             .reads_lane::<RetargetMap>()
+            .reads_lane::<RagdollCompute>()
             .writes_lane::<SkelPlayer>()
             .writes_lane::<SkelLayerStack>()
             .writes_lane::<SkelTreePlayer>()
@@ -3058,6 +3061,13 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         let inertia = inertias
             .as_deref_mut()
             .and_then(|lane| lane.get_mut(*entity));
+        if crate::sample_gpu_skips_cpu(store, *entity) {
+            if let Some(poses) = ik_poses.as_deref_mut() {
+                crate::sample_pack::fill_gpu_sample_pose(store, *entity, poses);
+            }
+            stats.sampled += 1;
+            continue;
+        }
         match sample_entity(
             *entity,
             player,
@@ -3076,6 +3086,7 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
     // node-write tail as player-driven ones.
     if let Some(tree_players) = lanes.tree_players {
         let (sampled, skipped) = sample_tree_roots(
+            store,
             tree_players,
             &lanes,
             poses.as_deref_mut(),
@@ -3093,6 +3104,7 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
 /// `(sampled, skipped_bad_skin)` counts for the caller's stats — the
 /// tree roots take no [`SkelInertia`](crate::SkelInertia) (§8.5).
 fn sample_tree_roots(
+    store: &SmartStore,
     tree_players: &ComponentStore<SkelTreePlayer>,
     lanes: &SampleLanes<'_>,
     mut poses: Option<&mut ComponentStore<JointPose>>,
@@ -3103,6 +3115,13 @@ fn sample_tree_roots(
     let mut sampled = 0;
     let mut skipped = 0;
     for (entity, player) in tree_players.entities.iter().zip(tree_players.data.iter()) {
+        if crate::sample_gpu_skips_cpu(store, *entity) {
+            if let Some(poses) = ik_poses.as_deref_mut() {
+                crate::sample_pack::fill_gpu_sample_pose(store, *entity, poses);
+            }
+            sampled += 1;
+            continue;
+        }
         let blend = ragdolls
             .as_deref_mut()
             .and_then(|lane| lane.get_mut(*entity));

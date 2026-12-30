@@ -104,6 +104,11 @@ impl IkBuffers {
         }
     }
 
+    /// The pre-IK locals buffer the solve reads.
+    pub fn locals(&self) -> &wgpu::Buffer {
+        &self.locals
+    }
+
     /// The solver scratch buffer: per joint the working pose and FK frames,
     /// then the aim words and the node/attachment records (see
     /// [`IkEntry::nodes`]). The node stage writes its global TRS here, so a

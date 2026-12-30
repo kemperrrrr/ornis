@@ -583,6 +583,11 @@ pub struct Renderer3D {
     /// staged pre-IK pose into the palette slots the skinned vertex stage
     /// reads, before any pass draws them.
     ik_compute: crate::ik::IkCompute,
+    /// Clip / layer / tree sample pre-pass (issue #636): writes the pre-IK
+    /// locals and `anim_rotations` of admitted roots before the IK solve.
+    sample_compute: crate::sample::SampleCompute,
+    /// Last staged sample dispatch, if any admitted root ran this frame.
+    pub(crate) sample_buffers: std::sync::Mutex<Option<crate::sample::SampleBuffers>>,
     /// Per-root GPU buffers of the IK pre-pass, reused across frames.
     ik_buffer_cache: std::sync::Mutex<crate::ik::IkBufferCache>,
     /// Capacity of [`Renderer3D::palette_buffer`] in palette slots; grows

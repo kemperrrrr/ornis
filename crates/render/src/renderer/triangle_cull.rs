@@ -57,6 +57,11 @@ use crate::mesh::LodLevel;
 use crate::morph::VERTEX_WORDS;
 use crate::skinning::PALETTE_BYTE_SIZE;
 
+/// Bytes of one pre-IK local (`IkJointLocal`, 12 words).
+const LOCAL_BYTES: u64 = ornis_animation::SAMPLE_JOINT_WORDS as u64 * WORD_BYTES;
+/// Bytes per storage word.
+const WORD_BYTES: u64 = 4;
+
 /// Triangles below which a custom draw is not culled: a dispatch per tiny
 /// mesh costs more than its triangles.
 pub const MIN_CULLED_TRIANGLES: u32 = 256;
@@ -491,6 +496,7 @@ impl Renderer3D {
         role: PrepassRole,
     ) {
         self.render_morph_prepass(device, encoder, customs);
+        self.render_sample_prepass(device, encoder, customs);
         self.render_ik_prepass(device, encoder, customs, role);
         self.record_triangle_cull(device, encoder, customs);
     }
@@ -507,6 +513,78 @@ impl Renderer3D {
         draws.sort_unstable_by_key(|ik| *ik as *const crate::ik::IkDraw);
         draws.dedup_by_key(|ik| *ik as *const crate::ik::IkDraw);
         draws
+    }
+
+    /// Stages the packed sample scene for this frame.
+    pub fn stage_sample_scene(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &ornis_animation::SampleScene,
+    ) {
+        let buffers = self.sample_compute.upload(device, queue, scene);
+        *self
+            .sample_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = buffers;
+    }
+
+    /// Records the clip sample pass and copies its locals into each IK
+    /// root that opted into GPU sample.
+    fn render_sample_prepass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        customs: &[CustomGbufferDraw<'_>],
+    ) {
+        let Some(buffers) = self.staged_sample_buffers() else {
+            return;
+        };
+        self.sample_compute.record(device, encoder, &buffers);
+        self.copy_sample_locals(encoder, customs, &buffers);
+    }
+
+    /// Staged sample buffers for this frame, if the pass admitted any root.
+    fn staged_sample_buffers(&self) -> Option<crate::sample::SampleBuffers> {
+        self.sample_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Copies each admitted root's GPU locals into the matching IK draw.
+    fn copy_sample_locals(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        customs: &[CustomGbufferDraw<'_>],
+        buffers: &crate::sample::SampleBuffers,
+    ) {
+        let draws = Self::ik_draws(customs);
+        for slice in &buffers.slices {
+            Self::copy_one_sample_slice(encoder, &draws, buffers, slice);
+        }
+    }
+
+    /// Copies one root's locals when its IK draw reads the GPU sample.
+    fn copy_one_sample_slice(
+        encoder: &mut wgpu::CommandEncoder,
+        draws: &[&crate::ik::IkDraw],
+        buffers: &crate::sample::SampleBuffers,
+        slice: &ornis_animation::SampleRootSlice,
+    ) {
+        let Some(draw) = draws
+            .iter()
+            .find(|draw| draw.sample_from_gpu && draw.root == slice.root)
+        else {
+            return;
+        };
+        encoder.copy_buffer_to_buffer(
+            &buffers.locals,
+            u64::from(slice.joint_offset) * LOCAL_BYTES,
+            draw.buffers.locals(),
+            0,
+            u64::from(slice.joints) * LOCAL_BYTES,
+        );
     }
 
     /// Records every entry's IK compute pre-pass into `encoder` (issue

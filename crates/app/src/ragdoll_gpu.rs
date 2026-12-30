@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=320) reason: "one GPU chain owner: staging, the fixed-plan step and the pose hand-off share one runtime record; the device tests live in ragdoll_gpu/tests.rs"
+// qual:allow(srp, file_length=351) reason: "one GPU chain owner: staging, the fixed-plan step and the pose hand-off share one runtime record; the device tests live in ragdoll_gpu/tests.rs"
 //! GPU ABA chain owner on the fixed plan (`docs/ragdoll-design.md` §8.7):
 //! one device-resident chain per ragdoll root that opted into
 //! [`RagdollCompute::Gpu`], stepped next to the CPU chain, and its pose
@@ -149,23 +149,57 @@ impl GpuRagdollChain {
     /// Stages one tick of drive input from the live blend (`anim_rotations`
     /// and weights are indexed by joint, the kernel by link) and dispatches
     /// the chain step without waiting.
-    fn tick(&mut self, blend: &RagdollBlend, dt: f32) {
-        for (link, joint) in self.joint_of.iter().enumerate() {
-            self.anim[link] = blend
-                .anim_rotations
-                .get(*joint)
-                .copied()
-                .unwrap_or(Quat::IDENTITY);
-            self.weights[link] = blend.weights.get(*joint).map_or(0.0, |weight| weight.get());
-        }
+    ///
+    /// When `anim` is a GPU sample source, the chain copies those
+    /// quaternions GPU→GPU and uploads only the blend weights.
+    fn tick(
+        &mut self,
+        blend: &RagdollBlend,
+        dt: f32,
+        anim: Option<&ornis_render::sample::SampleAnimSource>,
+    ) {
+        self.stage_drive_weights(blend);
+        self.stage_host_anim(blend, anim.is_none());
         let drive = GpuDriveTick {
             anim_rotations: &self.anim,
             weights: &self.weights,
             bones: &self.bones,
         };
         self.staged.set_drive(&drive);
-        self.solver.upload_drive(&self.staged);
+        self.upload_tick_drive(anim);
         self.solver.submit(dt);
+    }
+
+    /// Copies blend weights into the link order the kernel drives.
+    fn stage_drive_weights(&mut self, blend: &RagdollBlend) {
+        for (link, joint) in self.joint_of.iter().enumerate() {
+            self.weights[link] = blend.weights.get(*joint).map_or(0.0, |weight| weight.get());
+        }
+    }
+
+    /// Copies host `anim_rotations` when the GPU sample buffer is not the source.
+    fn stage_host_anim(&mut self, blend: &RagdollBlend, from_host: bool) {
+        if !from_host {
+            return;
+        }
+        for (link, joint) in self.joint_of.iter().enumerate() {
+            self.anim[link] = blend
+                .anim_rotations
+                .get(*joint)
+                .copied()
+                .unwrap_or(Quat::IDENTITY);
+        }
+    }
+
+    /// Uploads weights and, when the sample pass owns the quaternions, copies them on the device.
+    fn upload_tick_drive(&self, anim: Option<&ornis_render::sample::SampleAnimSource>) {
+        if let Some(source) = anim {
+            self.solver.upload_drive_weights(&self.staged);
+            self.solver
+                .copy_anim_from(&source.source, source.joint_offset, &self.joint_of);
+        } else {
+            self.solver.upload_drive(&self.staged);
+        }
     }
 
     /// The pose hand-off of this chain: the device buffer the render pass
@@ -332,6 +366,7 @@ impl System for GpuRagdollSync {
             .reads_lane::<RagdollCompute>()
             .reads_lane::<RagdollRuntime>()
             .reads_lane::<Skeleton>()
+            .reads_lane::<ornis_render::sample::SampleAnimSource>()
             .writes_lane::<RagdollPoseSource>()
             .writes::<Mutex<GpuRagdollChains>>()
     }
@@ -354,6 +389,7 @@ impl System for GpuRagdollSync {
         };
         let computes = store.read_lane::<RagdollCompute>();
         let blends = store.read_lane::<RagdollBlend>();
+        let sample_anims = store.read_lane::<ornis_render::sample::SampleAnimSource>();
         let skeletons = store.read_lane::<Skeleton>();
         let descs = store.read_cold_lane::<RagdollDesc>();
         let mut poses = store.write_lane::<RagdollPoseSource>();
@@ -410,7 +446,11 @@ impl System for GpuRagdollSync {
             let Some(chain) = chains.chains.get_mut(&root) else {
                 continue;
             };
-            chain.tick(blend, dt);
+            let sample_anim = sample_anims
+                .as_ref()
+                .and_then(|lane| lane.get(root))
+                .filter(|source| source.joints as usize == skeleton.joint_count());
+            chain.tick(blend, dt, sample_anim);
             if let Some(poses) = poses.as_deref_mut() {
                 poses.insert(root, chain.pose_source());
             }

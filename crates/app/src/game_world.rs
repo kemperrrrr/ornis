@@ -1398,6 +1398,15 @@ impl EntityMut<'_> {
         crate::anim_wiring::set_skel_ik_mode(&mut *self.store, self.entity, mode)
     }
 
+    /// Selects the clip/layer/tree sample mode of this skeleton root
+    /// (issue #636, [`set_skel_sample_mode`](crate::anim_wiring::set_skel_sample_mode)):
+    /// CPU (the reference, default) or a GPU request the admission may
+    /// still reject. Returns whether the root carries a [`Skeleton`].
+    // qual:api
+    pub fn set_sample_mode(&mut self, mode: ornis_animation::SampleMode) -> bool {
+        crate::anim_wiring::set_skel_sample_mode(&mut *self.store, self.entity, mode)
+    }
+
     /// The [`Skeleton`] of this entity (an `Arc` clone — cheap), when it
     /// carries one (§8.8 setup: joint lookups, mask authoring).
     pub fn skeleton(&self) -> Option<Skeleton> {
