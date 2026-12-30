@@ -286,7 +286,6 @@ fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
             ..Default::default()
         };
         let start = LATE_START;
-        let frames = LATE_FRAMES;
         let actual = late_gpu_run(&device, &queue, &placed, settings);
         let again = late_gpu_run(&device, &queue, &placed, settings);
         assert_eq!(actual, again, "late run is deterministic");

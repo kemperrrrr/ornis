@@ -25,7 +25,7 @@ fn pack(state: &ParticleState) -> f64 {
 fn advance(state: &mut ParticleState, dt: f32) {
     state.generation += 1;
     state.simulation_dt = dt;
-    super::advance_simulation_clock(&mut state);
+    super::advance_simulation_clock(state);
 }
 
 #[test]

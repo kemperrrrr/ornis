@@ -68,6 +68,7 @@ pub use particle::flipbook_frame;
 pub use particle::flipbook_phase;
 
 use particle::initial_trail;
+use simulate::field_acceleration_at;
 
 /// The zero vector: `Vec3` has no constant of its own.
 pub const ZERO: Vec3 = Vec3::new(0.0, 0.0, 0.0);
@@ -369,11 +370,7 @@ pub struct StepDesc {
 #[must_use]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
-    let field = crate::simulate::field_acceleration_at(
-        particle.position,
-        step.field,
-        step.evolution_fraction,
-    );
+    let field = field_acceleration_at(particle.position, step.field, step.evolution_fraction);
     let accel = vec_add(vec_add(step.gravity, step.wind), field);
     let velocity = Vec3::new(
         integrate_velocity(particle.velocity.x, accel.x, step.drag, step.dt),
