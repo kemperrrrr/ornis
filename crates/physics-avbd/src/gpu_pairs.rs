@@ -37,9 +37,6 @@ pub enum GpuPairFallbackReason {
     CapacityExceeded,
     /// A grid, candidate or discovery buffer overflowed.
     Overflow,
-    /// Device bitonic sort returned a sentinel or out-of-range origin inside
-    /// the live discovered prefix.
-    MalformedSortKey,
     /// Device command encoding, submission or readback failed.
     Dispatch,
 }
@@ -50,7 +47,6 @@ impl GpuPairFallbackReason {
             GpuPairDiscoveryError::Overflow { .. } => Self::Overflow,
             GpuPairDiscoveryError::Capacity { .. } => Self::CapacityExceeded,
             GpuPairDiscoveryError::Dispatch(_) => Self::Dispatch,
-            GpuPairDiscoveryError::MalformedSortKey { .. } => Self::MalformedSortKey,
         }
     }
 }
@@ -262,13 +258,14 @@ impl AvbdEngine {
         })
     }
 
-    /// Feed canonically ordered device discoveries into the shared merge.
+    /// Feed the already canonically ordered device discoveries into the
+    /// shared merge (`discover` returns `(ia, ib)`-sorted records).
     #[cfg(feature = "gpu")]
     fn merge_gpu_discoveries(
         &mut self,
         records: Vec<GpuDiscoveredPair>,
     ) -> BTreeSet<(usize, usize)> {
-        let mut discovered: Vec<Discovered> = records
+        let discovered: Vec<Discovered> = records
             .into_iter()
             .map(|record| Discovered {
                 ia: record.ia as usize,
@@ -278,11 +275,10 @@ impl AvbdEngine {
                 normal: record.normal,
                 mu: [record.mu1, record.mu2],
                 signed: record.signed,
-                fresh: record.points,
+                fresh: record.points.as_slice().to_vec(),
                 wake_vote: record.wake_vote,
             })
             .collect();
-        discovered.sort_by_key(|d| (d.ia, d.ib));
         let pair_index = self.pair_index();
         self.merge_discovered_pairs(discovered, &pair_index)
     }
@@ -293,16 +289,7 @@ mod fallback_reason_tests {
     use super::*;
 
     #[test]
-    fn malformed_sort_key_maps_to_distinct_fallback_reason() {
-        let err = GpuPairDiscoveryError::MalformedSortKey { slot: 128 };
-        assert_eq!(
-            GpuPairFallbackReason::from_error(&err),
-            GpuPairFallbackReason::MalformedSortKey
-        );
-        assert_ne!(
-            GpuPairFallbackReason::from_error(&err),
-            GpuPairFallbackReason::Dispatch
-        );
+    fn discovery_errors_map_to_distinct_fallback_reasons() {
         assert_eq!(
             GpuPairFallbackReason::from_error(&GpuPairDiscoveryError::Overflow {
                 candidates: 1,

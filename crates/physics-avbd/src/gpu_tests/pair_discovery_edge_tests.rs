@@ -1,6 +1,7 @@
 //! Edge-case parity tests for device broadphase/narrowphase pair discovery:
-//! near-capacity bitonic sort, collision layers/masks, pin joints exceeding
-//! `max_bodies`, `remove_body` remapping, and dense-cell overflow fallback.
+//! near-capacity canonical ordering, collision layers/masks, pin joints
+//! exceeding `max_bodies`, `remove_body` remapping, and dense-cell overflow
+//! fallback.
 
 use std::sync::Arc;
 
@@ -33,12 +34,12 @@ fn add_paired_body(
     (cpu.add_body(body.clone()), gpu.add_body(body))
 }
 
-/// B2: bitonic sort must include the final `k_shift = log2` stage so dense
-/// scenes whose pair count exceeds half of `sort_capacity` return canonically
-/// ordered pairs with no sentinel leaking into the live prefix, for both
-/// power-of-two and non-power-of-two `max_pairs`.
+/// Near-capacity scenes must return canonically ordered pairs with no
+/// duplicate or dropped record for both power-of-two and non-power-of-two
+/// `max_pairs` (exercising the host-side key sort over the compacted
+/// discovered records).
 #[test]
-fn bitonic_sort_near_capacity_power_of_two_and_non_power_of_two() {
+fn canonical_order_near_capacity_power_of_two_and_non_power_of_two() {
     let Some((device, queue)) = device() else {
         return;
     };
@@ -57,7 +58,7 @@ fn bitonic_sort_near_capacity_power_of_two_and_non_power_of_two() {
     let cpu_pairs = engine.raw_discovered_pairs();
     assert!(
         cpu_pairs.len() > 128 && cpu_pairs.len() <= 256,
-        "expected >128 and <=256 pairs to stress the final bitonic stage, got {}",
+        "expected >128 and <=256 pairs to stress the canonical readback sort, got {}",
         cpu_pairs.len()
     );
     let input = engine.gpu_pair_stage_input().expect("supported scene");
@@ -86,7 +87,7 @@ fn bitonic_sort_near_capacity_power_of_two_and_non_power_of_two() {
         assert_pair_parity(
             &mut engine,
             &solver,
-            &format!("bitonic max_pairs={max_pairs}"),
+            &format!("near-capacity max_pairs={max_pairs}"),
         );
     }
 }

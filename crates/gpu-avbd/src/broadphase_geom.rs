@@ -1,6 +1,7 @@
 //! Vector, quaternion, OBB and closest-feature primitives for
 //! [`super::broadphase`].
 
+use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::clamp;
@@ -128,19 +129,19 @@ pub(super) fn q_axis(q: [f32; 4], i: u32) -> [f32; 3] {
 ///
 /// Testing bit 0 (rather than `bits != 0`) keeps LLVM from lowering the
 /// comparison to `llvm.is.fpclass.f32`, which the translator rejects.
-pub(super) fn body_flag(bodies: &Storage<f32, 0, 2, ReadWrite>, at: u32) -> bool {
+pub(super) fn body_flag(bodies: &Storage<f32, 0, 2, ReadOnly>, at: u32) -> bool {
     (bodies.load(at).to_bits() & 1u32) == 1u32
 }
 
 /// Load a body's world position as a 3-vector.
-pub(super) fn body_pos(bodies: &Storage<f32, 0, 2, ReadWrite>, body: u32) -> [f32; 3] {
+pub(super) fn body_pos(bodies: &Storage<f32, 0, 2, ReadOnly>, body: u32) -> [f32; 3] {
     let at = body * BODY_WORDS + BODY_POS;
     [bodies.load(at), bodies.load(at + 1), bodies.load(at + 2)]
 }
 
 /// Load a body's orientation quaternion `xyzw`.
 // qual:allow(complexity, magic_numbers) reason: "quaternion lane and staged word offsets of the body record"
-pub(super) fn body_rot(bodies: &Storage<f32, 0, 2, ReadWrite>, body: u32) -> [f32; 4] {
+pub(super) fn body_rot(bodies: &Storage<f32, 0, 2, ReadOnly>, body: u32) -> [f32; 4] {
     let at = body * BODY_WORDS + BODY_ROT;
     [
         bodies.load(at),
@@ -151,13 +152,13 @@ pub(super) fn body_rot(bodies: &Storage<f32, 0, 2, ReadWrite>, body: u32) -> [f3
 }
 
 /// Load a body's linear velocity as a 3-vector.
-pub(super) fn body_vel(bodies: &Storage<f32, 0, 2, ReadWrite>, body: u32) -> [f32; 3] {
+pub(super) fn body_vel(bodies: &Storage<f32, 0, 2, ReadOnly>, body: u32) -> [f32; 3] {
     let at = body * BODY_WORDS + BODY_VEL;
     [bodies.load(at), bodies.load(at + 1), bodies.load(at + 2)]
 }
 
 /// Load a body's shape parameters (sphere radius, or box half-extents).
-pub(super) fn body_param(bodies: &Storage<f32, 0, 2, ReadWrite>, body: u32) -> [f32; 3] {
+pub(super) fn body_param(bodies: &Storage<f32, 0, 2, ReadOnly>, body: u32) -> [f32; 3] {
     let at = body * BODY_WORDS + BODY_PARAM;
     [bodies.load(at), bodies.load(at + 1), bodies.load(at + 2)]
 }
@@ -293,7 +294,7 @@ pub(super) const WITNESS_WORDS: u32 = 7;
 /// Keeping the accumulator in storage rather than SSA loop phis prevents LLVM
 /// from hoisting loop-exit values across the inlined narrowphase branches.
 // qual:allow(complexity, magic_numbers) reason: "feature-type ids and witness record slots of the closest-feature update"
-pub(super) fn consider(out: &Storage<f32, 0, 7, ReadWrite>, base: u32, x: [f32; 3], y: [f32; 3]) {
+pub(super) fn consider(out: &Storage<f32, 0, 6, ReadWrite>, base: u32, x: [f32; 3], y: [f32; 3]) {
     let sq = v_len2(v_sub(y, x));
     if sq < out.load(base) {
         out.store(base, sq);
@@ -310,7 +311,7 @@ pub(super) fn consider(out: &Storage<f32, 0, 7, ReadWrite>, base: u32, x: [f32; 
 /// Exact feature distance between two OBBs (CPU `feature_distance`).
 // qual:allow(complexity, magic_numbers) reason: "feature-type ids, endpoint slots and bit masks of the CPU-mirrored feature distance"
 pub(super) fn feature_distance(
-    out: &Storage<f32, 0, 7, ReadWrite>,
+    out: &Storage<f32, 0, 6, ReadWrite>,
     base: u32,
     a_pos: [f32; 3],
     a_rot: [f32; 4],

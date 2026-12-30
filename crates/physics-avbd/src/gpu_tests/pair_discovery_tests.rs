@@ -326,109 +326,174 @@ fn mixed_scene_matches_cpu_reference_over_180_steps() {
     assert_eq!(gpu.gpu_pair_fallback_steps(), 0);
 }
 
+/// Dense 3D lattice (`side` cells per axis at spacing 0.95): many bodies share
+/// each 1D x-slice, so a 3D spatial grid keeps the candidate box small.
+fn build_dense_lattice(side: usize, mixed: bool) -> AvbdEngine {
+    let mut engine = AvbdEngine::new(Vec3::ZERO);
+    for z in 0..side {
+        for y in 0..side {
+            for x in 0..side {
+                let pos = Vec3::new(x as f32 * 0.95, y as f32 * 0.95 + 0.5, z as f32 * 0.95);
+                let mut body = if mixed && (x + y + z) % 2 == 1 {
+                    RigidBody::new_box(pos, Vec3::splat(0.5), 1.0)
+                } else {
+                    RigidBody::new_sphere(pos, 0.5, 1.0)
+                };
+                if mixed && (x + y + z) % 2 == 1 {
+                    body.orientation = Quat::from_rotation_y(0.37 * x as f32 + 0.13 * z as f32)
+                        * Quat::from_rotation_x(0.23 * y as f32 + 0.11);
+                }
+                engine.add_body(body);
+            }
+        }
+    }
+    engine
+}
+
+/// Sparse 1D chain along X (spacing 0.95): every body shares one x-slice, so
+/// the CPU sweep-and-prune walks a single short list while the device still
+/// pays its fixed submission latency.
+fn build_sparse_chain(n: usize) -> AvbdEngine {
+    let mut engine = AvbdEngine::new(Vec3::ZERO);
+    for i in 0..n {
+        let mut body = RigidBody::new_sphere(Vec3::new(i as f32 * 0.95, 0.5, 0.0), 0.5, 1.0);
+        body.restitution = 0.0;
+        engine.add_body(body);
+    }
+    engine
+}
+
+/// Dense 3D lattice parity: the 3D grid must reproduce the CPU reference
+/// exactly, including the readback tail path on the first call, where the
+/// discovery count exceeds the initial readback window. Dense 3D scenes are
+/// what the 3D cell grid (rather than a 1D bin along one axis) is for.
+#[test]
+fn dense_3d_lattice_matches_cpu_reference() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let solver = GpuPairDiscovery::new(device, queue, 256, 4096).expect("solver");
+    let mut probe = build_dense_lattice(6, true);
+    assert_pair_parity(&mut probe, &solver, "dense initial");
+    let mut cpu = build_dense_lattice(6, true);
+    cpu.ensure_scratch();
+    let input = cpu.gpu_pair_stage_input().expect("supported scene");
+    let device_out = solver.discover(&input).expect("device discovery");
+    assert!(
+        device_out.candidates as usize > device_out.pairs.len(),
+        "dense scene must reject candidates: candidates {} discovered {}",
+        device_out.candidates,
+        device_out.pairs.len()
+    );
+}
+
 /// A/B measurement harness for 1k / 4k / 10k bodies on M1 or lavapipe.
 ///
 /// Ignored by default; run with
 /// `ORNIS_REQUIRE_GPU=1 cargo test -p ornis-physics-avbd --features gpu \
 ///   gpu_pair_discovery_ab -- --ignored --nocapture`.
-/// Compares CPU `generate_pairs()` (sweep-and-prune + narrowphase + merge)
-/// against one device submission (`GpuPairDiscovery::discover`), and verifies
-/// contact pair counts and canonical order on the staged scene.
+/// Each size is measured on a dense 3D lattice (all spheres and mixed
+/// sphere/box, `side` = 10 / 16 / 22 at spacing 0.95) and on a sparse 1D
+/// chain; compares CPU `generate_pairs()` (sweep-and-prune + narrowphase +
+/// merge) with `generate_pairs_gpu_or_cpu()` (staging + device discovery +
+/// merge) and with the device submission alone (`GpuPairDiscovery::discover`),
+/// and verifies exact canonical contact/trigger parity on every scene.
 #[test]
 #[ignore = "benchmark"]
 fn gpu_pair_discovery_ab_1k_4k_10k() {
     let Some((device, queue)) = device() else {
         return;
     };
-    // A spread-out chain along the widest (X) axis: one to two bodies per
-    // spatial cell, with slight neighbour overlap so narrowphase does real
-    // work. Keeps per-cell occupancy below the fixed 16-slot cap.
-    for n in [1000usize, 4000, 10000] {
-        let mut cpu = AvbdEngine::new(Vec3::ZERO);
-        for count in 0..n {
-            let pos = Vec3::new(count as f32 * 0.98, 0.55, 0.0);
-            let body = if count % 2 == 0 {
-                RigidBody::new_sphere(pos, 0.5, 1.0)
-            } else {
-                RigidBody::new_box(pos, Vec3::splat(0.5), 1.0)
-            };
-            cpu.add_body(body);
-        }
-        cpu.ensure_scratch();
-        let solver = Arc::new(
-            GpuPairDiscovery::new(device.clone(), queue.clone(), n + 1, n * 8).expect("solver"),
-        );
-        let input = cpu.gpu_pair_stage_input().expect("supported scene");
-        let device_out = solver.discover(&input).expect("device discovery");
-        let triggers_cpu = cpu.generate_pairs();
-        let contacts_device = device_out
-            .pairs
-            .iter()
-            .filter(|p| !p.trigger)
-            .map(|p| (p.ia, p.ib))
-            .collect::<Vec<_>>();
-        let contacts_cpu = cpu
-            .pairs
-            .iter()
-            .map(|p| (p.a as u32, p.b as u32))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            contacts_device, contacts_cpu,
-            "A/B {n}: canonical contact pair order"
-        );
-        assert_eq!(
-            device_out
+    for (n, side) in [(1000usize, 10usize), (4096, 16), (10648, 22)] {
+        let scenes = [
+            ("dense spheres", build_dense_lattice(side, false)),
+            ("dense mixed", build_dense_lattice(side, true)),
+            ("sparse chain", build_sparse_chain(n)),
+        ];
+        for (label, mut cpu) in scenes {
+            cpu.ensure_scratch();
+            let solver = Arc::new(
+                GpuPairDiscovery::new(device.clone(), queue.clone(), n + 1, n * 10)
+                    .expect("solver"),
+            );
+            let input = cpu.gpu_pair_stage_input().expect("supported scene");
+            let device_out = solver
+                .discover(&input)
+                .unwrap_or_else(|error| panic!("A/B {n} {label}: {error}"));
+            let triggers_cpu = cpu.generate_pairs();
+            let contacts_device = device_out
                 .pairs
                 .iter()
-                .filter(|p| p.trigger)
-                .map(|p| (p.ia as usize, p.ib as usize))
-                .collect::<Vec<_>>(),
-            triggers_cpu.into_iter().collect::<Vec<_>>(),
-            "A/B {n}: trigger overlaps"
-        );
+                .filter(|p| !p.trigger)
+                .map(|p| (p.ia, p.ib))
+                .collect::<Vec<_>>();
+            let contacts_cpu = cpu
+                .pairs
+                .iter()
+                .map(|p| (p.a as u32, p.b as u32))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                contacts_device, contacts_cpu,
+                "A/B {n} {label}: canonical contact pair order"
+            );
+            assert_eq!(
+                device_out
+                    .pairs
+                    .iter()
+                    .filter(|p| p.trigger)
+                    .map(|p| (p.ia as usize, p.ib as usize))
+                    .collect::<Vec<_>>(),
+                triggers_cpu.into_iter().collect::<Vec<_>>(),
+                "A/B {n} {label}: trigger overlaps"
+            );
 
-        let mut cpu_times = Vec::new();
-        for _ in 0..5 {
-            let start = Instant::now();
-            let _ = cpu.generate_pairs();
-            cpu_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            let iterations = if n >= 10_000 { 5 } else { 9 };
+            let mid = iterations / 2;
+            let mut cpu_times = Vec::new();
+            for _ in 0..iterations {
+                let start = Instant::now();
+                let _ = cpu.generate_pairs();
+                cpu_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            cpu.set_gpu_pair_discovery(Some(solver.clone()));
+            let mut gpu_full_times = Vec::new();
+            for _ in 0..iterations {
+                let start = Instant::now();
+                let _ = cpu.generate_pairs_gpu_or_cpu();
+                gpu_full_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            assert_eq!(
+                cpu.gpu_pair_fallback_steps(),
+                0,
+                "A/B {n} {label}: unexpected fallback ({:?})",
+                cpu.gpu_pair_last_fallback_reason()
+            );
+            cpu.set_gpu_pair_discovery(None);
+            let mut gpu_discover_times = Vec::new();
+            for _ in 0..iterations {
+                let start = Instant::now();
+                let _ = solver.discover(&input);
+                gpu_discover_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            cpu_times.sort_by(f64::total_cmp);
+            gpu_full_times.sort_by(f64::total_cmp);
+            gpu_discover_times.sort_by(f64::total_cmp);
+            eprintln!(
+                "A/B {n} bodies {label}: CPU(discover+merge) median {:.3} ms (min {:.3}), \
+                 GPU(stage+discover+merge) median {:.3} ms (min {:.3}), \
+                 GPU(discover-only) median {:.3} ms (min {:.3}), \
+                 speedup {:.2}x, candidates {}, discovered {}",
+                cpu_times[mid],
+                cpu_times[0],
+                gpu_full_times[mid],
+                gpu_full_times[0],
+                gpu_discover_times[mid],
+                gpu_discover_times[0],
+                cpu_times[mid] / gpu_full_times[mid],
+                device_out.candidates,
+                device_out.pairs.len()
+            );
         }
-        cpu.set_gpu_pair_discovery(Some(solver.clone()));
-        let mut gpu_full_times = Vec::new();
-        for _ in 0..5 {
-            let start = Instant::now();
-            let _ = cpu.generate_pairs_gpu_or_cpu();
-            gpu_full_times.push(start.elapsed().as_secs_f64() * 1000.0);
-        }
-        assert_eq!(
-            cpu.gpu_pair_fallback_steps(),
-            0,
-            "A/B {n}: unexpected fallback"
-        );
-        cpu.set_gpu_pair_discovery(None);
-        let mut gpu_discover_times = Vec::new();
-        for _ in 0..5 {
-            let start = Instant::now();
-            let _ = solver.discover(&input);
-            gpu_discover_times.push(start.elapsed().as_secs_f64() * 1000.0);
-        }
-        cpu_times.sort_by(f64::total_cmp);
-        gpu_full_times.sort_by(f64::total_cmp);
-        gpu_discover_times.sort_by(f64::total_cmp);
-        eprintln!(
-            "A/B {n} bodies: CPU(discover+merge) median {:.3} ms (min {:.3}), \
-             GPU(stage+discover+merge) median {:.3} ms (min {:.3}), \
-             GPU(discover-only) median {:.3} ms, \
-             speedup {:.2}x, candidates {}, discovered {}",
-            cpu_times[2],
-            cpu_times[0],
-            gpu_full_times[2],
-            gpu_full_times[0],
-            gpu_discover_times[2],
-            cpu_times[2] / gpu_full_times[2],
-            device_out.candidates,
-            device_out.pairs.len()
-        );
     }
 }
 
