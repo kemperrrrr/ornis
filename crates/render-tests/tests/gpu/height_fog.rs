@@ -333,12 +333,36 @@ fn disabled_fog_and_fog_desc_off_match_no_fog_path() {
     let with_disabled = render_plan(&device, &queue, &renderer, &mesh, &mut disabled_plan);
     assert_eq!(
         baseline, with_zero,
-        "density=0 must be bit-identical to master"
+        "density=0 must be bit-identical to the no-fog frame"
     );
     assert_eq!(
         baseline, with_disabled,
-        "disabled FogPass must be bit-identical to master"
+        "disabled FogPass must be bit-identical to the no-fog frame"
     );
+
+    let desc_off = FogDesc {
+        enabled: false,
+        density: 0.25,
+        height_falloff: 0.4,
+        ..FogDesc::default()
+    };
+    renderer.set_fog(fog_state_from_desc(&desc_off, &[]));
+    assert_eq!(renderer.fog_state(), FogState::Disabled);
+    let from_desc_off = render_plan(&device, &queue, &renderer, &mesh, &mut plain);
+    assert_eq!(
+        baseline, from_desc_off,
+        "FogDesc {{ enabled: false }} must be bit-identical to the no-fog frame"
+    );
+
+    // 128x128 frame rendered by master 856d28bc with the same sphere, camera,
+    // lights and RenderFrame3D::new plan (lavapipe).
+    let master = include_bytes!("master_disabled_fog_856d28bc.rgba");
+    assert_eq!(
+        baseline.as_slice(),
+        master.as_slice(),
+        "disabled fog frame must be bit-identical to master 856d28bc"
+    );
+    assert_eq!(from_desc_off.as_slice(), master.as_slice());
 }
 
 #[test]
