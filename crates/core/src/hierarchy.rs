@@ -34,6 +34,15 @@ pub const HIERARCHY_WALK_LIMIT: usize = 4096;
 #[serde(transparent)]
 pub struct Name(pub String);
 
+/// Stable scene identifier mirrored onto live ECS entities.
+///
+/// Matches `EntityDesc::id` in scene files and the editor session's stable id
+/// table so native systems (such as fog volume tie-breaking) have a
+/// deterministic key independent of recycled [`Entity`] slots.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SceneEntityId(pub String);
+
 /// Local TRS relative to the parent. On a root this is also the world pose
 /// until [`propagate_transforms`] copies it into [`GlobalTransform`].
 ///
