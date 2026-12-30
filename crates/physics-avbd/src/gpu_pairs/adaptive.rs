@@ -176,6 +176,13 @@ impl AdaptiveState {
         choice
     }
 
+    /// The device declined the pass: forget the sticky device state. The next
+    /// pass keeps the recorded pair count and returns to the device only when
+    /// both upper thresholds are reached.
+    pub(super) fn reset_after_fallback(&mut self) {
+        self.on_device = false;
+    }
+
     pub(super) fn observe(&mut self, pairs: usize, bodies: usize) {
         self.previous = Some((pairs as u64, bodies as u64));
     }
