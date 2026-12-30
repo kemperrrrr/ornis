@@ -3,7 +3,12 @@
 //! One compute pass per root inflates the command buffer. At a few thousand
 //! roots the queue drops the submit, and the frame never reaches the GPU.
 
-use super::{IkCompute, IkDraw, WORKGROUP};
+use super::stage::IkBuffers;
+use super::{
+    EFFECTORS_BINDING, IkCompute, IkDraw, LOCALS_BINDING, PALETTES_BINDING, PER_OBJECTS_BINDING,
+    ROOTS_BINDING, SCRATCH_BINDING, SKELETON_BINDING, SLOTS_BINDING, WORKGROUP, bind_entry,
+    dispatch,
+};
 
 impl IkCompute {
     /// Records every solve in one compute pass.
@@ -43,6 +48,51 @@ impl IkCompute {
             return;
         }
         self.record_draws(device, encoder, draws, palette, per_object, true);
+    }
+
+    /// Records the crowd solve, then the attach pass when any root patches a
+    /// palette. Both passes bind the same shared buffers.
+    pub fn record_crowd(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        crowd: &super::IkCrowd,
+        palette: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
+    ) {
+        if crowd.root_count == 0 {
+            return;
+        }
+        let bind = self.bind_buffers(device, crowd.buffers(), palette, per_object);
+        dispatch(encoder, &self.pipeline, &bind, crowd.root_count);
+        if crowd.palette_attaches {
+            dispatch(encoder, &self.attach_pipeline, &bind, crowd.root_count);
+        }
+    }
+
+    /// One bind group over a shared buffer set: the crowd pass binds every
+    /// root through this group.
+    pub(super) fn bind_buffers(
+        &self,
+        device: &wgpu::Device,
+        buffers: &IkBuffers,
+        palette: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ik pre-pass bind group"),
+            layout: &self.layout,
+            entries: &[
+                bind_entry(ROOTS_BINDING, buffers.roots.as_entire_binding()),
+                bind_entry(LOCALS_BINDING, buffers.locals.as_entire_binding()),
+                bind_entry(SKELETON_BINDING, buffers.skeleton.as_entire_binding()),
+                bind_entry(EFFECTORS_BINDING, buffers.effectors.as_entire_binding()),
+                bind_entry(SCRATCH_BINDING, buffers.scratch.as_entire_binding()),
+                bind_entry(PALETTES_BINDING, palette.as_entire_binding()),
+                bind_entry(SLOTS_BINDING, buffers.slots.as_entire_binding()),
+                bind_entry(PER_OBJECTS_BINDING, per_object.as_entire_binding()),
+            ],
+        })
     }
 
     fn record_draws(

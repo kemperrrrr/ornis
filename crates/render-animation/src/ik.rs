@@ -33,6 +33,9 @@
 
 mod attach;
 mod batch;
+mod crowd;
+mod crowd_pack;
+mod crowd_upload;
 mod entry;
 mod history;
 mod pose;
@@ -42,6 +45,7 @@ pub use attach::{
     AttachPalette, AttachStage, copy_attach_previous_models, copy_attach_previous_palettes,
     publish_attach_models, publish_attach_palettes,
 };
+pub use crowd::IkCrowd;
 pub use entry::IkEntry;
 use entry::stage_roots;
 pub use history::HistoryAlignment;
@@ -159,12 +163,17 @@ pub fn wgsl_source() -> String {
     ornis_render_shaders::IK_GENERATED_WGSL.to_string()
 }
 
-/// Per-root buffer cache of the IK pre-pass: one [`IkBuffers`] per skeleton
-/// root, reused while the frame's data fits.
+/// Buffer cache of the IK pre-pass.
+///
+/// Single-draw tests keep one [`IkBuffers`] per skeleton root. A frame that
+/// calls [`Self::begin_frame`] stages every root into one [`IkCrowd`] instead:
+/// shared palette, locals, skeleton, effector, scratch and side-data buffers,
+/// reused while the packed words fit.
 #[derive(Default)]
-pub struct IkBufferCache(
-    std::collections::HashMap<ornis_core::Entity, crate::ik::Shared<IkBuffers>>,
-);
+pub struct IkBufferCache {
+    roots: std::collections::HashMap<ornis_core::Entity, crate::ik::Shared<IkBuffers>>,
+    crowd: crowd::CrowdState,
+}
 
 impl IkBufferCache {
     /// Stages one root group: patches the record's slot list, uploads the
@@ -226,16 +235,23 @@ impl IkBufferCache {
         } = stage;
         let roots = stage_roots(entry, slots);
         let nodes = patched_nodes(nodes, &roots, &attach_targets);
-        let buffers = self.upload(
-            device,
-            queue,
-            entry,
-            StagedWords {
-                roots: &roots,
-                nodes: &nodes,
-                slots,
-            },
-        );
+        let palette_attaches = attach_targets.iter().any(|target| target.palette.is_some());
+        let buffers = if self.crowd.defer {
+            self.crowd
+                .stage(entry, roots, nodes, slots, palette_attaches);
+            self.crowd.placeholder(device)
+        } else {
+            self.upload(
+                device,
+                queue,
+                entry,
+                StagedWords {
+                    roots: &roots,
+                    nodes: &nodes,
+                    slots,
+                },
+            )
+        };
         IkDraw {
             buffers,
             root: entry.root,
@@ -251,7 +267,7 @@ impl IkBufferCache {
                 .iter()
                 .filter_map(|target| target.palette.map(|palette| (target.entity, palette.slot)))
                 .collect(),
-            palette_attaches: attach_targets.iter().any(|target| target.palette.is_some()),
+            palette_attaches,
         }
     }
 
@@ -279,7 +295,7 @@ impl IkBufferCache {
             ((slots.len() + entry.ragdoll.len()) as u64) * WORD_BYTES,
         ];
         let buffers = self
-            .0
+            .roots
             .entry(entry.root)
             .or_insert_with(|| crate::ik::Shared::new(IkBuffers::with_sizes(device, &bytes)));
         if !buffers.fits(&bytes) {
@@ -548,23 +564,7 @@ impl IkCompute {
         palette: &wgpu::Buffer,
         per_object: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ik pre-pass bind group"),
-            layout: &self.layout,
-            entries: &[
-                bind_entry(ROOTS_BINDING, draw.buffers.roots.as_entire_binding()),
-                bind_entry(LOCALS_BINDING, draw.buffers.locals.as_entire_binding()),
-                bind_entry(SKELETON_BINDING, draw.buffers.skeleton.as_entire_binding()),
-                bind_entry(
-                    EFFECTORS_BINDING,
-                    draw.buffers.effectors.as_entire_binding(),
-                ),
-                bind_entry(SCRATCH_BINDING, draw.buffers.scratch.as_entire_binding()),
-                bind_entry(PALETTES_BINDING, palette.as_entire_binding()),
-                bind_entry(SLOTS_BINDING, draw.buffers.slots.as_entire_binding()),
-                bind_entry(PER_OBJECTS_BINDING, per_object.as_entire_binding()),
-            ],
-        })
+        self.bind_buffers(device, &draw.buffers, palette, per_object)
     }
 }
 

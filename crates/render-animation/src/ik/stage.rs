@@ -54,13 +54,14 @@ pub struct IkStage<'a> {
 
 /// GPU storage buffers of one root, kept across frames and rewritten in
 /// place: the local pose changes every frame, the allocations should not.
+#[derive(Clone)]
 pub struct IkBuffers {
-    pub(super) roots: wgpu::Buffer,
-    pub(super) locals: wgpu::Buffer,
-    pub(super) skeleton: wgpu::Buffer,
-    pub(super) effectors: wgpu::Buffer,
-    pub(super) scratch: wgpu::Buffer,
-    pub(super) slots: wgpu::Buffer,
+    pub(crate) roots: wgpu::Buffer,
+    pub(crate) locals: wgpu::Buffer,
+    pub(crate) skeleton: wgpu::Buffer,
+    pub(crate) effectors: wgpu::Buffer,
+    pub(crate) scratch: wgpu::Buffer,
+    pub(crate) slots: wgpu::Buffer,
 }
 
 impl IkBuffers {
@@ -68,10 +69,10 @@ impl IkBuffers {
     /// for a zero-sized buffer (wgpu rejects those). The roots binding is the
     /// exception: its length is the dispatch count (`arrayLength / meta`), so
     /// it must be exactly the record block.
-    const MIN_BYTES: u64 = 256;
+    pub(crate) const MIN_BYTES: u64 = 256;
 
     /// Set sized for `bytes` (roots exact, the rest at least the minimum).
-    pub(super) fn with_sizes(device: &wgpu::Device, bytes: &[u64; 6]) -> Self {
+    pub(crate) fn with_sizes(device: &wgpu::Device, bytes: &[u64; 6]) -> Self {
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
