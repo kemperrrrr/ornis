@@ -1,7 +1,6 @@
 //! Render chain for GPU sample: extraction, sample pre-pass, IK locals, palette.
 //!
-//! Also covers the inertia-capture and unpackable-tree frames, and the
-//! optional end-to-end frame bench (`ORNIS_SAMPLE_BENCH=1`).
+//! Also covers the inertia-capture and unpackable-tree frames.
 
 use super::common;
 use super::sample_parity::{JOINTS, admit_gpu, player, sample_cpu, spawn_root, world};
@@ -210,67 +209,7 @@ fn solve_sampled_palette(
         .collect()
 }
 
-/// End-to-end frame bench. Set `ORNIS_SAMPLE_BENCH=1` to run it.
-/// Roots have no `IkStack`. Prints CPU and GPU frame microseconds and,
-/// when the adapter exposes timestamps, the sample+IK pass time.
-#[test]
-fn sample_frame_bench() {
-    if std::env::var_os("ORNIS_SAMPLE_BENCH").is_none() {
-        return;
-    }
-    let Some((_adapter, device, queue)) =
-        common::adapter_or_skip_with(wgpu::Features::TIMESTAMP_QUERY)
-    else {
-        return;
-    };
-    let timer = PassTimer::new(&device, &queue);
-    for count in [100usize, 1000, 5000] {
-        let cpu = bench_frames(&device, &queue, count, SampleMode::Cpu, None);
-        let gpu = bench_frames(&device, &queue, count, SampleMode::Gpu, timer.as_ref());
-        println!(
-            "skeletons={count} cpu_us={:.1} gpu_us={:.1} gpu_pass_us={}",
-            cpu.0, gpu.0, gpu.1
-        );
-    }
-}
-
-fn bench_frames(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    count: usize,
-    mode: SampleMode,
-    timer: Option<&PassTimer>,
-) -> (f64, String) {
-    let mut engine = crowd(count, mode);
-    sample_cpu(&mut engine);
-    let sample = SampleCompute::new(device);
-    let ik = IkCompute::new(device);
-    let mut cache = IkBufferCache::default();
-    // Warm the pipelines and the reused sample buffers before timing.
-    for _ in 0..2 {
-        engine.run_frame(1.0 / 60.0);
-        let store = engine.world().store().expect("store");
-        let upload = extract_render_data(store);
-        if mode.is_gpu() {
-            let _ = time_gpu_pass(device, queue, &upload, &sample, &ik, &mut cache, timer);
-        }
-    }
-    let started = std::time::Instant::now();
-    let frames = 4u32;
-    let mut pass_us = String::from("n/a");
-    for _ in 0..frames {
-        engine.run_frame(1.0 / 60.0);
-        let store = engine.world().store().expect("store");
-        let upload = extract_render_data(store);
-        if mode.is_gpu() {
-            pass_us = time_gpu_pass(device, queue, &upload, &sample, &ik, &mut cache, timer);
-        }
-    }
-    let us = started.elapsed().as_secs_f64() * 1e6 / f64::from(frames);
-    (us, pass_us)
-}
-
-fn crowd(count: usize, mode: SampleMode) -> Engine {
+pub(crate) fn crowd(count: usize, mode: SampleMode) -> Engine {
     let (mut engine, _, playlist) = world();
     let store = engine.world_mut().store_mut().expect("store");
     store.register::<SkinnedMesh>();
@@ -294,7 +233,7 @@ fn crowd(count: usize, mode: SampleMode) -> Engine {
     engine
 }
 
-fn attach_mesh(store: &mut SmartStore, root: Entity) {
+pub(crate) fn attach_mesh(store: &mut SmartStore, root: Entity) {
     let mesh = store.create_entity();
     let joints = vec![[0, 0, 0, 0]; 3];
     let weights = vec![[1.0, 0.0, 0.0, 0.0]; 3];
@@ -325,137 +264,6 @@ fn attach_mesh(store: &mut SmartStore, root: Entity) {
             metallic: ornis_core::Metallic::new(0.0),
         },
     );
-}
-
-fn time_gpu_pass(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    upload: &ornis_render::extraction::FrameUpload,
-    sample: &SampleCompute,
-    compute: &IkCompute,
-    cache: &mut IkBufferCache,
-    timer: Option<&PassTimer>,
-) -> String {
-    let scene = &upload.sample;
-    if scene.slices.is_empty() {
-        return "empty".into();
-    }
-    let buffers = sample.upload(device, queue, scene).expect("buffers");
-    let mut encoder = device.create_command_encoder(&Default::default());
-    if let Some(timer) = timer {
-        ornis_render::gpu_test::timestamp_bracket(&mut encoder, &timer.pipeline, &timer.queries, 0);
-    }
-    sample.record(device, &mut encoder, &buffers);
-    let palette = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("bench palette"),
-        size: PALETTE_BYTE_SIZE as u64 * upload.custom_meshes.len().max(1) as u64,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    });
-    let per_object = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("bench per-object"),
-        size: 52 * 4,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    });
-    for (slot, mesh) in upload.custom_meshes.iter().enumerate() {
-        let Some(entry) = mesh.ik.as_ref() else {
-            continue;
-        };
-        let draw = cache.stage(device, queue, entry, &[slot as u32], Vec::new());
-        if let Some(slice) = scene.slices.iter().find(|slice| slice.root == entry.root) {
-            let bytes =
-                u64::from(slice.joints) * u64::from(ornis_animation::SAMPLE_JOINT_WORDS) * 4;
-            encoder.copy_buffer_to_buffer(
-                &buffers.locals,
-                u64::from(slice.joint_offset) * u64::from(ornis_animation::SAMPLE_JOINT_WORDS) * 4,
-                draw.buffers.locals(),
-                0,
-                bytes,
-            );
-        }
-        compute.record(device, &mut encoder, &draw, &palette, &per_object);
-    }
-    if let Some(timer) = timer {
-        ornis_render::gpu_test::timestamp_bracket(&mut encoder, &timer.pipeline, &timer.queries, 2);
-        encoder.resolve_query_set(&timer.queries, 0..4, &timer.resolve, 0);
-    }
-    let started = std::time::Instant::now();
-    queue.submit(Some(encoder.finish()));
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
-    let wall = started.elapsed().as_secs_f64() * 1e6;
-    if let Some(timer) = timer
-        && let Some(us) = timer.read_us(device, queue)
-    {
-        return format!("{us:.1}");
-    }
-    format!("{wall:.1} (wall; timestamps unavailable)")
-}
-
-/// Timestamp brackets around the sample and IK dispatches.
-struct PassTimer {
-    pipeline: wgpu::ComputePipeline,
-    queries: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
-    period_ns: f64,
-}
-
-impl PassTimer {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
-        device
-            .features()
-            .contains(wgpu::Features::TIMESTAMP_QUERY)
-            .then(|| Self::build(device, queue))
-    }
-
-    fn build(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        const BRACKET: &str = "@compute @workgroup_size(1) fn bracket() {}";
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sample bench bracket"),
-            source: wgpu::ShaderSource::Wgsl(BRACKET.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("sample bench bracket"),
-            layout: None,
-            module: &module,
-            entry_point: Some("bracket"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-        Self {
-            pipeline,
-            queries: device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("sample bench timestamps"),
-                ty: wgpu::QueryType::Timestamp,
-                count: 4,
-            }),
-            resolve: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("sample bench timestamp resolve"),
-                size: 4 * std::mem::size_of::<u64>() as u64,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
-            period_ns: f64::from(queue.get_timestamp_period()),
-        }
-    }
-
-    fn read_us(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<f64> {
-        let bytes = ornis_render::read_bytes_back(
-            device,
-            queue,
-            &self.resolve,
-            4 * std::mem::size_of::<u64>() as u64,
-        )?;
-        let stamps: Vec<u64> = bytes
-            .chunks_exact(std::mem::size_of::<u64>())
-            .filter_map(|word| word.try_into().ok().map(u64::from_le_bytes))
-            .collect();
-        let start = *stamps.get(1)?;
-        let end = *stamps.get(2)?;
-        (start > 0 && end >= start).then(|| (end - start) as f64 * self.period_ns / 1e3)
-    }
 }
 
 fn assert_palette(gpu: &[Mat4], cpu: &[Mat4]) {
