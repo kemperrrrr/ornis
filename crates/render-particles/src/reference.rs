@@ -615,12 +615,20 @@ impl StepEnv {
     }
 }
 
-/// Acceleration of `field` at `position`: the simulate kernel's field math.
+/// Acceleration of `field` at `position` for `time = 0`: the static shape
+/// the kernel evaluates with a zero particle age.
+// qual:test_helper
+pub fn field_acceleration(position: Vec3, field: ParticleField) -> Vec3 {
+    field_acceleration_at(position, field, 0.0)
+}
+
+/// Acceleration of `field` at `position` and particle `time` (age in
+/// seconds): the simulate kernel's field math.
 ///
 /// [`ParticleField::None`] adds nothing; an attractor pulls toward its centre
-/// with `strength / (1 + d²/radius²)` and turbulence swirls with three
-/// phase-shifted sines damped by `1 / (1 + d²·frequency²)`.
-pub fn field_acceleration(position: Vec3, field: ParticleField) -> Vec3 {
+/// with `strength / (1 + d²/radius²)` and turbulence curls a gradient-noise
+/// potential damped by `1 / (1 + d²·frequency²)`.
+pub fn field_acceleration_at(position: Vec3, field: ParticleField, time: f32) -> Vec3 {
     match field.sanitized() {
         ParticleField::None => Vec3::ZERO,
         ParticleField::Attractor {
@@ -632,8 +640,11 @@ pub fn field_acceleration(position: Vec3, field: ParticleField) -> Vec3 {
             center,
             strength,
             frequency,
-            phase,
-        } => turbulence(position, center, strength, frequency, phase),
+            octaves,
+            evolution,
+        } => turbulence(
+            position, center, strength, frequency, octaves, evolution, time,
+        ),
     }
 }
 
@@ -651,17 +662,26 @@ fn attractor(position: Vec3, center: Vec3, strength: f32, radius: f32) -> Vec3 {
     offset * (strength * falloff * inverse)
 }
 
-/// Turbulence swirl, mirroring the kernel's `turbulence` helper.
-fn turbulence(position: Vec3, center: Vec3, strength: f32, frequency: f32, phase: f32) -> Vec3 {
-    let offset = position - center;
-    let distance2 = dot(offset, offset);
-    let falloff = 1.0 / (1.0 + distance2 * frequency * frequency);
-    let swirl = Vec3::new(
-        (offset.y * frequency + phase).sin(),
-        (offset.z * frequency + phase).sin(),
-        (offset.x * frequency + phase).sin(),
-    );
-    swirl * (strength * falloff)
+/// Curl-noise turbulence, mirroring the kernel's `turbulence` helper.
+// qual:allow(srp, max_parameters=7) reason: "the field parameters plus the particle time, one scalar each as the uniform carries them"
+#[allow(clippy::too_many_arguments)]
+fn turbulence(
+    position: Vec3,
+    center: Vec3,
+    strength: f32,
+    frequency: f32,
+    octaves: u32,
+    evolution: f32,
+    time: f32,
+) -> Vec3 {
+    super::reference_curl::turbulence(
+        position - center,
+        strength,
+        frequency,
+        octaves,
+        evolution,
+        time,
+    )
 }
 
 /// One semi-implicit Euler step, mirroring the simulate kernel.
@@ -670,7 +690,8 @@ fn turbulence(position: Vec3, center: Vec3, strength: f32, frequency: f32, phase
 /// the step (and after [`collide`], when one runs), exactly like the kernel
 /// does after its collision response.
 pub fn integrate(particle: &mut SimParticle, env: &StepEnv) {
-    let accel = env.gravity + env.wind + field_acceleration(particle.position, env.field);
+    let accel =
+        env.gravity + env.wind + field_acceleration_at(particle.position, env.field, particle.age);
     let vx = particle.velocity.x + (accel.x - particle.velocity.x * env.drag) * env.dt;
     let vy = particle.velocity.y + (accel.y - particle.velocity.y * env.drag) * env.dt;
     let vz = particle.velocity.z + (accel.z - particle.velocity.z * env.drag) * env.dt;

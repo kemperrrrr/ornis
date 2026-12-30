@@ -51,6 +51,7 @@ use ornis_gpu_shader::mix;
 use ornis_gpu_shader::normalize_lane;
 
 pub mod collide;
+mod curl_noise;
 pub mod draw;
 pub mod events;
 mod particle;
@@ -364,7 +365,7 @@ pub struct StepDesc {
 #[must_use]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
-    let field = crate::simulate::field_acceleration(particle.position, step.field);
+    let field = crate::simulate::field_acceleration_at(particle.position, step.field, particle.age);
     let accel = vec_add(vec_add(step.gravity, step.wind), field);
     let velocity = Vec3::new(
         integrate_velocity(particle.velocity.x, accel.x, step.drag, step.dt),

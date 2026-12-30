@@ -75,7 +75,6 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::Vec3;
 use ornis_gpu_shader::abs;
 use ornis_gpu_shader::gpu_entry;
-use ornis_gpu_shader::sin;
 use ornis_gpu_shader::sqrt;
 
 use crate::Curve;
@@ -126,28 +125,31 @@ pub struct FieldDesc {
     pub kind: u32,
     /// World-space centre of the field.
     pub center: Vec3,
-    /// Attractor pull or turbulence swirl amplitude.
+    /// Attractor pull or turbulence amplitude.
     pub strength: f32,
     /// Attractor falloff radius, in world units.
     pub radius: f32,
-    /// Turbulence spatial frequency, in radians per world unit.
+    /// Turbulence spatial frequency, in cycles per world unit.
     pub frequency: f32,
-    /// Turbulence phase offset.
-    pub phase: f32,
+    /// Turbulence octave count (clamped by the kernel).
+    pub octaves: u32,
+    /// Turbulence temporal evolution rate, in noise units per second.
+    pub evolution: f32,
 }
 
-/// Acceleration of the force field at `position`.
+/// Acceleration of the force field at `position` and particle `time` (age
+/// in seconds).
 ///
 /// [`FIELD_NONE`](ornis_gpu_abi::particles::FIELD_NONE) adds nothing; an
-/// attractor pulls toward its centre and turbulence swirls around it, both
-/// falling off with distance so the field stays local.
+/// attractor pulls toward its centre and turbulence curls a gradient-noise
+/// potential, both falling off with distance so the field stays local.
 #[inline(always)]
-pub fn field_acceleration(position: Vec3, field: FieldDesc) -> Vec3 {
+pub fn field_acceleration_at(position: Vec3, field: FieldDesc, time: f32) -> Vec3 {
     if field.kind == FIELD_ATTRACTOR {
         return attractor(position, field);
     }
     if field.kind == FIELD_TURBULENCE {
-        return turbulence(position, field);
+        return turbulence(position, field, time);
     }
     ZERO
 }
@@ -169,20 +171,20 @@ fn attractor(position: Vec3, field: FieldDesc) -> Vec3 {
     vec_scale(offset, field.strength * falloff * inverse)
 }
 
-/// Turbulence swirl: three phase-shifted sines of the offset, damped by
-/// distance so the field is local (`1 / (1 + d²·frequency²)`).
+/// Turbulence: divergence-free curl noise of a gradient-noise vector
+/// potential around the field centre, damped by distance so the field is
+/// local (`1 / (1 + d²·frequency²)`).
 #[inline(always)]
-fn turbulence(position: Vec3, field: FieldDesc) -> Vec3 {
+fn turbulence(position: Vec3, field: FieldDesc, time: f32) -> Vec3 {
     let offset = vec_sub(position, field.center);
-    let distance2 = vec_dot(offset, offset);
-    let frequency = field.frequency;
-    let falloff = 1.0 / (1.0 + distance2 * frequency * frequency);
-    let swirl = Vec3::new(
-        sin(offset.y * frequency + field.phase),
-        sin(offset.z * frequency + field.phase),
-        sin(offset.x * frequency + field.phase),
-    );
-    vec_scale(swirl, field.strength * falloff)
+    crate::curl_noise::turbulence(
+        offset,
+        field.strength,
+        field.frequency,
+        field.octaves,
+        field.evolution,
+        time,
+    )
 }
 
 /// The destination counter word of the ping-pong pair.
@@ -593,7 +595,7 @@ pub fn cs_main_simulate(
     let (wx, wy, wz, _) = column::<{ COL_WIND }>(params);
     let (drag, _, _, _) = column::<{ COL_STEP }>(params);
     let (field_kind, field_x, field_y, field_z) = column::<{ COL_FIELD }>(params);
-    let (field_strength, field_radius, field_frequency, field_phase) =
+    let (field_strength, field_radius, field_frequency, field_evolution) =
         column::<{ COL_FIELD_PARAMS }>(params);
     let (collision_mode, restitution, friction, _) = column::<{ COL_COLLISION }>(params);
     let collider_count = collider_budget(params);
@@ -617,7 +619,8 @@ pub fn cs_main_simulate(
                 strength: field_strength,
                 radius: field_radius,
                 frequency: field_frequency,
-                phase: field_phase,
+                octaves: field_radius as u32,
+                evolution: field_evolution,
             },
             camera,
             forward,

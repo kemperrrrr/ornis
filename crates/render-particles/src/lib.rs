@@ -183,6 +183,7 @@ pub mod colliders;
 pub mod params;
 pub mod reference;
 mod reference_colliders;
+mod reference_curl;
 
 pub mod gpu;
 pub mod shader;
@@ -223,10 +224,13 @@ use ornis_gpu_abi::particles::FIELD_ATTRACTOR;
 use ornis_gpu_abi::particles::FIELD_NONE;
 use ornis_gpu_abi::particles::FIELD_TURBULENCE;
 use ornis_gpu_abi::particles::MAX_CURVE_KEYS;
+use ornis_gpu_abi::particles::MAX_FIELD_EVOLUTION;
 use ornis_gpu_abi::particles::MAX_FIELD_FREQUENCY;
 use ornis_gpu_abi::particles::MAX_TRAIL_POINTS;
+use ornis_gpu_abi::particles::MAX_TURBULENCE_OCTAVES;
 use ornis_gpu_abi::particles::MIN_FIELD_FREQUENCY;
 use ornis_gpu_abi::particles::MIN_FIELD_RADIUS;
+use ornis_gpu_abi::particles::MIN_TURBULENCE_OCTAVES;
 use ornis_macros::RegisterComponent;
 use serde::Deserialize;
 use serde::Serialize;
@@ -393,15 +397,25 @@ impl ParticleCollision {
     }
 }
 
+/// Default octave count when a turbulence asset omits the field.
+///
+/// Matches the octave count of the former fixed turbulence so loaded scenes
+/// keep a comparable level of detail.
+fn default_turbulence_octaves() -> u32 {
+    3
+}
+
 /// A force field the particles are driven by, in addition to gravity and
 /// wind.
 ///
 /// The field is evaluated at the particle's position every step: an attractor
-/// pulls toward its centre with a distance falloff, turbulence swirls around
-/// it with a cheap sine pseudo-noise. [`ParticleField::None`] adds nothing, so
-/// a frame without a field stays bit-identical. Values are sanitized on use
-/// ([`Self::sanitized`]): a broken scene value degrades to zero instead of
-/// poisoning the simulation.
+/// pulls toward its centre with a distance falloff, turbulence curls a
+/// gradient-noise vector potential (divergence-free by construction) around
+/// it, damped by distance, with a configurable octave count and temporal
+/// evolution driven by the particle's age. [`ParticleField::None`] adds
+/// nothing, so a frame without a field stays bit-identical. Values are
+/// sanitized on use ([`Self::sanitized`]): a broken scene value degrades to
+/// zero instead of poisoning the simulation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub enum ParticleField {
     /// No field (the default).
@@ -417,17 +431,24 @@ pub enum ParticleField {
         /// Distance scale of the falloff, in world units (`> 0`).
         radius: f32,
     },
-    /// Sine swirl around `center`, local to its neighbourhood.
+    /// Divergence-free curl noise around `center`, local to its neighbourhood.
     Turbulence {
-        /// World-space centre of the swirl.
+        /// World-space centre of the field.
         #[serde(with = "wire_vec3")]
         center: Vec3,
-        /// Peak swirl acceleration, world units per second squared.
+        /// Peak acceleration budget of the curl field, world units per second
+        /// squared.
         strength: f32,
-        /// Spatial frequency of the swirl, radians per world unit.
+        /// Base spatial frequency, cycles per world unit.
         frequency: f32,
-        /// Phase offset of the three sine lanes.
-        phase: f32,
+        /// Number of fractal octaves, clamped to
+        /// `MIN_TURBULENCE_OCTAVES..=MAX_TURBULENCE_OCTAVES`.
+        #[serde(default = "default_turbulence_octaves")]
+        octaves: u32,
+        /// Scroll rate of the potential along its z axis per second of
+        /// particle age; `0` keeps the field static.
+        #[serde(default)]
+        evolution: f32,
     },
 }
 
@@ -442,8 +463,8 @@ impl ParticleField {
         }
     }
 
-    /// A copy with non-finite values replaced and the radius/frequency
-    /// clamped to their positive range.
+    /// A copy with non-finite values replaced and the radius/frequency,
+    /// octave count and evolution rate clamped to their valid ranges.
     pub fn sanitized(self) -> Self {
         match self {
             Self::None => Self::None,
@@ -460,13 +481,16 @@ impl ParticleField {
                 center,
                 strength,
                 frequency,
-                phase,
+                octaves,
+                evolution,
             } => Self::Turbulence {
                 center: finite_vec3(center, Vec3::ZERO),
                 strength: finite_scalar(strength),
                 frequency: finite_or(frequency, MIN_FIELD_FREQUENCY, MIN_FIELD_FREQUENCY)
                     .min(MAX_FIELD_FREQUENCY),
-                phase: finite_scalar(phase),
+                octaves: octaves.clamp(MIN_TURBULENCE_OCTAVES, MAX_TURBULENCE_OCTAVES),
+                evolution: finite_scalar(evolution)
+                    .clamp(-MAX_FIELD_EVOLUTION, MAX_FIELD_EVOLUTION),
             },
         }
     }
@@ -482,7 +506,7 @@ impl ParticleField {
         }
     }
 
-    /// `(strength, radius, frequency, phase)` packed into
+    /// `(strength, radius_or_octaves, frequency, evolution)` packed into
     /// [`COL_FIELD_PARAMS`](ornis_gpu_abi::particles::COL_FIELD_PARAMS); lanes
     /// the kind does not use are zero.
     pub fn params(self) -> (f32, f32, f32, f32) {
@@ -494,9 +518,10 @@ impl ParticleField {
             Self::Turbulence {
                 strength,
                 frequency,
-                phase,
+                octaves,
+                evolution,
                 ..
-            } => (strength, 0.0, frequency, phase),
+            } => (strength, octaves as f32, frequency, evolution),
         }
     }
 }

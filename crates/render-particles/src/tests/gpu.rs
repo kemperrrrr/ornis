@@ -45,6 +45,9 @@ use crate::reference;
 use crate::reference::simulate;
 use crate::reference::simulate_with_colliders;
 
+#[path = "gpu_curl.rs"]
+mod curl;
+
 /// A 60° DirectX perspective camera at `(0, 0, 2)` looking at the origin.
 fn camera_uniform() -> TestCameraUniform {
     let projection =
