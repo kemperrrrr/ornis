@@ -2070,9 +2070,12 @@ pub fn cs_main(
     // translation lerps toward the physical one, rotation slerps, the
     // animated scale stays (physics carries none), weight 0 is a no-op.
     if roots.load(meta + META_RAGDOLL_ENABLED) != 0 {
-        // The blend records ride the side-data buffer right after the palette
-        // slot list (binding 6), so the per-object patch keeps binding 7.
-        let ragdoll_base = roots.load(meta + META_SLOT_COUNT);
+        // The blend records ride the side-data buffer right after this root's
+        // palette slot list (binding 6), so the per-object patch keeps binding 7.
+        // A crowd pack concatenates those lists, so the base is the list offset
+        // plus the list length. A single-root upload keeps the offset at 0.
+        let ragdoll_base =
+            roots.load(meta + META_SLOT_LIST_OFFSET) + roots.load(meta + META_SLOT_COUNT);
         let mut joint = 0u32;
         while joint < joint_count {
             let at = ragdoll_base + joint * RAGDOLL_JOINT_WORDS;
