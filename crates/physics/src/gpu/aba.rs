@@ -878,40 +878,13 @@ impl WgpuAbaSolver {
         self.queue
             .write_buffer(&self.state_buf, 0, bytemuck::cast_slice(&chain.state));
     }
+}
 
-    /// Copies skeleton-joint `anim_rotations` from a GPU sample buffer into
-    /// this chain's `S_ANIM` lanes. `joint_of[link]` is the skeleton joint of
-    /// that link; `joint_offset` is the root's first joint in `source`.
-    ///
-    /// The copy stays on the device: the host never reads the sample pose
-    /// back and never uploads those quaternions.
-    ///
-    /// # Panics
-    /// When `joint_of` is longer than [`Self::max_links`].
-    pub fn copy_anim_from(&self, source: &wgpu::Buffer, joint_offset: u32, joint_of: &[usize]) {
-        assert!(
-            joint_of.len() <= self.max_links,
-            "anim copy exceeds max_links"
-        );
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("physics_aba_anim_copy"),
-            });
-        for (link, joint) in joint_of.iter().enumerate() {
-            let src = (u64::from(joint_offset) + *joint as u64) * ANIM_QUAT_WORDS * WORD_BYTES;
-            let dst = (link as u64 * u64::from(S_WORDS) + u64::from(S_ANIM)) * WORD_BYTES;
-            encoder.copy_buffer_to_buffer(
-                source,
-                src,
-                &self.state_buf,
-                dst,
-                ANIM_QUAT_WORDS * WORD_BYTES,
-            );
-        }
-        self.queue.submit([encoder.finish()]);
-    }
+#[path = "aba_anim.rs"]
+mod anim_copy;
+pub use anim_copy::AnimCopyBatch;
 
+impl WgpuAbaSolver {
     /// Uploads only the per-tick blend weights (`S_WEIGHT`), leaving
     /// `S_ANIM` and the simulated chain state on the device untouched.
     ///

@@ -344,3 +344,48 @@ fn pose_source_reaches_the_ik_draw_without_a_cpu_pose() {
     );
     queue.0.submit([encoder.finish()]);
 }
+
+/// Sample `anim_rotations` land in the chain's `S_ANIM` lanes through one
+/// batched copy, without a host upload of those quaternions.
+#[test]
+fn sample_anim_copy_reaches_aba_drive_lanes() {
+    let Some((device, queue)) = ornis_render::try_headless_device() else {
+        eprintln!("SKIPPED (sample_anim_copy_reaches_aba_drive_lanes): no wgpu adapter");
+        return;
+    };
+    let mut engine = Engine::new();
+    let root = gpu_root(engine.world_mut().store_mut().expect("store"));
+    engine.world_mut().insert(GpuDevice(device));
+    engine.world_mut().insert(GpuQueue(queue));
+    fixed_tick(&mut engine);
+    let chains = engine
+        .world()
+        .resources()
+        .get::<Mutex<GpuRagdollChains>>()
+        .expect("chains");
+    let chains = chains.lock().expect("lock");
+    let chain = chains.chains.get(&root).expect("chain");
+    let joints = chain.joints as usize;
+    let mut words = vec![0u32; joints * 4];
+    for joint in 0..joints {
+        let rotation = Quat::from_rotation_z(0.25 * (joint as f32 + 1.0));
+        let at = joint * 4;
+        words[at] = rotation.x.to_bits();
+        words[at + 1] = rotation.y.to_bits();
+        words[at + 2] = rotation.z.to_bits();
+        words[at + 3] = rotation.w.to_bits();
+    }
+    chain.solver.copy_anim_words(&words, &chain.joint_of);
+    let copied = chain
+        .solver
+        .download_anim_rotations(chain.joint_of.len())
+        .expect("anim lanes");
+    for (link, joint) in chain.joint_of.iter().enumerate() {
+        let rotation = Quat::from_rotation_z(0.25 * (*joint as f32 + 1.0));
+        let got = copied[link];
+        assert!(
+            got.abs_diff_eq(rotation, 1e-6),
+            "link {link} anim {got:?} vs {rotation:?}"
+        );
+    }
+}

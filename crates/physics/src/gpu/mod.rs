@@ -3,8 +3,8 @@
 mod aba;
 
 pub use aba::{
-    ABA_CHAIN_ENTRY, GpuAbaChain, GpuDriveBone, GpuDriveTick, GpuPoseBinding, GpuPoseInput,
-    REQUIRED_STORAGE_BUFFERS, WgpuAbaSolver, aba_chain_wgsl,
+    ABA_CHAIN_ENTRY, AnimCopyBatch, GpuAbaChain, GpuDriveBone, GpuDriveTick, GpuPoseBinding,
+    GpuPoseInput, REQUIRED_STORAGE_BUFFERS, WgpuAbaSolver, aba_chain_wgsl,
 };
 pub use ornis_gpu_avbd::aba::{POSE_R, POSE_T, POSE_W, POSE_WORDS};
 use ornis_physics_gpu_avbd::await_map;
