@@ -1,0 +1,143 @@
+//! Integration and benchmark tests for device-specific pair calibration.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ornis_physics_gpu_avbd::GpuPairDiscovery;
+use ornis_wgpu_backend::calibration::{CalibrationStatus, cache::CalibrationCache};
+
+use super::pair_discovery_tests::{build_dense_lattice, device};
+use crate::{GpuPairDiscoveryMode, PairDiscoveryChoice};
+
+const TIMEOUT: Duration = Duration::from_secs(600);
+
+#[test]
+fn adaptive_engine_calibrates_on_device_and_persists_result() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let solver = Arc::new(GpuPairDiscovery::new(device, queue, 4_097, 40_960).expect("solver"));
+    let mut cpu = build_dense_lattice(16, false);
+    cpu.ensure_scratch();
+    let mut auto = cpu.clone();
+    auto.set_adaptive_gpu_pair_discovery(solver);
+
+    cpu.generate_pairs();
+    auto.generate_pairs_gpu_or_cpu();
+    assert_eq!(
+        auto.gpu_pair_stats().last_choice,
+        PairDiscoveryChoice::InitialCpu
+    );
+
+    let handle = auto
+        .gpu_pair_calibration_handle()
+        .expect("adaptive calibration");
+    let calibration = match handle.wait(TIMEOUT) {
+        CalibrationStatus::Ready(cal) => cal,
+        other => panic!("calibration failed: {other:?}"),
+    };
+    assert_eq!(calibration.key.subsystem, "physics.pair_discovery");
+    assert_eq!(
+        calibration.key.version,
+        crate::PAIR_DISCOVERY_CALIBRATION_VERSION
+    );
+    assert_eq!(calibration.key.rayon_threads, rayon::current_num_threads());
+    for class in ["spheres", "mixed", "sparse", "sparse_mixed"] {
+        let samples = &calibration.classes[class].samples;
+        assert_eq!(samples.len(), 3, "{class}");
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.workload > 0 && s.cpu_ns > 0.0 && s.gpu_ns > 0.0),
+            "{class}: {samples:?}"
+        );
+    }
+
+    let path = crate::gpu_pairs::calibration_cache_path();
+    let cached = CalibrationCache::new(path)
+        .load(&calibration.key)
+        .expect("persisted calibration");
+    assert_eq!(&cached, calibration.as_ref());
+
+    cpu.generate_pairs();
+    auto.generate_pairs_gpu_or_cpu();
+    let pairs = auto.gpu_pair_stats().last_adaptive_pairs;
+    let choice = auto.gpu_pair_stats().last_choice;
+    let expected_gpu = calibration.classes["spheres"]
+        .band
+        .is_some_and(|band| pairs >= band.to_gpu);
+    assert_eq!(
+        choice.is_device(),
+        expected_gpu,
+        "{choice:?}, pairs {pairs}"
+    );
+    let contacts = |e: &crate::AvbdEngine| -> Vec<(usize, usize)> {
+        e.pairs.iter().map(|p| (p.a, p.b)).collect()
+    };
+    assert_eq!(
+        (contacts(&cpu), auto.gpu_pair_stats().fallback_steps),
+        (contacts(&auto), 0)
+    );
+
+    assert!(auto.set_gpu_pair_discovery_mode(GpuPairDiscoveryMode::Cpu));
+    auto.generate_pairs_gpu_or_cpu();
+    assert_eq!(
+        auto.gpu_pair_stats().last_choice,
+        PairDiscoveryChoice::ManualCpu
+    );
+    assert!(auto.set_gpu_pair_discovery_mode(GpuPairDiscoveryMode::Device));
+    auto.generate_pairs_gpu_or_cpu();
+    assert_eq!(
+        auto.gpu_pair_stats().last_choice,
+        PairDiscoveryChoice::Device
+    );
+}
+
+/// Enables adaptive calibration, prints the measured thresholds and then runs
+/// the standard A/B benchmark with the resulting calibration.
+#[test]
+#[ignore = "benchmark"]
+fn gpu_pair_discovery_calibrated_ab() {
+    let Some((device, queue)) = device() else {
+        panic!("calibrated benchmark requires a GPU adapter");
+    };
+    let solver = Arc::new(GpuPairDiscovery::new(device, queue, 64, 640).expect("solver"));
+    let mut engine = build_dense_lattice(2, false);
+    engine.ensure_scratch();
+    engine.set_adaptive_gpu_pair_discovery(solver);
+    if std::env::var_os("ORNIS_RECALIBRATE").is_some() {
+        crate::gpu_pairs::recalibrate_for_benchmark(&engine);
+    }
+    let handle = engine
+        .gpu_pair_calibration_handle()
+        .expect("adaptive calibration");
+    let calibration = match handle.wait(TIMEOUT) {
+        CalibrationStatus::Ready(cal) => cal,
+        other => panic!("calibration failed: {other:?}"),
+    };
+    eprintln!("calibration key: {:?}", calibration.key);
+    eprintln!(
+        "calibration cache: {}",
+        crate::gpu_pairs::calibration_cache_path().display()
+    );
+    for (name, class) in &calibration.classes {
+        for s in &class.samples {
+            eprintln!(
+                "calibration {name}: bodies {}, pairs {}, CPU {:.3} ms, GPU {:.3} ms",
+                s.items,
+                s.workload,
+                s.cpu_ns / 1_000_000.0,
+                s.gpu_ns / 1_000_000.0
+            );
+        }
+        match class.band {
+            Some(band) => eprintln!(
+                "threshold {name}: GPU at >= {} pairs, CPU at < {} pairs",
+                band.to_gpu, band.to_cpu
+            ),
+            None => eprintln!("threshold {name}: CPU only"),
+        }
+    }
+    drop(engine);
+    super::pair_discovery_tests::gpu_pair_discovery_ab_1k_4k_10k();
+}

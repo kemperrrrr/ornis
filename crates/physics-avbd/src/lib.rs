@@ -145,7 +145,8 @@ mod sleep;
 
 #[cfg(feature = "gpu")]
 pub use gpu_pairs::{
-    GpuPairDiscoveryMode, GpuPairDiscoveryStats, GpuPairFallbackReason, PairDiscoveryChoice,
+    GpuPairDiscoveryMode, GpuPairDiscoveryStats, GpuPairFallbackReason,
+    PAIR_DISCOVERY_CALIBRATION_VERSION, PairDiscoveryChoice,
 };
 
 pub use deform::{ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc};
@@ -159,6 +160,7 @@ mod gpu_tests {
     mod avbd_tests;
     mod pair_discovery_adaptive_tests;
     mod pair_discovery_breakdown;
+    mod pair_discovery_calibration_tests;
     mod pair_discovery_edge_tests;
     mod pair_discovery_fallback_tests;
     mod pair_discovery_tests;

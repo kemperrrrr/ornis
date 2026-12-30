@@ -175,9 +175,32 @@ impl GpuPairDiscovery {
         self.layout.max_bodies
     }
 
+    /// Device and queue on which this dispatcher runs.
+    pub fn device_and_queue(&self) -> (Arc<wgpu::Device>, Arc<wgpu::Queue>) {
+        (self.device.clone(), self.queue.clone())
+    }
+
+    /// Storage-buffer requirements of this dispatcher: number of buffers per
+    /// shader stage and the largest allocated buffer in bytes.
+    pub fn storage_requirements(&self) -> (u32, u64) {
+        let l = &self.layout;
+        let largest = [
+            l.ro_total,
+            l.rw_total,
+            l.occupancy_bytes,
+            l.grid_bytes,
+            l.readback_bytes,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        (crate::MULTI_REQUIRED_STORAGE_BUFFERS, largest)
+    }
+
     /// Whether the underlying adapter is a software (CPU) implementation,
-    /// such as lavapipe. Adaptive path selection uses separate thresholds
-    /// for software and hardware adapters.
+    /// such as lavapipe. Adaptive path selection calibrates every adapter
+    /// type in the same way.
+    // qual:api
     pub fn software_adapter(&self) -> bool {
         matches!(
             self.device.adapter_info().device_type,
