@@ -19,6 +19,13 @@ use crate::{
 
 /// Packs every admitted GPU-sample root of `store`.
 pub fn pack_sample_scene(store: &SmartStore) -> SampleScene {
+    if let Some(scene) = crate::sample_frame::remembered_scene(store) {
+        return scene;
+    }
+    pack_sample_scene_uncached(store)
+}
+
+pub(crate) fn pack_sample_scene_uncached(store: &SmartStore) -> SampleScene {
     let mut scene = SampleScene::default();
     let Some(skeletons) = store.read_lane::<Skeleton>() else {
         return scene;
@@ -38,7 +45,7 @@ pub fn pack_sample_scene(store: &SmartStore) -> SampleScene {
         let inertia = store
             .read_lane::<SkelInertia>()
             .and_then(|lane| lane.get(root).cloned());
-        if !sample_root_packs_held(store, root, blend.as_ref(), inertia.as_ref()) {
+        if !sample_root_admitted_to_pack(blend.as_ref(), inertia.as_ref(), store, root) {
             continue;
         }
         let Some(skeleton) = skeletons.get(root) else {
@@ -87,46 +94,39 @@ pub fn pack_sample_scene(store: &SmartStore) -> SampleScene {
 /// Whether `root` lands in this frame's sample scene.
 ///
 /// Uses the blend and inertia the sample pass already borrowed, so the
-/// skip check does not re-lock those lanes.
+/// skip check does not re-lock those lanes. The sample pass packs the
+/// scene once and answers from that result; a direct query packs the
+/// scene and looks the root up, so the skip and the pack stay one verdict.
 pub(crate) fn sample_root_packs_held(
     store: &SmartStore,
     root: Entity,
     blend: Option<&crate::RagdollBlend>,
     inertia: Option<&SkelInertia>,
 ) -> bool {
+    if let Some(packed) = crate::sample_frame::remembered_packs(store, root) {
+        return packed;
+    }
+    if !sample_root_admitted_to_pack(blend, inertia, store, root) {
+        return false;
+    }
+    pack_sample_scene(store)
+        .slices
+        .iter()
+        .any(|slice| slice.root == root)
+}
+
+/// Cheap rejects shared by the pack and the skip. The pack itself is the
+/// authority on whether the root's tables fit.
+fn sample_root_admitted_to_pack(
+    blend: Option<&crate::RagdollBlend>,
+    inertia: Option<&SkelInertia>,
+    store: &SmartStore,
+    root: Entity,
+) -> bool {
     if inertia.is_some_and(SkelInertia::pending) {
         return false;
     }
-    if !crate::sample_pack::sample_gpu_admitted_held(store, root, blend) {
-        return false;
-    }
-    let Some(skeleton) = store
-        .read_lane::<Skeleton>()
-        .and_then(|lane| lane.get(root).cloned())
-    else {
-        return false;
-    };
-    let Some(clips) = store.read_cold_lane::<SkelClip>() else {
-        return false;
-    };
-    let mut library = SampleClipLibrary::default();
-    let mut clip_index = HashMap::new();
-    let mut playback = SamplePlayback::default();
-    pack_root_into(
-        store,
-        root,
-        &skeleton,
-        inertia,
-        &clips,
-        &mut PackSink {
-            library: &mut library,
-            clip_index: &mut clip_index,
-            playback: &mut playback,
-            joint_cursor: 0,
-            scratch_cursor: 0,
-        },
-    )
-    .is_some()
+    crate::sample_pack::sample_gpu_admitted_held(store, root, blend)
 }
 
 /// Shared tables one scene pack writes into.

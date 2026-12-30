@@ -111,6 +111,7 @@ pub use ik_gpu::{
 };
 pub use ik_limits::{ConeLimit, HingeLimit, JointLimits, SwingTwistLimit, apply_joint_limits};
 
+mod sample_frame;
 mod sample_gpu;
 mod sample_pack;
 mod sample_root;
@@ -2344,7 +2345,12 @@ pub fn run_skel_sample(resources: &Resources) -> SkelSampleStats {
         return SkelSampleStats::default();
     };
     advance_skel_players(store, time.delta_seconds());
-    publish_poses(store)
+    // One pack for the whole sample pass. Each root's skip then looks up
+    // this scene instead of packing the root again.
+    crate::sample_frame::remember_sample_scene(store);
+    let stats = publish_poses(store);
+    crate::sample_frame::forget_sample_scene(store);
+    stats
 }
 
 /// Advances playing [`SkelPlayer`] cursors, overlay layers and crossfade
