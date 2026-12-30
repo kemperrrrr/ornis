@@ -22,6 +22,7 @@ pub mod collider;
 pub mod error;
 /// HDRP-style fog volumes and per-camera blending (#165).
 pub mod fog_volume;
+mod fog_volume_blend;
 /// Typed handles ([`Handle`]) and the [`Asset`] trait.
 pub mod handle;
 /// IESNA LM-63 photometric profiles (IES type C).
