@@ -14,7 +14,7 @@ use super::PlacedFogVolume;
 /// buffer has grown.
 #[derive(Debug, Default)]
 pub struct FogEntityFilter {
-    slots: Vec<Option<Entity>>,
+    pub(super) slots: Vec<Option<Entity>>,
     /// Sparse slot numbers and several generations of one slot in the same
     /// input. Empty for the ordinary list of live entities.
     overflow: HashSet<Entity>,
