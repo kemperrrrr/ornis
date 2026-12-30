@@ -4,11 +4,15 @@
 //! buffer set. Each root record keeps absolute offsets into the shared
 //! blocks, so the kernel stays one invocation per root.
 
-use super::crowd_pack::Packed;
+use super::crowd_pack::{Packed, PackedCapacity};
 use super::stage::IkBuffers;
 use super::{IkBufferCache, IkEntry, RagdollPoseSource, Shared, WORD_BYTES};
 
-/// Frame staging and the reused crowd buffers.
+/// Placeholder buffers of a deferred draw: roots, locals, skeleton, effectors,
+/// scratch and side data.
+const PLACEHOLDER_BUFFERS: usize = 6;
+
+/// Frame staging for one crowd. The reused GPU buffers live beside this state.
 #[derive(Default)]
 pub(super) struct CrowdState {
     /// When set, [`IkBufferCache::stage_group`] keeps CPU words and skips the
@@ -17,15 +21,17 @@ pub(super) struct CrowdState {
     pack: Packed,
     placeholder: Option<Shared<IkBuffers>>,
     live: Option<IkCrowd>,
-    pub(super) roots: Option<(wgpu::Buffer, u64)>,
-    pub(super) locals: Option<(wgpu::Buffer, u64)>,
-    pub(super) skeleton: Option<(wgpu::Buffer, u64)>,
-    pub(super) effectors: Option<(wgpu::Buffer, u64)>,
-    pub(super) scratch: Option<(wgpu::Buffer, u64)>,
-    pub(super) slots: Option<(wgpu::Buffer, u64)>,
-    pub(super) uploaded_skeleton: Vec<u32>,
-    pub(super) uploaded_effectors: Vec<u32>,
-    pub(super) uploaded_side: Vec<u32>,
+    buffers: super::crowd_upload::CrowdBuffers,
+    /// Capacities of the previous pack, reused so a steady crowd does not
+    /// grow its word blocks every frame.
+    pack_capacity: PackedCapacity,
+    /// Last frame's skeleton, effector and side words. A steady crowd keeps
+    /// them instead of concatenating the same blocks again.
+    prev_skeleton: Vec<u32>,
+    prev_effectors: Vec<u32>,
+    prev_side: Vec<u32>,
+    prev_scratch: Vec<u32>,
+    prev_skeleton_keys: Vec<(usize, usize)>,
 }
 
 /// Uploaded crowd of one frame: shared buffers and the dispatches that read them.
@@ -86,23 +92,23 @@ impl IkCrowd {
 }
 
 impl CrowdState {
-    /// Appends one staged root to the crowd pack.
+    /// Appends one staged root and returns the shared placeholder buffers.
     pub(super) fn stage(
         &mut self,
+        device: &wgpu::Device,
         entry: &IkEntry,
-        roots: Vec<u32>,
-        nodes: Vec<u32>,
+        nodes: &[u32],
         slots: &[u32],
         palette_attaches: bool,
-    ) {
-        self.pack
-            .append(entry, roots, &nodes, slots, palette_attaches);
-    }
-
-    /// One shared placeholder so a deferred [`super::IkDraw`] still has buffers.
-    pub(super) fn placeholder(&mut self, device: &wgpu::Device) -> Shared<IkBuffers> {
+    ) -> Shared<IkBuffers> {
+        self.pack.append(entry, nodes, slots, palette_attaches);
         self.placeholder
-            .get_or_insert_with(|| Shared::new(IkBuffers::with_sizes(device, &[4, 4, 4, 4, 4, 4])))
+            .get_or_insert_with(|| {
+                Shared::new(IkBuffers::with_sizes(
+                    device,
+                    &[IkBuffers::MIN_BYTES; PLACEHOLDER_BUFFERS],
+                ))
+            })
             .clone()
     }
 }
@@ -112,7 +118,18 @@ impl IkBufferCache {
     /// and [`Self::upload_crowd`] writes the shared buffers once.
     pub fn begin_frame(&mut self) {
         self.crowd.defer = true;
-        self.crowd.pack = Packed::new();
+        self.crowd.pack = Packed::with_capacity(self.crowd.pack_capacity);
+        self.crowd.pack.reuse_static(
+            std::mem::take(&mut self.crowd.prev_skeleton),
+            std::mem::take(&mut self.crowd.prev_effectors),
+            std::mem::take(&mut self.crowd.prev_side),
+        );
+        self.crowd
+            .pack
+            .reuse_scratch(std::mem::take(&mut self.crowd.prev_scratch));
+        self.crowd
+            .pack
+            .reuse_skeleton_keys(std::mem::take(&mut self.crowd.prev_skeleton_keys));
         self.crowd.live = None;
     }
 
@@ -123,8 +140,15 @@ impl IkBufferCache {
             self.crowd.live = None;
             return None;
         }
-        let packed = std::mem::take(&mut self.crowd.pack).finish();
-        let crowd = self.crowd.upload(device, queue, packed);
+        let packed = std::mem::take(&mut self.crowd.pack);
+        self.crowd.pack_capacity = packed.capacity();
+        let packed = packed.finish();
+        self.crowd.prev_skeleton_keys = packed.skeleton_keys().to_vec();
+        let crowd = self.crowd.buffers.upload(device, queue, &packed);
+        self.crowd.prev_skeleton = packed.skeleton;
+        self.crowd.prev_effectors = packed.effectors;
+        self.crowd.prev_side = packed.side;
+        self.crowd.prev_scratch = packed.scratch;
         self.crowd.live = Some(crowd.clone());
         Some(crowd)
     }

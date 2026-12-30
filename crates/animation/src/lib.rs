@@ -114,8 +114,10 @@ pub use ik_limits::{ConeLimit, HingeLimit, JointLimits, SwingTwistLimit, apply_j
 mod sample_frame;
 mod sample_gpu;
 mod sample_pack;
+mod sample_pose_cache;
 mod sample_root;
 mod sample_scene;
+mod sample_scene_cache;
 mod sample_tables;
 mod sample_tree_pack;
 pub use sample_gpu::{
@@ -130,11 +132,9 @@ pub use sample_gpu::{
     SampleGpuRequest, SampleMode, SamplePlayback, SampleRootPack, flatten_sample_library,
     pack_sample_clip, pack_sample_rest, pack_sample_root, ragdoll_gpu, ragdoll_live,
 };
-pub use sample_pack::{
-    SampleRootSlice, SampleScene, publish_gpu_sample_pose, sample_gpu_admitted,
-    sample_gpu_skips_cpu,
-};
-pub use sample_scene::pack_sample_scene;
+pub use sample_pack::{SampleRootSlice, SampleScene, sample_gpu_admitted, sample_gpu_skips_cpu};
+pub use sample_pose_cache::publish_gpu_sample_pose;
+pub use sample_scene::{pack_sample_scene, pack_sample_scene_for_extract};
 
 mod retarget;
 pub use retarget::RetargetMap;
@@ -2349,7 +2349,7 @@ pub fn run_skel_sample(resources: &Resources) -> SkelSampleStats {
     // this scene instead of packing the root again.
     crate::sample_frame::remember_sample_scene(store);
     let stats = publish_poses(store);
-    crate::sample_frame::forget_sample_scene(store);
+    crate::sample_frame::finish_sample_scene(store);
     stats
 }
 
@@ -3077,7 +3077,7 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
             inertia.as_deref(),
         ) {
             if let Some(poses) = ik_poses.as_deref_mut() {
-                crate::sample_pack::fill_gpu_sample_pose(store, *entity, poses);
+                crate::sample_pose_cache::fill_gpu_sample_pose(store, *entity, poses);
             }
             stats.sampled += 1;
             continue;
@@ -3134,7 +3134,7 @@ fn sample_tree_roots(
             .and_then(|lane| lane.get_mut(*entity));
         if crate::sample_pack::sample_gpu_skips_cpu_held(store, *entity, blend.as_deref(), None) {
             if let Some(poses) = ik_poses.as_deref_mut() {
-                crate::sample_pack::fill_gpu_sample_pose(store, *entity, poses);
+                crate::sample_pose_cache::fill_gpu_sample_pose(store, *entity, poses);
             }
             sampled += 1;
             continue;

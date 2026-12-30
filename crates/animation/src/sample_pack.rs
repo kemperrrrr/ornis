@@ -8,9 +8,8 @@ use ornis_core::{Entity, SmartStore};
 
 use crate::sample_gpu::{SampleGpuRequest, SampleMode, ragdoll_gpu, ragdoll_live};
 use crate::{
-    IkLocalPose, IkMode, IkNodeTrack, JointMask, RagdollBlend, RagdollCompute, RetargetMap,
-    SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree, SkelTreePlayer,
-    Skeleton, TreeNodeDef,
+    IkMode, JointMask, RagdollBlend, RagdollCompute, RetargetMap, SkelClip, SkelFade, SkelInertia,
+    SkelLayerStack, SkelPlayer, SkelTree, SkelTreePlayer, Skeleton, TreeNodeDef,
 };
 
 /// One admitted root's slice of the concatenated output buffers.
@@ -111,10 +110,8 @@ fn sample_gpu_admitted_with_blend(
     root: Entity,
     blend: Option<&RagdollBlend>,
 ) -> bool {
-    let Some(skeleton) = store
-        .read_lane::<Skeleton>()
-        .and_then(|lane| lane.get(root).cloned())
-    else {
+    let skeletons = store.read_lane::<Skeleton>();
+    let Some(skeleton) = skeletons.as_ref().and_then(|lane| lane.get(root)) else {
         return false;
     };
     let mode = store
@@ -143,7 +140,7 @@ fn sample_gpu_admitted_with_blend(
     SampleGpuRequest {
         mode,
         ik_mode,
-        skeleton: &skeleton,
+        skeleton,
         retargeted,
         ragdoll,
         ragdoll_gpu: ragdoll_gpu(compute),
@@ -161,34 +158,28 @@ fn clips_ready(store: &SmartStore, root: Entity) -> bool {
     let Some(clips) = store.read_cold_lane::<SkelClip>() else {
         return false;
     };
-    if let Some(tree) = store
-        .read_cold_lane::<SkelTree>()
-        .and_then(|lane| lane.get(root).cloned())
-    {
+    let trees = store.read_cold_lane::<SkelTree>();
+    if let Some(tree) = trees.as_ref().and_then(|lane| lane.get(root)) {
         return tree.nodes.iter().all(|node| match node {
             TreeNodeDef::Clip { clip } => clips.get(clip.0).is_some(),
             _ => true,
         });
     }
-    let Some(player) = store
-        .read_lane::<SkelPlayer>()
-        .and_then(|lane| lane.get(root).cloned())
-    else {
+    let players = store.read_lane::<SkelPlayer>();
+    let Some(player) = players.as_ref().and_then(|lane| lane.get(root)) else {
         return false;
     };
     if clips.get(player.clip.0).is_none() {
         return false;
     }
-    if let Some(fade) = store
-        .read_lane::<SkelFade>()
-        .and_then(|lane| lane.get(root).cloned())
+    let fades = store.read_lane::<SkelFade>();
+    if let Some(fade) = fades.as_ref().and_then(|lane| lane.get(root))
         && clips.get(fade.from.clip.0).is_none()
     {
         return false;
     }
-    if let Some(stack) = store
-        .read_lane::<SkelLayerStack>()
-        .and_then(|lane| lane.get(root).cloned())
+    let stacks = store.read_lane::<SkelLayerStack>();
+    if let Some(stack) = stacks.as_ref().and_then(|lane| lane.get(root))
         && stack
             .layers
             .iter()
@@ -200,10 +191,8 @@ fn clips_ready(store: &SmartStore, root: Entity) -> bool {
 }
 
 fn masks_ready(store: &SmartStore, root: Entity, joints: usize) -> bool {
-    let Some(stack) = store
-        .read_lane::<SkelLayerStack>()
-        .and_then(|lane| lane.get(root).cloned())
-    else {
+    let stacks = store.read_lane::<SkelLayerStack>();
+    let Some(stack) = stacks.as_ref().and_then(|lane| lane.get(root)) else {
         return true;
     };
     let Some(masks) = store.read_cold_lane::<JointMask>() else {
@@ -217,117 +206,17 @@ fn masks_ready(store: &SmartStore, root: Entity, joints: usize) -> bool {
 }
 
 fn tree_ready(store: &SmartStore, root: Entity) -> bool {
-    let Some(tree) = store
-        .read_cold_lane::<SkelTree>()
-        .and_then(|lane| lane.get(root).cloned())
-    else {
+    let trees = store.read_cold_lane::<SkelTree>();
+    let Some(tree) = trees.as_ref().and_then(|lane| lane.get(root)) else {
         return true;
     };
+    let leaves = tree
+        .nodes
+        .iter()
+        .filter(|node| matches!(node, TreeNodeDef::Clip { .. }))
+        .count();
     store
         .read_lane::<SkelTreePlayer>()
-        .and_then(|lane| lane.get(root).cloned())
-        .is_some_and(|player| {
-            player.leaves.len()
-                == tree
-                    .nodes
-                    .iter()
-                    .filter(|node| matches!(node, TreeNodeDef::Clip { .. }))
-                    .count()
-        })
-}
-
-/// Publishes the node-track metadata of an admitted GPU-sample root.
-///
-/// Locals stay at rest: the compute pass writes the real pre-IK pose into
-/// the GPU buffer, and the host never uploads those words.
-pub fn publish_gpu_sample_pose(store: &SmartStore, root: Entity) {
-    let Some(mut poses) = store.write_lane::<IkLocalPose>() else {
-        return;
-    };
-    fill_gpu_sample_pose(store, root, &mut poses);
-}
-
-/// Same publication as [`publish_gpu_sample_pose`], using a pose lane the
-/// sample pass already holds.
-pub(crate) fn fill_gpu_sample_pose(
-    store: &SmartStore,
-    root: Entity,
-    poses: &mut ornis_core::ComponentStore<IkLocalPose>,
-) {
-    let Some(skeleton) = store
-        .read_lane::<Skeleton>()
-        .and_then(|lane| lane.get(root).cloned())
-    else {
-        return;
-    };
-    if poses.get(root).is_none() {
-        poses.insert(root, IkLocalPose::default());
-    }
-    let Some(pose) = poses.get_mut(root) else {
-        return;
-    };
-    pose.locals.clear();
-    pose.locals.extend(skeleton.rest.iter().copied());
-    pose.nodes.clear();
-    let Some(clips) = store.read_cold_lane::<SkelClip>() else {
-        pose.node_tracks = false;
-        return;
-    };
-    let mut clip_ids = Vec::new();
-    if let Some(tree) = store
-        .read_cold_lane::<SkelTree>()
-        .and_then(|lane| lane.get(root).cloned())
-    {
-        for node in &tree.nodes {
-            if let TreeNodeDef::Clip { clip } = node {
-                clip_ids.push(*clip);
-            }
-        }
-    } else if let Some(player) = store
-        .read_lane::<SkelPlayer>()
-        .and_then(|lane| lane.get(root).cloned())
-    {
-        clip_ids.push(player.clip);
-        if let Some(fade) = store
-            .read_lane::<SkelFade>()
-            .and_then(|lane| lane.get(root).cloned())
-        {
-            clip_ids.push(fade.from.clip);
-        }
-    }
-    if let Some(stack) = store
-        .read_lane::<SkelLayerStack>()
-        .and_then(|lane| lane.get(root).cloned())
-    {
-        for layer in &stack.layers {
-            clip_ids.push(layer.player.clip);
-        }
-    }
-    let mut painted = vec![false; skeleton.joint_count()];
-    for clip in clip_ids {
-        let Some(def) = clips.get(clip.0) else {
-            continue;
-        };
-        for track in &def.tracks {
-            let joint = track.joint.index();
-            if joint >= painted.len() || painted[joint] {
-                continue;
-            }
-            painted[joint] = true;
-            let Some(node) = track.node else {
-                continue;
-            };
-            if pose.nodes.iter().any(|entry| entry.node == node) {
-                continue;
-            }
-            pose.nodes.push(IkNodeTrack {
-                joint: track.joint,
-                node,
-                translation: !track.translation.keys.is_empty(),
-                rotation: !track.rotation.keys.is_empty(),
-                scale: !track.scale.keys.is_empty(),
-            });
-        }
-    }
-    pose.node_tracks = !pose.nodes.is_empty();
+        .and_then(|lane| lane.get(root).map(|player| player.leaves.len() == leaves))
+        .unwrap_or(false)
 }

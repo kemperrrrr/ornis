@@ -100,9 +100,10 @@ pub(crate) fn images_have_textures(images: &MaterialImages) -> bool {
 
 use self::materials::MaterialKey;
 use self::materials::deduped_material_index;
-use self::skinning::bind_pose_entry;
+mod bind_cache;
 mod ik;
 mod ik_reuse;
+
 use self::ik::gpu_ik_entry;
 use self::skinning::gpu_joint_palette;
 use self::skinning::palette_ready;
@@ -935,8 +936,10 @@ fn extract_with_stats(
     // (the pass solves once and writes every mesh's palette slot). The entry
     // is finalized after the walk, when the attached objects' slots are
     // known; `ik_members` remembers which custom entries reference it.
-    let mut ik_roots: std::collections::HashMap<Entity, Option<crate::ik::IkEntry>> =
-        std::collections::HashMap::new();
+    let mut ik_roots: std::collections::HashMap<
+        Entity,
+        Option<crate::ik::Shared<crate::ik::IkEntry>>,
+    > = std::collections::HashMap::new();
     let mut ik_members: std::collections::HashMap<Entity, Vec<usize>> =
         std::collections::HashMap::new();
     // Attached objects under node-bound joints (#532): the node owner map is
@@ -963,6 +966,16 @@ fn extract_with_stats(
     extracted
         .custom_meshes
         .reserve(lane_len.min(CUSTOM_MESH_RESERVE));
+    // Pack before the mesh walk so each IK entry is marked once, instead of
+    // scanning every mesh again after the walk.
+    extracted.sample = ornis_animation::pack_sample_scene_for_extract(store);
+    let sample_offsets: std::collections::HashMap<Entity, u32> = extracted
+        .sample
+        .slices
+        .iter()
+        .map(|slice| (slice.root, slice.joint_offset))
+        .collect();
+    let sampled_lanes = ik_reuse::SampledLanes::read(store);
     for entity in order {
         let Some(mesh) = meshes.get(entity) else {
             stats.skipped_incomplete += 1;
@@ -994,8 +1007,28 @@ fn extract_with_stats(
             let ik_gpu = palette_fits
                 && ik_roots
                     .entry(skin.skeleton)
-                    .or_insert_with(|| gpu_ik_entry(store, skin, palette_fits))
+                    .or_insert_with(|| {
+                        let sampled = sample_offsets.contains_key(&skin.skeleton);
+                        if sampled
+                            && let Some(offset) = sample_offsets.get(&skin.skeleton).copied()
+                            && let Some(entry) =
+                                ik_reuse::reuse_sampled(&sampled_lanes, skin.skeleton, offset)
+                        {
+                            return Some(entry);
+                        }
+                        gpu_ik_entry(store, skin, palette_fits, sampled)
+                    })
                     .is_some();
+            if ik_gpu
+                && let Some(offset) = sample_offsets.get(&skin.skeleton)
+                && let Some(Some(entry)) = ik_roots.get_mut(&skin.skeleton)
+                && (!entry.sample_from_gpu || entry.sample_joint_offset != *offset)
+            {
+                let entry = crate::ik::Shared::make_mut(entry);
+                entry.sample_from_gpu = true;
+                entry.sample_joint_offset = *offset;
+                ik_reuse::stamp_sample(skin.skeleton, *offset);
+            }
             let (skinning, joint_palette) = if ik_gpu {
                 // The palette slot is produced by the IK compute pass, so
                 // the host stages no joint bytes from `JointPose`.
@@ -1012,7 +1045,8 @@ fn extract_with_stats(
             // pre-skinned rows on the classic path, pixel-identical.
             let (vertices, indices, pose) = match skinning {
                 SkinningMode::Gpu => {
-                    let Some((vertices, indices, influences)) = bind_pose_entry(skin) else {
+                    let Some((vertices, indices, influences)) = bind_cache::bind_pose(entity, skin)
+                    else {
                         stats.skipped_bad_skin += 1;
                         continue;
                     };
@@ -1023,7 +1057,7 @@ fn extract_with_stats(
                         stats.skipped_bad_skin += 1;
                         continue;
                     };
-                    (vertices, indices, MeshPose::Skinned)
+                    (vertices.into(), indices.into(), MeshPose::Skinned)
                 }
             };
             // Morphs run as a compute pre-pass over the **bind pose**, so only
@@ -1058,8 +1092,8 @@ fn extract_with_stats(
             );
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
-                vertices: vertices.into(),
-                indices: indices.into(),
+                vertices,
+                indices,
                 instance: InstanceData {
                     model_matrix: Mat4::IDENTITY,
                     normal_matrix: Mat4::IDENTITY,
@@ -1378,38 +1412,7 @@ fn extract_with_stats(
         &ik_members,
         &pending_attaches,
     );
-    extracted.sample = ornis_animation::pack_sample_scene(store);
-    mark_sampled_ik_roots(&mut extracted);
     end_frame(extracted, stats, geometry)
-}
-
-/// Marks every IK root that the sample scene packed this frame.
-///
-/// The lookup is by root, so a crowd of thousands of meshes stays linear in
-/// the mesh count. A root whose meshes share one entry is marked in place.
-fn mark_sampled_ik_roots(extracted: &mut FrameUpload) {
-    let mut meshes_of: std::collections::HashMap<Entity, Vec<usize>> =
-        std::collections::HashMap::new();
-    for (index, mesh) in extracted.custom_meshes.iter().enumerate() {
-        if let Some(entry) = mesh.ik.as_ref() {
-            meshes_of.entry(entry.root).or_default().push(index);
-        }
-    }
-    for slice in &extracted.sample.slices {
-        let Some(indices) = meshes_of.get(&slice.root) else {
-            continue;
-        };
-        let Some(shared) = extracted.custom_meshes[indices[0]].ik.as_mut() else {
-            continue;
-        };
-        let entry = crate::ik::Shared::make_mut(shared);
-        entry.sample_from_gpu = true;
-        entry.sample_joint_offset = slice.joint_offset;
-        let marked = crate::ik::Shared::clone(shared);
-        for &index in indices.iter().skip(1) {
-            extracted.custom_meshes[index].ik = Some(crate::ik::Shared::clone(&marked));
-        }
-    }
 }
 
 /// Appends the attached objects' records to every admitted GPU-IK entry and
@@ -1421,7 +1424,7 @@ fn mark_sampled_ik_roots(extracted: &mut FrameUpload) {
 /// [`IkEntry::attach_targets`](crate::ik::IkEntry::attach_targets)).
 fn finalize_ik_entries(
     extracted: &mut FrameUpload,
-    ik_roots: &mut std::collections::HashMap<Entity, Option<crate::ik::IkEntry>>,
+    ik_roots: &mut std::collections::HashMap<Entity, Option<crate::ik::Shared<crate::ik::IkEntry>>>,
     ik_members: &std::collections::HashMap<Entity, Vec<usize>>,
     attaches: &[PendingAttach],
 ) {
@@ -1430,9 +1433,16 @@ fn finalize_ik_entries(
     };
     let custom_base = extracted.instances.len() as u32;
     for (root, entry) in ik_roots.iter_mut() {
-        let Some(entry) = entry else {
+        let Some(shared) = entry else {
             continue;
         };
+        if shared.nodes.is_empty() && shared.attach_targets.is_empty() {
+            for &member in ik_members.get(root).map(Vec::as_slice).unwrap_or(&[]) {
+                extracted.custom_meshes[member].ik = Some(crate::ik::Shared::clone(shared));
+            }
+            continue;
+        }
+        let entry = crate::ik::Shared::make_mut(shared);
         let node_offset = entry.roots[crate::ik::META_NODE_OFFSET as usize];
         let node_count = entry.nodes.len() / IK_NODE_WORDS as usize;
         for node in 0..node_count {
@@ -1470,9 +1480,8 @@ fn finalize_ik_entries(
         entry.roots[crate::ik::META_ATTACH_COUNT as usize] = entry.attach_targets.len() as u32;
         entry.scratch_words =
             entry.roots[crate::ik::META_NODE_OFFSET as usize] + entry.nodes.len() as u32;
-        let shared = crate::ik::Shared::new(entry.clone());
         for &member in ik_members.get(root).map(Vec::as_slice).unwrap_or(&[]) {
-            extracted.custom_meshes[member].ik = Some(crate::ik::Shared::clone(&shared));
+            extracted.custom_meshes[member].ik = Some(crate::ik::Shared::clone(shared));
         }
     }
 }

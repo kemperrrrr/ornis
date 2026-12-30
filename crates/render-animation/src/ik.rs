@@ -34,6 +34,7 @@
 mod attach;
 mod batch;
 mod crowd;
+mod crowd_blocks;
 mod crowd_pack;
 mod crowd_upload;
 mod entry;
@@ -233,14 +234,20 @@ impl IkBufferCache {
             history,
             attach_targets,
         } = stage;
-        let roots = stage_roots(entry, slots);
-        let nodes = patched_nodes(nodes, &roots, &attach_targets);
         let palette_attaches = attach_targets.iter().any(|target| target.palette.is_some());
         let buffers = if self.crowd.defer {
+            let patched;
+            let node_words = if nodes.is_empty() && attach_targets.is_empty() {
+                nodes
+            } else {
+                patched = patched_nodes(nodes, &entry.roots, &attach_targets);
+                &patched
+            };
             self.crowd
-                .stage(entry, roots, nodes, slots, palette_attaches);
-            self.crowd.placeholder(device)
+                .stage(device, entry, node_words, slots, palette_attaches)
         } else {
+            let roots = stage_roots(entry, slots);
+            let nodes = patched_nodes(nodes, &roots, &attach_targets);
             self.upload(
                 device,
                 queue,

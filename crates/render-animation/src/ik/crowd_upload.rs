@@ -4,30 +4,47 @@
 //! dispatch count. The other buffers grow and stay allocated across frames.
 
 use super::WORD_BYTES;
-use super::crowd::{CrowdState, IkCrowd};
+use super::crowd::IkCrowd;
 use super::crowd_pack::Packed;
 use super::stage::IkBuffers;
 
-impl CrowdState {
+/// Storage buffers reused across crowd frames.
+#[derive(Default)]
+pub(super) struct CrowdBuffers {
+    roots: Option<(wgpu::Buffer, u64)>,
+    locals: Option<(wgpu::Buffer, u64)>,
+    skeleton: Option<(wgpu::Buffer, u64)>,
+    effectors: Option<(wgpu::Buffer, u64)>,
+    scratch: Option<(wgpu::Buffer, u64)>,
+    slots: Option<(wgpu::Buffer, u64)>,
+    uploaded_roots: Vec<u32>,
+    uploaded_skeleton: Vec<u32>,
+    uploaded_effectors: Vec<u32>,
+    uploaded_side: Vec<u32>,
+}
+
+impl CrowdBuffers {
     /// Writes `packed` into the reused crowd buffers.
     pub(super) fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        packed: Packed,
+        packed: &Packed,
     ) -> IkCrowd {
-        let roots = exact_buffer(
-            device,
-            "ik crowd roots",
-            (packed.roots.len() as u64) * WORD_BYTES,
-            &mut self.roots,
-        );
-        let locals = grow_buffer(
-            device,
-            "ik crowd locals",
-            packed.locals.len(),
-            &mut self.locals,
-        );
+        let roots_bytes = ((packed.roots.len() as u64) * WORD_BYTES).max(WORD_BYTES);
+        if self
+            .roots
+            .as_ref()
+            .is_none_or(|(_, size)| *size != roots_bytes)
+        {
+            self.uploaded_roots.clear();
+        }
+        let roots = exact_buffer(device, "ik crowd roots", roots_bytes, &mut self.roots);
+        let local_words = packed
+            .locals
+            .len()
+            .max(usize::try_from(packed.sample_copy_bytes / WORD_BYTES).unwrap_or(usize::MAX));
+        let locals = grow_buffer(device, "ik crowd locals", local_words, &mut self.locals);
         let skeleton_grew = grew(&self.skeleton, packed.skeleton.len());
         let skeleton = grow_buffer(
             device,
@@ -42,6 +59,7 @@ impl CrowdState {
             packed.effectors.len(),
             &mut self.effectors,
         );
+        let scratch_grew = grew(&self.scratch, packed.scratch.len());
         let scratch = grow_buffer(
             device,
             "ik crowd scratch",
@@ -59,7 +77,7 @@ impl CrowdState {
         if slots_grew {
             self.uploaded_side.clear();
         }
-        write(queue, &roots, &packed.roots);
+        write_changed(queue, &roots, &packed.roots, &mut self.uploaded_roots);
         let locals_covered = packed.sample_copy_bytes
             >= (packed.locals.len() as u64).saturating_mul(WORD_BYTES)
             && packed.sample_copy_bytes > 0;
@@ -78,7 +96,11 @@ impl CrowdState {
             &packed.effectors,
             &mut self.uploaded_effectors,
         );
-        write(queue, &scratch, &packed.scratch);
+        // Node records are the only scratch words the host owns. The kernel
+        // copies locals into the rest of scratch before it reads them.
+        if packed.scratch_nodes || scratch_grew {
+            write(queue, &scratch, &packed.scratch);
+        }
         write_changed(queue, &slots, &packed.side, &mut self.uploaded_side);
         IkCrowd {
             buffers: IkBuffers {
@@ -91,7 +113,7 @@ impl CrowdState {
             },
             root_count: packed.root_count,
             sample_copy_bytes: packed.sample_copy_bytes,
-            ragdoll: packed.ragdoll,
+            ragdoll: packed.ragdoll.clone(),
             palette_attaches: packed.palette_attaches,
         }
     }

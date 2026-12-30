@@ -18,8 +18,7 @@ use ornis_animation::{
 use ornis_assets::scene::TransformDesc;
 use ornis_core::{Entity, SmartStore};
 
-/// Packs one root's GPU-IK inputs, or [`None`] when the root stays on the CPU
-/// path (mode off, failed admission, missing lanes, packing refusal).
+/// Packs one root's GPU-IK inputs, or [`None`] when the root stays on the CPU path.
 ///
 /// `palette_fits` is the [`palette_ready`](super::skinning::palette_ready) verdict of the same entry: the
 /// issue's first admission condition (its meshes can render through the GPU
@@ -31,7 +30,8 @@ pub(super) fn gpu_ik_entry(
     store: &SmartStore,
     skin: &SkinnedMesh,
     palette_fits: bool,
-) -> Option<crate::ik::IkEntry> {
+    sampled: bool,
+) -> Option<crate::ik::Shared<crate::ik::IkEntry>> {
     let skeletons = store.read_lane::<Skeleton>()?;
     let skeleton = skeletons.get(skin.skeleton)?;
     let mode = store
@@ -51,7 +51,7 @@ pub(super) fn gpu_ik_entry(
     };
     let stack = match stored_stack {
         Some(stack) => Some(stack),
-        None if ornis_animation::sample_gpu_admitted(store, skin.skeleton) => Some(&empty_stack),
+        None if sampled => Some(&empty_stack),
         None => None,
     };
     let poses = store.read_lane::<IkLocalPose>();
@@ -203,6 +203,7 @@ pub(super) fn gpu_ik_entry(
     entry.scratch_words = node_offset + entry.nodes.len() as u32;
     entry.root_count = 1;
     entry.root = skin.skeleton;
+    let entry = crate::ik::Shared::new(entry);
     super::ik_reuse::remember(skin.skeleton, &entry);
     Some(entry)
 }
@@ -294,6 +295,6 @@ mod tests {
             vec![[0.0, 0.0]],
             vec![0, 0, 0],
         );
-        assert!(gpu_ik_entry(store, &mesh, true).is_none());
+        assert!(gpu_ik_entry(store, &mesh, true, false).is_none());
     }
 }

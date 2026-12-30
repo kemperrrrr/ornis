@@ -176,6 +176,12 @@ const _: () = {
 /// Copies root words and patches their staged palette-slot metadata.
 pub(super) fn stage_roots(entry: &IkEntry, slots: &[u32]) -> Vec<u32> {
     let mut roots = entry.roots.clone();
+    stage_roots_in_place(&mut roots, slots);
+    roots
+}
+
+/// Patches palette-slot metadata on root words already copied for staging.
+pub(super) fn stage_roots_in_place(roots: &mut [u32], slots: &[u32]) {
     if let Some(first) = slots.first() {
         // The slot list lives in its own binding, so its offset is zero.
         if let Some(count) = roots.get_mut(META_SLOT_COUNT as usize) {
@@ -188,5 +194,4 @@ pub(super) fn stage_roots(entry: &IkEntry, slots: &[u32]) -> Vec<u32> {
             *slot = *first;
         }
     }
-    roots
 }

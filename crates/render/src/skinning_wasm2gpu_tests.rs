@@ -88,8 +88,8 @@ fn pack_entry_stages_production_palette_bytes() {
     let entry = bind_entry(
         vec![vertex([1.0, 0.0, 0.0]), vertex([0.0, 1.0, 0.0])],
         SkinInfluences {
-            joints: vec![[1, 0, 0, 0], [0, 0, 0, 0]],
-            weights: vec![[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+            joints: vec![[1, 0, 0, 0], [0, 0, 0, 0]].into(),
+            weights: vec![[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]].into(),
         },
     );
     let packed = pack_entry(&entry).expect("bind entry packs");
@@ -112,8 +112,8 @@ fn pack_rejects_cpu_entries_and_lane_defects() {
     let mut cpu_entry = bind_entry(
         vec![vertex([0.0; 3])],
         SkinInfluences {
-            joints: vec![[0, 0, 0, 0]],
-            weights: vec![[1.0, 0.0, 0.0, 0.0]],
+            joints: vec![[0, 0, 0, 0]].into(),
+            weights: vec![[1.0, 0.0, 0.0, 0.0]].into(),
         },
     );
     cpu_entry.pose = MeshPose::Skinned;

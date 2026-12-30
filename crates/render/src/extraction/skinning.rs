@@ -243,9 +243,9 @@ impl MeshPose {
 #[derive(Clone, Debug)]
 pub struct SkinInfluences {
     /// Influencing joints per vertex (top-4, `< joint count`).
-    pub joints: Vec<[u32; 4]>,
+    pub joints: Arc<[[u32; 4]]>,
     /// Canonicalized influence weights per vertex.
-    pub weights: Vec<[f32; 4]>,
+    pub weights: Arc<[[f32; 4]]>,
 }
 /// Validated vertex count of one [`SkinnedMesh`] lane set: every bind and
 /// output array agrees on the length, and every index lands inside it.
@@ -336,12 +336,14 @@ pub(super) fn bind_pose_entry(
                 lane[3] as u32,
             ]
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     let weights = mesh
         .weights
         .iter()
         .map(|&lane| canonical_staged_weights(lane))
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     Some((
         vertices,
         mesh.indices.to_vec(),
@@ -883,7 +885,9 @@ mod tests {
         let MeshPose::Bind(influences) = &mut broken.pose else {
             panic!("gpu entry must carry bind influences");
         };
-        influences.joints.pop();
+        influences.joints = influences.joints[..influences.joints.len() - 1]
+            .to_vec()
+            .into();
         assert!(broken.skinned_gpu_vertices().is_none());
     }
 }

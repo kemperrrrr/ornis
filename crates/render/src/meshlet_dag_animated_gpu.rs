@@ -46,8 +46,12 @@ pub(super) fn animated_entry(
         skinning: SkinningMode::Gpu,
         joint_palette: Some(palette),
         pose: MeshPose::Bind(SkinInfluences {
-            joints: joints.iter().map(|joint| joint.map(u32::from)).collect(),
-            weights: weights.to_vec(),
+            joints: joints
+                .iter()
+                .map(|joint| joint.map(u32::from))
+                .collect::<Vec<_>>()
+                .into(),
+            weights: weights.to_vec().into(),
         }),
         morph_targets: Vec::new().into(),
         morph_stage: None,

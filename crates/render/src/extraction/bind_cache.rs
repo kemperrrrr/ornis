@@ -1,0 +1,82 @@
+//! Reuses bind-pose rows of a skinned mesh while its bind lanes stay put.
+//!
+//! GPU skinning uploads the bind pose, not the CPU-skinned result. The bind
+//! lanes are `Arc`s, so a later frame with the same allocations reuses the
+//! staged vertices, indices and influences.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use ornis_animation::SkinnedMesh;
+use ornis_core::Entity;
+
+use super::skinning::SkinInfluences;
+use crate::mesh::Vertex;
+
+thread_local! {
+    static CACHE: RefCell<HashMap<Entity, CachedBind>> = RefCell::new(HashMap::new());
+}
+
+struct CachedBind {
+    positions: usize,
+    normals: usize,
+    uvs: usize,
+    indices_ptr: usize,
+    joints: Vec<[u16; 4]>,
+    weights: Vec<[f32; 4]>,
+    vertices: Arc<[Vertex]>,
+    indices: Arc<[u32]>,
+    influences: SkinInfluences,
+}
+
+/// Staged bind-pose rows, indices and influences.
+type BindPose = (Arc<[Vertex]>, Arc<[u32]>, SkinInfluences);
+
+/// Bind-pose payload of `mesh`, rebuilt only when a bind lane changed.
+pub(super) fn bind_pose(entity: Entity, mesh: &SkinnedMesh) -> Option<BindPose> {
+    if let Some(hit) = CACHE.with(|cache| {
+        cache.borrow().get(&entity).and_then(|cached| {
+            cached.matches(mesh).then(|| {
+                (
+                    Arc::clone(&cached.vertices),
+                    Arc::clone(&cached.indices),
+                    cached.influences.clone(),
+                )
+            })
+        })
+    }) {
+        return Some(hit);
+    }
+    let (vertices, indices, influences) = super::skinning::bind_pose_entry(mesh)?;
+    let vertices = Arc::<[Vertex]>::from(vertices);
+    let indices = Arc::<[u32]>::from(indices);
+    CACHE.with(|cache| {
+        cache.borrow_mut().insert(
+            entity,
+            CachedBind {
+                positions: Arc::as_ptr(&mesh.positions).cast::<()>() as usize,
+                normals: Arc::as_ptr(&mesh.normals).cast::<()>() as usize,
+                uvs: Arc::as_ptr(&mesh.uvs).cast::<()>() as usize,
+                indices_ptr: Arc::as_ptr(&mesh.indices).cast::<()>() as usize,
+                joints: mesh.joints.clone(),
+                weights: mesh.weights.clone(),
+                vertices: Arc::clone(&vertices),
+                indices: Arc::clone(&indices),
+                influences: influences.clone(),
+            },
+        );
+    });
+    Some((vertices, indices, influences))
+}
+
+impl CachedBind {
+    fn matches(&self, mesh: &SkinnedMesh) -> bool {
+        self.positions == Arc::as_ptr(&mesh.positions).cast::<()>() as usize
+            && self.normals == Arc::as_ptr(&mesh.normals).cast::<()>() as usize
+            && self.uvs == Arc::as_ptr(&mesh.uvs).cast::<()>() as usize
+            && self.indices_ptr == Arc::as_ptr(&mesh.indices).cast::<()>() as usize
+            && self.joints == mesh.joints
+            && self.weights == mesh.weights
+    }
+}
