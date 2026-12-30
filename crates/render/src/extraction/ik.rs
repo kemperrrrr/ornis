@@ -42,7 +42,18 @@ pub(super) fn gpu_ik_entry(
         return None;
     }
     let stacks = store.read_lane::<IkStack>();
-    let stack = stacks.as_ref().and_then(|lane| lane.get(skin.skeleton));
+    let stored_stack = stacks.as_ref().and_then(|lane| lane.get(skin.skeleton));
+    // A crowd root has no `IkStack`. GPU sample still needs a palette, so
+    // an admitted sample root is staged as an effector-less FK solve.
+    let empty_stack = IkStack {
+        effectors: Vec::new(),
+        base: None,
+    };
+    let stack = match stored_stack {
+        Some(stack) => Some(stack),
+        None if ornis_animation::sample_gpu_admitted(store, skin.skeleton) => Some(&empty_stack),
+        None => None,
+    };
     let poses = store.read_lane::<IkLocalPose>();
     let pose = poses.as_ref().and_then(|lane| lane.get(skin.skeleton));
     // A live `RagdollBlend` may only leave the CPU path when the root also
@@ -77,9 +88,6 @@ pub(super) fn gpu_ik_entry(
     let pose = pose?;
     let mut entry = crate::ik::IkEntry::default();
     pack_ik_joint_locals(&pose.locals, &mut entry.locals);
-    if ornis_animation::sample_gpu_admitted(store, skin.skeleton) {
-        entry.sample_from_gpu = true;
-    }
     pack_ik_skeleton(skeleton, &mut entry.skeleton).ok()?;
     let effector_count = pack_effector_stream(store, skin.skeleton, stack, &mut entry.effectors);
     let globals = store.read_lane::<ornis_core::GlobalTransform>();
