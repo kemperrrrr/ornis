@@ -81,11 +81,27 @@ fn collect(
 }
 
 fn execute(kernel: &mut dyn CalibrationKernel, gpu: bool) -> Result<CalibrationWork, String> {
-    if gpu {
+    yield_to_foreground(kernel);
+    run_recorded(kernel, gpu)
+}
+
+fn run_recorded(kernel: &mut dyn CalibrationKernel, gpu: bool) -> Result<CalibrationWork, String> {
+    let start = Instant::now();
+    let result = if gpu {
         kernel.run_gpu()
     } else {
         kernel.run_cpu()
+    };
+    crate::calibration::foreground::record_pass(start.elapsed());
+    result
+}
+
+fn yield_to_foreground(_kernel: &dyn CalibrationKernel) {
+    #[cfg(test)]
+    if _kernel.synthetic_ns().is_some() {
+        return;
     }
+    crate::calibration::foreground::wait_until_idle();
 }
 
 fn block(
@@ -104,8 +120,10 @@ fn block(
     let mut times = [0.0; BLOCK_PASSES];
     let mut work = CalibrationWork::default();
     for time in &mut times {
+        // Waiting for a foreground frame is not part of the measured pass.
+        yield_to_foreground(kernel);
         let start = Instant::now();
-        work = execute(kernel, gpu)?;
+        work = run_recorded(kernel, gpu)?;
         *time = start.elapsed().as_secs_f64() * NANOS_PER_SECOND;
         #[cfg(test)]
         if let Some(ns) = kernel.synthetic_ns() {

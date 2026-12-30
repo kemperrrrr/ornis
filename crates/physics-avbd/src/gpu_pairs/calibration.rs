@@ -12,7 +12,7 @@ use crate::AvbdEngine;
 
 /// Increment when changes to CPU or GPU pair discovery affect their speed.
 /// This version is incremented manually, not derived automatically.
-pub const PAIR_DISCOVERY_CALIBRATION_VERSION: u32 = 4;
+pub const PAIR_DISCOVERY_CALIBRATION_VERSION: u32 = 5;
 
 pub(super) const SPHERES: &str = "spheres";
 pub(super) const MIXED: &str = "mixed";

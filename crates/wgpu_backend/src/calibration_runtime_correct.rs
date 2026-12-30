@@ -44,7 +44,7 @@ impl CalibrationHandle {
         };
         // Corrections are rare and limited. Save before returning so that a
         // later correction or process exit cannot lose or reorder this write.
-        report_cache(cache.correct(&previous, &correction));
+        report_cache(super::fallback::correct(&cache, &previous, &correction));
         Some(updated)
     }
 }
@@ -67,10 +67,11 @@ pub(super) fn cached(
     key: &super::CalibrationKey,
 ) -> (Option<super::Calibration>, u32) {
     if recalibrate {
+        super::fallback::clear(cache, key);
         super::report_cache(cache.mark_for_recalibration(key));
         return (None, 0);
     }
-    let previous = cache.read(key);
+    let previous = super::fallback::read(cache, key);
     if let Some(entry) = previous.as_ref()
         && entry.metadata.reusable()
     {

@@ -151,5 +151,5 @@ fn unstable(calibration: &Calibration) -> bool {
         .classes
         .values()
         .flat_map(|c| &c.samples)
-        .any(CalibrationSample::is_unstable)
+        .any(CalibrationSample::needs_recalibration)
 }

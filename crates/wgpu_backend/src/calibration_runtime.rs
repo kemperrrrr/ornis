@@ -306,7 +306,7 @@ impl Job {
         let needs_recalibration = classes
             .values()
             .flat_map(|c| &c.samples)
-            .any(CalibrationSample::is_unstable);
+            .any(CalibrationSample::needs_recalibration);
         let metadata = CalibrationMetadata {
             duration_ns,
             needs_recalibration,
@@ -321,7 +321,7 @@ impl Job {
         };
         // A read-only user directory must not disable an otherwise valid
         // in-memory calibration.
-        report_cache(self.cache.store(&calibration));
+        fallback::store(&self.cache, &calibration);
         Ok(calibration)
     }
 }
@@ -336,6 +336,8 @@ fn report_cache(result: Result<(), String>) {
 mod measure;
 use measure::measure_kernel;
 
+#[path = "calibration_fallback.rs"]
+mod fallback;
 #[path = "calibration_runtime_correct.rs"]
 mod online_correct;
 
