@@ -47,6 +47,7 @@ mod outline_parity;
 mod parallel_render;
 mod pass_profiler;
 mod pbr_parity;
+mod sample_chain;
 mod sample_parity;
 mod sample_tree_parity;
 mod schedule_render;

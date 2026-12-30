@@ -24,7 +24,7 @@ use ornis_render::sample::SampleCompute;
 /// Documented tolerance for masked layers and inertialization chains.
 const LAYER_TOLERANCE: f32 = 5e-4;
 
-const JOINTS: usize = 3;
+pub(crate) const JOINTS: usize = 3;
 
 fn rest() -> Vec<JointTrs> {
     (0..JOINTS)
@@ -126,7 +126,7 @@ fn register(store: &mut SmartStore) {
     store.register_cold::<SkelTree>();
 }
 
-fn spawn_root(store: &mut SmartStore, clip: Entity) -> Entity {
+pub(crate) fn spawn_root(store: &mut SmartStore, clip: Entity) -> Entity {
     let root = store.create_entity();
     store.insert(root, TransformDesc::IDENTITY);
     store.insert(root, skeleton());
@@ -145,7 +145,7 @@ fn spawn_root(store: &mut SmartStore, clip: Entity) -> Entity {
     root
 }
 
-fn sample_cpu(engine: &mut Engine) {
+pub(crate) fn sample_cpu(engine: &mut Engine) {
     engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
     engine.run_frame(1.0 / 60.0);
 }
@@ -295,7 +295,7 @@ pub(crate) fn world() -> (Engine, Entity, Entity) {
     (engine, root, playlist)
 }
 
-fn admit_gpu(engine: &mut Engine, root: Entity) {
+pub(crate) fn admit_gpu(engine: &mut Engine, root: Entity) {
     engine
         .world_mut()
         .store_mut()
