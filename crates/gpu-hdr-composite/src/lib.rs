@@ -20,6 +20,7 @@
 #![no_std]
 #![warn(missing_docs)]
 
+pub mod fade;
 mod tone;
 
 use ornis_gpu_quad::standard_quad;

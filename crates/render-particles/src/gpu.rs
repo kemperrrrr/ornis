@@ -1999,7 +1999,7 @@ impl ParticleState {
     }
 
     /// List half the last recording wrote (`1 - parity`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn written_list(&self) -> usize {
         1 - self.parity
     }
