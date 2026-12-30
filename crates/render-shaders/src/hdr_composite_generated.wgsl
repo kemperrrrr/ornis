@@ -23,6 +23,10 @@ struct UniformStruct1_ {
     f3_: f32,
 }
 
+struct UniformStruct3_ {
+    f0_: vec4<f32>,
+}
+
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) o0_: vec2<f32>,
@@ -45,6 +49,8 @@ var tex_0_3_: texture_2d<f32>;
 var<private> opaque_zero: u32 = 0u;
 @group(0) @binding(7)
 var tex_0_7_: texture_3d<f32>;
+@group(0) @binding(8)
+var<uniform> uniform_struct_0_8_: UniformStruct3_;
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
@@ -363,6 +369,19 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -
     fragment_out = vec4<f32>(_e1067, _e1065, _e1063, 1f);
     let _e1072 = fragment_out;
     return _e1072;
+}
+
+@fragment
+fn fs_main_fade(@builtin(position) position_1: vec4<f32>) -> @location(0) vec4<f32> {
+    var fragment_out_1: vec4<f32>;
+
+    let _e4 = uniform_struct_0_8_.f0_.x;
+    let _e8 = uniform_struct_0_8_.f0_.y;
+    let _e12 = uniform_struct_0_8_.f0_.z;
+    let _e16 = uniform_struct_0_8_.f0_.w;
+    fragment_out_1 = vec4<f32>(_e4, _e8, _e12, _e16);
+    let _e20 = fragment_out_1;
+    return _e20;
 }
 
 @vertex

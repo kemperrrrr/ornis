@@ -17,6 +17,10 @@
 
 #![warn(missing_docs)]
 
+mod fade_color;
+pub mod scene;
+pub use scene::{FadeColor, Transition, TransitionMachine, TransitionPhase, TransitionStep};
+
 use glam::Vec3;
 
 use ornis_core::units::MetersPerSecond;

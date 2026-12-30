@@ -26,4 +26,8 @@ pub mod composite;
 /// Translated WGSL source and resource table for the legacy composite pass.
 pub mod composite_generated;
 
+/// Fullscreen fade overlay applied at the end of the HDR composite pass.
+pub mod screen_fade;
+
 pub use color_grading::{ColorGrading, Lut3d, LutError, Tonemapper, Vignette, WhiteBalance};
+pub use screen_fade::ScreenFade;

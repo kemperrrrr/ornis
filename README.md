@@ -617,6 +617,7 @@ reload сцены уже есть: editor-world следит за mtime `editor/
 - [`IDEAS.md`](IDEAS.md) — 28 пронумерованных архитектурных разделов (включая исторический §5)
 - [`docs/quality/`](docs/quality/) — аудит-снимки качества: baseline/report, coverage, performance и audit;
 - [`docs/rendering/`](docs/rendering/) — implementation notes по render-graph, transient pool и Unified Scheduler.
+- [`docs/scene-switching.md`](docs/scene-switching.md) — переключение игровых экранов, плавные переходы, экраны загрузки и правила выгрузки ассетов (#502).
 - [`docs/build-speed.md`](docs/build-speed.md) — локальное ускорение сборки: jobs, mold, sccache, эксперимент cranelift (issue #659).
 
 Прежние документы (`STRATEGY_PIVOT.md`, `implementation_plan.md`, `SUMMARY.md`,
