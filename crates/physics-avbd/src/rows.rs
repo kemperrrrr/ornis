@@ -249,7 +249,35 @@ pub(super) fn mat3_vec(m: [[f32; 3]; 3], v: Vec3) -> Vec3 {
 
 /// Bounding radius for the O(n2) prefilter (exact for the G1-G4 shapes,
 /// conservative estimates elsewhere fall back to always-narrowphase).
+#[inline]
 fn bound_radius(shape: &Shape) -> f32 {
+    // Primitive shapes are the common case and are queried twice per sweep
+    // candidate. Return the same value as the general traversal below without
+    // allocating its traversal stack.
+    let primitive = match shape {
+        Shape::Sphere { radius } => Some(*radius),
+        Shape::Box { half_extents } => Some(half_extents.length()),
+        Shape::Capsule {
+            radius,
+            half_height,
+        } => Some(half_height + radius),
+        Shape::Cylinder {
+            radius,
+            half_height,
+        }
+        | Shape::Cone {
+            radius,
+            half_height,
+        } => Some((radius * radius + half_height * half_height).sqrt()),
+        _ => None,
+    };
+    if let Some(local) = primitive {
+        return 0.0f32.max(local);
+    }
+    compound_bound_radius(shape)
+}
+
+fn compound_bound_radius(shape: &Shape) -> f32 {
     let mut stack = vec![(shape, 0.0f32)];
     let mut best = 0.0f32;
     while let Some((cur, offset)) = stack.pop() {
@@ -660,6 +688,36 @@ impl AvbdEngine {
         discovered.sort_by_key(|d| (d.ia, d.ib));
         let count = discovered.len();
         (self.merge_discovered_pairs(discovered, &pair_index), count)
+    }
+
+    /// Test-only timing of the same phases as the CPU pair generation:
+    /// index + sweep, discovery, sorting, merge (milliseconds), and the number
+    /// of CPU sweep candidates.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    pub(super) fn generate_pairs_profiled(&mut self) -> ([f64; 4], usize) {
+        use std::time::Instant;
+        let millisecond = std::time::Duration::from_millis(1).as_secs_f64();
+        let ms = |t: Instant| t.elapsed().as_secs_f64() / millisecond;
+        let start = Instant::now();
+        let pair_index = self.pair_index();
+        let spans = self.sweep_spans();
+        let prep = ms(start);
+        let start = Instant::now();
+        let mut discovered = self.collect_discovered_pairs(&pair_index, spans.as_deref());
+        let discover = ms(start);
+        let start = Instant::now();
+        discovered.sort_by_key(|d| (d.ia, d.ib));
+        let sort = ms(start);
+        let start = Instant::now();
+        let _ = self.merge_discovered_pairs(discovered, &pair_index);
+        let merge = ms(start);
+        let candidates = spans.as_deref().map_or(0, |s| {
+            (0..s.len())
+                .map(|i| Self::sweep_neighbours(s, i).count())
+                .sum()
+        });
+        ([prep, discover, sort, merge], candidates)
     }
 
     /// Raw canonically ordered CPU discoveries, before the shared merge
