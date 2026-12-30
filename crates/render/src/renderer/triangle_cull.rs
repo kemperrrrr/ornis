@@ -634,16 +634,14 @@ impl Renderer3D {
         // round-trip.
         for ik in &draws {
             ik.record_ragdoll_source(encoder);
-            self.ik_compute
-                .record(device, encoder, ik, &palette, &per_object);
         }
+        self.ik_compute
+            .record_solves(device, encoder, &draws, &palette, &per_object);
         // Compose the skinned attached objects' node deltas into their
         // palettes, after every solve (the target palette's root may be any
         // record of the dispatch). The normal matrix follows the patched skin.
-        for ik in &draws {
-            self.ik_compute
-                .record_attach(device, encoder, ik, &palette, &per_object);
-        }
+        self.ik_compute
+            .record_attaches(device, encoder, &draws, &palette, &per_object);
         self.record_solved_history(device, encoder, &draws, &palette, &per_object, role);
     }
 

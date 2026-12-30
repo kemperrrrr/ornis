@@ -32,6 +32,7 @@
 //! given.
 
 mod attach;
+mod batch;
 mod entry;
 mod history;
 mod pose;
