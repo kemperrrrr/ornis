@@ -17,6 +17,7 @@
 
 #![warn(missing_docs)]
 
+mod fade_color;
 pub mod scene;
 pub use scene::{FadeColor, Transition, TransitionMachine, TransitionPhase, TransitionStep};
 

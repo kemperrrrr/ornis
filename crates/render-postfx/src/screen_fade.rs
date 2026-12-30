@@ -1,18 +1,18 @@
 //! Fullscreen fade overlay applied as a final pass at the end of the frame.
 //!
 //! When [`ScreenFade::alpha`] is zero ([`ScreenFade::OFF`], the default), the
-//! composite shader skips the blend branch completely so the output frame is
+//! renderer records no final fade pass, so the output frame is
 //! bit-identical to a frame with no fade. Non-zero values linearly mix the
 //! display-referred composite output toward [`ScreenFade::color`] (linear RGB).
 
 use ornis_core::Clamped01;
 use serde::{Deserialize, Serialize};
 
-/// Fullscreen fade overlay consumed by the HDR composite pass.
+/// Fullscreen fade overlay applied by the final pass of the frame.
 ///
 /// Insert as an ECS resource on [`ornis_core::World`] (or call
 /// `Renderer3D::set_screen_fade`) to drive smooth scene transitions. When
-/// absent or [`ScreenFade::OFF`], the composite skips the fade branch so the
+/// absent or [`ScreenFade::OFF`], the final fade pass is skipped so the
 /// frame is bit-identical to the unfaded path.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScreenFade {

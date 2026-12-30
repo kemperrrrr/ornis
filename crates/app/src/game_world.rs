@@ -742,7 +742,7 @@ impl<Role: SceneRole> GameWorld<Role> {
     ///   [`ChildOf`](ornis_core::ChildOf), together with all descendants.
     ///   Note that this heuristic removes placed entities even if they were
     ///   spawned outside a screen before the first transition.
-    /// - The [`RenderLights`](ornis_render::RenderLights) resource.
+    /// - The [`ornis_render::RenderLights`] resource.
     ///
     /// **Preserved:**
     /// - Pure data/marker entities that carry none of the components above.
@@ -816,7 +816,7 @@ impl<Role: SceneRole> GameWorld<Role> {
 
     /// Sets the fullscreen transition fade applied at the end of the frame.
     ///
-    /// [`ornis_render::ScreenFade::OFF`] disables the fade branch completely so
+    /// [`ornis_render::ScreenFade::OFF`] skips the final fade pass completely so
     /// the rendered frame stays bit-identical.
     pub fn set_screen_fade(&mut self, fade: ornis_render::ScreenFade) {
         let _ = self.engine.world_mut().insert(fade);

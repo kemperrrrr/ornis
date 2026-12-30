@@ -10,6 +10,9 @@ use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::fragment_store_at;
 use ornis_gpu_shader::gpu_entry;
 
+/// Lane of the fade opacity in the fade uniform.
+const ALPHA_LANE: usize = 3;
+
 /// Uniform payload for [`fs_main_fade`]: one `vec4<f32>` holding
 /// `[linear r, linear g, linear b, alpha]`.
 pub struct FadeParams;
@@ -29,6 +32,6 @@ pub fn fs_main_fade(#[gpu(uniform, group = 0, binding = 8)] fade_params: Uniform
         fade_params.vec4_lane::<0, 0>(),
         fade_params.vec4_lane::<0, 1>(),
         fade_params.vec4_lane::<0, 2>(),
-        fade_params.vec4_lane::<0, 3>(),
+        fade_params.vec4_lane::<0, ALPHA_LANE>(),
     );
 }
