@@ -132,7 +132,10 @@ impl EvolutionShift {
 
     /// Evolution shift of `field` at simulation `time`.
     pub(crate) fn for_field(field: super::ParticleField, time: f64) -> Self {
-        let (_, _, _, evolution) = field.params();
+        let evolution = match field.sanitized() {
+            super::ParticleField::Turbulence { evolution, .. } => evolution,
+            super::ParticleField::None | super::ParticleField::Attractor { .. } => 0.0,
+        };
         Self::new(evolution, time)
     }
 }

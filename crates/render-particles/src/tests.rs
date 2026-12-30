@@ -1687,7 +1687,7 @@ fn field_kind_and_lanes_round_trip() {
     let (kind, center) = attractor.kind_and_center();
     assert_eq!(kind, ornis_gpu_abi::particles::FIELD_ATTRACTOR);
     assert_eq!(center, Vec3::new(1.0, 2.0, 3.0));
-    assert_eq!(attractor.params(), (4.0, 5.0, 0.0, 0.0));
+    assert_eq!(attractor.params(), (4.0, 5.0, 0.0));
 
     let turbulence = ParticleField::Turbulence {
         center: Vec3::new(-1.0, 0.0, 2.0),
@@ -1699,13 +1699,13 @@ fn field_kind_and_lanes_round_trip() {
     let (kind, center) = turbulence.kind_and_center();
     assert_eq!(kind, ornis_gpu_abi::particles::FIELD_TURBULENCE);
     assert_eq!(center, Vec3::new(-1.0, 0.0, 2.0));
-    assert_eq!(turbulence.params(), (6.0, 3.0, 7.0, 8.0));
+    assert_eq!(turbulence.params(), (6.0, 3.0, 7.0));
 
     assert_eq!(
         ParticleField::None.kind_and_center(),
         (ornis_gpu_abi::particles::FIELD_NONE, Vec3::ZERO)
     );
-    assert_eq!(ParticleField::None.params(), (0.0, 0.0, 0.0, 0.0));
+    assert_eq!(ParticleField::None.params(), (0.0, 0.0, 0.0));
 }
 
 #[test]

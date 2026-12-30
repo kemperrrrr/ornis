@@ -225,12 +225,13 @@ pub const COL_COLLISION: usize = 23;
 /// [`FIELD_TURBULENCE`]; the remaining lanes are the field centre in world
 /// space.
 pub const COL_FIELD: usize = 24;
-/// `(strength, radius_or_octaves, frequency, evolution)` of the field.
+/// `(strength, radius_or_octaves, frequency, reserved)` of the field.
 ///
 /// `radius_or_octaves` is the attractor falloff radius or the turbulence
-/// octave count (stored as an exact `f32` integer), `frequency` the
-/// turbulence spatial frequency and `evolution` its temporal evolution rate;
-/// lanes the kind does not use are zero.
+/// octave count (stored as an exact `f32` integer) and `frequency` the
+/// turbulence spatial frequency; lanes the kind does not use are zero.
+/// Lane 3 is reserved and zero: the turbulence evolution reaches the kernel
+/// as the split shift in [`COL_ANGULAR`].
 pub const COL_FIELD_PARAMS: usize = 25;
 /// `(angular_speed_min, angular_speed_max, evolution_fraction, evolution_cell)`.
 ///

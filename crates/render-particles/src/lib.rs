@@ -515,22 +515,21 @@ impl ParticleField {
         }
     }
 
-    /// `(strength, radius_or_octaves, frequency, evolution)` packed into
+    /// `(strength, radius_or_octaves, frequency)` packed into
     /// [`COL_FIELD_PARAMS`](ornis_gpu_abi::particles::COL_FIELD_PARAMS); lanes
     /// the kind does not use are zero.
-    pub fn params(self) -> (f32, f32, f32, f32) {
+    pub fn params(self) -> (f32, f32, f32) {
         match self.sanitized() {
-            Self::None => (0.0, 0.0, 0.0, 0.0),
+            Self::None => (0.0, 0.0, 0.0),
             Self::Attractor {
                 strength, radius, ..
-            } => (strength, radius, 0.0, 0.0),
+            } => (strength, radius, 0.0),
             Self::Turbulence {
                 strength,
                 frequency,
                 octaves,
-                evolution,
                 ..
-            } => (strength, octaves as f32, frequency, evolution),
+            } => (strength, octaves as f32, frequency),
         }
     }
 }

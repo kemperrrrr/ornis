@@ -1407,11 +1407,10 @@ fn pack_field(params: &mut ParticleParams, field: ParticleField) {
     let (kind, center) = field.kind_and_center();
     params.set_lane(abi::COL_FIELD, 0, kind as f32);
     params.set_vec3(abi::COL_FIELD, 1, center);
-    let (strength, radius_or_octaves, frequency, evolution) = field.params();
+    let (strength, radius_or_octaves, frequency) = field.params();
     params.set_lane(abi::COL_FIELD_PARAMS, 0, strength);
     params.set_lane(abi::COL_FIELD_PARAMS, 1, radius_or_octaves);
     params.set_lane(abi::COL_FIELD_PARAMS, 2, frequency);
-    params.set_lane(abi::COL_FIELD_PARAMS, abi::LANE_W, evolution);
 }
 
 /// The emitter-specific columns of one spawn block.

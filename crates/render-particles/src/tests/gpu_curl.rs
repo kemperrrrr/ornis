@@ -217,19 +217,23 @@ const LATE_START: f64 = 131_072.375;
 /// Number of frames simulated by the late parity test.
 const LATE_FRAMES: u32 = 12;
 
-/// Runs a burst of particles from a late simulation time on the GPU and
-/// returns their positions sorted by birth.
+/// Start, 1/16 s before the whole cells of an evolution rate of 1 wrap from
+/// `u32::MAX` to 0. The simulated frames cross that boundary.
+const WRAP_START: f64 = 4_294_967_296.0 - 0.0625;
+
+/// Runs a burst of particles from a late simulation time `start` on the GPU
+/// and returns their positions sorted by birth.
 fn late_gpu_run(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
     placed: &crate::EmitterInstance,
     settings: ParticleSettings,
+    start: f64,
 ) -> Vec<Vec3> {
     let camera = particle_camera(&camera_uniform());
     let (_target, target_view) = target_texture(device);
     let (_depth, depth_view) = depth_texture(device);
     let mut state = ParticleState::default();
-    crate::gpu::start_clock_at(&mut state, LATE_START);
+    crate::gpu::start_clock_at(&mut state, start);
     for _ in 0..LATE_FRAMES {
         state.update(std::slice::from_ref(placed), settings);
         super::submit_frame(
@@ -255,8 +259,9 @@ fn late_gpu_run(
     records.into_iter().map(|record| record.1).collect()
 }
 
-#[test]
-fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
+/// Compares the GPU with the reference for runs starting at `start`, once
+/// per evolution rate.
+fn assert_parity_from(start: f64, evolutions: [f32; 2]) {
     let Some((device, queue)) = try_headless_device() else {
         return;
     };
@@ -272,7 +277,7 @@ fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
     };
     let placed = instance(emitter);
     let camera = particle_camera(&camera_uniform());
-    for evolution in [0.75_f32, -0.9] {
+    for evolution in evolutions {
         let settings = ParticleSettings {
             dt: 1.0 / 60.0,
             gravity: Vec3::ZERO,
@@ -285,9 +290,8 @@ fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
             },
             ..Default::default()
         };
-        let start = LATE_START;
-        let actual = late_gpu_run(&device, &queue, &placed, settings);
-        let again = late_gpu_run(&device, &queue, &placed, settings);
+        let actual = late_gpu_run((&device, &queue), &placed, settings, start);
+        let again = late_gpu_run((&device, &queue), &placed, settings, start);
         assert_eq!(actual, again, "late run is deterministic");
 
         let clean = placed.emitter.sanitized();
@@ -329,4 +333,28 @@ fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
             "late GPU run drifted by {max_drift} at evolution {evolution}"
         );
     }
+}
+
+#[test]
+fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
+    assert_parity_from(LATE_START, [0.75, -0.9]);
+}
+
+#[test]
+fn gpu_curl_noise_matches_the_reference_across_the_u32_cell_wrap() {
+    use crate::params::EvolutionShift;
+    for evolution in [1.0_f32, 4.0] {
+        let first = EvolutionShift::new(evolution, WRAP_START);
+        // With evolution 1 and 4 the shift starts just before 2^32 and 2^34
+        // respectively.
+        assert_eq!(
+            first.cell,
+            u32::MAX,
+            "starts in the last cell at {evolution}"
+        );
+        let end = WRAP_START + f64::from(LATE_FRAMES) * f64::from(1.0_f32 / 60.0);
+        let last = EvolutionShift::new(evolution, end);
+        assert_eq!(last.cell, 0, "ends in cell 0 at {evolution}");
+    }
+    assert_parity_from(WRAP_START, [1.0, 4.0]);
 }

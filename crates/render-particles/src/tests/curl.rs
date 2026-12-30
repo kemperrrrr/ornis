@@ -252,4 +252,30 @@ fn evolution_shift_crosses_lattice_cells_continuously() {
             );
         }
     }
+
+    // The whole cells wrap from `u32::MAX` to 0, as the 32-bit lattice hash does.
+    let wrap = 4_294_967_296.0_f64;
+    let before_shift = crate::params::EvolutionShift::new(1.0, wrap - 1.0e-5);
+    let after_shift = crate::params::EvolutionShift::new(1.0, wrap + 1.0e-5);
+    assert_eq!(before_shift.cell, u32::MAX);
+    assert_eq!(after_shift.cell, 0);
+    // On the z = 0 plane the sampled lattice index wraps at the same instant.
+    let aligned = Vec3::new(point.x, point.y, 0.0);
+    for sample in [point, aligned] {
+        let at = |shift: crate::params::EvolutionShift| {
+            crate::reference_curl::turbulence(sample, 2.0, 1.2, 3, shift.fraction, shift.cell)
+        };
+        let before = at(before_shift);
+        let after = at(after_shift);
+        let difference = (before - after).length();
+        std::println!(
+            "u32 wrap at {sample}: cell {} -> {}, before {before}, after {after}, difference {difference:e}",
+            before_shift.cell,
+            after_shift.cell
+        );
+        assert!(
+            difference < 1.0e-3,
+            "field jumped across the u32 wrap: {before} vs {after}"
+        );
+    }
 }

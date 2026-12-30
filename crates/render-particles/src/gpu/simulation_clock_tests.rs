@@ -15,6 +15,7 @@ fn pack(state: &ParticleState) -> f64 {
         [0.0; 4],
     );
     let params = super::frame_params(state, 1, 0.0, 0, 0.0, &camera, state.tile_table());
+    assert_eq!(params.lane(abi::COL_FIELD_PARAMS, abi::LANE_W), 0.0);
     let fraction = params.lane(abi::COL_ANGULAR, abi::LANE_EVOLUTION_FRACTION);
     let cell = params
         .lane(abi::COL_ANGULAR, abi::LANE_EVOLUTION_CELL)
