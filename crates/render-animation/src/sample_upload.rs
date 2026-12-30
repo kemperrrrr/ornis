@@ -115,6 +115,12 @@ fn reuse_library(
     cache: &mut SampleUploadCache,
 ) -> wgpu::Buffer {
     let need = scene.library.len().max(1) as u32;
+    // A grown buffer is empty. Clip tables must be rewritten even when the
+    // clip set itself did not change, or every root samples a zero pose.
+    let grew = cache
+        .library
+        .as_ref()
+        .is_none_or(|(_, capacity)| *capacity < need);
     let buffer = cached_buffer(device, "sample library", need, false, &mut cache.library);
     let header = ornis_animation::SAMPLE_LIB_HEADER_WORDS as usize;
     let clip_end = (scene.clip_words as usize).min(scene.library.len());
@@ -123,7 +129,7 @@ fn reuse_library(
     } else {
         &[]
     };
-    if cache.clips != clips {
+    if grew || cache.clips != clips {
         if !scene.library.is_empty() {
             queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&scene.library));
         }
