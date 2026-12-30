@@ -54,10 +54,15 @@ fn adaptive_engine_calibrates_on_device_and_persists_result() {
     }
 
     let path = crate::gpu_pairs::calibration_cache_path();
-    let cached = CalibrationCache::new(path)
-        .load(&calibration.key)
-        .expect("persisted calibration");
-    assert_eq!(&cached, calibration.as_ref());
+    let cached = CalibrationCache::new(path).load(&calibration.key);
+    if calibration.metadata.needs_recalibration {
+        assert_eq!(cached, None, "unstable calibration must not be reused");
+    } else {
+        assert_eq!(
+            &cached.expect("persisted calibration"),
+            calibration.as_ref()
+        );
+    }
 
     cpu.generate_pairs();
     auto.generate_pairs_gpu_or_cpu();
@@ -122,12 +127,19 @@ fn gpu_pair_discovery_calibrated_ab() {
     );
     for (name, class) in &calibration.classes {
         for s in &class.samples {
+            let spread = s.spread.unwrap_or_default();
             eprintln!(
-                "calibration {name}: bodies {}, pairs {}, CPU {:.3} ms, GPU {:.3} ms",
+                "calibration {name}: bodies {}, pairs {}, CPU {:.3} ms, GPU {:.3} ms, CPU IQR {:.3} ms, GPU IQR {:.3} ms, iterations {}, ratio CI [{:.3}, {:.3}], {:?}",
                 s.items,
                 s.workload,
                 s.cpu_ns / 1_000_000.0,
-                s.gpu_ns / 1_000_000.0
+                s.gpu_ns / 1_000_000.0,
+                spread.cpu_iqr_ns / 1_000_000.0,
+                spread.gpu_iqr_ns / 1_000_000.0,
+                spread.iterations,
+                spread.ratio_low,
+                spread.ratio_high,
+                s.winner()
             );
         }
         match class.band {
@@ -138,6 +150,11 @@ fn gpu_pair_discovery_calibrated_ab() {
             None => eprintln!("threshold {name}: CPU only"),
         }
     }
+    eprintln!(
+        "calibration time: {:.3} s, needs recalibration: {}",
+        calibration.metadata.duration_ns as f64 / 1_000_000_000.0,
+        calibration.metadata.needs_recalibration
+    );
     drop(engine);
     super::pair_discovery_tests::gpu_pair_discovery_ab_1k_4k_10k();
 }

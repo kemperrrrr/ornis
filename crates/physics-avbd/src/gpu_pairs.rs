@@ -53,9 +53,7 @@ impl GpuPairState {
             self.adaptive.mode = mode.unwrap_or_default();
             if self.adaptive.mode == GpuPairDiscoveryMode::Auto {
                 let manager = calibration_manager();
-                let benchmark = Arc::new(calibration::PairBenchmark {
-                    solver: solver.clone(),
-                });
+                let benchmark = Arc::new(calibration::PairBenchmark::new(solver.clone()));
                 let device = solver.device_and_queue().0;
                 let subsystem = manager.register(
                     benchmark,
@@ -88,6 +86,7 @@ impl GpuPairState {
                 items: 1_000,
                 cpu_ns: 1.0,
                 gpu_ns: 1.0,
+                ..Default::default()
             }]
         };
         let classes = [
@@ -121,8 +120,10 @@ impl GpuPairState {
                 logical_cpus: 1,
                 rayon_threads: 1,
                 debug_build: true,
+                build_profile: String::new(),
             },
             classes,
+            metadata: Default::default(),
         }));
     }
 
@@ -163,6 +164,10 @@ pub enum GpuPairFallbackReason {
     Overflow,
     /// Device command encoding, submission or readback failed.
     Dispatch,
+    /// No device capabilities are available.
+    NoAdapter,
+    /// The device does not provide enough storage buffers or buffer size.
+    StorageLimits,
 }
 
 impl GpuPairFallbackReason {
@@ -290,20 +295,36 @@ impl AvbdEngine {
             .request_calibration(rayon::current_num_threads())
     }
 
-    fn adaptive_scene_choice(&self, solver: &GpuPairDiscovery) -> adaptive::SceneChoice {
-        let (storage_buffers, max_buffer_bytes) = solver.storage_requirements();
-        adaptive::SceneChoice {
-            mixed: self
-                .bodies
-                .iter()
-                .any(|b| !matches!(b.shape, Shape::Sphere { .. })),
-            requirements: ornis_wgpu_backend::calibration::GpuRequirements {
-                storage_buffers,
-                max_buffer_bytes,
-                scene_supported: self.bodies.len() <= solver.max_bodies() as usize
-                    && self.gpu_pair_scene_supported().is_ok(),
-            },
+    fn adaptive_requirements(&self) -> ornis_wgpu_backend::calibration::GpuRequirements {
+        let Some(solver) = self.gpu_pair_state.solver.as_ref() else {
+            return ornis_wgpu_backend::calibration::GpuRequirements::default();
+        };
+        // Upper bound: staging removes duplicate pin edges between the same
+        // bodies. Without duplicates this is the exact number of edges.
+        let pin_count = self.gpu_pin_joints().count();
+        let (storage_buffers, max_buffer_bytes) = solver.storage_requirements_for_pins(pin_count);
+        ornis_wgpu_backend::calibration::GpuRequirements {
+            storage_buffers,
+            max_buffer_bytes,
+            scene_supported: self.bodies.len() <= solver.max_bodies() as usize
+                && self.gpu_pair_scene_supported().is_ok(),
         }
+    }
+
+    fn gpu_pin_joints(&self) -> impl Iterator<Item = &crate::AvbdJoint> {
+        self.joints.iter().filter(|j| {
+            matches!(
+                j.kind,
+                crate::AvbdJointKind::Ball
+                    | crate::AvbdJointKind::Revolute
+                    | crate::AvbdJointKind::Prismatic
+                    | crate::AvbdJointKind::Distance
+                    | crate::AvbdJointKind::Rope
+                    | crate::AvbdJointKind::Spring
+                    | crate::AvbdJointKind::Wheel
+                    | crate::AvbdJointKind::Motor
+            )
+        })
     }
 
     /// Diagnostics of device and adaptive pair discovery: pass counters,
@@ -383,32 +404,95 @@ impl AvbdEngine {
     /// diagnostics. Returns the trigger overlaps for this step.
     #[cfg(feature = "gpu")]
     pub(super) fn generate_pairs_gpu_or_cpu(&mut self) -> BTreeSet<(usize, usize)> {
-        let Some(solver) = self.gpu_pair_state.solver.clone() else {
+        let Some(solver) = self.gpu_pair_state.solver.as_ref() else {
             return self.generate_pairs();
         };
         if self.gpu_pair_state.adaptive.mode != GpuPairDiscoveryMode::Device {
-            let mut state = std::mem::take(&mut self.gpu_pair_state.adaptive);
-            let choice = state.choose(|| self.adaptive_scene_choice(&solver));
-            self.gpu_pair_state.adaptive = state;
+            let choice = self.gpu_pair_state.adaptive.choose(&self.bodies);
             if choice.is_device() {
-                return self.run_device_pair_discovery(&solver, choice);
+                let requirements = self.adaptive_requirements();
+                if let Err(unavailable) = self
+                    .gpu_pair_state
+                    .adaptive
+                    .check_capabilities(requirements)
+                {
+                    return self.run_unavailable_cpu(unavailable);
+                }
             }
-            if choice == PairDiscoveryChoice::UnavailableCpu {
-                let reason = self.gpu_pair_scene_supported().err().unwrap_or(
-                    if self.bodies.len() > solver.max_bodies() as usize {
-                        GpuPairFallbackReason::CapacityExceeded
-                    } else {
-                        GpuPairFallbackReason::Dispatch
-                    },
-                );
-                return self.fallback_gpu_pairs_to_cpu(reason);
+            if self.gpu_pair_state.adaptive.action
+                != ornis_wgpu_backend::calibration::MonitorAction::None
+            {
+                return self.run_monitored_pass(choice);
             }
-            self.gpu_pair_state.stats.last_fallback_reason = None;
-            self.gpu_pair_state.stats.adaptive_cpu_steps += 1;
-            self.gpu_pair_state.record_choice(choice);
-            return self.generate_cpu_pairs_recording();
+            return self.run_adaptive_choice(choice);
         }
+        let solver = solver.clone();
         self.run_device_pair_discovery(&solver, PairDiscoveryChoice::Device)
+    }
+
+    fn run_adaptive_choice(&mut self, choice: PairDiscoveryChoice) -> BTreeSet<(usize, usize)> {
+        if choice.is_device() {
+            // run_adaptive_choice is reached for GPU only after the capability
+            // check, which already validated the current scene.
+            let result = self.gpu_pair_stage_input().and_then(|input| {
+                let solver = self
+                    .gpu_pair_state
+                    .solver
+                    .as_ref()
+                    .ok_or(GpuPairFallbackReason::NoAdapter)?;
+                solver
+                    .discover(&input)
+                    .map_err(|error| GpuPairFallbackReason::from_error(&error))
+            });
+            return match result {
+                Ok(output) => self.commit_gpu_pair_output(output, choice),
+                Err(reason) => self.fallback_gpu_pairs_to_cpu(reason),
+            };
+        }
+        self.gpu_pair_state.stats.last_fallback_reason = None;
+        self.gpu_pair_state.stats.adaptive_cpu_steps += 1;
+        self.gpu_pair_state.record_choice(choice);
+        self.generate_cpu_pairs_recording()
+    }
+
+    fn run_monitored_pass(&mut self, choice: PairDiscoveryChoice) -> BTreeSet<(usize, usize)> {
+        let before = self.gpu_pair_state.stats;
+        let probe = self.gpu_pair_state.adaptive.action
+            == ornis_wgpu_backend::calibration::MonitorAction::Probe;
+        let start = std::time::Instant::now();
+        let result = self.run_adaptive_choice(choice);
+        const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+        let ns = start.elapsed().as_secs_f64() * NANOS_PER_SECOND;
+        let success = self.gpu_pair_state.stats.last_choice != PairDiscoveryChoice::FallbackCpu;
+        if probe && success {
+            self.gpu_pair_state.stats.adaptive_switches = before.adaptive_switches;
+            self.gpu_pair_state.stats.last_choice = before.last_choice;
+        }
+        self.gpu_pair_state
+            .adaptive
+            .finish_monitoring(choice.is_device(), ns, success);
+        result
+    }
+
+    fn run_unavailable_cpu(
+        &mut self,
+        unavailable: ornis_wgpu_backend::calibration::GpuUnavailable,
+    ) -> BTreeSet<(usize, usize)> {
+        use ornis_wgpu_backend::calibration::GpuUnavailable;
+        let reason = match unavailable {
+            GpuUnavailable::NoAdapter => GpuPairFallbackReason::NoAdapter,
+            GpuUnavailable::StorageLimits => GpuPairFallbackReason::StorageLimits,
+            GpuUnavailable::UnsupportedScene => self
+                .gpu_pair_scene_supported()
+                .err()
+                .unwrap_or(GpuPairFallbackReason::CapacityExceeded),
+        };
+        let state = &mut self.gpu_pair_state;
+        state.stats.last_fallback_reason = Some(reason);
+        state.stats.unavailable_steps += 1;
+        state.stats.adaptive_cpu_steps += 1;
+        state.record_choice(PairDiscoveryChoice::UnavailableCpu);
+        self.generate_cpu_pairs_recording()
     }
 
     fn generate_cpu_pairs_recording(&mut self) -> BTreeSet<(usize, usize)> {
@@ -462,7 +546,7 @@ impl AvbdEngine {
     }
 
     #[cfg(feature = "gpu")]
-    fn fallback_gpu_pairs_to_cpu(
+    pub(crate) fn fallback_gpu_pairs_to_cpu(
         &mut self,
         reason: GpuPairFallbackReason,
     ) -> BTreeSet<(usize, usize)> {
@@ -486,21 +570,7 @@ impl AvbdEngine {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut pin_edges: Vec<(u32, u32)> = self
-            .joints
-            .iter()
-            .filter(|j| {
-                matches!(
-                    j.kind,
-                    crate::AvbdJointKind::Ball
-                        | crate::AvbdJointKind::Revolute
-                        | crate::AvbdJointKind::Prismatic
-                        | crate::AvbdJointKind::Distance
-                        | crate::AvbdJointKind::Rope
-                        | crate::AvbdJointKind::Spring
-                        | crate::AvbdJointKind::Wheel
-                        | crate::AvbdJointKind::Motor
-                )
-            })
+            .gpu_pin_joints()
             .map(|j| (j.a.min(j.b) as u32, j.a.max(j.b) as u32))
             .collect();
         pin_edges.sort_unstable();

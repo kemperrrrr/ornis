@@ -1,29 +1,145 @@
 //! Persistent calibration entries in the user's profiler configuration.
 //!
-//! Additional entries live under the `calibrations` field of
+//! Additional entries live under the calibrations field of
 //! profiler_config.json. Legacy top-level fields and unknown fields are preserved.
+//! Writes are serialized across processes by a lock file and committed by an
+//! atomic rename. Corrupt files are backed up before they are replaced.
 
 use super::{Calibration, CalibrationKey};
 use serde_json::{Map, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 const FIELD: &str = "calibrations";
 static FILE_LOCK: Mutex<()> = Mutex::new(());
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn lock() -> MutexGuard<'static, ()> {
-    FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) struct CacheGuard {
+    #[cfg(not(target_arch = "wasm32"))]
+    file: Option<std::fs::File>,
+    _local: MutexGuard<'static, ()>,
 }
 
-pub(crate) fn read_object(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| match v {
-            Value::Object(map) => Some(map),
-            _ => None,
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn unique(path: &Path, kind: &str) -> PathBuf {
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(target_arch = "wasm32"))]
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(target_arch = "wasm32")]
+    let stamp = 0;
+    #[cfg(not(target_arch = "wasm32"))]
+    let pid = std::process::id();
+    #[cfg(target_arch = "wasm32")]
+    let pid = 0;
+    suffixed(path, &format!(".{pid}.{stamp}.{seq}.{kind}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn process_lock(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(suffixed(path, ".lock"))
+        .map_err(|e| e.to_string())?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+pub(crate) fn lock(path: &Path) -> Result<CacheGuard, String> {
+    let local = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let file = process_lock(path)?;
+        Ok(CacheGuard {
+            file: Some(file),
+            _local: local,
         })
-        .unwrap_or_default()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        Ok(CacheGuard { _local: local })
+    }
+}
+
+impl Drop for CacheGuard {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
+enum ReadState {
+    Object(Map<String, Value>),
+    Corrupt(String),
+}
+
+fn parse(path: &Path) -> Result<ReadState, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadState::Object(Map::new()));
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(map)) => Ok(ReadState::Object(map)),
+        Ok(_) => Ok(ReadState::Corrupt("root is not a JSON object".to_owned())),
+        Err(e) => Ok(ReadState::Corrupt(e.to_string())),
+    }
+}
+
+fn warn(message: std::fmt::Arguments<'_>) {
+    eprintln!("ornis: {message}");
+}
+
+fn backup(path: &Path, reason: &str) -> Result<(), String> {
+    let target = unique(path, "corrupt");
+    match std::fs::copy(path, &target) {
+        Ok(_) => {
+            warn(format_args!(
+                "invalid profiler configuration {} ({reason}); backed up to {}",
+                path.display(),
+                target.display()
+            ));
+            Ok(())
+        }
+        Err(e) => {
+            let message = format!(
+                "invalid profiler configuration {} ({reason}); backup failed, refusing to write: {e}",
+                path.display()
+            );
+            warn(format_args!("{message}"));
+            Err(message)
+        }
+    }
+}
+
+/// Read for a write transaction. Corrupt content is preserved in a backup.
+pub(crate) fn read_for_write(path: &Path) -> Result<Map<String, Value>, String> {
+    match parse(path)? {
+        ReadState::Object(map) => Ok(map),
+        ReadState::Corrupt(reason) => {
+            backup(path, &reason)?;
+            Ok(Map::new())
+        }
+    }
 }
 
 pub(crate) fn write_object(path: &Path, object: &Map<String, Value>) -> Result<(), String> {
@@ -31,27 +147,64 @@ pub(crate) fn write_object(path: &Path, object: &Map<String, Value>) -> Result<(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_vec_pretty(object).map_err(|e| e.to_string())?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    let tmp = unique(path, "tmp");
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(&json).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    }
+    result
+}
+
+fn raw_entries(object: &Map<String, Value>) -> Result<Vec<Value>, String> {
+    match object.get(FIELD) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(items.clone()),
+        Some(_) => Err("calibrations field is not an array".to_owned()),
+    }
+}
+
+fn decode(item: &Value, index: usize) -> Option<Calibration> {
+    match serde_json::from_value::<Calibration>(item.clone()) {
+        Ok(entry) => Some(entry),
+        Err(e) => {
+            warn(format_args!(
+                "unreadable calibration entry {index}; preserving it: {e}"
+            ));
+            None
+        }
+    }
 }
 
 fn entries(object: &Map<String, Value>) -> Vec<Calibration> {
-    object
-        .get(FIELD)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| serde_json::from_value(item.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    match raw_entries(object) {
+        Ok(items) => items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| decode(item, i))
+            .collect(),
+        Err(e) => {
+            warn(format_args!("{e}"));
+            Vec::new()
+        }
+    }
+}
+
+fn remove_matching(items: &mut Vec<Value>, remove: impl Fn(&Calibration) -> bool) {
+    let mut index = 0;
+    items.retain(|item| {
+        let keep = decode(item, index).is_none_or(|entry| !remove(&entry));
+        index += 1;
+        keep
+    });
 }
 
 /// Calibration cache backed by one JSON configuration file.
@@ -76,39 +229,86 @@ impl CalibrationCache {
         &self.path
     }
 
-    /// Load only an exact key match. Missing or corrupt data is a cache miss.
+    /// Load only an exact key match. Missing or corrupt data and results
+    /// marked for recalibration are cache misses. Atomic writes make a read
+    /// consistent even when the directory is read-only.
     pub fn load(&self, key: &CalibrationKey) -> Option<Calibration> {
-        let _guard = lock();
-        entries(&read_object(&self.path))
+        let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let object = match parse(&self.path) {
+            Ok(ReadState::Object(map)) => map,
+            Ok(ReadState::Corrupt(reason)) => {
+                warn(format_args!(
+                    "invalid profiler configuration {}: {reason}",
+                    self.path.display()
+                ));
+                return None;
+            }
+            Err(e) => {
+                warn(format_args!("{e}"));
+                return None;
+            }
+        };
+        entries(&object)
             .into_iter()
             .find(|entry| &entry.key == key)
+            .filter(|entry| !entry.metadata.needs_recalibration)
+    }
+
+    fn update(
+        &self,
+        change: impl FnOnce(&mut Vec<Value>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _guard = lock(&self.path)?;
+        let mut object = read_for_write(&self.path)?;
+        let mut all = match raw_entries(&object) {
+            Ok(all) => all,
+            Err(e) => {
+                backup(&self.path, &e)?;
+                Vec::new()
+            }
+        };
+        change(&mut all)?;
+        object.insert(FIELD.to_owned(), Value::Array(all));
+        write_object(&self.path, &object)
     }
 
     /// Store a calibration, replacing the entry with the same key and
     /// removing entries of older versions of the same subsystem.
+    /// An unstable result is stored with a recalibration mark and is not
+    /// reused by the next load.
     pub fn store(&self, calibration: &Calibration) -> Result<(), String> {
-        let _guard = lock();
-        let mut object = read_object(&self.path);
-        let mut all = entries(&object);
-        all.retain(|entry| {
-            entry.key != calibration.key
-                && (entry.key.subsystem != calibration.key.subsystem
-                    || entry.key.version == calibration.key.version)
-        });
-        all.push(calibration.clone());
-        let value = serde_json::to_value(all).map_err(|e| e.to_string())?;
-        object.insert(FIELD.to_owned(), value);
-        write_object(&self.path, &object)
+        let value = serde_json::to_value(calibration).map_err(|e| e.to_string())?;
+        self.update(|all| {
+            remove_matching(all, |entry| {
+                entry.key == calibration.key
+                    || (entry.key.subsystem == calibration.key.subsystem
+                        && entry.key.version != calibration.key.version)
+            });
+            all.push(value);
+            Ok(())
+        })
+    }
+
+    /// Mark an exact cached result for recalibration without deleting it.
+    pub fn mark_for_recalibration(&self, key: &CalibrationKey) -> Result<(), String> {
+        self.update(|all| {
+            for item in all.iter_mut() {
+                if let Some(mut entry) = serde_json::from_value::<Calibration>(item.clone()).ok()
+                    && &entry.key == key
+                {
+                    entry.metadata.needs_recalibration = true;
+                    *item = serde_json::to_value(entry).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Remove the entry for an exact key.
     pub fn invalidate(&self, key: &CalibrationKey) -> Result<(), String> {
-        let _guard = lock();
-        let mut object = read_object(&self.path);
-        let mut all = entries(&object);
-        all.retain(|entry| &entry.key != key);
-        let value = serde_json::to_value(all).map_err(|e| e.to_string())?;
-        object.insert(FIELD.to_owned(), value);
-        write_object(&self.path, &object)
+        self.update(|all| {
+            remove_matching(all, |entry| &entry.key == key);
+            Ok(())
+        })
     }
 }

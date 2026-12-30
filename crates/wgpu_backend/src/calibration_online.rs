@@ -1,0 +1,166 @@
+//! Low-frequency monitoring of the execution path selected by calibration.
+//!
+//! Most passes only increment a counter. Periodically one pass measures the
+//! selected path, and the following pass runs the alternative as a probe.
+
+/// Passes between comparisons.
+const PERIOD: u32 = 64;
+const SELECTED_PHASE: u32 = 62;
+const PROBE_PHASE: u32 = 63;
+/// Consecutive losing comparisons required before a correction.
+const LOSSES_TO_CORRECT: u32 = 3;
+/// The alternative must save at least this fraction of the selected time.
+const LOSS_MARGIN: f64 = 0.10;
+/// Two passes are comparable if their workloads differ by no more than this.
+const WORKLOAD_TOLERANCE: f64 = 0.20;
+/// Minimum number of passes between corrections.
+const COOLDOWN: u32 = 256;
+
+/// Action requested for the current pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonitorAction {
+    /// Normal pass without timing.
+    #[default]
+    None,
+    /// Time the selected path.
+    Measure,
+    /// Run and time the alternative path, if the device supports it.
+    Probe,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Observed {
+    ns: f64,
+    workload: u64,
+    on_gpu: bool,
+    class: &'static str,
+}
+
+/// Comparison recorded by the monitor.
+#[derive(Clone, Copy, Debug)]
+pub struct MonitorPass {
+    /// Workload of the pass.
+    pub workload: u64,
+    /// Workload class.
+    pub class: &'static str,
+    /// Whether this pass used GPU.
+    pub on_gpu: bool,
+    /// Elapsed time in nanoseconds.
+    pub ns: f64,
+}
+
+/// Cheap sampler and detector of sustained losses.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CalibrationMonitor {
+    counter: u32,
+    cooldown: u32,
+    losses: u32,
+    selected: Option<Observed>,
+}
+
+impl CalibrationMonitor {
+    /// Advance by one pass and return what to do.
+    #[inline]
+    pub fn tick(&mut self) -> MonitorAction {
+        self.counter = (self.counter + 1) % PERIOD;
+        self.cooldown = self.cooldown.saturating_sub(1);
+        match self.counter {
+            SELECTED_PHASE => MonitorAction::Measure,
+            PROBE_PHASE if self.selected.is_some() => MonitorAction::Probe,
+            _ => MonitorAction::None,
+        }
+    }
+
+    /// Forget observations, for example after changing thread count.
+    pub fn reset(&mut self) {
+        self.selected = None;
+        self.losses = 0;
+    }
+
+    /// Record a monitored pass. Returns true when the selected path has lost
+    /// consistently and calibration should be checked again.
+    pub fn record(&mut self, action: MonitorAction, pass: MonitorPass) -> bool {
+        let observed = Observed {
+            ns: pass.ns,
+            workload: pass.workload,
+            on_gpu: pass.on_gpu,
+            class: pass.class,
+        };
+        match action {
+            MonitorAction::None => false,
+            MonitorAction::Measure => {
+                self.selected = Some(observed);
+                false
+            }
+            MonitorAction::Probe => {
+                let Some(previous) = self.selected.take() else {
+                    return false;
+                };
+                self.compare(previous, observed)
+            }
+        }
+    }
+
+    fn compare(&mut self, selected: Observed, probe: Observed) -> bool {
+        let max = selected.workload.max(probe.workload).max(1) as f64;
+        let difference = selected.workload.abs_diff(probe.workload) as f64;
+        if selected.class != probe.class
+            || selected.on_gpu == probe.on_gpu
+            || difference > max * WORKLOAD_TOLERANCE
+        {
+            self.losses = 0;
+            return false;
+        }
+        if probe.ns < selected.ns * (1.0 - LOSS_MARGIN) {
+            self.losses += 1;
+        } else {
+            self.losses = 0;
+        }
+        let correct = self.losses >= LOSSES_TO_CORRECT && self.cooldown == 0;
+        if correct {
+            self.losses = 0;
+            self.cooldown = COOLDOWN;
+        }
+        correct
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pass(ns: f64, on_gpu: bool) -> MonitorPass {
+        MonitorPass {
+            workload: 1000,
+            class: "work",
+            on_gpu,
+            ns,
+        }
+    }
+
+    fn cycle(m: &mut CalibrationMonitor, selected: f64, probe: f64) -> bool {
+        let mut corrected = false;
+        for _ in 0..PERIOD {
+            let action = m.tick();
+            let value = match action {
+                MonitorAction::Measure => pass(selected, false),
+                MonitorAction::Probe => pass(probe, true),
+                MonitorAction::None => continue,
+            };
+            corrected |= m.record(action, value);
+        }
+        corrected
+    }
+
+    #[test]
+    fn sustained_loss_triggers_correction_but_noise_does_not() {
+        let mut m = CalibrationMonitor::default();
+        assert!(!cycle(&mut m, 100.0, 95.0));
+        assert!(!cycle(&mut m, 100.0, 60.0));
+        assert!(!cycle(&mut m, 100.0, 120.0));
+        assert!(!cycle(&mut m, 100.0, 60.0));
+        assert!(!cycle(&mut m, 100.0, 60.0));
+        assert!(cycle(&mut m, 100.0, 60.0));
+        assert!(!cycle(&mut m, 100.0, 60.0));
+    }
+}

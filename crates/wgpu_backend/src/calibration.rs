@@ -33,6 +33,12 @@ pub mod cache;
 mod runtime;
 #[path = "calibration_select.rs"]
 mod select;
+#[path = "calibration_stats.rs"]
+mod stats;
+pub use stats::{CalibrationSpread, CalibrationWinner};
+#[path = "calibration_online.rs"]
+mod online;
+pub use online::{CalibrationMonitor, MonitorAction, MonitorPass};
 pub use select::*;
 #[cfg(test)]
 #[path = "calibration_tests.rs"]
@@ -83,7 +89,9 @@ impl CalibrationAdapter {
 pub struct CalibrationKey {
     /// Subsystem name, for example physics.pair_discovery.
     pub subsystem: String,
-    /// Explicit subsystem calibration version; increment when CPU or GPU code changes speed.
+    /// Manually incremented subsystem calibration version. Increment it whenever
+    /// a change to CPU or GPU code, calibration scenes or selection logic
+    /// changes their relative performance.
     pub version: u32,
     /// Graphics adapter.
     pub adapter: CalibrationAdapter,
@@ -95,6 +103,9 @@ pub struct CalibrationKey {
     pub rayon_threads: usize,
     /// Whether the engine was built with debug assertions.
     pub debug_build: bool,
+    /// Build profile and optimization level of the backend.
+    #[serde(default)]
+    pub build_profile: String,
 }
 
 impl CalibrationKey {
@@ -113,6 +124,7 @@ impl CalibrationKey {
             logical_cpus: std::thread::available_parallelism().map_or(1, usize::from),
             rayon_threads: rayon_threads.max(1),
             debug_build: cfg!(debug_assertions),
+            build_profile: env!("ORNIS_CALIBRATION_BUILD_PROFILE").to_owned(),
         }
     }
 }
@@ -187,6 +199,9 @@ pub trait CalibrationBenchmark: Send + Sync {
     /// Prepare a workload outside the timed region.
     fn prepare(&self, class: &str, size: usize) -> Result<Box<dyn CalibrationKernel>, String>;
 
+    /// Release resources retained between workloads after a calibration.
+    fn finish(&self) {}
+
     /// Run the calibration job in the CPU execution context whose thread
     /// count was requested. Subsystems with parallel CPU code override this
     /// to enter the corresponding worker pool.
@@ -212,13 +227,33 @@ pub struct CalibrationSample {
     pub cpu_ns: f64,
     /// Median GPU time in nanoseconds.
     pub gpu_ns: f64,
+    /// Spread of the measured timings.
+    #[serde(default)]
+    pub spread: Option<CalibrationSpread>,
 }
 
 impl CalibrationSample {
+    /// Statistical winner. A tie conservatively prefers CPU.
+    pub fn winner(&self) -> CalibrationWinner {
+        stats::compare(self.cpu_ns, self.gpu_ns, self.spread)
+    }
+
     fn gpu_faster(&self) -> bool {
-        self.gpu_ns < self.cpu_ns
+        self.winner() == CalibrationWinner::Gpu
+    }
+
+    /// Whether timing noise makes this sample unsuitable for persistent reuse.
+    pub fn is_unstable(&self) -> bool {
+        self.spread.is_some_and(|s| {
+            let noisy_cpu = s.cpu_iqr_ns > self.cpu_ns.max(1.0) * MAX_RELATIVE_IQR;
+            let noisy_gpu = s.gpu_iqr_ns > self.gpu_ns.max(1.0) * MAX_RELATIVE_IQR;
+            (noisy_cpu || noisy_gpu) && self.winner() == CalibrationWinner::Tie
+                || noisy_cpu && noisy_gpu
+        })
     }
 }
+
+const MAX_RELATIVE_IQR: f64 = 0.25;
 
 /// Hysteresis thresholds derived from measurements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +273,15 @@ pub struct ClassCalibration {
     pub band: Option<CalibrationBand>,
 }
 
+/// Persistence metadata and elapsed time of a calibration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationMetadata {
+    /// Duration of the measurement, in nanoseconds.
+    pub duration_ns: u64,
+    /// The result is usable for this process but must be measured again later.
+    pub needs_recalibration: bool,
+}
+
 /// Persisted calibration of one subsystem.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Calibration {
@@ -245,6 +289,9 @@ pub struct Calibration {
     pub key: CalibrationKey,
     /// Results by workload class.
     pub classes: BTreeMap<String, ClassCalibration>,
+    /// Measurement duration and cache validity.
+    #[serde(default)]
+    pub metadata: CalibrationMetadata,
 }
 
 const BAND_PARTS: f64 = 3.0;

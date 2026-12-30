@@ -119,12 +119,13 @@ fn check_fallback_resets_hysteresis() {
     scene.cpu.generate_pairs();
     scene.auto.generate_pairs_gpu_or_cpu();
     let stats = scene.auto.gpu_pair_stats();
-    assert_eq!(stats.last_choice, C::FallbackCpu);
+    // The device was not tried: this is an unavailable path, not a fallback.
+    assert_eq!(stats.last_choice, C::UnavailableCpu);
     assert_eq!(
         stats.last_fallback_reason,
         Some(GpuPairFallbackReason::UnsupportedShape)
     );
-    assert_eq!(stats.fallback_steps, 1);
+    assert_eq!((stats.fallback_steps, stats.unavailable_steps), (0, 1));
     let pairs = stats.last_adaptive_pairs;
     assert!((1_392..1_938).contains(&pairs), "{pairs}");
     assert!(
@@ -136,6 +137,12 @@ fn check_fallback_resets_hysteresis() {
     scene.cpu.bodies[0].shape = original;
     scene.pass(C::DeferredCpu, "hysteresis after fallback");
     scene.pass(C::HysteresisCpu, "still hysteresis");
+    assert_eq!(scene.auto.gpu_pair_stats().fallback_steps, 0);
+    scene
+        .auto
+        .fallback_gpu_pairs_to_cpu(GpuPairFallbackReason::Dispatch);
+    assert_eq!(scene.auto.gpu_pair_stats().last_choice, C::FallbackCpu);
+    scene.pass(C::DeferredCpu, "actual device failure");
     assert_eq!(scene.auto.gpu_pair_stats().fallback_steps, 1);
 
     scene.prefix(scene.positions.len());
