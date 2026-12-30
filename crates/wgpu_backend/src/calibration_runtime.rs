@@ -1,15 +1,12 @@
 use super::BTreeMap;
 use super::cache::CalibrationCache;
 use super::{
-    Calibration, CalibrationAdapter, CalibrationBenchmark, CalibrationKernel, CalibrationKey,
-    CalibrationSample, CalibrationWork, ClassCalibration,
+    Calibration, CalibrationAdapter, CalibrationBenchmark, CalibrationKey, CalibrationMetadata,
+    CalibrationSample, ClassCalibration,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-const TIMED_ITERATIONS: usize = 3;
-const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 
 /// State of a background calibration.
 #[derive(Clone, Debug)]
@@ -25,6 +22,7 @@ pub enum CalibrationStatus {
 #[derive(Debug)]
 struct Shared {
     status: Mutex<CalibrationStatus>,
+    completed: OnceLock<CalibrationStatus>,
     changed: Condvar,
 }
 
@@ -39,18 +37,32 @@ impl CalibrationHandle {
         Self {
             shared: Arc::new(Shared {
                 status: Mutex::new(CalibrationStatus::Pending),
+                completed: OnceLock::new(),
                 changed: Condvar::new(),
             }),
         }
     }
 
-    /// Return the current status without waiting for calibration.
+    /// Return the current status without waiting or locking.
     pub fn status(&self) -> CalibrationStatus {
-        match self.shared.status.try_lock() {
-            Ok(status) => status.clone(),
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().clone(),
-            Err(std::sync::TryLockError::WouldBlock) => CalibrationStatus::Pending,
+        self.shared
+            .completed
+            .get()
+            .cloned()
+            .unwrap_or(CalibrationStatus::Pending)
+    }
+
+    /// Completed calibration, without cloning or locking.
+    pub fn completed(&self) -> Option<&Arc<Calibration>> {
+        match self.shared.completed.get() {
+            Some(CalibrationStatus::Ready(c)) => Some(c),
+            _ => None,
         }
+    }
+
+    /// Whether this calibration attempt has finished.
+    pub fn is_finished(&self) -> bool {
+        self.shared.completed.get().is_some()
     }
 
     /// Wait for completion, for command-line tools and tests only.
@@ -66,7 +78,9 @@ impl CalibrationHandle {
     }
 
     fn finish(&self, status: CalibrationStatus) {
-        *self.shared.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+        let mut current = self.shared.status.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.shared.completed.set(status.clone());
+        *current = status;
         self.shared.changed.notify_all();
     }
 }
@@ -115,6 +129,7 @@ impl CalibrationManager {
             benchmark,
             adapter,
             local: Arc::new(Mutex::new(BTreeMap::new())),
+            generation: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
 
@@ -131,6 +146,7 @@ pub struct CalibratedSubsystem {
     benchmark: Arc<dyn CalibrationBenchmark>,
     adapter: CalibrationAdapter,
     local: Arc<Mutex<BTreeMap<usize, CalibrationHandle>>>,
+    generation: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl std::fmt::Debug for CalibratedSubsystem {
@@ -182,7 +198,14 @@ impl CalibratedSubsystem {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(threads, handle.clone());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         handle
+    }
+
+    /// Changes whenever this subsystem starts a recalibration.
+    pub fn generation(&self) -> u32 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn start(&self, threads: usize, recalibrate: bool) -> CalibrationHandle {
@@ -252,63 +275,65 @@ impl Job {
         {
             return Ok(cached);
         }
+        if self.recalibrate {
+            report_cache(self.cache.mark_for_recalibration(&key));
+        }
+        let start = Instant::now();
         let mut classes = BTreeMap::new();
         let benchmark = self.benchmark.as_ref();
         let mut measure = || {
-            for &class in benchmark.classes() {
-                let mut samples = Vec::new();
-                for &size in benchmark.sizes() {
+            // Measure the same size of different classes one after another,
+            // allowing a subsystem to reuse resources of that size.
+            for &size in benchmark.sizes() {
+                for &class in benchmark.classes() {
                     let mut kernel = benchmark.prepare(class, size)?;
-                    samples.push(measure_kernel(kernel.as_mut(), size)?);
+                    let sample = measure_kernel(kernel.as_mut(), size)?;
+                    classes
+                        .entry(class.to_owned())
+                        .or_insert_with(Vec::new)
+                        .push(sample);
                 }
-                classes.insert(class.to_owned(), ClassCalibration::from_samples(samples));
             }
+            benchmark.finish();
             Ok(())
         };
         benchmark.run_with_threads(self.threads, &mut measure)?;
-        let calibration = Calibration { key, classes };
+        let duration_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        let classes: BTreeMap<String, ClassCalibration> = classes
+            .into_iter()
+            .map(|(name, samples)| (name, ClassCalibration::from_samples(samples)))
+            .collect();
+        let needs_recalibration = classes
+            .values()
+            .flat_map(|c| &c.samples)
+            .any(CalibrationSample::is_unstable);
+        if needs_recalibration {
+            eprintln!(
+                "ornis: unstable calibration for {}; result will be measured again on next load",
+                key.subsystem
+            );
+        }
+        let calibration = Calibration {
+            key,
+            classes,
+            metadata: CalibrationMetadata {
+                duration_ns,
+                needs_recalibration,
+            },
+        };
         // A read-only user directory must not disable an otherwise valid
         // in-memory calibration.
-        let _ = self.cache.store(&calibration);
+        report_cache(self.cache.store(&calibration));
         Ok(calibration)
     }
 }
 
-fn measure_kernel(
-    kernel: &mut dyn CalibrationKernel,
-    size: usize,
-) -> Result<CalibrationSample, String> {
-    kernel.run_cpu()?;
-    kernel.run_gpu()?;
-    let mut cpu = Vec::with_capacity(TIMED_ITERATIONS);
-    let mut gpu = Vec::with_capacity(TIMED_ITERATIONS);
-    let mut work = CalibrationWork::default();
-    for iteration in 0..TIMED_ITERATIONS {
-        if iteration % 2 == 0 {
-            work = timed(&mut cpu, || kernel.run_cpu())?;
-            timed(&mut gpu, || kernel.run_gpu())?;
-        } else {
-            timed(&mut gpu, || kernel.run_gpu())?;
-            work = timed(&mut cpu, || kernel.run_cpu())?;
-        }
+fn report_cache(result: Result<(), String>) {
+    if let Err(error) = result {
+        eprintln!("ornis: calibration cache: {error}");
     }
-    cpu.sort_by(f64::total_cmp);
-    gpu.sort_by(f64::total_cmp);
-    Ok(CalibrationSample {
-        size,
-        workload: work.units,
-        items: work.items,
-        cpu_ns: cpu[TIMED_ITERATIONS / 2],
-        gpu_ns: gpu[TIMED_ITERATIONS / 2],
-    })
 }
 
-fn timed(
-    times: &mut Vec<f64>,
-    run: impl FnOnce() -> Result<CalibrationWork, String>,
-) -> Result<CalibrationWork, String> {
-    let start = Instant::now();
-    let work = run()?;
-    times.push(start.elapsed().as_secs_f64() * NANOS_PER_SECOND);
-    Ok(work)
-}
+#[path = "calibration_measure.rs"]
+mod measure;
+use measure::measure_kernel;

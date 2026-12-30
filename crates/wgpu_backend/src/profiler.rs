@@ -85,10 +85,15 @@ impl AutoProfiler {
 
         let cfg = Self::calibrate(device, queue);
         if let Ok(serde_json::Value::Object(legacy)) = serde_json::to_value(&cfg) {
-            let _guard = crate::calibration::cache::lock();
-            let mut object = crate::calibration::cache::read_object(&path);
-            object.extend(legacy);
-            let _ = crate::calibration::cache::write_object(&path, &object);
+            let result = (|| {
+                let _guard = crate::calibration::cache::lock(&path)?;
+                let mut object = crate::calibration::cache::read_for_write(&path)?;
+                object.extend(legacy);
+                crate::calibration::cache::write_object(&path, &object)
+            })();
+            if let Err(error) = result {
+                eprintln!("ornis: cannot save profiler configuration: {error}");
+            }
         }
         cfg
     }

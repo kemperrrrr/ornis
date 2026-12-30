@@ -10,6 +10,7 @@ fn sample(workload: u64, gpu_faster: bool) -> CalibrationSample {
         items: workload,
         cpu_ns: if gpu_faster { 20.0 } else { 10.0 },
         gpu_ns: if gpu_faster { 10.0 } else { 20.0 },
+        ..Default::default()
     }
 }
 
@@ -22,6 +23,7 @@ fn key() -> CalibrationKey {
         logical_cpus: 8,
         rayon_threads: 1,
         debug_build: false,
+        build_profile: String::new(),
     }
 }
 
@@ -38,6 +40,7 @@ fn calibration() -> Calibration {
         )]
         .into_iter()
         .collect(),
+        metadata: Default::default(),
     }
 }
 
@@ -212,8 +215,14 @@ impl TempCache {
 impl Drop for TempCache {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        for path in persistence::related(&self.0) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
+
+#[path = "calibration_persistence_tests.rs"]
+mod persistence;
 
 #[test]
 fn cache_requires_every_key_component_to_match() {
@@ -290,6 +299,11 @@ struct FakeKernel {
 
 impl CalibrationKernel for FakeKernel {
     fn run_cpu(&mut self) -> Result<CalibrationWork, String> {
+        // Long enough that timer resolution does not make the cache test flaky.
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_micros(40) {
+            std::hint::spin_loop();
+        }
         Ok(CalibrationWork {
             units: self.size as u64,
             items: self.size as u64,

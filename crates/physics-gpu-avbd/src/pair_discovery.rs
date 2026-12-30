@@ -181,15 +181,39 @@ impl GpuPairDiscovery {
     }
 
     /// Storage-buffer requirements of this dispatcher: number of buffers per
-    /// shader stage and the largest allocated buffer in bytes.
+    /// shader stage and the largest storage buffer the dispatcher binds.
+    ///
+    /// The main storage buffers have fixed sizes and are bound completely on
+    /// every dispatch, regardless of the number of bodies in the current
+    /// scene. The readback buffer is not a storage buffer and is limited by
+    /// max_buffer_size during construction.
+    // qual:api
     pub fn storage_requirements(&self) -> (u32, u64) {
+        self.storage_requirements_for_pins(0)
+    }
+
+    /// Storage requirements including the pin-edge buffer needed by the
+    /// current scene. This buffer grows to a power of two when a scene has
+    /// more pin edges than initially allocated.
+    pub fn storage_requirements_for_pins(&self, pin_count: usize) -> (u32, u64) {
         let l = &self.layout;
+        let pins = if pin_count > l.max_bodies as usize {
+            u64::try_from(pin_count)
+                .ok()
+                .and_then(u64::checked_next_power_of_two)
+                .unwrap_or(u64::MAX)
+        } else {
+            u64::from(l.max_bodies)
+        };
+        let pin_bytes = pins
+            .saturating_mul(PIN_EDGE_WORDS as u64)
+            .saturating_mul(WORD_BYTES);
         let largest = [
             l.ro_total,
             l.rw_total,
             l.occupancy_bytes,
             l.grid_bytes,
-            l.readback_bytes,
+            pin_bytes,
         ]
         .into_iter()
         .max()

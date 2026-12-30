@@ -6,14 +6,13 @@ use glam::{Quat, Vec3};
 use ornis_physics_core::body::RigidBody;
 use ornis_physics_core::engine::PhysicsEngine;
 use ornis_physics_gpu_avbd::GpuPairDiscovery;
-use ornis_wgpu_backend::calibration::{
-    Calibration, CalibrationBenchmark, CalibrationKernel, CalibrationWork,
-};
+use ornis_wgpu_backend::calibration::{CalibrationBenchmark, CalibrationKernel, CalibrationWork};
 
 use crate::AvbdEngine;
 
 /// Increment when changes to CPU or GPU pair discovery affect their speed.
-pub const PAIR_DISCOVERY_CALIBRATION_VERSION: u32 = 1;
+/// This version is incremented manually, not derived automatically.
+pub const PAIR_DISCOVERY_CALIBRATION_VERSION: u32 = 2;
 
 pub(super) const SPHERES: &str = "spheres";
 pub(super) const MIXED: &str = "mixed";
@@ -26,12 +25,38 @@ const PAIRS_PER_BODY_CAPACITY: usize = 10;
 
 pub(super) struct PairBenchmark {
     pub(super) solver: Arc<GpuPairDiscovery>,
+    reusable: std::sync::Mutex<Vec<(usize, Arc<GpuPairDiscovery>)>>,
+}
+
+impl PairBenchmark {
+    pub(super) fn new(solver: Arc<GpuPairDiscovery>) -> Self {
+        Self {
+            solver,
+            reusable: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn solver_for(&self, size: usize) -> Result<Arc<GpuPairDiscovery>, String> {
+        let mut cached = self.reusable.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, solver)) = cached.iter().find(|(n, _)| *n == size) {
+            return Ok(solver.clone());
+        }
+        // Keep only the current size to bound GPU memory.
+        cached.clear();
+        let (device, queue) = self.solver.device_and_queue();
+        let solver = Arc::new(
+            GpuPairDiscovery::new(device, queue, size + 1, size * PAIRS_PER_BODY_CAPACITY)
+                .map_err(|e| e.to_string())?,
+        );
+        cached.push((size, solver.clone()));
+        Ok(solver)
+    }
 }
 
 struct PairKernel {
     cpu: AvbdEngine,
     gpu: AvbdEngine,
-    solver: GpuPairDiscovery,
+    solver: Arc<GpuPairDiscovery>,
 }
 
 impl CalibrationBenchmark for PairBenchmark {
@@ -59,10 +84,15 @@ impl CalibrationBenchmark for PairBenchmark {
             .ok_or_else(|| format!("unknown calibration size {size}"))?;
         let cpu = build_scene(class, size, side);
         let gpu = cpu.clone();
-        let (device, queue) = self.solver.device_and_queue();
-        let solver = GpuPairDiscovery::new(device, queue, size + 1, size * PAIRS_PER_BODY_CAPACITY)
-            .map_err(|e| e.to_string())?;
+        let solver = self.solver_for(size)?;
         Ok(Box::new(PairKernel { cpu, gpu, solver }))
+    }
+
+    fn finish(&self) {
+        self.reusable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn run_with_threads(
@@ -136,47 +166,4 @@ impl CalibrationKernel for PairKernel {
             items: self.gpu.bodies.len() as u64,
         })
     }
-}
-
-/// Select the measured workload class from shape type and pairs per body.
-/// The density boundary is derived from the calibration measurements.
-pub(super) fn workload_class(
-    calibration: &Calibration,
-    pairs: u64,
-    bodies: u64,
-    mixed: bool,
-    on_gpu: bool,
-) -> &'static str {
-    let (dense, sparse) = if mixed {
-        (MIXED, SPARSE_MIXED)
-    } else {
-        (SPHERES, SPARSE)
-    };
-    let density = pairs as f64 / bodies.max(1) as f64;
-    let dense_density = calibration
-        .classes
-        .get(dense)
-        .and_then(|c| c.median_density());
-    let sparse_density = calibration
-        .classes
-        .get(sparse)
-        .and_then(|c| c.median_density());
-    let (Some(high), Some(low)) = (dense_density, sparse_density) else {
-        return dense;
-    };
-    if low <= 0.0 || high <= low {
-        return dense;
-    }
-    const SCALE: f64 = 10_000.0;
-    let band = ornis_wgpu_backend::calibration::logarithmic_band(
-        (low * SCALE).round() as u64,
-        (high * SCALE).round() as u64,
-    );
-    let scaled = (density * SCALE).round() as u64;
-    let is_dense = if on_gpu {
-        scaled >= band.to_cpu
-    } else {
-        scaled >= band.to_gpu
-    };
-    if is_dense { dense } else { sparse }
 }
