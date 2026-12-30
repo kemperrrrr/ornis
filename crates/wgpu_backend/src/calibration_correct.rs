@@ -23,7 +23,13 @@ pub struct OnlineCorrection {
     pub cpu_ns: f64,
     /// Observed GPU time in nanoseconds.
     pub gpu_ns: f64,
+    /// Consecutive supporting comparisons (CPU, GPU) in nanoseconds.
+    /// A single observation never clears the recalibration flag.
+    pub evidence: Vec<(f64, f64)>,
 }
+
+/// Number of consistent observations required to clear uncertainty.
+const SUSTAINED_OBSERVATIONS: usize = 3;
 
 impl OnlineCorrection {
     /// Update the affected class and size. Returns false if the limit of
@@ -32,18 +38,43 @@ impl OnlineCorrection {
         if calibration.metadata.online_corrections >= MAX_ONLINE_CORRECTIONS {
             return false;
         }
+        let was_uncertain = unstable(calibration);
         let Some(class) = calibration.classes.get_mut(&self.class) else {
             return false;
         };
         class.band = self.band(class);
-        self.update_sample(class);
+        let sustained = self.sustained();
+        self.update_sample(class, sustained.is_some(), sustained.as_ref());
         calibration.metadata.online_corrections += 1;
-        calibration.metadata.needs_recalibration = calibration
-            .classes
-            .values()
-            .flat_map(|c| &c.samples)
-            .any(CalibrationSample::is_unstable);
+        if sustained.is_some() && was_uncertain && !unstable(calibration) {
+            calibration.metadata.needs_recalibration = false;
+        }
         true
+    }
+
+    fn observations(&self) -> (Vec<f64>, Vec<f64>) {
+        self.evidence.iter().copied().unzip()
+    }
+
+    /// Statistics of a sustained correction that consistently confirms the
+    /// chosen path. None for a single or inconsistent observation.
+    fn sustained(&self) -> Option<CalibrationSpread> {
+        if self.evidence.len() < SUSTAINED_OBSERVATIONS {
+            return None;
+        }
+        let (cpu, gpu) = self.observations();
+        let spread = CalibrationSpread::from_timings(&cpu, &gpu);
+        let expected = if self.on_gpu {
+            super::CalibrationWinner::Gpu
+        } else {
+            super::CalibrationWinner::Cpu
+        };
+        (super::stats::compare(
+            super::stats::median(&cpu),
+            super::stats::median(&gpu),
+            Some(spread),
+        ) == expected)
+            .then_some(spread)
     }
 
     fn band(&self, class: &ClassCalibration) -> Option<CalibrationBand> {
@@ -76,14 +107,29 @@ impl OnlineCorrection {
         }
     }
 
-    fn update_sample(&self, class: &mut ClassCalibration) {
+    fn update_sample(
+        &self,
+        class: &mut ClassCalibration,
+        sustained: bool,
+        evidence: Option<&CalibrationSpread>,
+    ) {
         let w = self.workload.max(1) as f64;
         let distance = |s: &CalibrationSample| (s.workload.max(1) as f64 / w).ln().abs();
         let nearest = class
             .samples
             .iter_mut()
             .min_by(|a, b| distance(a).total_cmp(&distance(b)));
-        if let Some(sample) = nearest {
+        let Some(sample) = nearest else {
+            return;
+        };
+        if sustained && let Some(spread) = evidence {
+            let (cpu, gpu) = self.observations();
+            sample.cpu_ns = super::stats::median(&cpu);
+            sample.gpu_ns = super::stats::median(&gpu);
+            sample.spread = Some(*spread);
+        } else if !sample.is_unstable() {
+            // Keep unstable measurements intact: one correction cannot turn
+            // them into a certain result.
             let ratio = self.cpu_ns.max(1.0) / self.gpu_ns.max(1.0);
             let iterations = sample.spread.map_or(1, |s| s.iterations);
             sample.cpu_ns = self.cpu_ns;
@@ -98,4 +144,12 @@ impl OnlineCorrection {
             });
         }
     }
+}
+
+fn unstable(calibration: &Calibration) -> bool {
+    calibration
+        .classes
+        .values()
+        .flat_map(|c| &c.samples)
+        .any(CalibrationSample::is_unstable)
 }

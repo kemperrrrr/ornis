@@ -187,6 +187,12 @@ pub trait CalibrationKernel {
     fn run_cpu(&mut self) -> Result<CalibrationWork, String>;
     /// Run the GPU implementation once, including transfers and readback.
     fn run_gpu(&mut self) -> Result<CalibrationWork, String>;
+
+    #[cfg(test)]
+    /// Synthetic time used by deterministic measurement tests.
+    fn synthetic_ns(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Real benchmark kernel registered by a subsystem.
@@ -242,7 +248,7 @@ impl CalibrationSample {
     }
 
     /// Resolved execution path. Uncertainty itself never selects a path:
-    /// an uncertain interval is resolved by the median paired ratio.
+    /// an uncertain interval is resolved by the median ratio of block medians.
     pub fn decision(&self) -> CalibrationWinner {
         stats::resolve(self.cpu_ns, self.gpu_ns, self.spread)
     }
@@ -286,6 +292,33 @@ pub struct CalibrationMetadata {
     /// Number of persistent corrections learned from actual passes.
     #[serde(default)]
     pub online_corrections: u32,
+    /// Automatic recalibrations performed for this key because the result
+    /// remained uncertain.
+    #[serde(default)]
+    pub recalibrations: u32,
+}
+
+/// Maximum automatic recalibrations for one calibration key.
+pub const MAX_RECALIBRATIONS: u32 = 2;
+
+impl CalibrationMetadata {
+    /// Whether a later load reuses this calibration. After the retry limit,
+    /// the median-based decision is trusted until the key changes.
+    pub fn reusable(&self) -> bool {
+        !self.needs_recalibration || self.recalibrations >= MAX_RECALIBRATIONS
+    }
+
+    fn report(&self, subsystem: &str) {
+        if !self.needs_recalibration {
+            return;
+        }
+        let action = if self.recalibrations >= MAX_RECALIBRATIONS {
+            "retry limit reached, using median-based decision"
+        } else {
+            "result will be measured again on next load"
+        };
+        eprintln!("ornis: unstable calibration for {subsystem}; {action}");
+    }
 }
 
 /// Persisted calibration of one subsystem.
@@ -376,3 +409,6 @@ fn derive_band(samples: &[CalibrationSample]) -> Option<CalibrationBand> {
         }
     }
 }
+
+#[cfg(test)]
+use runtime::test_measure;

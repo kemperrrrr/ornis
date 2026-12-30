@@ -135,6 +135,7 @@ fn online_correction_persistently_shifts_and_saves_threshold() {
                 on_gpu: executed,
                 cpu_ns,
                 gpu_ns,
+                evidence: monitor.correction_evidence(),
             };
             assert!(correction.apply(&mut cal));
             corrections += 1;
@@ -157,6 +158,7 @@ fn online_correction_persistently_shifts_and_saves_threshold() {
         on_gpu: false,
         cpu_ns: 9.0e6,
         gpu_ns: 12.0e6,
+        evidence: Vec::new(),
     };
     assert!(to_cpu.apply(&mut cal));
     assert!(!select(&mut CalibratedSelector::default(), Some(&cal), 18_148, 1).is_gpu());
@@ -168,6 +170,7 @@ fn online_correction_persistently_shifts_and_saves_threshold() {
         on_gpu: true,
         cpu_ns: 34.0e6,
         gpu_ns: 28.0e6,
+        evidence: Vec::new(),
     };
     cache.correct(&cal, &first).unwrap();
     let loaded = cache.load(&cal.key).unwrap();
@@ -191,7 +194,7 @@ fn online_correction_persistently_shifts_and_saves_threshold() {
 }
 
 #[test]
-fn correction_keeps_recalibration_flag_consistent() {
+fn single_correction_does_not_clear_recalibration_flag() {
     let cpu = [7.0, 10.6, 10.8, 11.0, 15.0].map(|v| v * 1.0e6);
     let gpu = [10.0e6; 5];
     let mut cal = calibration();
@@ -200,21 +203,34 @@ fn correction_keeps_recalibration_flag_consistent() {
         ClassCalibration::from_samples(vec![sample_of(48_523, &cpu, &gpu)]),
     );
     cal.metadata.needs_recalibration = true;
-    let correction = OnlineCorrection {
+    let mut correction = OnlineCorrection {
         class: "work".into(),
         workload: 48_523,
         on_gpu: false,
         cpu_ns: 8.0e6,
         gpu_ns: 10.0e6,
+        evidence: Vec::new(),
     };
     assert!(correction.apply(&mut cal));
-    assert!(!cal.metadata.needs_recalibration);
+    assert!(cal.metadata.needs_recalibration);
+    correction.evidence = vec![(8.0e6, 10.0e6)];
+    assert!(correction.apply(&mut cal));
+    assert!(cal.metadata.needs_recalibration);
 
-    let mut other = calibration();
+    let temp = TempCache::new();
+    temp.cache().store(&cal).unwrap();
+    temp.cache().correct(&cal, &correction).unwrap();
+    assert!(temp.cache().load(&cal.key).is_none());
+
+    correction.evidence = vec![(8.0e6, 10.0e6), (8.1e6, 10.0e6), (7.9e6, 10.0e6)];
+    let mut other = cal.clone();
     other.classes.insert(
         "other".into(),
         ClassCalibration::from_samples(vec![sample_of(48_523, &cpu, &gpu)]),
     );
     assert!(correction.apply(&mut other));
     assert!(other.metadata.needs_recalibration);
+
+    assert!(correction.apply(&mut cal));
+    assert!(!cal.metadata.needs_recalibration);
 }

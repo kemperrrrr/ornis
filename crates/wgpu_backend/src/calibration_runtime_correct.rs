@@ -60,3 +60,24 @@ impl CalibratedSubsystem {
         handle.correct(base, correction, self.manager.inner.cache.clone())
     }
 }
+
+pub(super) fn cached(
+    cache: &super::CalibrationCache,
+    recalibrate: bool,
+    key: &super::CalibrationKey,
+) -> (Option<super::Calibration>, u32) {
+    if recalibrate {
+        super::report_cache(cache.mark_for_recalibration(key));
+        return (None, 0);
+    }
+    let previous = cache.read(key);
+    if let Some(entry) = previous.as_ref()
+        && entry.metadata.reusable()
+    {
+        return (previous, 0);
+    }
+    let attempts = previous
+        .as_ref()
+        .map_or(0, |c| c.metadata.recalibrations.saturating_add(1));
+    (None, attempts)
+}

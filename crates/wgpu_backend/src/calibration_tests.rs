@@ -404,3 +404,6 @@ fn background_calibration_reuses_cache_and_recalculates_changed_keys() {
 
 #[path = "calibration_decision_tests.rs"]
 mod decision_tests;
+
+#[path = "calibration_block_tests.rs"]
+mod block_tests;

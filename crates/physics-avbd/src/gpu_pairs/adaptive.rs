@@ -520,6 +520,7 @@ impl AdaptiveState {
             on_gpu,
             cpu_ns,
             gpu_ns,
+            evidence: self.monitor.correction_evidence(),
         };
         let updated = match (&self.calibration, &prepared.source) {
             (Some(subsystem), Some((handle, _))) => {
