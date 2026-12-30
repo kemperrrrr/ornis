@@ -12,7 +12,7 @@ use ornis_physics_gpu_avbd::MULTI_REQUIRED_STORAGE_BUFFERS;
 use crate::AvbdEngine;
 use crate::GpuPairFallbackReason;
 
-fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
+pub(super) fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
     let mut limits = wgpu::Limits::downlevel_defaults();
     limits.max_storage_buffers_per_shader_stage = MULTI_REQUIRED_STORAGE_BUFFERS;
     let context = ornis_wgpu_backend::WgpuContext::for_tests_or_skip(limits)?;
@@ -23,7 +23,7 @@ fn device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
 /// discovery stage on the same step-top scene. Requires exact canonical pair
 /// set, normal, friction, gap and manifold levers (within a small f32
 /// tolerance).
-fn assert_pair_parity(engine: &mut AvbdEngine, solver: &GpuPairDiscovery, label: &str) {
+pub(super) fn assert_pair_parity(engine: &mut AvbdEngine, solver: &GpuPairDiscovery, label: &str) {
     // `step_inner` sizes scratch before pair discovery; mirror that when
     // invoking the CPU discovery reference directly.
     engine.ensure_scratch();
@@ -56,9 +56,10 @@ fn assert_pair_parity(engine: &mut AvbdEngine, solver: &GpuPairDiscovery, label:
             device_pair.wake_vote, cpu_pair.wake_vote,
             "{label}: wake vote ({a}, {b})"
         );
-        // Sub-ULP witness differences on shallow penetrations (gap ~1e-4)
-        // amplify into ~1e-3 normal tilt through CPU's support-face collapse.
-        let normal_tol = if cpu_pair.signed > -2e-4 { 3e-3 } else { 1e-3 };
+        // GPU WGSL allows FMA contraction (1–2 ULP in quaternion rotations and
+        // witness subtraction); on shallow gaps (~1e-3) a 1-ULP witness delta
+        // (~3e-8) divides by gap to at most ~3e-5 normal tilt.
+        let normal_tol = 1e-4;
         assert!(
             (device_pair.normal - cpu_pair.normal).length() < normal_tol,
             "{label}: normal ({a}, {b}) device {} vs CPU {}",
@@ -73,8 +74,10 @@ fn assert_pair_parity(engine: &mut AvbdEngine, solver: &GpuPairDiscovery, label:
             device_pair.mu2,
             cpu_pair.mu
         );
+        // SAT axis projection and sphere/OBB distance agree to a few ULPs
+        // across CPU SSE2 and GPU FMA paths.
         assert!(
-            (device_pair.signed - cpu_pair.signed).abs() < 1e-4,
+            (device_pair.signed - cpu_pair.signed).abs() < 1e-5,
             "{label}: gap ({a}, {b}) device {} vs CPU {}",
             device_pair.signed,
             cpu_pair.signed
@@ -107,7 +110,9 @@ fn assert_pair_parity(engine: &mut AvbdEngine, solver: &GpuPairDiscovery, label:
         for (idx, ((ra_d, rb_d), (ra_c, rb_c))) in
             device_pair.points.iter().zip(&cpu_pair.fresh).enumerate()
         {
-            let lever_tol = if cpu_pair.signed > -2e-4 { 2e-3 } else { 1e-3 };
+            // Projected opposite-side levers inherit the ~3e-5 normal tilt
+            // times half-extent (~0.5 m) plus 1–2 ULP from FMA in `q_apply`.
+            let lever_tol = 1e-4;
             assert!(
                 (ra_d - ra_c).length() < lever_tol && (rb_d - rb_c).length() < lever_tol,
                 "{label}: lever ({a}, {b}) [{idx}] device ({ra_d}, {rb_d}) vs CPU ({ra_c}, {rb_c})"
@@ -184,7 +189,7 @@ fn non_finite_positions_fall_back_to_cpu_with_observable_counter() {
 
 /// Compare two full AVBD trajectories step-by-step: one with device pair
 /// discovery attached, the other on the CPU reference path.
-fn assert_trajectory_parity(cpu: &AvbdEngine, gpu: &AvbdEngine, step: usize, tol: f32) {
+pub(super) fn assert_trajectory_parity(cpu: &AvbdEngine, gpu: &AvbdEngine, step: usize, tol: f32) {
     assert_eq!(
         cpu.bodies.len(),
         gpu.bodies.len(),
@@ -388,22 +393,39 @@ fn gpu_pair_discovery_ab_1k_4k_10k() {
             let _ = cpu.generate_pairs();
             cpu_times.push(start.elapsed().as_secs_f64() * 1000.0);
         }
-        let mut gpu_times = Vec::new();
+        cpu.set_gpu_pair_discovery(Some(solver.clone()));
+        let mut gpu_full_times = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            let _ = cpu.generate_pairs_gpu_or_cpu();
+            gpu_full_times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(
+            cpu.gpu_pair_fallback_steps(),
+            0,
+            "A/B {n}: unexpected fallback"
+        );
+        cpu.set_gpu_pair_discovery(None);
+        let mut gpu_discover_times = Vec::new();
         for _ in 0..5 {
             let start = Instant::now();
             let _ = solver.discover(&input);
-            gpu_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            gpu_discover_times.push(start.elapsed().as_secs_f64() * 1000.0);
         }
         cpu_times.sort_by(f64::total_cmp);
-        gpu_times.sort_by(f64::total_cmp);
+        gpu_full_times.sort_by(f64::total_cmp);
+        gpu_discover_times.sort_by(f64::total_cmp);
         eprintln!(
-            "A/B {n} bodies: CPU median {:.3} ms (min {:.3}), device median {:.3} ms (min {:.3}), \
+            "A/B {n} bodies: CPU(discover+merge) median {:.3} ms (min {:.3}), \
+             GPU(stage+discover+merge) median {:.3} ms (min {:.3}), \
+             GPU(discover-only) median {:.3} ms, \
              speedup {:.2}x, candidates {}, discovered {}",
             cpu_times[2],
             cpu_times[0],
-            gpu_times[2],
-            gpu_times[0],
-            cpu_times[2] / gpu_times[2],
+            gpu_full_times[2],
+            gpu_full_times[0],
+            gpu_discover_times[2],
+            cpu_times[2] / gpu_full_times[2],
             device_out.candidates,
             device_out.pairs.len()
         );
