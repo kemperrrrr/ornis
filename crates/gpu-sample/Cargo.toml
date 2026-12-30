@@ -1,0 +1,20 @@
+[package]
+name = "ornis-gpu-sample"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GPU clip, layer and blend-tree sample compute pass on the llvm2gpu SDK"
+
+[dependencies]
+ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
+
+[dev-dependencies]
+glam = "0.34"
+
+[lib]
+crate-type = ["rlib"]
+
+[lints]
+workspace = true

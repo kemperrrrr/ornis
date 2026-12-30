@@ -4435,6 +4435,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-gpu-sample"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "ornis-gpu-shader",
+]
+
+[[package]]
 name = "ornis-gpu-shader"
 version = "0.1.0"
 dependencies = [

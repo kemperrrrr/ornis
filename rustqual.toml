@@ -104,6 +104,7 @@ paths = [
     "crates/gpu-skinning/**",
     "crates/gpu-sprite2d/**",
     "crates/gpu-ik/**",
+    "crates/gpu-sample/**",
     "crates/gpu-morph/**",
     "crates/gpu-openpbr/**",
     "crates/gpu-cluster/**",
@@ -207,6 +208,9 @@ ornis_gpu_pbr = "foundation"
 ornis_gpu_quad = "foundation"
 ornis_gpu_si = "foundation"
 ornis_gpu_skinning = "foundation"
+ornis_gpu_ik = "foundation"
+ornis_gpu_sample = "foundation"
+ornis_gpu_morph = "foundation"
 ornis_wasm2gpu = "foundation"
 ornis_wasm2gpu_shader = "foundation"
 ornis_wasm2gpu_testkit = "foundation"
