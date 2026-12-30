@@ -1130,7 +1130,8 @@ impl Renderer3D {
     }
 
     /// Lock-free check for whether scene fog is enabled.
-    pub(crate) fn is_fog_enabled(&self) -> bool {
+    /// Whether atmospheric fog is currently enabled on this renderer.
+    pub fn is_fog_enabled(&self) -> bool {
         self.fog_enabled.load(std::sync::atomic::Ordering::Acquire)
     }
 

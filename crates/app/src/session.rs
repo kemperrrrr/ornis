@@ -893,6 +893,9 @@ impl EditorSession {
         let id = self.id_allocator.claim(&base);
         self.id_entities.insert(id.clone(), entity);
         self.scene_ids.insert(entity, id.clone());
+        if let Some(store) = self.store_mut() {
+            store.insert(entity, ornis_core::SceneEntityId(id.clone()));
+        }
         id
     }
 
@@ -1221,8 +1224,11 @@ fn apply_scene_into(
     // materialized the legacy roots before spawning, ADR 0002): reference
     // members with a light count too.
     if let Some(store) = fresh.store() {
-        let environment =
-            SceneEnvironment::from_components(environment_from_store(store, &fresh.alive));
+        let environment = SceneEnvironment::from_components(environment_from_store(
+            store,
+            &fresh.alive,
+            &fresh.scene_ids,
+        ));
         if let Some(env) = fresh.environment_mut() {
             *env = environment;
         }
@@ -1740,7 +1746,7 @@ fn project_scene(world: &EditorSession, projection: Projection) -> (Scene, Vec<S
     // despawned light is gone from the file too.
     let environment = world
         .store()
-        .map(|store| environment_from_store(store, &world.alive))
+        .map(|store| environment_from_store(store, &world.alive, &world.scene_ids))
         .unwrap_or_default();
     let scene = Scene {
         name: world.scene_name.clone(),
@@ -2307,7 +2313,7 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> (Scene, Vec<String>) {
             desc
         })
         .collect();
-    let environment = environment_from_store(&snapshot.store, &snapshot.alive);
+    let environment = environment_from_store(&snapshot.store, &snapshot.alive, &snapshot.scene_ids);
     (
         Scene {
             name: snapshot.scene_name.clone(),
@@ -2430,7 +2436,13 @@ fn scene_json(world: &EditorSession) -> String {
     // the transport always promised.
     let environment = world
         .store()
-        .map(|store| SceneEnvironment::from_components(environment_from_store(store, &world.alive)))
+        .map(|store| {
+            SceneEnvironment::from_components(environment_from_store(
+                store,
+                &world.alive,
+                &world.scene_ids,
+            ))
+        })
         .unwrap_or_default();
     let lights = serde_json::to_value(&environment.lights).unwrap_or(Value::Null);
     let camera = serde_json::to_value(&environment.camera).unwrap_or(Value::Null);
@@ -3093,17 +3105,19 @@ fn reload_particle_effect(world: &mut EditorSession, entity: Entity) {
 /// resurrect. Lights and cameras keep entity order; the marked camera wins
 /// over the first one (several active cameras are legitimate since #490: all
 /// of them render, the first marked one drives the interactive view).
-fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDesc {
+fn environment_from_store(
+    store: &SmartStore,
+    alive: &[Entity],
+    scene_ids: &HashMap<Entity, String>,
+) -> EnvironmentDesc {
     let lights_lane = store.read_lane::<LightDesc>();
     let camera_lane = store.read_lane::<CameraDesc>();
     let ambient_lane = store.read_lane::<AmbientDesc>();
     let sky_lane = store.read_lane::<ornis_assets::scene::SkyDesc>();
-    let fog_lane = store.read_lane::<ornis_assets::scene::FogDesc>();
     let mut lights = Vec::new();
     let mut cameras: Vec<CameraDesc> = Vec::new();
     let mut ambient = None;
     let mut sky = None;
-    let mut fogs: Vec<ornis_assets::scene::FogDesc> = Vec::new();
     for entity in alive {
         if let Some(light) = lights_lane.as_ref().and_then(|lane| lane.get(*entity)) {
             lights.push(light.clone());
@@ -3121,23 +3135,25 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
                 .as_ref()
                 .and_then(|lane| lane.get(*entity).cloned());
         }
-        if let Some(fog) = fog_lane.as_ref().and_then(|lane| lane.get(*entity)) {
-            fogs.push(fog.clone());
-        }
     }
     drop(lights_lane);
     drop(camera_lane);
     drop(ambient_lane);
     drop(sky_lane);
-    drop(fog_lane);
     let ambients: Vec<AmbientDesc> = ambient.into_iter().collect();
+    let camera = select_active_camera(&cameras);
+    let camera_pos = camera
+        .as_ref()
+        .map_or(CameraDesc::default().position, |c| c.position);
+    let alive_set: HashSet<Entity> = alive.iter().copied().collect();
+    let volumes = ornis_assets::collect_store_fog_volumes(store, Some(&alive_set), Some(scene_ids));
     EnvironmentDesc {
         ambient: select_ambient(&ambients).unwrap_or_default(),
         lights,
         // The one camera rule, shared with `Scene::environment_checked`.
-        camera: select_active_camera(&cameras),
+        camera,
         sky: sky.unwrap_or_default(),
-        fog: ornis_assets::scene::select_fog(&fogs),
+        fog: ornis_assets::blend_fog_volumes(&volumes, camera_pos),
     }
 }
 
@@ -3147,7 +3163,7 @@ fn refresh_environment_from_components(world: &mut EditorSession) {
     let Some(store) = world.store() else {
         return;
     };
-    let environment = environment_from_store(store, &world.alive);
+    let environment = environment_from_store(store, &world.alive, &world.scene_ids);
     if let Some(env) = world.environment_mut() {
         *env = SceneEnvironment::from_components(environment);
     }

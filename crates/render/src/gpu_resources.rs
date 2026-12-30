@@ -218,6 +218,10 @@ pub(crate) struct TexturedMaterials {
     frame_motion: Vec<MotionValidity>,
     /// Layer index of every entity drawn this frame.
     entity_layers: HashMap<ornis_core::Entity, u8>,
+    /// Placed fog volumes of the frame, evaluated per texture camera position.
+    fog_volumes: Vec<ornis_assets::PlacedFogVolume>,
+    /// Scene lights of the frame for directional sun inscattering.
+    fog_lights: Vec<ornis_assets::scene::LightDesc>,
 }
 
 impl Default for TexturedMaterials {
@@ -239,6 +243,8 @@ impl Default for TexturedMaterials {
             frame_entities: Vec::new(),
             frame_motion: Vec::new(),
             entity_layers: HashMap::new(),
+            fog_volumes: Vec::new(),
+            fog_lights: Vec::new(),
         }
     }
 }
@@ -833,6 +839,7 @@ fn record_camera_pass(
             f64::from(pass.eye.z),
         ],
     );
+    apply_scene_fog_at(renderer, &state.fog_volumes, &state.fog_lights, pass.eye);
     renderer.upload_instances(device, queue, &instances);
     renderer.set_output_format(Some(pass.gpu_format()));
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -909,6 +916,7 @@ fn render_camera_passes(
             &gpu_vp.to_cols_array_2d(),
             [f64::from(eye.x), f64::from(eye.y), f64::from(eye.z)],
         );
+        apply_scene_fog_at(renderer, &state.fog_volumes, &state.fog_lights, eye);
     }
     renderer.upload_instances_with_motion_flags(
         device,
@@ -1424,6 +1432,8 @@ impl System for RenderSubmit {
             .reads_lane::<ornis_assets::scene::CameraDesc>()
             .reads_lane::<ornis_assets::scene::SkyDesc>()
             .reads_lane::<ornis_assets::scene::FogDesc>()
+            .reads_lane::<ornis_assets::scene::FogVolumeDesc>()
+            .reads_lane::<ornis_core::SceneEntityId>()
             .reads_lane::<crate::extraction::RenderLayer>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<crate::particles::ParticleEmitter>()
@@ -1634,7 +1644,8 @@ impl System for RenderSubmit {
                 .set_explicit_environment_weight(&queue.0, weight.get());
         }
         apply_scene_sky(&mut fs.renderer, &device.0, &queue.0, resources);
-        apply_scene_fog(&fs.renderer, resources);
+        let fog_volumes = collect_fog_volumes(store);
+        apply_scene_fog_at(&fs.renderer, &fog_volumes, &lights.lights, cam_pos);
         fs.renderer
             .upload_materials(&device.0, &queue.0, &extracted.materials);
         // Custom geometry (loaded `.glb` / sculpted soups, incl. skinned):
@@ -1702,6 +1713,12 @@ impl System for RenderSubmit {
             instances,
             instance_entities,
             motion_valid,
+        );
+        publish_fog_context(
+            textured,
+            resources.get::<WindowFrame>(),
+            fog_volumes,
+            &lights.lights,
         );
     }
 }
@@ -2498,45 +2515,90 @@ fn apply_scene_sky(
     renderer.remember_sky_desc(desc);
 }
 
-/// Applies the scene `Fog` component, if any. Missing or disabled leaves the
-/// renderer on the master path (zero GPU commands and no lock write when
+fn collect_fog_volumes(store: &SmartStore) -> Vec<ornis_assets::PlacedFogVolume> {
+    ornis_assets::collect_store_fog_volumes(store, None, None)
+}
+
+/// Applies the blended fog volumes at `camera_pos`. Missing or disabled leaves
+/// the renderer on the master path (zero GPU commands and no lock write when
 /// already disabled).
-pub(crate) fn apply_scene_fog(renderer: &crate::renderer::Renderer3D, resources: &Resources) {
-    let Some(store) = resources.get::<SmartStore>() else {
+pub(crate) fn apply_scene_fog_at(
+    renderer: &crate::renderer::Renderer3D,
+    volumes: &[ornis_assets::PlacedFogVolume],
+    lights: &[ornis_assets::scene::LightDesc],
+    camera_pos: Vec3,
+) {
+    if volumes.is_empty() {
         if renderer.is_fog_enabled() {
             renderer.set_fog(crate::frame_passes::FogState::Disabled);
         }
         return;
-    };
-    let desc = first_fog_desc(store);
+    }
+    let desc = ornis_assets::blend_fog_volumes(volumes, camera_pos);
     if !desc.enabled {
         if renderer.is_fog_enabled() {
             renderer.set_fog(crate::frame_passes::FogState::Disabled);
         }
         return;
     }
+    renderer.set_fog(crate::fog::fog_state_from_desc(&desc, lights));
+}
+
+/// Applies the scene fog volumes at `camera_pos` directly from `resources`.
+#[cfg(test)]
+pub(crate) fn apply_scene_fog(
+    renderer: &crate::renderer::Renderer3D,
+    resources: &Resources,
+    camera_pos: Vec3,
+) {
+    let Some(store) = resources.get::<SmartStore>() else {
+        apply_scene_fog_at(renderer, &[], &[], camera_pos);
+        return;
+    };
+    let volumes = collect_fog_volumes(store);
     let lights = resources
         .get::<RenderLights>()
         .map(|l| l.lights.as_slice())
         .unwrap_or(&[]);
-    renderer.set_fog(crate::fog::fog_state_from_desc(&desc, lights));
+    apply_scene_fog_at(renderer, &volumes, lights, camera_pos);
 }
 
-fn first_fog_desc(store: &SmartStore) -> ornis_assets::scene::FogDesc {
-    let Some(lane) = store.read_lane::<ornis_assets::scene::FogDesc>() else {
-        return ornis_assets::scene::FogDesc::default();
-    };
-    let fogs: Vec<ornis_assets::scene::FogDesc> = lane.iter().cloned().collect();
-    ornis_assets::scene::select_fog(&fogs)
+fn publish_fog_context(
+    textured: Option<&GpuTexturedMaterials>,
+    window_frame: Option<&WindowFrame>,
+    volumes: Vec<ornis_assets::PlacedFogVolume>,
+    lights: &[ornis_assets::scene::LightDesc],
+) {
+    if let Some(window_frame) = window_frame {
+        let mut data = window_frame.0.lock().unwrap_or_else(|e| e.into_inner());
+        if volumes.is_empty() {
+            data.fog_volumes.clear();
+            data.fog_lights.clear();
+        } else {
+            data.fog_volumes = volumes.clone();
+            data.fog_lights = lights.to_vec();
+        }
+    }
+    if let Some(textured) = textured {
+        let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
+        if volumes.is_empty() {
+            state.fog_volumes.clear();
+            state.fog_lights.clear();
+        } else {
+            state.fog_volumes = volumes;
+            state.fog_lights = lights.to_vec();
+        }
+    }
 }
 
-/// Fog component that the native renderer selects from `store`, exposed so
-/// session tests can compare it with the scene and editor paths.
+/// Effective fog that the native renderer evaluates from `store` at
+/// `camera_pos`, exposed so session tests can verify parity with scene/session.
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 #[must_use]
-pub fn scene_fog_for_test(store: &SmartStore) -> ornis_assets::scene::FogDesc {
-    first_fog_desc(store)
+pub fn scene_fog_at_for_test(store: &SmartStore, camera_pos: Vec3) -> ornis_assets::scene::FogDesc {
+    let volumes = collect_fog_volumes(store);
+    ornis_assets::blend_fog_volumes(&volumes, camera_pos)
 }
 
 fn first_sky_desc(store: &SmartStore) -> ornis_assets::scene::SkyDesc {
@@ -2576,41 +2638,46 @@ mod window_camera_tests;
 #[cfg(test)]
 mod fog_wiring_tests {
     use super::*;
-    use ornis_assets::scene::{FogDesc, select_fog};
+    use ornis_assets::scene::{FogDesc, FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode};
 
     #[test]
-    fn first_fog_desc_is_independent_of_recycled_slots() {
+    fn native_fog_tie_break_follows_stable_id_across_recycled_slots() {
         let mut store = SmartStore::new();
         let a = store.create_entity();
         let b = store.create_entity();
-        let higher = FogDesc {
-            enabled: true,
-            density: 0.44,
-            ..FogDesc::default()
+        let vol_alpha = FogVolumeDesc {
+            mode: FogVolumeMode::Global,
+            priority: 1.0,
+            weight: 1.0,
+            overrides: FogOverrides {
+                enabled: FogParameter::overridden(true),
+                density: FogParameter::overridden(0.11),
+                ..FogOverrides::default()
+            },
         };
-        let lower = FogDesc {
-            enabled: true,
-            density: 0.11,
-            ..FogDesc::default()
+        let vol_beta = FogVolumeDesc {
+            mode: FogVolumeMode::Global,
+            priority: 1.0,
+            weight: 1.0,
+            overrides: FogOverrides {
+                enabled: FogParameter::overridden(true),
+                density: FogParameter::overridden(0.44),
+                ..FogOverrides::default()
+            },
         };
-        store.insert(a, lower.clone());
-        store.insert(b, lower.clone());
+        store.insert(a, ornis_core::SceneEntityId("temp".to_owned()));
+        store.insert(b, ornis_core::SceneEntityId("alpha".to_owned()));
+        store.insert(b, vol_alpha);
         store.destroy_entity(a);
         let recycled = store.create_entity();
         assert_eq!(recycled.id(), a.id());
         assert_ne!(recycled.generation(), a.generation());
-        store.insert(recycled, higher.clone());
-        assert_eq!(first_fog_desc(&store), lower);
-        assert_eq!(select_fog(&[higher.clone(), lower.clone()]), lower);
-
-        let disabled = FogDesc {
-            enabled: false,
-            ..lower
-        };
-        store.insert(b, disabled.clone());
-        assert_eq!(first_fog_desc(&store), higher);
-        store.destroy_entity(recycled);
-        assert_eq!(first_fog_desc(&store), disabled);
+        // Recycled slot has smaller EntityId than b, but stable id "beta" > "alpha".
+        store.insert(recycled, ornis_core::SceneEntityId("beta".to_owned()));
+        store.insert(recycled, vol_beta);
+        let out = scene_fog_at_for_test(&store, Vec3::ZERO);
+        assert!(out.enabled);
+        assert!((out.density - 0.44).abs() < 1e-6);
     }
 
     #[test]
@@ -2642,7 +2709,7 @@ mod fog_wiring_tests {
         );
         let mut resources = Resources::new();
         resources.insert(store);
-        apply_scene_fog(&renderer, &resources);
+        apply_scene_fog(&renderer, &resources, Vec3::ZERO);
         assert!(!renderer.is_fog_enabled());
         assert_eq!(
             renderer.fog_state(),

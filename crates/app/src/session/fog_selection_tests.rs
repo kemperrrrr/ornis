@@ -1,53 +1,80 @@
-use ornis_assets::scene::{FogDesc, select_fog};
+use glam::Vec3;
+use ornis_assets::scene::{
+    FogDesc, FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode, FogVolumeShape,
+    TransformDesc, blend_fog_volumes,
+};
 
 use super::{EditorSession, Entity, Scene, refresh_environment_from_components};
 
-fn fog(enabled: bool, density: f32) -> FogDesc {
-    FogDesc {
-        enabled,
-        density,
-        ..FogDesc::default()
+fn global_vol(priority: f32, weight: f32, overrides: FogOverrides) -> FogVolumeDesc {
+    FogVolumeDesc {
+        mode: FogVolumeMode::Global,
+        priority,
+        weight,
+        overrides,
     }
 }
 
-fn attach(world: &mut EditorSession, entity: Entity, desc: &FogDesc) {
+fn local_box_vol(
+    priority: f32,
+    weight: f32,
+    half_extents: [f32; 3],
+    blend_distance: f32,
+    overrides: FogOverrides,
+) -> FogVolumeDesc {
+    FogVolumeDesc {
+        mode: FogVolumeMode::Local {
+            shape: FogVolumeShape::Box { half_extents },
+            blend_distance,
+        },
+        priority,
+        weight,
+        overrides,
+    }
+}
+
+fn attach_volume(world: &mut EditorSession, entity: Entity, vol: &FogVolumeDesc, pos: Vec3) {
     let Some(store) = world.store_mut() else {
         panic!("session store");
     };
-    store.insert(entity, desc.clone());
+    let transform = TransformDesc {
+        translation: pos,
+        ..TransformDesc::IDENTITY
+    };
+    store.insert(entity, transform.clone());
+    crate::insert_flat_pose(store, entity, &transform);
+    store.insert(entity, vol.clone());
     refresh_environment_from_components(world);
 }
 
-fn assert_all_paths(world: &mut EditorSession, expected: &FogDesc) {
+fn assert_all_paths_at(world: &mut EditorSession, camera_pos: Vec3, expected: &FogDesc) {
     let Some(store) = world.store() else {
         panic!("session store");
     };
-    let native = ornis_render::gpu_resources::scene_fog_for_test(store);
-    assert_eq!(&native, expected, "native");
+    let native = ornis_render::gpu_resources::scene_fog_at_for_test(store, camera_pos);
+    assert_eq!(&native, expected, "native at {camera_pos:?}");
 
-    let Some(environment) = world.environment() else {
-        panic!("session environment");
-    };
-    assert_eq!(&environment.fog, expected, "session environment");
-    let reversed: Vec<Entity> = world.alive.iter().rev().copied().collect();
-    assert_eq!(
-        &super::environment_from_store(store, &reversed).fog,
-        expected,
-        "session in reverse alive order"
-    );
+    let alive_set: std::collections::HashSet<Entity> = world.alive.iter().copied().collect();
+    let session_vols =
+        ornis_assets::collect_store_fog_volumes(store, Some(&alive_set), Some(&world.scene_ids));
+    let session_fog = blend_fog_volumes(&session_vols, camera_pos);
+    assert_eq!(&session_fog, expected, "session at {camera_pos:?}");
 
     let mut scene = world.to_scene();
-    assert_eq!(&scene.environment().fog, expected, "saved scene");
-    scene.entities.reverse();
-    assert_eq!(&scene.environment().fog, expected, "reversed scene");
+    // Scene and WASM both evaluate through Scene::fog_volumes() + blend_fog_volumes().
+    let wasm_fog = blend_fog_volumes(&scene.fog_volumes(), camera_pos);
     assert_eq!(
-        scene
-            .environment_checked()
-            .map(|environment| environment.fog)
-            .ok()
-            .as_ref(),
-        Some(expected),
-        "checked scene"
+        &scene.fog_at(camera_pos),
+        expected,
+        "scene at {camera_pos:?}"
+    );
+    assert_eq!(&wasm_fog, expected, "wasm at {camera_pos:?}");
+
+    scene.entities.reverse();
+    assert_eq!(
+        &scene.fog_at(camera_pos),
+        expected,
+        "reversed scene at {camera_pos:?}"
     );
     let Ok(text) = scene.to_ron() else {
         panic!("scene serializes");
@@ -55,90 +82,88 @@ fn assert_all_paths(world: &mut EditorSession, expected: &FogDesc) {
     let Ok(parsed) = Scene::from_ron(&text) else {
         panic!("scene parses");
     };
-    assert_eq!(&parsed.environment().fog, expected, "reloaded scene");
-}
-
-#[test]
-fn native_session_and_scene_select_the_same_fog_after_slot_reuse() {
-    let mut world = EditorSession::new();
-    let early = world.spawn(Some("early".to_owned()));
-    let kept = world.spawn(Some("kept".to_owned()));
-    let low = fog(true, 0.125);
-    let medium = fog(true, 0.25);
-    let high = fog(true, 0.5);
-    let off = fog(false, 0.0);
-
-    attach(&mut world, early, &high);
-    attach(&mut world, kept, &medium);
-    assert_all_paths(&mut world, &medium);
-
-    assert_eq!(world.despawn(early.id(), early.generation()), Some(early));
-    let recycled = world.spawn(Some("recycled".to_owned()));
-    assert_eq!(recycled.id(), early.id());
-    assert_ne!(recycled.generation(), early.generation());
-    assert!(recycled.id() < kept.id());
-    attach(&mut world, recycled, &high);
-    assert_all_paths(&mut world, &medium);
-
-    let third = world.spawn(Some("third".to_owned()));
-    attach(&mut world, third, &low);
-    let fourth = world.spawn(Some("fourth".to_owned()));
-    attach(&mut world, fourth, &off);
-    assert_all_paths(&mut world, &low);
-
-    assert_eq!(world.despawn(kept.id(), kept.generation()), Some(kept));
-    assert_eq!(world.despawn(third.id(), third.generation()), Some(third));
-    assert_all_paths(&mut world, &high);
-
     assert_eq!(
-        world.despawn(recycled.id(), recycled.generation()),
-        Some(recycled)
+        &parsed.fog_at(camera_pos),
+        expected,
+        "reloaded scene at {camera_pos:?}"
     );
-    assert_all_paths(&mut world, &off);
 }
 
 #[test]
-fn select_fog_breaks_ties_by_every_parameter_in_any_order() {
-    let base = FogDesc {
-        use_sky_color: false,
-        ..fog(true, 0.25)
+fn native_session_scene_and_wasm_match_across_local_volumes_and_recycled_slots() {
+    let mut world = EditorSession::new();
+    let temp = world.spawn(Some("temp".to_owned()));
+    let alpha = world.spawn(Some("alpha".to_owned()));
+    let cave = world.spawn(Some("cave".to_owned()));
+
+    let vol_alpha = global_vol(
+        1.0,
+        1.0,
+        FogOverrides {
+            enabled: FogParameter::overridden(true),
+            density: FogParameter::overridden(0.1),
+            color: FogParameter::overridden([0.2, 0.3, 0.4]),
+            ..FogOverrides::default()
+        },
+    );
+    attach_volume(&mut world, alpha, &vol_alpha, Vec3::ZERO);
+
+    // Recycle temp's slot so the newer entity gets a smaller ECS slot id than alpha,
+    // while carrying stable id "beta" > "alpha" at the same priority.
+    assert_eq!(world.despawn(temp.id(), temp.generation()), Some(temp));
+    let beta = world.spawn(Some("beta".to_owned()));
+    assert_eq!(beta.id(), temp.id());
+    assert_ne!(beta.generation(), temp.generation());
+    assert!(beta.id() < alpha.id());
+
+    let vol_beta = global_vol(
+        1.0,
+        1.0,
+        FogOverrides {
+            density: FogParameter::overridden(0.2),
+            ..FogOverrides::default()
+        },
+    );
+    attach_volume(&mut world, beta, &vol_beta, Vec3::ZERO);
+
+    let vol_cave = local_box_vol(
+        5.0,
+        1.0,
+        [2.0, 2.0, 2.0],
+        4.0,
+        FogOverrides {
+            density: FogParameter::overridden(0.6),
+            color: FogParameter::overridden([0.6, 0.3, 0.4]),
+            ..FogOverrides::default()
+        },
+    );
+    attach_volume(&mut world, cave, &vol_cave, Vec3::new(10.0, 0.0, 0.0));
+
+    // Outside local box: alpha sets enabled & color, equal-priority beta ("beta" > "alpha") sets density=0.2.
+    let expected_outside = FogDesc {
+        enabled: true,
+        density: 0.2,
+        color: [0.2, 0.3, 0.4],
+        ..FogDesc::default()
     };
-    let variants = [
-        base.clone(),
-        FogDesc {
-            use_sky_color: true,
-            ..base.clone()
-        },
-        FogDesc {
-            inscatter_anisotropy: base.inscatter_anisotropy + 0.125,
-            ..base.clone()
-        },
-        FogDesc {
-            inscatter_intensity: 0.5,
-            ..base.clone()
-        },
-        FogDesc {
-            color: [base.color[0] + 0.125, base.color[1], base.color[2]],
-            ..base.clone()
-        },
-        FogDesc {
-            base_height: 1.0,
-            ..base.clone()
-        },
-        FogDesc {
-            height_falloff: 0.5,
-            ..base.clone()
-        },
-        FogDesc {
-            density: 0.5,
-            ..base.clone()
-        },
-    ];
-    assert_eq!(select_fog(&[]), FogDesc::default());
-    for (index, expected) in variants.iter().enumerate() {
-        let tail = &variants[index..];
-        let reversed: Vec<FogDesc> = tail.iter().rev().cloned().collect();
-        assert_eq!(&select_fog(tail), expected);
-        assert_eq!(&select_fog(&reversed), expected);
-    }
+    assert_all_paths_at(&mut world, Vec3::ZERO, &expected_outside);
+
+    // Inside local box (x=10): cave overrides density=0.6 and color.
+    let expected_inside = FogDesc {
+        enabled: true,
+        density: 0.6,
+        color: [0.6, 0.3, 0.4],
+        ..FogDesc::default()
+    };
+    assert_all_paths_at(&mut world, Vec3::new(10.0, 0.0, 0.0), &expected_inside);
+
+    // Halfway in blend zone (x=14 -> dist=2, blend=1 - 4/16 = 0.75):
+    // density = 0.2 + (0.6 - 0.2) * 0.75 = 0.5; color.r = 0.2 + (0.6 - 0.2) * 0.75 = 0.5.
+    let expected_blend = FogDesc {
+        enabled: true,
+        density: 0.5,
+        color: [0.5, 0.3, 0.4],
+        ..FogDesc::default()
+    };
+    assert_all_paths_at(&mut world, Vec3::new(14.0, 0.0, 0.0), &expected_blend);
 }

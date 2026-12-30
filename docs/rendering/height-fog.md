@@ -39,11 +39,33 @@ $$\tau = \rho_0 \cdot d \cdot e^{\max(u_0, u_1)} \cdot \frac{1 - e^{-\Delta}}{\D
   - `fs_main` — автономный LDR+ACES проход для `FogPass` (`RenderFrame3D::new_with_fog`).
   - `fs_main_hdr` — линейный HDR→HDR пре-проход внутри `prepare_composite`: смешивает deferred + forward (Hybrid) + bloom, применяет туман в линейном HDR в ленивый scratch `Rgba16Float`, после чего результат проходит через экспозицию / автоэкспозицию, color grading (#164), ACES, editor outline и debug-оверлеи.
 
+## Объёмы тумана и смешивание (Unity HDRP Volume-модель)
+
+- Компонент `FogVolume` (`FogVolumeDesc` в `crates/assets/src/fog_volume.rs`) задаёт объём тумана по образцу Unity HDRP `Volume` + `Fog` override:
+  - `mode`: `FogVolumeMode::Global` (действует на любую камеру) или `FogVolumeMode::Local { shape: FogVolumeShape::Box { half_extents }, blend_distance }` (полный вес внутри ориентированного бокса в мировом масштабе сущности, плавное квадратичное затухание `1 - d² / blend_distance²` на расстоянии до `blend_distance` снаружи, 0 за границей; при `blend_distance <= 0` переключение скачком на границе);
+  - `priority: f32` — порядок применения по возрастанию (больший приоритет перекрывает меньший);
+  - `weight: f32` — общий вес объёма в `[0, 1]`;
+  - `overrides: FogOverrides` — каждый из 8 параметров тумана обёрнут в `FogParameter<T> { override_state, value }`; смешиваются только переопределённые параметры, остальные сохраняют накопленные значения или `FogDesc::default()`.
+- Алгоритм `blend_fog_volumes(volumes, camera_pos)` (`crates/assets/src/fog_volume.rs`) выполняется на CPU один раз за кадр на камеру:
+  1. Базовое состояние — `FogDesc::default()` (туман выключен).
+  2. Сортировка по `(priority, stable_id)` по возрастанию. При равном приоритете побеждает стабильный id сущности (`SceneEntityId` в ECS, `EntityDesc::id` в сцене, `scene_ids` в редакторе), не зависящий от переиспользования слотов ECS и порядка хранения.
+  3. Для каждого объёма вычисляется эффективный вес `t = weight.clamp(0, 1) * local_blend`. При `t > 0` скалярные поля и линейный RGB `color` линейно интерполируются с коэффициентом `t` (при `t >= 1` берётся точное значение без дрейфа округления), а булевы поля (`enabled`, `use_sky_color`) принимают значение последнего объёма с `override_state = true` (как `BoolParameter` в HDRP).
+- Один код сбора и смешивания (`collect_store_fog_volumes`, `collect_scene_fog_volumes`, `blend_fog_volumes`) используется во всех путях:
+  - native (`crates/render/src/gpu_resources.rs`, `gpu_resources_window_views.rs`) — для основной камеры, каждой текстурной камеры и каждого многооконного вида;
+  - editor session (`crates/app/src/session.rs`);
+  - serialized scene (`Scene::fog_volumes`, `Scene::fog_at`, `Scene::environment`);
+  - wasm (`crates/wasm/src/lib.rs`) — пересчитывается в `FrameState::update_camera` по текущей позиции камеры.
+- Обратная совместимость: старые сцены с компонентом `Fog` (`FogDesc`) загружаются и собираются как один `FogVolumeMode::Global` с `priority = 0.0`, `weight = 1.0` и всеми переопределёнными параметрами. При отсутствии объёмов или при `enabled = false` кадр остаётся побайтово идентичным `master`.
+- Отклонения от Unity HDRP:
+  - вместо универсального `Volume` + `VolumeProfile` и произвольных `Collider` сделан выделенный компонент `FogVolume` с формой `Box` (сферы/меши и общие профили пост-эффектов не требовались для #165);
+  - нет послойных масок объёмов (`Volume Layer Mask` на камере) — все объёмы сцены участвуют для каждой камеры по её позиции;
+  - при равном `priority` используется детерминированный ключ `SceneEntityId`, тогда как HDRP полагается на порядок регистрации в `VolumeManager`.
+
 ## Настройка в сцене и проброс в приложения
 
-- В `crates/assets/src/scene.rs` добавлен компонент `Fog` (`FogDesc`), поле `EnvironmentDesc::fog` и единая функция выбора `select_fog`. Если компонентов `Fog` несколько, `select_fog` не зависит от порядка слотов ECS (в том числе переиспользованных), списка живых сущностей и порядка в файле: включённый компонент имеет приоритет над выключенным, а среди одинаковых по `enabled` выбирается лексикографически наименьший набор значений по порядку полей `density`, `height_falloff`, `base_height`, `color` (R, G, B), `inscatter_intensity`, `inscatter_anisotropy`, `use_sky_color`. Нативный рендерер не хранит стабильные id сцены, поэтому правило основано на значениях компонента. Пустой список даёт выключенный туман.
-- В `crates/app` компонент зарегистрирован в реестре (`components.rs`), отражён в `SceneEnvironment` (`session.rs`, через `select_fog`) и `RenderComponents` (`scene_snapshot.rs`).
-- В `crates/render/src/gpu_resources.rs` (`apply_scene_fog`, через `select_fog`) и `crates/wasm/src/lib.rs` (`sync_scene_fog`) компонент `Fog` вместе с направленным светом сцены преобразуется в `FogState` и передаётся в `Renderer3D::set_fog`.
+- В `crates/assets/src/fog_volume.rs` и `crates/assets/src/scene.rs` определены компоненты `FogVolume` (`FogVolumeDesc`) и legacy `Fog` (`FogDesc`), поле `EnvironmentDesc::fog` и единое смешивание `blend_fog_volumes`.
+- В `crates/app` оба компонента зарегистрированы в реестре (`components.rs`), `SceneEntityId` проставляется при спавне и загрузке (`session.rs`, `game_world.rs`), туман отражён в `SceneEnvironment` (`session.rs`, через `blend_fog_volumes`) и `RenderComponents` (`scene_snapshot.rs`).
+- В `crates/render/src/gpu_resources.rs` (`apply_scene_fog_at`) и `crates/wasm/src/lib.rs` (`sync_scene_fog_at`) объёмы тумана смешиваются по позиции каждой камеры, вместе с направленным светом сцены преобразуются в `FogState` и передаются в `Renderer3D::set_fog`.
 - В `Renderer3D::prepare_composite` (`crates/render/src/renderer/post.rs`) линейный HDR-туман выполняется перед экспозицией и композитом для всех техник (`Deferred`, `Forward`, `Hybrid`, `Bloom::On/Off`, AA-планов `LdrLayer` и планов с обводкой редактора `render_composite_with_outline` — сцена туманится, обводка рисуется поверх без тумана).
 
 ## Тестирование и замеры

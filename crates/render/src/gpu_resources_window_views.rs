@@ -50,6 +50,10 @@ pub(super) struct WindowFrameData {
     /// Number of sphere records at the front of `instances`: the customs
     /// follow them and keep their slots whatever a camera filters out.
     pub(super) sphere_count: u32,
+    /// Placed fog volumes of the frame, evaluated per window camera position.
+    pub(super) fog_volumes: Vec<ornis_assets::PlacedFogVolume>,
+    /// Scene lights of the frame for directional sun inscattering.
+    pub(super) fog_lights: Vec<ornis_assets::scene::LightDesc>,
 }
 
 /// Borrowed per-object batch published to [`WindowFrame`] after staging.
@@ -190,6 +194,7 @@ fn render_window_views(
         let gpu_vp = fs.renderer.adapt_world_view_proj(pass.view_proj, pass.eye);
         fs.renderer
             .set_camera(queue, &gpu_vp.to_cols_array_2d(), pass.eye.to_array());
+        super::apply_scene_fog_at(&fs.renderer, &data.fog_volumes, &data.fog_lights, pass.eye);
         let count = if pass.sees_all() {
             fs.renderer.upload_instances_with_motion_flags(
                 device,

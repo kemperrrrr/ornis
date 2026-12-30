@@ -958,9 +958,10 @@ fn create_scene_entities(
     let legacy = scene.format == ornis_assets::SCENE_FORMAT_LEGACY;
     let applied = {
         let apply = || -> Result<(), ornis_assets::SceneLoadError> {
-            for (desc, parsed) in scene.entities.iter().zip(prepared) {
+            for ((desc, id), parsed) in scene.entities.iter().zip(ids).zip(prepared) {
                 let handle = store.create_entity();
                 handles.push(handle);
+                store.insert(handle, ornis_core::SceneEntityId(id.clone()));
                 insert_entity_lanes(store, handle, desc, legacy);
                 crate::components::insert_parsed_components(store, handle, parsed)?;
             }
