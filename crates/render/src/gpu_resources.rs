@@ -2633,31 +2633,34 @@ fn copy_fog_volumes(
     dst.truncate(src.len());
 }
 
+/// Replaces the published lights with `lights`, keeping the capacity of
+/// `dst`. Unlike `clone_from_slice`, this resizes `dst` to any length.
+fn copy_fog_lights(
+    dst: &mut Vec<ornis_assets::scene::LightDesc>,
+    lights: &[ornis_assets::scene::LightDesc],
+) {
+    dst.clear();
+    dst.extend_from_slice(lights);
+}
+
 fn publish_fog_context(
     textured: Option<&GpuTexturedMaterials>,
     window_frame: Option<&WindowFrame>,
     fog: &FogFrameScratch,
     lights: &[ornis_assets::scene::LightDesc],
 ) {
+    let lights = if fog.volumes.is_empty() { &[] } else { lights };
     if let Some(window_frame) = window_frame {
         let mut data = window_frame.0.lock().unwrap_or_else(|e| e.into_inner());
         copy_fog_volumes(&mut data.fog_volumes, &fog.volumes);
         data.fog_order.clone_from(&fog.order);
-        if fog.volumes.is_empty() {
-            data.fog_lights.clear();
-        } else {
-            data.fog_lights.clone_from_slice(lights);
-        }
+        copy_fog_lights(&mut data.fog_lights, lights);
     }
     if let Some(textured) = textured {
         let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
         copy_fog_volumes(&mut state.fog_volumes, &fog.volumes);
         state.fog_order.clone_from(&fog.order);
-        if fog.volumes.is_empty() {
-            state.fog_lights.clear();
-        } else {
-            state.fog_lights.clone_from_slice(lights);
-        }
+        copy_fog_lights(&mut state.fog_lights, lights);
     }
 }
 
@@ -2696,6 +2699,10 @@ pub(crate) mod textured_tests;
 #[cfg(test)]
 #[path = "gpu_resources_camera_tests.rs"]
 mod camera_tests;
+
+#[cfg(test)]
+#[path = "gpu_resources_fog_publish_tests.rs"]
+mod fog_publish_tests;
 
 #[cfg(test)]
 #[path = "gpu_resources_dynamic_tests.rs"]
