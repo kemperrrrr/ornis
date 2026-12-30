@@ -3,10 +3,16 @@
 //!
 //! Inspired by `Game.switchScene` (PD-classes / Pixel Dungeon) and Bevy's
 //! state lifecycle, without tabular ECS boilerplate: each screen is a single
-//! struct implementing [`GameScreen`]. Entities spawned by a screen and assets
-//! loaded via [`ScreenContext::load`] are freed automatically on exit, while
-//! cross-level data lives in world resources ([`ScreenContext::state`]),
-//! which screen exits never touch.
+//! struct implementing [`GameScreen`].
+//!
+//! On screen exit, [`GameWorld::clear_scene`] despawns the scene lists,
+//! synthetic `spawn_scene` roots, and every placed/hierarchy entity (with
+//! `Transform`, `GlobalTransform`, `Name`, `Children`, or `ChildOf`) plus
+//! `RenderLights`. Assets loaded via [`ScreenContext::load`] are reference-
+//! counted: releasing them on exit frees screen-exclusive assets while keeping
+//! assets still referenced globally or by another screen. Cross-level data
+//! lives in world resources ([`ScreenContext::state`]), which screen exits
+//! never touch.
 
 use std::path::Path;
 
@@ -17,7 +23,7 @@ use ornis_render::ScreenFade;
 
 use crate::game_world::GameWorld;
 
-pub use crate::screen_loader::{BackgroundLoader, ReadyLoader, SceneLoader, StepLoader};
+pub use crate::screen_loader::{BackgroundLoader, LoadPoll, ReadyLoader, SceneLoader, StepLoader};
 
 /// One game screen (main menu, active level, loading screen, game over).
 ///
@@ -37,6 +43,10 @@ pub trait GameScreen: Send + 'static {
     fn on_update(&mut self, _ctx: &mut ScreenContext<'_>, _dt: Seconds) {}
 
     /// Called once just before this screen's entities and assets are freed.
+    ///
+    /// Screen-switch requests issued inside `on_exit` are ignored (with a
+    /// warning on stderr) because a transition out of this screen is already
+    /// underway.
     fn on_exit(&mut self, _ctx: &mut ScreenContext<'_>) {}
 }
 
@@ -84,11 +94,11 @@ impl<'a> ScreenContext<'a> {
         self.world.engine().world().resources().get::<InputState>()
     }
 
-    /// Loads an asset and binds its lifetime to the current screen.
+    /// Loads an asset and binds one reference to the current screen.
     ///
-    /// When this screen exits, every asset loaded through this method is
-    /// automatically unloaded from [`GameWorld::assets_mut`]. For assets that
-    /// should outlive the screen, load via `ctx.world_mut().load(...)`.
+    /// When this screen exits, one reference is released from
+    /// [`GameWorld::assets_mut`]; the asset is unloaded only if no global
+    /// (`world.load(...)`) or other-screen reference remains.
     ///
     /// # Errors
     ///
@@ -182,6 +192,7 @@ pub(crate) struct ScreenDirector {
     pending_loader: Option<Box<dyn SceneLoader>>,
     pending_next: Option<Box<dyn GameScreen>>,
     queued: Option<SwitchRequest>,
+    last_load_error: Option<String>,
 }
 
 impl ScreenDirector {
@@ -194,7 +205,12 @@ impl ScreenDirector {
             pending_loader: None,
             pending_next: None,
             queued: None,
+            last_load_error: None,
         }
+    }
+
+    pub(crate) fn last_load_error(&self) -> Option<&str> {
+        self.last_load_error.as_deref()
     }
 
     pub(crate) fn transition_phase(&self) -> TransitionPhase {
@@ -212,6 +228,7 @@ impl ScreenDirector {
         self.pending_loader = None;
         self.pending_next = None;
         self.queued = None;
+        self.last_load_error = None;
         self.exit_active(world);
         self.enter_screen(world, screen);
         world.set_screen_fade(ScreenFade::OFF);
@@ -237,15 +254,24 @@ impl ScreenDirector {
                 }
             }
             TransitionStep::PollLoader => {
-                let ready = self
+                let poll = self
                     .pending_loader
                     .as_mut()
-                    .and_then(|loader| loader.poll());
-                if let Some(next) = ready {
-                    self.pending_loader = None;
-                    self.machine.finish_loading();
-                    self.exit_active(world);
-                    self.enter_screen(world, next);
+                    .map_or(LoadPoll::Pending, |loader| loader.poll());
+                match poll {
+                    LoadPoll::Pending => {}
+                    LoadPoll::Ready(next) => {
+                        self.pending_loader = None;
+                        self.machine.finish_loading();
+                        self.exit_active(world);
+                        self.enter_screen(world, next);
+                    }
+                    LoadPoll::Failed(reason) => {
+                        self.pending_loader = None;
+                        self.machine.abort_loading();
+                        eprintln!("screen loader failed: {reason}");
+                        self.last_load_error = Some(reason);
+                    }
                 }
             }
             TransitionStep::SwapToNext => {
@@ -282,6 +308,7 @@ impl ScreenDirector {
     }
 
     fn start_request(&mut self, request: SwitchRequest) {
+        self.last_load_error = None;
         match request {
             SwitchRequest::Direct { next, transition } => {
                 self.pending_loading = None;
@@ -312,6 +339,11 @@ impl ScreenDirector {
                 phase: self.machine.phase(),
             };
             screen.on_exit(&mut ctx);
+            if ignored_queue.is_some() {
+                eprintln!(
+                    "GameScreen::on_exit: screen-switch request ignored while a transition is already underway"
+                );
+            }
             drop(screen);
             world.clear_scene();
             let ids = std::mem::take(&mut self.screen_assets);
@@ -777,5 +809,220 @@ mod tests {
         }
         assert_eq!(world.transition_phase(), TransitionPhase::Idle);
         assert_eq!(world.screen_fade(), ScreenFade::OFF);
+    }
+
+    #[test]
+    fn switch_despawns_synthetic_spawn_scene_root() {
+        let dir = std::env::temp_dir().join(format!("ornis_b1_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("b1_spawn.scene.ron");
+        std::fs::write(&path, MENU_SCENE_RON).expect("write temp scene");
+
+        struct SpawnSceneScreen {
+            path: std::path::PathBuf,
+            root: Arc<Mutex<Option<ornis_core::Entity>>>,
+        }
+        impl GameScreen for SpawnSceneScreen {
+            fn on_enter(&mut self, ctx: &mut ScreenContext<'_>) {
+                let handle = ctx.load::<Scene>(&self.path).expect("load scene");
+                let root = ctx.world_mut().spawn_scene(&handle).expect("spawn_scene");
+                *self.root.lock().expect("root lock") = Some(root);
+            }
+        }
+        struct EmptyScreen;
+        impl GameScreen for EmptyScreen {}
+
+        let root_slot = Arc::new(Mutex::new(None));
+        let mut world = GameWorld::new();
+        world.set_screen(SpawnSceneScreen {
+            path: path.clone(),
+            root: Arc::clone(&root_slot),
+        });
+        let root = root_slot.lock().expect("root lock").expect("root spawned");
+        assert!(
+            world
+                .engine()
+                .world()
+                .store()
+                .expect("store")
+                .is_alive(root)
+        );
+
+        world.switch_screen(EmptyScreen, Transition::Instant);
+        world.frame_secs(Seconds::new(0.016));
+
+        let store = world.engine().world().store().expect("store");
+        assert!(
+            !store.is_alive(root),
+            "synthetic spawn_scene root must be despawned"
+        );
+        assert_eq!(
+            store
+                .read_lane::<ornis_core::Transform>()
+                .map_or(0, |l| l.entities.len()),
+            0
+        );
+        assert_eq!(
+            store
+                .read_lane::<ornis_core::Children>()
+                .map_or(0, |l| l.entities.len()),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_global_and_screen_to_screen_assets_survive_exit_until_last_owner() {
+        let dir = std::env::temp_dir().join(format!("ornis_b2_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let global_path = dir.join("shared_global.scene.ron");
+        let handoff_path = dir.join("shared_handoff.scene.ron");
+        std::fs::write(&global_path, MENU_SCENE_RON).expect("write global scene");
+        std::fs::write(&handoff_path, GAME_SCENE_RON).expect("write handoff scene");
+
+        struct LoaderScreen {
+            paths: Vec<std::path::PathBuf>,
+        }
+        impl GameScreen for LoaderScreen {
+            fn on_enter(&mut self, ctx: &mut ScreenContext<'_>) {
+                for p in &self.paths {
+                    let _ = ctx.load::<Scene>(p).expect("screen load");
+                }
+            }
+        }
+        struct EmptyScreen;
+        impl GameScreen for EmptyScreen {}
+
+        let mut world = GameWorld::new();
+        // 1) Global asset loaded outside any screen.
+        let global_handle = world
+            .assets_mut()
+            .load::<Scene>(&global_path)
+            .expect("global load");
+
+        // Screen A loads both the global asset and a handoff asset.
+        world.set_screen(LoaderScreen {
+            paths: vec![global_path.clone(), handoff_path.clone()],
+        });
+        assert!(world.assets().contains_path(&global_path));
+        assert!(world.assets().contains_path(&handoff_path));
+
+        // Preload handoff asset for Screen B before Screen A exits.
+        let handoff_handle = world
+            .assets_mut()
+            .load::<Scene>(&handoff_path)
+            .expect("preload");
+        struct ScreenB {
+            handoff_id: AssetId,
+        }
+        impl GameScreen for ScreenB {
+            fn on_enter(&mut self, ctx: &mut ScreenContext<'_>) {
+                ctx.track_asset(self.handoff_id);
+            }
+        }
+
+        // Switch A -> B: A releases its refs; global and handoff stay alive.
+        world.switch_screen(
+            ScreenB {
+                handoff_id: handoff_handle.id(),
+            },
+            Transition::Instant,
+        );
+        world.frame_secs(Seconds::new(0.016));
+        assert!(
+            world.assets().get(&global_handle).is_some(),
+            "global asset must survive A exit"
+        );
+        assert!(
+            world.assets().get(&handoff_handle).is_some(),
+            "handoff asset must survive A exit"
+        );
+
+        // Switch B -> Empty: B releases handoff ref -> handoff unloaded, global still alive.
+        world.switch_screen(EmptyScreen, Transition::Instant);
+        world.frame_secs(Seconds::new(0.016));
+        assert!(
+            world.assets().get(&global_handle).is_some(),
+            "global asset must still be alive"
+        );
+        assert!(
+            world.assets().get(&handoff_handle).is_none(),
+            "handoff asset unloaded after last owner exits"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_loader_disconnected_worker_does_not_hang() {
+        struct LoadingStub;
+        impl GameScreen for LoadingStub {}
+        struct NextStub;
+        impl GameScreen for NextStub {}
+
+        let mut world = GameWorld::new();
+        world.set_screen(LoadingStub);
+        let loader = BackgroundLoader::spawn::<_, NextStub>(|| {
+            panic!("simulated worker failure");
+        });
+        world.switch_screen_via_loading(LoadingStub, loader, Transition::Instant);
+        // Step frames until the worker thread panics and disconnects.
+        for _ in 0..200 {
+            world.frame_secs(Seconds::new(0.016));
+            if world.last_load_error().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            world.last_load_error().is_some(),
+            "loader failure must be reported"
+        );
+        assert_eq!(world.transition_phase(), TransitionPhase::Idle);
+        assert_eq!(world.screen_fade(), ScreenFade::OFF);
+    }
+
+    #[test]
+    fn switch_request_inside_on_exit_is_ignored_without_overriding_target() {
+        let entered = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        struct HijackOnExit {
+            entered: Arc<Mutex<Vec<&'static str>>>,
+        }
+        struct RealTarget {
+            entered: Arc<Mutex<Vec<&'static str>>>,
+        }
+        struct HijackTarget {
+            entered: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl GameScreen for HijackOnExit {
+            fn on_exit(&mut self, ctx: &mut ScreenContext<'_>) {
+                ctx.switch_to(HijackTarget {
+                    entered: Arc::clone(&self.entered),
+                });
+            }
+        }
+        impl GameScreen for RealTarget {
+            fn on_enter(&mut self, _ctx: &mut ScreenContext<'_>) {
+                self.entered.lock().expect("lock").push("real");
+            }
+        }
+        impl GameScreen for HijackTarget {
+            fn on_enter(&mut self, _ctx: &mut ScreenContext<'_>) {
+                self.entered.lock().expect("lock").push("hijack");
+            }
+        }
+
+        let mut world = GameWorld::new();
+        world.set_screen(HijackOnExit {
+            entered: Arc::clone(&entered),
+        });
+        world.switch_screen(
+            RealTarget {
+                entered: Arc::clone(&entered),
+            },
+            Transition::Instant,
+        );
+        world.frame_secs(Seconds::new(0.016));
+        world.frame_secs(Seconds::new(0.016));
+        assert_eq!(*entered.lock().expect("lock"), vec!["real"]);
     }
 }

@@ -168,6 +168,8 @@ pub struct AssetServer {
     paths: HashMap<AssetId, PathBuf>,
     /// Dedup index: [`path_key`] → newest asset loaded from that file.
     by_path: HashMap<PathBuf, AssetId>,
+    /// Reference counts incremented by [`Self::load`] and decremented by [`Self::release_id`].
+    ref_counts: HashMap<AssetId, usize>,
     dirty: HashSet<AssetId>,
     events: Vec<AssetEvent>,
     /// Offline bake policy for imported textures; `None` keeps the decoded
@@ -204,6 +206,7 @@ impl AssetServer {
             sources: HashMap::new(),
             paths: HashMap::new(),
             by_path: HashMap::new(),
+            ref_counts: HashMap::new(),
             dirty: HashSet::new(),
             events: Vec::new(),
             #[cfg(feature = "gltf")]
@@ -296,6 +299,7 @@ impl AssetServer {
                     },
                 ));
             }
+            *self.ref_counts.entry(id).or_insert(0) += 1;
             return Ok(Handle::from_id(id));
         }
         let imported = self.import_path_as(T::KIND, path)?;
@@ -338,6 +342,7 @@ impl AssetServer {
     /// [`AssetId`] without minting a typed handle.
     pub fn unload_id(&mut self, id: AssetId) -> bool {
         let existed = self.kinds.remove(&id).is_some();
+        self.ref_counts.remove(&id);
         self.scenes.remove(&id);
         #[cfg(feature = "gltf")]
         self.models.remove(&id);
@@ -350,6 +355,18 @@ impl AssetServer {
             }
         }
         existed
+    }
+
+    /// Decrements the reference count of `id` and unloads it only when the
+    /// count reaches zero. Returns `true` if the asset was unloaded.
+    pub fn release_id(&mut self, id: AssetId) -> bool {
+        match self.ref_counts.get_mut(&id) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            _ => self.unload_id(id),
+        }
     }
 
     /// Whether an asset for `path` is already loaded (a [`AssetServer::load`]
@@ -543,6 +560,7 @@ impl AssetServer {
         self.next = self.next.saturating_add(1);
         let kind = imported.kind();
         self.insert_at(id, imported);
+        self.ref_counts.insert(id, 1);
         if let Some(path) = path {
             self.paths.insert(id, path.to_path_buf());
             self.by_path.insert(path_key(path), id);

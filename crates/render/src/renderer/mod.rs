@@ -38,6 +38,7 @@ mod custom_lod;
 mod debug_draw;
 mod decal;
 mod deferred;
+mod fade;
 mod forward;
 mod frame_cull;
 mod gbuffer;
@@ -647,8 +648,12 @@ pub struct Renderer3D {
     /// Current color-grade settings, packed into the uniform on every
     /// composite.
     color_grading_settings: std::sync::RwLock<crate::color_grading::ColorGrading>,
-    /// Fullscreen transition fade applied at the end of the HDR composite (#502).
+    /// Fullscreen transition fade applied at the very end of the frame (#502).
     screen_fade: std::sync::RwLock<crate::ScreenFade>,
+    /// Lock-free fast-path flag: `true` only while `screen_fade.is_active()`.
+    screen_fade_active: std::sync::atomic::AtomicBool,
+    /// Lazy GPU state for the final fullscreen fade overlay (untouched when off).
+    screen_fade_pass: std::sync::OnceLock<fade::ScreenFadePass>,
     /// GPU auto-exposure (histogram + adapt compute) and the shared exposure
     /// uniform the composite reads (see [`crate::auto_exposure`]); the manual
     /// path writes the constant multiplier into the same uniform.
@@ -972,18 +977,52 @@ impl Renderer3D {
         *write_lock(&self.color_grading_settings) = settings;
     }
 
-    /// Current fullscreen transition fade applied by the HDR composite.
+    /// Lock-free check for whether a fullscreen transition fade is active.
+    #[must_use]
+    pub fn is_screen_fade_active(&self) -> bool {
+        self.screen_fade_active
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Current fullscreen transition fade applied at the end of the frame.
     // qual:api — public screen-switching API; in-tree callers are tests or examples.
     pub fn screen_fade(&self) -> crate::ScreenFade {
         *read_lock(&self.screen_fade)
     }
 
-    /// Replace the fullscreen transition fade applied by future composites.
+    /// Replace the fullscreen transition fade applied at the end of the frame.
     ///
-    /// [`ScreenFade::OFF`](crate::ScreenFade::OFF) disables the fade branch so
-    /// the rendered frame stays bit-identical.
+    /// [`ScreenFade::OFF`](crate::ScreenFade::OFF) skips the fade pass
+    /// completely so the rendered frame stays bit-identical at zero GPU cost.
     pub fn set_screen_fade(&self, fade: crate::ScreenFade) {
         *write_lock(&self.screen_fade) = fade;
+        self.screen_fade_active
+            .store(fade.is_active(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Records the final fullscreen fade overlay onto `target` when active.
+    ///
+    /// Exact no-op (zero GPU commands, zero pipeline allocation) when
+    /// [`ScreenFade::OFF`](crate::ScreenFade::OFF) is set.
+    pub fn record_screen_fade(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+    ) {
+        if !self.is_screen_fade_active() {
+            return;
+        }
+        let fade = *read_lock(&self.screen_fade);
+        if !fade.is_active() {
+            return;
+        }
+        let pass = self
+            .screen_fade_pass
+            .get_or_init(|| fade::ScreenFadePass::new(device));
+        let format = read_lock(&self.output_format).unwrap_or(self.format);
+        pass.record(device, queue, encoder, target, format, fade);
     }
 
     /// Measured frame delta time (seconds) used by the auto-exposure

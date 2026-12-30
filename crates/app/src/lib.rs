@@ -61,7 +61,7 @@ pub use ornis_animation::{
 };
 pub use scene_snapshot::{SceneSnapshot, SnapshotEntityMeta, parse_scene_json};
 pub use screen::{
-    BackgroundLoader, GameScreen, ReadyLoader, SceneLoader, ScreenContext, StepLoader,
+    BackgroundLoader, GameScreen, LoadPoll, ReadyLoader, SceneLoader, ScreenContext, StepLoader,
 };
 
 /// Inserts the flat authored pose as both local [`Transform`] and world

@@ -1618,12 +1618,13 @@ impl System for RenderSubmit {
         if let Some(grading) = resources.get::<ColorGrading>() {
             fs.renderer.set_color_grading(grading.clone());
         }
-        fs.renderer.set_screen_fade(
-            resources
-                .get::<ScreenFade>()
-                .copied()
-                .unwrap_or(ScreenFade::OFF),
-        );
+        let next_fade = resources
+            .get::<ScreenFade>()
+            .copied()
+            .unwrap_or(ScreenFade::OFF);
+        if next_fade.is_active() || fs.renderer.is_screen_fade_active() {
+            fs.renderer.set_screen_fade(next_fade);
+        }
         // Explicit weight overwrites only `ibl_weight`. `None` leaves the
         // automatic 0/1 that `set_image_based_light` stored. The cube
         // textures and `ibl_max_mip` stay.
@@ -1922,6 +1923,21 @@ impl System for RenderPresent {
                     );
                 }
                 present_plain_frame(&mut fs, window_data.as_deref(), window_inputs);
+            }
+            if fs.renderer.is_screen_fade_active() {
+                let mut encoder =
+                    device
+                        .0
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("screen fade encoder"),
+                        });
+                fs.renderer
+                    .record_screen_fade(&device.0, &queue.0, &mut encoder, &frame_view);
+                buffers
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(encoder.finish());
             }
         }
         // Hand the acquired frame over: recording and the ordered

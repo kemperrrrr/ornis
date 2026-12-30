@@ -282,6 +282,19 @@ impl TransitionMachine {
         self.enter_post_swap();
     }
 
+    /// Aborts a stalled [`TransitionPhase::Loading`] (for example when a
+    /// background loader panicked or disconnected), returning to
+    /// [`TransitionPhase::Idle`] with fade alpha cleared to zero.
+    pub fn abort_loading(&mut self) {
+        if self.phase != TransitionPhase::Loading {
+            return;
+        }
+        self.has_loading = false;
+        self.elapsed = 0.0;
+        self.fade_alpha = Clamped01::ZERO;
+        self.phase = TransitionPhase::Idle;
+    }
+
     fn advance_fade_out(&mut self, dt: f32) -> TransitionStep {
         match self.transition {
             Transition::Instant => {

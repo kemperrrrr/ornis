@@ -58,6 +58,9 @@ pub struct GameWorld<Role: SceneRole = Authoritative> {
     /// in the same store (their components carry the environment) but stay
     /// out of [`Self::entities`], so gameplay consumers count only content.
     environment_entities: Vec<Entity>,
+    /// Synthetic root entities created by [`Self::spawn_scene`] (which carry
+    /// no `Transform`/`Name` of their own) so [`Self::clear_scene`] despawns them.
+    spawned_scene_roots: Vec<Entity>,
     version: SceneVersion,
     /// Asset registry for this world. Users load through [`Self::load`] or
     /// [`Self::assets_mut`] rather than constructing a standalone server.
@@ -163,6 +166,15 @@ impl GameWorld {
             .is_some_and(|d| d.is_transitioning())
     }
 
+    /// Error message from the most recent failed [`crate::screen::SceneLoader`]
+    /// (for example a [`crate::screen::BackgroundLoader`] whose worker panicked
+    /// or disconnected), cleared when the next transition begins.
+    #[must_use]
+    // qual:api — public screen-switching API; in-tree callers are tests or examples.
+    pub fn last_load_error(&self) -> Option<&str> {
+        self.screens.as_deref().and_then(|d| d.last_load_error())
+    }
+
     /// Reads cross-level state of type `T`: a world resource that screen
     /// exits keep (see [`crate::screen::ScreenContext::state`]).
     #[must_use]
@@ -236,6 +248,7 @@ impl GameWorld {
             }
         }
         ornis_core::hierarchy::propagate_transforms(store);
+        self.spawned_scene_roots.push(root);
         Ok(root)
     }
 
@@ -414,6 +427,7 @@ impl<Role: SceneRole> GameWorld<Role> {
             engine: Engine::new(),
             entities: SceneEntities::new(),
             environment_entities: Vec::new(),
+            spawned_scene_roots: Vec::new(),
             version: SceneVersion::ZERO,
             assets: ornis_assets::AssetServer::new(),
             screens: None,
@@ -716,28 +730,39 @@ impl<Role: SceneRole> GameWorld<Role> {
         ornis_core::clear_parent(store, child);
     }
 
-    /// Destroys every entity of the current screen: the authored and
-    /// environment scene entities plus every placed entity carrying a
-    /// [`Transform`](ornis_core::Transform),
-    /// [`GlobalTransform`](ornis_core::GlobalTransform) or
-    /// [`Name`](ornis_core::Name) (models from [`Self::spawn`] and scenes
-    /// from [`Self::spawn_scene`] are not in the scene lists), together with
-    /// their descendants. Also clears scene lighting and bumps
-    /// [`Self::version`].
+    /// Destroys the current screen's world content and bumps [`Self::version`].
     ///
-    /// Called automatically when switching between [`crate::screen::GameScreen`]s
-    /// so no entities or lights leak from the outgoing screen.
+    /// **Removed:**
+    /// - Authored scene entities ([`Self::entities`]) and environment entities
+    ///   ([`Self::environment_entities`]).
+    /// - Synthetic roots returned by [`Self::spawn_scene`].
+    /// - Every live entity carrying [`Transform`](ornis_core::Transform),
+    ///   [`GlobalTransform`](ornis_core::GlobalTransform),
+    ///   [`Name`](ornis_core::Name), [`Children`](ornis_core::Children), or
+    ///   [`ChildOf`](ornis_core::ChildOf), together with all descendants.
+    ///   Note that this heuristic removes placed entities even if they were
+    ///   spawned outside a screen before the first transition.
+    /// - The [`RenderLights`](ornis_render::RenderLights) resource.
+    ///
+    /// **Preserved:**
+    /// - Pure data/marker entities that carry none of the components above.
+    /// - All other world resources (cross-level state stored via
+    ///   [`Self::save_state`] / [`crate::screen::ScreenContext::set_state`],
+    ///   `InputState`, `Time`, camera resource, etc.).
+    ///
+    /// Called automatically when switching between [`crate::screen::GameScreen`]s.
     pub fn clear_scene(&mut self) {
         let previous = std::mem::take(&mut self.entities);
         let previous_environment = std::mem::take(&mut self.environment_entities);
-        // Models (`spawn(ModelSpawn)`) and scenes spawned with
-        // `spawn_scene` are not listed in `entities`, so also collect every
-        // placed entity from the transform/name lanes: a screen owns the
-        // whole world content while it is active.
+        let previous_roots = std::mem::take(&mut self.spawned_scene_roots);
+        // Models (`spawn(ModelSpawn)`) and scenes spawned with `spawn_scene`
+        // are not listed in `entities`, so also collect synthetic roots and
+        // every entity in the spatial/name/hierarchy lanes.
         let mut doomed: Vec<Entity> = previous
             .iter()
             .copied()
             .chain(previous_environment)
+            .chain(previous_roots)
             .collect();
         if let Some(store) = self.engine.world().store() {
             if let Some(lane) = store.read_lane::<ornis_core::Transform>() {
@@ -747,6 +772,12 @@ impl<Role: SceneRole> GameWorld<Role> {
                 doomed.extend(lane.entities.iter().copied());
             }
             if let Some(lane) = store.read_lane::<ornis_core::Name>() {
+                doomed.extend(lane.entities.iter().copied());
+            }
+            if let Some(lane) = store.read_lane::<ornis_core::Children>() {
+                doomed.extend(lane.entities.iter().copied());
+            }
+            if let Some(lane) = store.read_lane::<ornis_core::ChildOf>() {
                 doomed.extend(lane.entities.iter().copied());
             }
         }
@@ -776,13 +807,14 @@ impl<Role: SceneRole> GameWorld<Role> {
         }
     }
 
-    /// Unloads the given asset handles from [`Self::assets_mut`], returning
-    /// how many existed and were freed.
+    /// Releases one reference per asset id in [`Self::assets_mut`], unloading
+    /// only those whose reference count reaches zero. Returns how many assets
+    /// were actually freed (shared/global assets stay loaded).
     pub fn unload_assets(&mut self, ids: &[ornis_assets::AssetId]) -> usize {
-        ids.iter().filter(|&&id| self.assets.unload_id(id)).count()
+        ids.iter().filter(|&&id| self.assets.release_id(id)).count()
     }
 
-    /// Sets the fullscreen transition fade applied by the HDR composite pass.
+    /// Sets the fullscreen transition fade applied at the end of the frame.
     ///
     /// [`ornis_render::ScreenFade::OFF`] disables the fade branch completely so
     /// the rendered frame stays bit-identical.

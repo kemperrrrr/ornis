@@ -13,10 +13,12 @@
 //! Run with: `cargo run --example scene_switch` (`--frames N` exits after N
 //! frames).
 
+use glam::Vec3;
 use ornis_app::{GameScreen, GameWorld, ScreenContext, StepLoader, Transition, TransitionPhase};
 use ornis_assets::parse_scene_ron;
 use ornis_assets::scene::Scene;
-use ornis_core::{KeyCode, Seconds};
+use ornis_core::{Degrees, KeyCode, Seconds};
+use ornis_render::OrbitCamera;
 
 const MENU_SCENE_RON: &str = r#"Scene(
     name: "menu",
@@ -132,6 +134,12 @@ const AUTO_SWITCH_SECONDS: f32 = 3.0;
 const LOADING_FRAMES: u32 = 18;
 /// Half-duration (seconds) of each fade-out / fade-in transition.
 const FADE_HALF_DURATION_SECS: f32 = 0.45;
+/// Camera eye position shared across the demo scenes.
+const CAMERA_EYE: Vec3 = Vec3::new(0.0, 2.2, 6.2);
+/// Camera look-at target shared across the demo scenes.
+const CAMERA_TARGET: Vec3 = Vec3::new(0.0, 0.6, 0.0);
+/// Vertical field of view (degrees) of the demo camera.
+const CAMERA_FOV_DEGREES: f32 = 45.0;
 
 /// Cross-level state preserved across screen transitions.
 #[derive(Debug, Clone, Copy)]
@@ -245,6 +253,9 @@ impl GameScreen for PlayScreen {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut world = GameWorld::new();
     world.set_title("Ornis — Scene Switch Demo (Space to switch)");
+    world.spawn(
+        OrbitCamera::looking_at(CAMERA_EYE, CAMERA_TARGET).with_fov(Degrees(CAMERA_FOV_DEGREES)),
+    );
     world.set_screen(MenuScreen::default());
     ornis::run(world)
 }

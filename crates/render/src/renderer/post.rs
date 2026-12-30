@@ -258,13 +258,8 @@ impl ColorGradingPass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         settings: &crate::color_grading::ColorGrading,
-        fade: crate::ScreenFade,
     ) -> wgpu::TextureView {
-        queue.write_buffer(
-            &self.params_buffer,
-            0,
-            bytemuck::bytes_of(&settings.pack_with_fade(fade)),
-        );
+        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&settings.pack()));
         let mut state = self
             .lut
             .lock()
@@ -745,10 +740,7 @@ impl Renderer3D {
         // The color-grade uniform is refreshed here too; the LUT volume only
         // when the attached settings changed.
         let grade_settings = read_lock(&self.color_grading_settings);
-        let fade = *read_lock(&self.screen_fade);
-        let lut_view = self
-            .color_grading
-            .prepare(device, queue, &grade_settings, fade);
+        let lut_view = self.color_grading.prepare(device, queue, &grade_settings);
         drop(grade_settings);
         // The bloom view is bound unconditionally; a zero intensity makes the
         // contribution null, so the legacy path (`render_scene`) stays

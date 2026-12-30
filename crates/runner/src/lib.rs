@@ -1176,11 +1176,13 @@ const DEFAULT_SPHERE_RINGS: u32 = 24;
 
 impl GameApp {
     fn update_input(ctx: &mut GameContext, update: impl FnOnce(&mut InputState)) {
-        let resources = ctx.runtime.engine_mut().world_mut().resources_mut();
-        if resources.get_mut::<InputState>().is_none() {
-            resources.insert(InputState::default());
-        }
-        if let Some(input) = resources.get_mut::<InputState>() {
+        if let Some(input) = ctx
+            .runtime
+            .engine_mut()
+            .world_mut()
+            .resources_mut()
+            .get_mut::<InputState>()
+        {
             update(input);
         }
     }

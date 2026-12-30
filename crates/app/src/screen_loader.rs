@@ -2,15 +2,26 @@
 
 use super::screen::GameScreen;
 
+/// Outcome of polling a [`SceneLoader`] on a single frame.
+pub enum LoadPoll {
+    /// Loading is still in progress; keep showing the loading screen.
+    Pending,
+    /// The next screen is ready to enter.
+    Ready(Box<dyn GameScreen>),
+    /// Loading failed (e.g. a worker thread panicked or dropped its channel).
+    Failed(String),
+}
+
 /// Produces the next [`GameScreen`] for a loading-screen transition.
 ///
 /// Polled once per frame while the loading screen is active. Use
 /// [`BackgroundLoader::spawn`] for worker-thread loading on native targets or
 /// [`StepLoader::new`] for incremental / deterministic loading.
 pub trait SceneLoader: Send + 'static {
-    /// Advances loading and returns `Some(screen)` when the next screen is
-    /// ready to enter.
-    fn poll(&mut self) -> Option<Box<dyn GameScreen>>;
+    /// Advances loading and returns [`LoadPoll::Ready`] when the next screen
+    /// is ready, [`LoadPoll::Pending`] while still loading, or
+    /// [`LoadPoll::Failed`] if loading cannot complete.
+    fn poll(&mut self) -> LoadPoll;
 }
 
 /// A [`SceneLoader`] whose screen is already constructed.
@@ -29,8 +40,11 @@ impl ReadyLoader {
 }
 
 impl SceneLoader for ReadyLoader {
-    fn poll(&mut self) -> Option<Box<dyn GameScreen>> {
-        self.screen.take()
+    fn poll(&mut self) -> LoadPoll {
+        match self.screen.take() {
+            Some(screen) => LoadPoll::Ready(screen),
+            None => LoadPoll::Failed("ReadyLoader was already consumed".to_owned()),
+        }
     }
 }
 
@@ -59,13 +73,20 @@ where
     F: FnMut() -> Option<S> + Send + 'static,
     S: GameScreen,
 {
-    fn poll(&mut self) -> Option<Box<dyn GameScreen>> {
-        (self.poll_fn)().map(|screen| Box::new(screen) as Box<dyn GameScreen>)
+    fn poll(&mut self) -> LoadPoll {
+        match (self.poll_fn)() {
+            Some(screen) => LoadPoll::Ready(Box::new(screen)),
+            None => LoadPoll::Pending,
+        }
     }
 }
 
 /// Worker-thread [`SceneLoader`] that builds the next screen off the main
 /// thread on native targets (and executes on first poll on `wasm32`).
+///
+/// If the worker thread panics or drops the channel before sending a screen,
+/// [`SceneLoader::poll`] returns [`LoadPoll::Failed`] so the loading screen
+/// never hangs indefinitely.
 pub struct BackgroundLoader {
     #[cfg(not(target_arch = "wasm32"))]
     rx: crossbeam_channel::Receiver<Box<dyn GameScreen>>,
@@ -101,14 +122,23 @@ impl BackgroundLoader {
 }
 
 impl SceneLoader for BackgroundLoader {
-    fn poll(&mut self) -> Option<Box<dyn GameScreen>> {
+    fn poll(&mut self) -> LoadPoll {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.rx.try_recv().ok()
+            match self.rx.try_recv() {
+                Ok(screen) => LoadPoll::Ready(screen),
+                Err(crossbeam_channel::TryRecvError::Empty) => LoadPoll::Pending,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => LoadPoll::Failed(
+                    "background loader worker disconnected before producing a screen".to_owned(),
+                ),
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.task.take().map(|f| f())
+            match self.task.take() {
+                Some(f) => LoadPoll::Ready(f()),
+                None => LoadPoll::Failed("BackgroundLoader task already consumed".to_owned()),
+            }
         }
     }
 }

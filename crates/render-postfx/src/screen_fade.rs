@@ -1,4 +1,4 @@
-//! Fullscreen fade overlay applied at the end of the HDR composite pass.
+//! Fullscreen fade overlay applied as a final pass at the end of the frame.
 //!
 //! When [`ScreenFade::alpha`] is zero ([`ScreenFade::OFF`], the default), the
 //! composite shader skips the blend branch completely so the output frame is
@@ -87,7 +87,7 @@ impl ScreenFade {
         ]
     }
 
-    /// CPU reference of the composite fade blend.
+    /// CPU reference of the linear-light fade blend (`SrcAlpha` / `OneMinusSrcAlpha`).
     ///
     /// Returns `pixel` untouched (bit-identical) when `alpha == 0.0`.
     #[must_use]

@@ -14,7 +14,6 @@ struct UniformStruct2_ {
     f5_: vec4<f32>,
     f6_: vec4<f32>,
     f7_: vec4<f32>,
-    f8_: vec4<f32>,
 }
 
 struct UniformStruct1_ {
@@ -22,6 +21,10 @@ struct UniformStruct1_ {
     f1_: f32,
     f2_: f32,
     f3_: f32,
+}
+
+struct UniformStruct3_ {
+    f0_: vec4<f32>,
 }
 
 struct VertexOut {
@@ -46,6 +49,8 @@ var tex_0_3_: texture_2d<f32>;
 var<private> opaque_zero: u32 = 0u;
 @group(0) @binding(7)
 var tex_0_7_: texture_3d<f32>;
+@group(0) @binding(8)
+var<uniform> uniform_struct_0_8_: UniformStruct3_;
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
@@ -59,9 +64,6 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -
     var _0_u002e_sroa_u002e_0_u002e_0_7: f32;
     var b_u002e_sroa_u002e_0_u002e_0_: f32;
     var deferred_weight_u002e_sroa_u002e_0_u002e_0_: f32;
-    var faded_u002e_sroa_u002e_0_u002e_0_: f32;
-    var faded_u002e_sroa_u002e_5_u002e_0_: f32;
-    var faded_u002e_sroa_u002e_7_u002e_0_: f32;
     var forward_weight_u002e_sroa_u002e_0_u002e_0_: f32;
     var fragment_out: vec4<f32>;
     var g_u002e_sroa_u002e_0_u002e_0_: f32;
@@ -364,32 +366,22 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -
     let _e1063 = b_u002e_sroa_u002e_0_u002e_0_;
     let _e1065 = g_u002e_sroa_u002e_0_u002e_0_;
     let _e1067 = r_u002e_sroa_u002e_0_u002e_0_;
-    let _e1071 = uniform_struct_0_6_.f8_.w;
-    if (_e1071 > 0f) {
-    } else {
-        faded_u002e_sroa_u002e_7_u002e_0_ = _e1063;
-        faded_u002e_sroa_u002e_5_u002e_0_ = _e1065;
-        faded_u002e_sroa_u002e_0_u002e_0_ = _e1067;
-        let _e1078 = faded_u002e_sroa_u002e_7_u002e_0_;
-        let _e1080 = faded_u002e_sroa_u002e_5_u002e_0_;
-        let _e1082 = faded_u002e_sroa_u002e_0_u002e_0_;
-        fragment_out = vec4<f32>(_e1082, _e1080, _e1078, 1f);
-        let _e1087 = fragment_out;
-        return _e1087;
-    }
-    let _e1089 = (1f - _e1071);
-    let _e1094 = uniform_struct_0_6_.f8_.x;
-    let _e1101 = uniform_struct_0_6_.f8_.y;
-    let _e1108 = uniform_struct_0_6_.f8_.z;
-    faded_u002e_sroa_u002e_7_u002e_0_ = ((_e1063 * _e1089) + (_e1071 * _e1108));
-    faded_u002e_sroa_u002e_5_u002e_0_ = ((_e1065 * _e1089) + (_e1071 * _e1101));
-    faded_u002e_sroa_u002e_0_u002e_0_ = ((_e1067 * _e1089) + (_e1071 * _e1094));
-    let _e1115 = faded_u002e_sroa_u002e_7_u002e_0_;
-    let _e1117 = faded_u002e_sroa_u002e_5_u002e_0_;
-    let _e1119 = faded_u002e_sroa_u002e_0_u002e_0_;
-    fragment_out = vec4<f32>(_e1119, _e1117, _e1115, 1f);
-    let _e1124 = fragment_out;
-    return _e1124;
+    fragment_out = vec4<f32>(_e1067, _e1065, _e1063, 1f);
+    let _e1072 = fragment_out;
+    return _e1072;
+}
+
+@fragment
+fn fs_main_fade(@builtin(position) position_1: vec4<f32>) -> @location(0) vec4<f32> {
+    var fragment_out_1: vec4<f32>;
+
+    let _e4 = uniform_struct_0_8_.f0_.x;
+    let _e8 = uniform_struct_0_8_.f0_.y;
+    let _e12 = uniform_struct_0_8_.f0_.z;
+    let _e16 = uniform_struct_0_8_.f0_.w;
+    fragment_out_1 = vec4<f32>(_e4, _e8, _e12, _e16);
+    let _e20 = fragment_out_1;
+    return _e20;
 }
 
 @vertex
