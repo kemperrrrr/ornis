@@ -62,6 +62,7 @@ pub struct CalibrationMonitor {
     losses: u32,
     selected: Option<Observed>,
     last: Option<(Observed, Observed)>,
+    evidence: [(f64, f64); 3],
     context: Option<(&'static str, u64, bool)>,
     seeded: bool,
 }
@@ -181,6 +182,11 @@ impl CalibrationMonitor {
         })
     }
 
+    /// Consecutive comparisons that confirmed the last correction.
+    pub fn correction_evidence(&self) -> Vec<(f64, f64)> {
+        self.evidence.to_vec()
+    }
+
     /// Forget observations, for example after changing thread count.
     pub fn reset(&mut self) {
         self.selected = None;
@@ -228,6 +234,12 @@ impl CalibrationMonitor {
         }
         self.last = Some((selected, probe));
         if probe.ns < selected.ns * (1.0 - LOSS_MARGIN) {
+            let index = (self.losses as usize).min(self.evidence.len() - 1);
+            self.evidence[index] = if selected.on_gpu {
+                (probe.ns, selected.ns)
+            } else {
+                (selected.ns, probe.ns)
+            };
             self.losses += 1;
             self.period = PERIOD;
         } else {

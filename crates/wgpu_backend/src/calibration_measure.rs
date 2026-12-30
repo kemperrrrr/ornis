@@ -1,4 +1,4 @@
-//! Warmup and interleaved measurement of one calibration kernel.
+//! Warmup and repeated block measurement of one calibration kernel.
 
 use super::super::{
     CalibrationKernel, CalibrationSample, CalibrationSpread, CalibrationWinner, CalibrationWork,
@@ -6,36 +6,47 @@ use super::super::{
 use crate::calibration::stats;
 use std::time::Instant;
 
-const WARMUP_ITERATIONS: usize = 3;
-const TIMED_ITERATIONS: usize = 5;
+/// Timed consecutive passes of one path in a block.
+const BLOCK_PASSES: usize = 3;
+/// Discarded passes before each block. The first pass after switching paths
+/// is discarded, and the path is warmed up before timing.
+const BLOCK_WARMUP: usize = 1;
+const TIMED_ITERATIONS: usize = 3;
+const CONFIRMATION_ITERATIONS: usize = 5;
 const MAX_TIMED_ITERATIONS: usize = 17;
 const ITERATION_STEP: usize = 4;
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 
 #[derive(Default)]
 struct Timings {
+    /// Median time of each CPU block.
     cpu: Vec<f64>,
+    /// Median time of each GPU block.
     gpu: Vec<f64>,
     work: CalibrationWork,
+    last_gpu: Option<bool>,
 }
 
-pub(super) fn measure_kernel(
+pub(crate) fn measure_kernel(
     kernel: &mut dyn CalibrationKernel,
     size: usize,
 ) -> Result<CalibrationSample, String> {
-    for _ in 0..WARMUP_ITERATIONS {
-        kernel.run_cpu()?;
-        kernel.run_gpu()?;
-    }
     let mut t = Timings {
         cpu: Vec::with_capacity(MAX_TIMED_ITERATIONS),
         gpu: Vec::with_capacity(MAX_TIMED_ITERATIONS),
-        work: CalibrationWork::default(),
+        ..Default::default()
     };
     collect(kernel, &mut t, TIMED_ITERATIONS)?;
     let mut sample = summarize(&t, size);
     while needs_more(&sample) && t.cpu.len() < MAX_TIMED_ITERATIONS {
-        let target = (t.cpu.len() + ITERATION_STEP).min(MAX_TIMED_ITERATIONS);
+        // Confirm an early uncertain result with five block pairs before
+        // adding larger batches.
+        let step = if t.cpu.len() < CONFIRMATION_ITERATIONS {
+            CONFIRMATION_ITERATIONS - t.cpu.len()
+        } else {
+            ITERATION_STEP
+        };
+        let target = (t.cpu.len() + step).min(MAX_TIMED_ITERATIONS);
         collect(kernel, &mut t, target)?;
         sample = summarize(&t, size);
     }
@@ -53,14 +64,55 @@ fn collect(
 ) -> Result<(), String> {
     while t.cpu.len() < target {
         if t.cpu.len().is_multiple_of(2) {
-            t.work = timed(&mut t.cpu, || kernel.run_cpu())?;
-            timed(&mut t.gpu, || kernel.run_gpu())?;
+            let (cpu, work) = block(kernel, &mut t.last_gpu, false)?;
+            let (gpu, _) = block(kernel, &mut t.last_gpu, true)?;
+            t.cpu.push(cpu);
+            t.gpu.push(gpu);
+            t.work = work;
         } else {
-            timed(&mut t.gpu, || kernel.run_gpu())?;
-            t.work = timed(&mut t.cpu, || kernel.run_cpu())?;
+            let (gpu, _) = block(kernel, &mut t.last_gpu, true)?;
+            let (cpu, work) = block(kernel, &mut t.last_gpu, false)?;
+            t.cpu.push(cpu);
+            t.gpu.push(gpu);
+            t.work = work;
         }
     }
     Ok(())
+}
+
+fn execute(kernel: &mut dyn CalibrationKernel, gpu: bool) -> Result<CalibrationWork, String> {
+    if gpu {
+        kernel.run_gpu()
+    } else {
+        kernel.run_cpu()
+    }
+}
+
+fn block(
+    kernel: &mut dyn CalibrationKernel,
+    last_gpu: &mut Option<bool>,
+    gpu: bool,
+) -> Result<(f64, CalibrationWork), String> {
+    // A block that continues the same path is already warm; any switch
+    // requires discarding the transition and warming up.
+    if *last_gpu != Some(gpu) {
+        for _ in 0..BLOCK_WARMUP {
+            execute(kernel, gpu)?;
+        }
+    }
+    *last_gpu = Some(gpu);
+    let mut times = [0.0; BLOCK_PASSES];
+    let mut work = CalibrationWork::default();
+    for time in &mut times {
+        let start = Instant::now();
+        work = execute(kernel, gpu)?;
+        *time = start.elapsed().as_secs_f64() * NANOS_PER_SECOND;
+        #[cfg(test)]
+        if let Some(ns) = kernel.synthetic_ns() {
+            *time = ns;
+        }
+    }
+    Ok((stats::median(&times), work))
 }
 
 fn summarize(t: &Timings, size: usize) -> CalibrationSample {
@@ -72,14 +124,4 @@ fn summarize(t: &Timings, size: usize) -> CalibrationSample {
         gpu_ns: stats::median(&t.gpu),
         spread: Some(CalibrationSpread::from_timings(&t.cpu, &t.gpu)),
     }
-}
-
-fn timed(
-    times: &mut Vec<f64>,
-    run: impl FnOnce() -> Result<CalibrationWork, String>,
-) -> Result<CalibrationWork, String> {
-    let start = Instant::now();
-    let work = run()?;
-    times.push(start.elapsed().as_secs_f64() * NANOS_PER_SECOND);
-    Ok(work)
 }

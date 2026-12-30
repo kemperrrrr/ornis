@@ -229,10 +229,15 @@ impl CalibrationCache {
         &self.path
     }
 
-    /// Load only an exact key match. Missing or corrupt data and results
-    /// marked for recalibration are cache misses. Atomic writes make a read
-    /// consistent even when the directory is read-only.
+    /// Load only an exact key match. Missing or corrupt data are cache misses.
+    /// Results marked for recalibration are misses until the retry limit is
+    /// reached; after that their median-based decision is reused.
     pub fn load(&self, key: &CalibrationKey) -> Option<Calibration> {
+        self.read(key).filter(|entry| entry.metadata.reusable())
+    }
+
+    /// Read an exact key match, including results awaiting recalibration.
+    pub(super) fn read(&self, key: &CalibrationKey) -> Option<Calibration> {
         let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let object = match parse(&self.path) {
             Ok(ReadState::Object(map)) => map,
@@ -248,10 +253,7 @@ impl CalibrationCache {
                 return None;
             }
         };
-        entries(&object)
-            .into_iter()
-            .find(|entry| &entry.key == key)
-            .filter(|entry| !entry.metadata.needs_recalibration)
+        entries(&object).into_iter().find(|entry| &entry.key == key)
     }
 
     fn update(
@@ -274,8 +276,8 @@ impl CalibrationCache {
 
     /// Store a calibration, replacing the entry with the same key and
     /// removing entries of older versions of the same subsystem.
-    /// An unstable result is stored with a recalibration mark and is not
-    /// reused by the next load.
+    /// An unstable result is stored with a recalibration mark and is reused
+    /// by the next load only after the retry limit is reached.
     pub fn store(&self, calibration: &Calibration) -> Result<(), String> {
         let value = serde_json::to_value(calibration).map_err(|e| e.to_string())?;
         self.update(|all| {

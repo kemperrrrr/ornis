@@ -1,4 +1,4 @@
-//! Statistical comparison of interleaved CPU and GPU calibration timings.
+//! Statistical comparison of CPU and GPU calibration block timings.
 
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +38,7 @@ pub struct CalibrationSpread {
     pub ratio_low: f64,
     /// Upper confidence bound of CPU time divided by GPU time.
     pub ratio_high: f64,
-    /// Median of paired CPU/GPU time ratios.
+    /// Median of CPU/GPU ratios of paired block medians.
     #[serde(default)]
     pub median_ratio: f64,
 }
@@ -106,7 +106,7 @@ fn bootstrap(logs: &[f64]) -> (f64, f64) {
 }
 
 impl CalibrationSpread {
-    /// Compute spread from paired, interleaved timings.
+    /// Compute spread from paired CPU and GPU block medians.
     pub fn from_timings(cpu: &[f64], gpu: &[f64]) -> Self {
         let logs: Vec<f64> = cpu
             .iter()

@@ -12,7 +12,7 @@ use crate::AvbdEngine;
 
 /// Increment when changes to CPU or GPU pair discovery affect their speed.
 /// This version is incremented manually, not derived automatically.
-pub const PAIR_DISCOVERY_CALIBRATION_VERSION: u32 = 3;
+pub const PAIR_DISCOVERY_CALIBRATION_VERSION: u32 = 4;
 
 pub(super) const SPHERES: &str = "spheres";
 pub(super) const MIXED: &str = "mixed";
@@ -100,6 +100,12 @@ impl CalibrationBenchmark for PairBenchmark {
         threads: usize,
         job: &mut (dyn FnMut() -> Result<(), String> + Send),
     ) -> Result<(), String> {
+        // Physics normally calls the global pool from an external thread.
+        // Running inside a dedicated worker changes scheduling overhead, so
+        // measure in the same context whenever the thread counts match.
+        if threads == rayon::current_num_threads() {
+            return job();
+        }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -154,6 +160,10 @@ impl CalibrationKernel for PairKernel {
     }
 
     fn run_gpu(&mut self) -> Result<CalibrationWork, String> {
+        // Include the same support check as an actual device pass.
+        self.gpu
+            .gpu_pair_scene_supported()
+            .map_err(|e| format!("{e:?}"))?;
         let input = self
             .gpu
             .gpu_pair_stage_input()

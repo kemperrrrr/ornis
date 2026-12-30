@@ -274,13 +274,9 @@ impl Job {
         static BENCH_LOCK: Mutex<()> = Mutex::new(());
         let _guard = BENCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let key = CalibrationKey::current(self.benchmark.as_ref(), self.adapter, self.threads);
-        if !self.recalibrate
-            && let Some(cached) = self.cache.load(&key)
-        {
+        let (cached, recalibrations) = online_correct::cached(&self.cache, self.recalibrate, &key);
+        if let Some(cached) = cached {
             return Ok(cached);
-        }
-        if self.recalibrate {
-            report_cache(self.cache.mark_for_recalibration(&key));
         }
         let start = Instant::now();
         let mut classes = BTreeMap::new();
@@ -311,20 +307,17 @@ impl Job {
             .values()
             .flat_map(|c| &c.samples)
             .any(CalibrationSample::is_unstable);
-        if needs_recalibration {
-            eprintln!(
-                "ornis: unstable calibration for {}; result will be measured again on next load",
-                key.subsystem
-            );
-        }
+        let metadata = CalibrationMetadata {
+            duration_ns,
+            needs_recalibration,
+            online_corrections: 0,
+            recalibrations,
+        };
+        metadata.report(&key.subsystem);
         let calibration = Calibration {
             key,
             classes,
-            metadata: CalibrationMetadata {
-                duration_ns,
-                needs_recalibration,
-                online_corrections: 0,
-            },
+            metadata,
         };
         // A read-only user directory must not disable an otherwise valid
         // in-memory calibration.
@@ -345,3 +338,6 @@ use measure::measure_kernel;
 
 #[path = "calibration_runtime_correct.rs"]
 mod online_correct;
+
+#[cfg(test)]
+pub(super) use measure::measure_kernel as test_measure;
