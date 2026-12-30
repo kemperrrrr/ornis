@@ -328,7 +328,7 @@ fn mixed_scene_matches_cpu_reference_over_180_steps() {
 
 /// Dense 3D lattice (`side` cells per axis at spacing 0.95): many bodies share
 /// each 1D x-slice, so a 3D spatial grid keeps the candidate box small.
-fn build_dense_lattice(side: usize, mixed: bool) -> AvbdEngine {
+pub(super) fn build_dense_lattice(side: usize, mixed: bool) -> AvbdEngine {
     let mut engine = AvbdEngine::new(Vec3::ZERO);
     for z in 0..side {
         for y in 0..side {
@@ -364,9 +364,13 @@ fn build_sparse_chain(n: usize) -> AvbdEngine {
 }
 
 /// Dense 3D lattice parity: the 3D grid must reproduce the CPU reference
-/// exactly, including the readback tail path on the first call, where the
-/// discovery count exceeds the initial readback window. Dense 3D scenes are
-/// what the 3D cell grid (rather than a 1D bin along one axis) is for.
+/// exactly. This test does not target the readback tail path: the solver is
+/// fresh, so its first-call window is `max(2 * 216, 64) = 432` records; the
+/// 6x6x6 mixed lattice discovers 782 pairs on lavapipe, so the tail path does
+/// run here, but this test does not assert that. The tail path is
+/// covered explicitly by `readback_tail_path_matches_cpu_reference` in
+/// `pair_discovery_edge_tests`. Dense 3D scenes are what the 3D cell grid
+/// (rather than a 1D bin along one axis) is for.
 #[test]
 fn dense_3d_lattice_matches_cpu_reference() {
     let Some((device, queue)) = device() else {

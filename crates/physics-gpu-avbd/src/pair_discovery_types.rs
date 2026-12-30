@@ -138,7 +138,14 @@ pub struct GpuPairDiscoveryInput {
 /// Output of one device discovery pass.
 #[derive(Clone, Debug)]
 pub struct GpuPairDiscoveryOutput {
-    /// Canonical discovered pairs.
+    /// Discovered pairs in canonical `(ia, ib)` order.
+    ///
+    /// Contract: `pairs` is strictly ascending by `(ia, ib)` with no duplicate
+    /// endpoints. The device writes compacted records in grid order; the
+    /// canonical order is produced on the host by sorting `(ia, ib)` keys over
+    /// the readback window (and the tail, when the tail path runs). Consumers
+    /// such as the `AvbdEngine` GPU merge rely on this order and do
+    /// not sort again.
     pub pairs: Vec<GpuDiscoveredPair>,
     /// Candidate pairs examined by the fused scan before narrowphase.
     pub candidates: u32,

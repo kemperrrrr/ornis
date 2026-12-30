@@ -1,7 +1,8 @@
 //! Edge-case parity tests for device broadphase/narrowphase pair discovery:
 //! near-capacity canonical ordering, collision layers/masks, pin joints
 //! exceeding `max_bodies`, `remove_body` remapping, and dense-cell overflow
-//! fallback.
+//! fallback, the readback tail path, and the canonical-order contract of the
+//! device output consumed by the GPU merge.
 
 use std::sync::Arc;
 
@@ -11,7 +12,9 @@ use ornis_physics_core::body::RigidBody;
 use ornis_physics_core::engine::PhysicsEngine;
 use ornis_physics_gpu_avbd::GpuPairDiscovery;
 
-use super::pair_discovery_tests::{assert_pair_parity, assert_trajectory_parity, device};
+use super::pair_discovery_tests::{
+    assert_pair_parity, assert_trajectory_parity, build_dense_lattice, device,
+};
 use crate::AvbdEngine;
 use crate::GpuPairFallbackReason;
 
@@ -306,4 +309,146 @@ fn dense_cell_overflow_falls_back_with_observable_counter() {
         Some(GpuPairFallbackReason::Overflow)
     );
     assert_trajectory_parity(&cpu, &gpu, 0, 1e-7);
+}
+
+/// Initial readback window of a fresh `GpuPairDiscovery`: twice the body
+/// count, at least 64 records (`pair_discovery_dispatch.rs`).
+fn initial_readback_window(bodies: usize) -> usize {
+    (bodies * 2).max(64)
+}
+
+/// The readback tail path: a fresh solver reads only the initial window, and
+/// when the scene discovers more pairs than that window it fetches the
+/// remaining records in a second submission and sorts window and tail
+/// together on the host. Each case asserts that the discovery count really
+/// exceeds the initial window, so the tail path is taken, and checks exact
+/// parity with the CPU reference, including canonical order.
+#[test]
+fn readback_tail_path_matches_cpu_reference() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    // (label, scene, bodies, max_bodies, max_pairs)
+    let dense = build_dense_lattice(6, true);
+    let dense_bodies = dense.bodies.len();
+    let mut chain = AvbdEngine::new(Vec3::ZERO);
+    let mut coords = Vec::with_capacity(64);
+    for gx in 0..8 {
+        for gz in 0..8 {
+            coords.push(Vec3::new(gx as f32 * 0.72, 0.5, gz as f32 * 0.72));
+        }
+    }
+    for step in 0..64 {
+        let pos = coords[(step * 29 + 7) % 64];
+        chain.add_body(RigidBody::new_sphere(pos, 0.5, 1.0));
+    }
+    let cases = [
+        (
+            "dense 6x6x6 mixed lattice",
+            dense,
+            dense_bodies,
+            256usize,
+            4096usize,
+        ),
+        ("near-capacity 8x8 clumps", chain, 64, 64, 256),
+    ];
+    for (label, mut engine, bodies, max_bodies, max_pairs) in cases {
+        // Fresh solver: no previous count, so the window is the initial one.
+        let solver = GpuPairDiscovery::new(device.clone(), queue.clone(), max_bodies, max_pairs)
+            .expect("solver");
+        engine.ensure_scratch();
+        let input = engine.gpu_pair_stage_input().expect("supported scene");
+        let out = solver
+            .discover(&input)
+            .unwrap_or_else(|e| panic!("{label}: device discovery failed: {e}"));
+        let window = initial_readback_window(bodies).min(max_pairs);
+        assert!(
+            out.pairs.len() > window,
+            "{label}: {} discoveries do not exceed the initial window {window}, tail path not taken",
+            out.pairs.len()
+        );
+        let cpu_pairs = engine.raw_discovered_pairs();
+        assert_eq!(out.pairs.len(), cpu_pairs.len(), "{label}: pair count");
+        // The tail call itself must reproduce the CPU endpoints in order.
+        let tail_endpoints: Vec<(usize, usize)> = out
+            .pairs
+            .iter()
+            .map(|p| (p.ia as usize, p.ib as usize))
+            .collect();
+        let cpu_endpoints: Vec<(usize, usize)> = cpu_pairs.iter().map(|p| (p.ia, p.ib)).collect();
+        assert_eq!(
+            tail_endpoints, cpu_endpoints,
+            "{label}: tail-path endpoints differ from CPU"
+        );
+        for w in out.pairs.windows(2) {
+            assert!(
+                (w[0].ia, w[0].ib) < (w[1].ia, w[1].ib),
+                "{label}: tail path broke canonical order"
+            );
+        }
+        // The solver now knows the count, so the second call uses the adapted
+        // window; full parity (normals, gaps, levers) against the CPU.
+        assert_pair_parity(&mut engine, &solver, label);
+
+        // Fresh solver again, this time through the engine step, so the tail
+        // result also goes through the GPU merge.
+        let solver = Arc::new(
+            GpuPairDiscovery::new(device.clone(), queue.clone(), max_bodies, max_pairs)
+                .expect("solver"),
+        );
+        let mut gpu = engine.clone();
+        gpu.set_gpu_pair_discovery(Some(solver));
+        let mut cpu = engine.clone();
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+        assert_eq!(gpu.gpu_pair_device_steps(), 1, "{label}: device step");
+        assert_eq!(gpu.gpu_pair_fallback_steps(), 0, "{label}: no fallback");
+        assert_trajectory_parity(&cpu, &gpu, 0, 3e-4);
+    }
+}
+
+/// Canonical-order contract: `GpuPairDiscovery::discover` returns pairs
+/// strictly ascending by `(ia, ib)`, and the GPU merge consumes them without
+/// re-sorting, so the stored pair order after a device step must equal the
+/// CPU reference order. Covers a fresh solver (initial window, tail path on
+/// the dense lattice) and a repeat call (adapted window).
+#[test]
+fn device_discoveries_keep_canonical_order_through_merge() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let solver = Arc::new(GpuPairDiscovery::new(device, queue, 256, 4096).expect("solver"));
+    let mut cpu = build_dense_lattice(6, true);
+    let mut gpu = build_dense_lattice(6, true);
+    gpu.set_gpu_pair_discovery(Some(solver.clone()));
+    for step in 0..3 {
+        cpu.ensure_scratch();
+        let input = cpu.gpu_pair_stage_input().expect("supported scene");
+        let out = solver.discover(&input).expect("device discovery");
+        assert!(
+            out.pairs.len() > 1,
+            "step {step}: scene must discover pairs"
+        );
+        for w in out.pairs.windows(2) {
+            assert!(
+                (w[0].ia, w[0].ib) < (w[1].ia, w[1].ib),
+                "step {step}: discover output not strictly canonical: ({},{}) before ({},{})",
+                w[0].ia,
+                w[0].ib,
+                w[1].ia,
+                w[1].ib
+            );
+        }
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+        assert_eq!(gpu.gpu_pair_device_steps(), step as u64 + 1);
+        assert_eq!(gpu.gpu_pair_fallback_steps(), 0);
+        let order_cpu: Vec<(usize, usize)> = cpu.pairs.iter().map(|p| (p.a, p.b)).collect();
+        let order_gpu: Vec<(usize, usize)> = gpu.pairs.iter().map(|p| (p.a, p.b)).collect();
+        assert!(!order_cpu.is_empty(), "step {step}: stored pairs expected");
+        assert_eq!(
+            order_gpu, order_cpu,
+            "step {step}: stored pair order after GPU merge differs from CPU"
+        );
+    }
 }
