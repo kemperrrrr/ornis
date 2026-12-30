@@ -24,6 +24,13 @@ pub const VS_ENTRY: &str = "vs_main";
 /// Fragment entry point of the translated module.
 pub const FS_ENTRY: &str = "fs_main";
 
+/// Fragment entry point of the final fullscreen fade overlay, drawn by its own pass.
+pub const FADE_FS_ENTRY: &str = "fs_main_fade";
+
+/// Bind group 0 binding of the fade overlay's uniform. The composite pass
+/// (`HDR_RESOURCES`) does not use it: the fade has a separate bind group layout.
+pub const FADE_UNIFORM_BINDING: u32 = 8;
+
 /// Full WGSL source of the pass: the translated module.
 #[must_use]
 pub fn wgsl_source() -> String {
@@ -138,7 +145,20 @@ mod tests {
             super::super::entry_stage(&module, FS_ENTRY),
             Some(naga::ShaderStage::Fragment)
         );
-        assert_eq!(module.entry_points.len(), 2);
+        let mut entries: Vec<_> = module
+            .entry_points
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.stage))
+            .collect();
+        entries.sort_by_key(|(name, _)| *name);
+        assert_eq!(
+            entries,
+            vec![
+                (FS_ENTRY, naga::ShaderStage::Fragment),
+                (FADE_FS_ENTRY, naga::ShaderStage::Fragment),
+                (VS_ENTRY, naga::ShaderStage::Vertex),
+            ]
+        );
     }
 
     /// The mode word, the exposure multiplier and the bloom intensity are read
@@ -151,19 +171,83 @@ mod tests {
         assert!(src.contains("2.43f"), "{src}");
     }
 
-    /// Every table row's declaration appears in the shader, and every row maps
-    /// to a layout entry: shader and pipeline agree.
+    /// The module holds two passes: the composite (`HDR_RESOURCES`, bindings
+    /// 0..=7) and the final fade overlay (binding 8, separate layout). Each
+    /// declared binding belongs to exactly one of them.
     #[test]
     fn hdr_resources_cover_shader_and_layout() {
         let module = naga::front::wgsl::parse_str(&wgsl_source()).expect("parse");
-        let bindings = super::super::declared_bindings(&module);
-        assert_eq!(HDR_RESOURCES.len(), bindings.len());
-        for resource in HDR_RESOURCES {
-            assert!(
-                bindings.contains(&(resource.group, resource.binding)),
-                "missing {}",
-                resource.name
-            );
+        let mut declared: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, global)| {
+                global
+                    .binding
+                    .as_ref()
+                    .map(|b| (b.group, b.binding, global.name.as_deref().unwrap_or("")))
+            })
+            .collect();
+        declared.sort_unstable();
+        assert_eq!(
+            declared,
+            vec![
+                (0, 0, "tex_0_0_"),
+                (0, 1, "tex_0_1_"),
+                (0, 2, "sampler_0_2_"),
+                (0, 3, "tex_0_3_"),
+                (0, 4, "uniform_struct_0_4_"),
+                (0, 5, "uniform_struct_0_5_"),
+                (0, 6, "uniform_struct_0_6_"),
+                (0, 7, "tex_0_7_"),
+                (0, FADE_UNIFORM_BINDING, "uniform_struct_0_8_"),
+            ]
+        );
+        let composite: Vec<_> = HDR_RESOURCES
+            .iter()
+            .map(|r| (r.group, r.binding, r.name))
+            .collect();
+        assert_eq!(
+            composite,
+            vec![
+                (0, 0, "deferred_tex"),
+                (0, 1, "forward_tex"),
+                (0, 2, "composite_sampler"),
+                (0, 3, "bloom_tex"),
+                (0, 4, "bloom_params"),
+                (0, 5, "exposure_params"),
+                (0, 6, "grade_params"),
+                (0, 7, "color_lut"),
+            ]
+        );
+
+        // The fade entry uses only the fade uniform; neither composite entry
+        // references it.
+        let mut fade_bindings = Vec::new();
+        for entry in &module.entry_points {
+            let mut used: Vec<u32> = entry
+                .function
+                .expressions
+                .iter()
+                .filter_map(|(_, expr)| match expr {
+                    naga::Expression::GlobalVariable(handle) => module.global_variables[*handle]
+                        .binding
+                        .as_ref()
+                        .map(|b| b.binding),
+                    _ => None,
+                })
+                .collect();
+            used.sort_unstable();
+            used.dedup();
+            if entry.name == FADE_FS_ENTRY {
+                fade_bindings = used;
+            } else {
+                assert!(
+                    !used.contains(&FADE_UNIFORM_BINDING),
+                    "{} uses the fade uniform",
+                    entry.name
+                );
+            }
         }
+        assert_eq!(fade_bindings, vec![FADE_UNIFORM_BINDING]);
     }
 }

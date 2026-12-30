@@ -20,7 +20,10 @@ use ornis_core::{
 };
 use ornis_physics::RigidBody;
 
-pub use ornis_gameplay::{GameplayPlugin, Position, Velocity, install_gameplay};
+pub use ornis_gameplay::{
+    FadeColor, GameplayPlugin, Position, Transition, TransitionMachine, TransitionPhase,
+    TransitionStep, Velocity, install_gameplay,
+};
 
 /// Pure `ornis-gltf` mirror → `ornis-animation` converters.
 pub mod anim_wiring;
@@ -40,6 +43,9 @@ pub mod ragdoll_wiring;
 /// Client-side parser of the `/api/scene` snapshot contract (shared by the
 /// browser and the native viewport clients).
 pub mod scene_snapshot;
+/// Object-oriented game screens, smooth transitions, and loading screens.
+pub mod screen;
+mod screen_loader;
 /// Headless editor session: commands in, snapshots/events out.
 pub mod session;
 pub mod sync_harness;
@@ -54,6 +60,9 @@ pub use ornis_animation::{
     TreeParam, TreeTransition, TwoBoneIk, try_animator,
 };
 pub use scene_snapshot::{SceneSnapshot, SnapshotEntityMeta, parse_scene_json};
+pub use screen::{
+    BackgroundLoader, GameScreen, LoadPoll, ReadyLoader, SceneLoader, ScreenContext, StepLoader,
+};
 
 /// Inserts the flat authored pose as both local [`Transform`] and world
 /// [`GlobalTransform`].

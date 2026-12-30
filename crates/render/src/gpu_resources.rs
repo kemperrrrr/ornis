@@ -55,6 +55,7 @@ use std::sync::Mutex;
 use glam::Vec3;
 use ornis_core::{ComponentChanges, Resources, SmartStore, System, SystemAccess};
 
+use crate::ScreenFade;
 use crate::antialias::MotionValidity;
 use crate::color_grading::ColorGrading;
 use crate::extraction::{
@@ -1435,6 +1436,7 @@ impl System for RenderSubmit {
             .reads::<Mutex<crate::camera::OrbitCamera>>()
             .reads::<RenderLights>()
             .reads::<ColorGrading>()
+            .reads::<ScreenFade>()
             .reads::<crate::particles::ParticleForces>()
             .reads::<ornis_core::Gravity>()
             .reads::<crate::particles::ParticleTexture>()
@@ -1616,6 +1618,13 @@ impl System for RenderSubmit {
         // disabled settings, so the composite stays on the master path.
         if let Some(grading) = resources.get::<ColorGrading>() {
             fs.renderer.set_color_grading(grading.clone());
+        }
+        let next_fade = resources
+            .get::<ScreenFade>()
+            .copied()
+            .unwrap_or(ScreenFade::OFF);
+        if next_fade.is_active() || fs.renderer.is_screen_fade_active() {
+            fs.renderer.set_screen_fade(next_fade);
         }
         // Explicit weight overwrites only `ibl_weight`. `None` leaves the
         // automatic 0/1 that `set_image_based_light` stored. The cube
@@ -1916,6 +1925,21 @@ impl System for RenderPresent {
                     );
                 }
                 present_plain_frame(&mut fs, window_data.as_deref(), window_inputs);
+            }
+            if fs.renderer.is_screen_fade_active() {
+                let mut encoder =
+                    device
+                        .0
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("screen fade encoder"),
+                        });
+                fs.renderer
+                    .record_screen_fade(&device.0, &queue.0, &mut encoder, &frame_view);
+                buffers
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(encoder.finish());
             }
         }
         // Hand the acquired frame over: recording and the ordered

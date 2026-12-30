@@ -148,14 +148,23 @@ impl PhysicsRuntime {
     }
 
     /// Bounded analytic collider snapshot of the current solver bodies for
-    /// the particle simulation.
+    /// the particle simulation, prioritized by proximity to `reference_points`
+    /// (e.g. active particle emitters).
     ///
-    /// Sphere, box and half-space bodies are published in handle order; the
-    /// rest is dropped and counted. `max` is the particle-side budget
-    /// ([`ParticleColliders::capacity`]), so the snapshot never exceeds what
-    /// the GPU buffer holds.
-    pub fn particle_colliders(&self, max: usize) -> ColliderSnapshot {
-        ornis_physics::particle_colliders::collect_particle_colliders(&self.solver, max)
+    /// When `reference_points` is empty, sphere, box and half-space bodies are
+    /// published in handle order; the rest is dropped and counted. `max` is the
+    /// particle-side budget ([`ParticleColliders::capacity`]), so the snapshot
+    /// never exceeds what the GPU buffer holds.
+    pub fn particle_colliders_near(
+        &self,
+        max: usize,
+        reference_points: &[Vec3],
+    ) -> ColliderSnapshot {
+        ornis_physics::particle_colliders::collect_particle_colliders_near(
+            &self.solver,
+            max,
+            reference_points,
+        )
     }
 
     /// Teleports the bound body's world pose (`docs/ragdoll-design.md`
@@ -648,6 +657,8 @@ impl System for PhysicsSyncOut {
             .reads_lane::<Transform>()
             .writes_lane::<Transform>()
             .writes_lane::<TransformDesc>()
+            .reads_lane::<ornis_render::particles::ParticleEmitter>()
+            .reads_lane::<ornis_render::particles::ParticleEffect>()
     }
 
     fn run(&self, resources: &Resources) {
@@ -657,10 +668,11 @@ impl System for PhysicsSyncOut {
         let Some(runtime_resource) = resources.get::<Mutex<PhysicsRuntime>>() else {
             return;
         };
+        let emitter_positions = collect_emitter_positions(store);
         let snapshot = {
             let mut runtime = runtime_resource.lock().unwrap_or_else(|e| e.into_inner());
             runtime.sync_out(store);
-            runtime.particle_colliders(ParticleColliders::capacity())
+            runtime.particle_colliders_near(ParticleColliders::capacity(), &emitter_positions)
         };
         if let Some(colliders) = resources.get::<Mutex<ParticleColliders>>() {
             let mut target = colliders.lock().unwrap_or_else(|e| e.into_inner());
@@ -919,6 +931,124 @@ fn map_collider(collider: &PhysicsParticleCollider) -> ParticleCollider {
             ParticleCollider::plane(collider.position, normal)
         }
     }
+}
+
+struct EmitterPoseLanes<'a> {
+    globals: Option<&'a ComponentStore<GlobalTransform>>,
+    transforms: Option<&'a ComponentStore<Transform>>,
+    transform_descs: Option<&'a ComponentStore<TransformDesc>>,
+    parents: Option<&'a ComponentStore<ChildOf>>,
+}
+
+impl EmitterPoseLanes<'_> {
+    fn world_pose(&self, entity: Entity) -> Option<(Vec3, Quat)> {
+        if let Some(g) = self.globals.as_ref().and_then(|lane| lane.get(entity)) {
+            return g
+                .translation
+                .is_finite()
+                .then_some((g.translation, g.rotation.get()));
+        }
+        if self
+            .parents
+            .as_ref()
+            .and_then(|lane| lane.get(entity))
+            .is_some()
+        {
+            return self.resolve_child_pose(entity);
+        }
+        if let Some(t) = self.transforms.as_ref().and_then(|lane| lane.get(entity)) {
+            return t
+                .translation
+                .is_finite()
+                .then_some((t.translation, t.rotation.get()));
+        }
+        self.transform_descs
+            .as_ref()
+            .and_then(|lane| lane.get(entity))
+            .and_then(|d| {
+                d.translation
+                    .is_finite()
+                    .then_some((d.translation, d.rotation.get()))
+            })
+    }
+
+    fn resolve_child_pose(&self, entity: Entity) -> Option<(Vec3, Quat)> {
+        let mut chain = Vec::new();
+        let mut cur = entity;
+        let mut visited = Vec::new();
+        let mut base = None;
+        while let Some(parent) = self
+            .parents
+            .as_ref()
+            .and_then(|lane| lane.get(cur))
+            .map(|c| c.parent())
+        {
+            if visited.contains(&cur) || visited.len() >= ornis_core::HIERARCHY_WALK_LIMIT {
+                return None;
+            }
+            visited.push(cur);
+            let local = self
+                .transforms
+                .as_ref()
+                .and_then(|lane| lane.get(cur))
+                .copied()?;
+            chain.push(local);
+            if let Some(g) = self.globals.as_ref().and_then(|lane| lane.get(parent)) {
+                base = Some(*g);
+                break;
+            }
+            cur = parent;
+        }
+        let mut world = match base {
+            Some(g) => g,
+            None => {
+                let root_local = self
+                    .transforms
+                    .as_ref()
+                    .and_then(|lane| lane.get(cur))
+                    .copied()?;
+                GlobalTransform::from_local(root_local)
+            }
+        };
+        for local in chain.into_iter().rev() {
+            world = world.mul_local(local);
+        }
+        world
+            .translation
+            .is_finite()
+            .then_some((world.translation, world.rotation.get()))
+    }
+}
+
+fn collect_emitter_positions(store: &SmartStore) -> Vec<Vec3> {
+    let globals = store.read_lane::<GlobalTransform>();
+    let transforms = store.read_lane::<Transform>();
+    let transform_descs = store.read_lane::<TransformDesc>();
+    let parents = store.read_lane::<ChildOf>();
+    let lanes = EmitterPoseLanes {
+        globals: globals.as_deref(),
+        transforms: transforms.as_deref(),
+        transform_descs: transform_descs.as_deref(),
+        parents: parents.as_deref(),
+    };
+    let mut positions = Vec::new();
+    if let Some(emitters) = store.read_lane::<ornis_render::particles::ParticleEmitter>() {
+        for &entity in &emitters.entities {
+            if let Some((pos, _rot)) = lanes.world_pose(entity) {
+                positions.push(pos);
+            }
+        }
+    }
+    if let Some(effects) = store.read_lane::<ornis_render::particles::ParticleEffect>() {
+        for (&entity, effect) in effects.entities.iter().zip(effects.iter()) {
+            if let Some((base, rotation)) = lanes.world_pose(entity) {
+                for entry in &effect.emitters {
+                    positions.push(base + rotation * entry.offset);
+                }
+            }
+        }
+    }
+    positions
 }
 
 #[cfg(test)]
@@ -1726,5 +1856,248 @@ mod tests {
             extracted.custom_meshes[0].instance.model_matrix,
             glam::Mat4::IDENTITY
         );
+    }
+
+    #[test]
+    fn physics_sync_out_rotates_particle_effect_emitter_offsets() {
+        use ornis_core::{GlobalTransform, Transform, UnitQuat};
+        use ornis_render::particles::{ParticleEffect, ParticleEffectEmitter, ParticleEmitter};
+
+        let mut engine = Engine::new();
+        {
+            let store = engine.world_mut().store_mut().expect("world store");
+            let effect_entity = store.create_entity();
+            let rot = UnitQuat::normalize(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+                .expect("unit quat");
+            store.insert(
+                effect_entity,
+                Transform {
+                    translation: Vec3::ZERO,
+                    rotation: rot,
+                    scale: Vec3::ONE,
+                },
+            );
+            store.insert(
+                effect_entity,
+                GlobalTransform {
+                    translation: Vec3::ZERO,
+                    rotation: rot,
+                    scale: Vec3::ONE,
+                },
+            );
+            store.insert(
+                effect_entity,
+                ParticleEffect {
+                    emitters: vec![ParticleEffectEmitter {
+                        emitter: ParticleEmitter::default(),
+                        // Local +Z rotated by +90° around Y lands at +X = (10, 0, 0).
+                        offset: Vec3::new(0.0, 0.0, 10.0),
+                    }],
+                    ..Default::default()
+                },
+            );
+
+            // Fill 64+ bodies near the UNROTATED offset (0, 0, 10) first.
+            for i in 0..65 {
+                let b = store.create_entity();
+                let pos = Vec3::new(0.0, 0.0, 10.0 + i as f32 * 0.01);
+                store.insert(b, RigidBody::new_sphere(pos, 0.25, 0.0));
+                store.insert(b, transform(pos));
+            }
+            // Add one body right at the ROTATED emitter world position (10, 0, 0) last.
+            let near_rotated = store.create_entity();
+            let rotated_pos = Vec3::new(10.0, 0.0, 0.0);
+            store.insert(near_rotated, RigidBody::new_sphere(rotated_pos, 0.25, 0.0));
+            store.insert(near_rotated, transform(rotated_pos));
+        }
+
+        install_physics(&mut engine, Vec3::ZERO);
+        engine.run_frame(1.0 / 60.0);
+
+        let colliders = engine
+            .world()
+            .resources()
+            .get::<Mutex<ParticleColliders>>()
+            .expect("particle colliders resource")
+            .lock()
+            .expect("collider lock")
+            .clone();
+        assert_eq!(colliders.len(), ParticleColliders::capacity());
+        assert_eq!(colliders.stats(0).dropped, 2);
+        let has_rotated_target = colliders
+            .into_iter()
+            .any(|c| (c.position - Vec3::new(10.0, 0.0, 0.0)).length() < 1e-3);
+        assert!(
+            has_rotated_target,
+            "rotated effect emitter offset must select the collider at (10, 0, 0)"
+        );
+    }
+
+    #[test]
+    fn collect_emitter_positions_resolves_child_without_global_transform() {
+        use ornis_core::{ChildOf, GlobalTransform, Transform};
+        use ornis_render::particles::ParticleEmitter;
+
+        let mut store = SmartStore::new();
+        let parent = store.create_entity();
+        store.insert(
+            parent,
+            GlobalTransform::from_local(Transform::from_translation(Vec3::new(50.0, 0.0, 0.0))),
+        );
+        let child = store.create_entity();
+        store.insert(child, ChildOf(parent));
+        store.insert(child, Transform::from_translation(Vec3::new(1.0, 2.0, 0.0)));
+        store.insert(child, ParticleEmitter::default());
+
+        // Broken hierarchy child (parent has no transform) must be skipped, not placed at local coords.
+        let orphan_parent = store.create_entity();
+        let broken_child = store.create_entity();
+        store.insert(broken_child, ChildOf(orphan_parent));
+        store.insert(
+            broken_child,
+            Transform::from_translation(Vec3::new(9.0, 9.0, 9.0)),
+        );
+        store.insert(broken_child, ParticleEmitter::default());
+
+        let positions = collect_emitter_positions(&store);
+        assert_eq!(positions, vec![Vec3::new(51.0, 2.0, 0.0)]);
+    }
+
+    fn build_over_64_collider_scene(
+        emitter: &ornis_render::particles::ParticleEmitter,
+        emitter_pos: Vec3,
+        nearest_first: bool,
+    ) -> ParticleColliders {
+        let mut engine = Engine::new();
+        {
+            let store = engine.world_mut().store_mut().expect("world store");
+            let emitter_entity = store.create_entity();
+            store.insert(emitter_entity, emitter.clone());
+            store.insert(emitter_entity, transform(emitter_pos));
+            store.insert(
+                emitter_entity,
+                ornis_core::Transform::from_translation(emitter_pos),
+            );
+            let add_nearest = |store: &mut SmartStore| {
+                let floor = store.create_entity();
+                store.insert(
+                    floor,
+                    RigidBody::try_new_halfspace(Vec3::ZERO, Vec3::Y, 0.0).expect("static floor"),
+                );
+            };
+            let add_far = |store: &mut SmartStore, i: usize| {
+                let far = store.create_entity();
+                let pos = Vec3::new(100.0 + i as f32 * 2.0, 0.0, 0.0);
+                store.insert(far, RigidBody::new_sphere(pos, 0.5, 0.0));
+                store.insert(far, transform(pos));
+            };
+            if nearest_first {
+                add_nearest(store);
+                for i in (0..70).rev() {
+                    add_far(store, i);
+                }
+            } else {
+                for i in 0..70 {
+                    add_far(store, i);
+                }
+                add_nearest(store);
+            }
+        }
+        install_physics(&mut engine, Vec3::ZERO);
+        engine.run_frame(1.0 / 60.0);
+
+        let colliders = engine
+            .world()
+            .resources()
+            .get::<Mutex<ParticleColliders>>()
+            .expect("particle colliders resource")
+            .lock()
+            .expect("collider lock")
+            .clone();
+        assert_eq!(colliders.len(), ParticleColliders::capacity());
+        assert_eq!(colliders.stats(0).dropped, 7);
+        colliders
+    }
+
+    #[test]
+    fn gpu_particle_colliders_select_nearest_among_more_than_64_bodies() {
+        use ornis_render::particles::{
+            EmitterInstance, ParticleCollision, ParticleEmitter, ParticleSettings, ParticleState,
+        };
+
+        let Some((device, queue)) = ornis_render::try_headless_device() else {
+            eprintln!(
+                "SKIPPED (gpu_particle_colliders_select_nearest_among_more_than_64_bodies): no wgpu adapter"
+            );
+            return;
+        };
+
+        let emitter = ParticleEmitter {
+            spawn_rate: 60.0,
+            lifetime: [10.0, 10.0],
+            speed: [4.0, 4.0],
+            direction: Vec3::NEG_Y,
+            spread_degrees: 0.0,
+            size: [0.1, 0.1],
+            max_particles: 16,
+            seed: 9,
+            ..Default::default()
+        };
+        let emitter_pos = Vec3::new(0.0, 2.0, 0.0);
+        let settings = ParticleSettings {
+            dt: 1.0 / 60.0,
+            gravity: Vec3::ZERO,
+            collision: ParticleCollision::Bounce {
+                restitution: 0.5,
+                friction: 0.2,
+            },
+            ..Default::default()
+        };
+        let placed =
+            EmitterInstance::placed(Entity::new(1), emitter.clone(), emitter_pos, Quat::IDENTITY);
+
+        let mut results = Vec::new();
+        for nearest_first in [false, true] {
+            let colliders = build_over_64_collider_scene(&emitter, emitter_pos, nearest_first);
+            let mut state = ParticleState::default();
+            state.set_colliders(colliders);
+            let mut records = state
+                .run_headless_frames_for_test(
+                    &device,
+                    &queue,
+                    std::slice::from_ref(&placed),
+                    settings,
+                    60,
+                )
+                .expect("headless GPU particle readback");
+            records.sort_by_key(|r| r.0);
+            assert!(!records.is_empty(), "particles spawned on GPU");
+            assert!(
+                records.iter().any(|(_, _, vel)| vel.y > 0.5),
+                "particles bounced off nearest body (nearest_first={nearest_first}): {records:?}"
+            );
+            assert!(
+                records.iter().all(|(_, pos, _)| pos.y > -0.05),
+                "particles stayed above floor (nearest_first={nearest_first}): {records:?}"
+            );
+            results.push(records);
+        }
+
+        assert_eq!(results[0].len(), results[1].len(), "live count parity");
+        for (a, b) in results[0].iter().zip(results[1].iter()) {
+            assert_eq!(a.0, b.0, "birth id parity");
+            assert!(
+                (a.1 - b.1).length() < 1e-3,
+                "position parity: {:?} vs {:?}",
+                a.1,
+                b.1
+            );
+            assert!(
+                (a.2 - b.2).length() < 1e-3,
+                "velocity parity: {:?} vs {:?}",
+                a.2,
+                b.2
+            );
+        }
     }
 }

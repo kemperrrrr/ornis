@@ -58,10 +58,15 @@ pub struct GameWorld<Role: SceneRole = Authoritative> {
     /// in the same store (their components carry the environment) but stay
     /// out of [`Self::entities`], so gameplay consumers count only content.
     environment_entities: Vec<Entity>,
+    /// Synthetic root entities created by [`Self::spawn_scene`] (which carry
+    /// no `Transform`/`Name` of their own) so [`Self::clear_scene`] despawns them.
+    spawned_scene_roots: Vec<Entity>,
     version: SceneVersion,
     /// Asset registry for this world. Users load through [`Self::load`] or
     /// [`Self::assets_mut`] rather than constructing a standalone server.
     assets: ornis_assets::AssetServer,
+    /// Optional active screen director driving [`crate::screen::GameScreen`] transitions.
+    screens: Option<Box<crate::screen::ScreenDirector>>,
     /// Window title. Default is `Ornis Engine`; [`Self::set_title`] replaces it.
     title: String,
     role: PhantomData<Role>,
@@ -90,6 +95,105 @@ impl GameWorld {
         let mut world = Self::new();
         world.replace_scene(scene);
         world
+    }
+
+    /// Installs `screen` as the active [`crate::screen::GameScreen`] and
+    /// immediately runs its [`on_enter`](crate::screen::GameScreen::on_enter).
+    ///
+    /// If a previous screen was active, its `on_exit` runs and all of its
+    /// entities and screen-scoped assets are freed first.
+    pub fn set_screen(&mut self, screen: impl crate::screen::GameScreen) {
+        let mut director = self
+            .screens
+            .take()
+            .unwrap_or_else(|| Box::new(crate::screen::ScreenDirector::new()));
+        director.set_initial(self, Box::new(screen));
+        self.screens = Some(director);
+    }
+
+    /// Requests a transition to `next` using `transition` (processed on the
+    /// next [`Self::frame`] / [`Self::frame_secs`]).
+    // qual:api — public screen-switching API; in-tree callers are tests or examples.
+    pub fn switch_screen(
+        &mut self,
+        next: impl crate::screen::GameScreen,
+        transition: ornis_gameplay::Transition,
+    ) {
+        let director = self
+            .screens
+            .get_or_insert_with(|| Box::new(crate::screen::ScreenDirector::new()));
+        director.queue(crate::screen::SwitchRequest::Direct {
+            next: Box::new(next),
+            transition,
+        });
+    }
+
+    /// Requests a transition through `loading` while `loader` prepares the
+    /// next screen.
+    // qual:api — public screen-switching API; in-tree callers are tests or examples.
+    pub fn switch_screen_via_loading(
+        &mut self,
+        loading: impl crate::screen::GameScreen,
+        loader: impl crate::screen::SceneLoader,
+        transition: ornis_gameplay::Transition,
+    ) {
+        let director = self
+            .screens
+            .get_or_insert_with(|| Box::new(crate::screen::ScreenDirector::new()));
+        director.queue(crate::screen::SwitchRequest::ViaLoading {
+            loading: Box::new(loading),
+            loader: Box::new(loader),
+            transition,
+        });
+    }
+
+    /// Current screen-transition phase ([`ornis_gameplay::TransitionPhase::Idle`]
+    /// when no screen director or transition is active).
+    #[must_use]
+    pub fn transition_phase(&self) -> ornis_gameplay::TransitionPhase {
+        self.screens
+            .as_deref()
+            .map_or(ornis_gameplay::TransitionPhase::Idle, |d| {
+                d.transition_phase()
+            })
+    }
+
+    /// Whether a screen transition is currently in progress.
+    #[must_use]
+    pub fn is_transitioning(&self) -> bool {
+        self.screens
+            .as_deref()
+            .is_some_and(|d| d.is_transitioning())
+    }
+
+    /// Error message from the most recent failed [`crate::screen::SceneLoader`]
+    /// (for example a [`crate::screen::BackgroundLoader`] whose worker panicked
+    /// or disconnected), cleared when the next transition begins.
+    #[must_use]
+    // qual:api — public screen-switching API; in-tree callers are tests or examples.
+    pub fn last_load_error(&self) -> Option<&str> {
+        self.screens.as_deref().and_then(|d| d.last_load_error())
+    }
+
+    /// Reads cross-level state of type `T`: a world resource that screen
+    /// exits keep (see [`crate::screen::ScreenContext::state`]).
+    #[must_use]
+    // qual:api — public screen-switching API; in-tree callers are tests or examples.
+    pub fn saved_state<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.engine.world().resources().get::<T>()
+    }
+
+    /// Mutable access to cross-level state of type `T`.
+    // qual:api — public screen-switching API; in-tree callers are tests or examples.
+    pub fn saved_state_mut<T: Send + Sync + 'static>(&mut self) -> Option<&mut T> {
+        self.engine.world_mut().resources_mut().get_mut::<T>()
+    }
+
+    /// Stores `value` as cross-level state of its type, returning the
+    /// previous value of that type.
+    // qual:api — public screen-switching API; in-tree callers are tests or examples.
+    pub fn save_state<T: Send + Sync + 'static>(&mut self, value: T) -> Option<T> {
+        self.engine.world_mut().insert(value)
     }
 
     /// Spawns a RON [`Scene`] loaded through [`Self::assets_mut`] and returns
@@ -144,6 +248,7 @@ impl GameWorld {
             }
         }
         ornis_core::hierarchy::propagate_transforms(store);
+        self.spawned_scene_roots.push(root);
         Ok(root)
     }
 
@@ -253,11 +358,55 @@ impl GameWorld {
             .store_mut()
             .ok_or(PlaybackError::Missing)
     }
+
+    /// Runs one frame and returns its CPU-side render payload.
+    ///
+    /// The engine advances bounded fixed steps first, then the
+    /// once-per-frame schedule; extraction observes the final poses.
+    /// Platform GPU presentation (`RenderFrame3D` / WASM adapter) consumes
+    /// the returned [`FrameUpload`] through its own existing path.
+    pub fn frame(&mut self, delta_seconds: f32) -> FrameUpload {
+        self.frame_secs(Seconds::new(delta_seconds))
+    }
+
+    /// Runs one frame with a [`Seconds`] delta and returns its CPU-side
+    /// render payload (same contract as [`Self::frame`]: finite and
+    /// non-negative).
+    pub fn frame_secs(&mut self, delta: Seconds) -> FrameUpload {
+        if let Some(mut director) = self.screens.take() {
+            director.step(self, delta);
+            self.screens = Some(director);
+        }
+        ornis_core::install_transform_propagation(self.engine_mut());
+        self.engine.run_frame_secs(delta);
+        self.frame_upload()
+    }
 }
 
 pub use crate::anim_wiring::PlaybackError;
 
 impl GameWorld<Replica> {
+    /// Runs one frame of a replica world and returns its CPU-side render
+    /// payload (same contract as [`GameWorld::frame`]).
+    ///
+    /// Replicas mirror snapshots and never host game screens.
+    /// The engine advances bounded fixed steps first, then the
+    /// once-per-frame schedule; extraction observes the final poses.
+    /// Platform GPU presentation (`RenderFrame3D` / WASM adapter) consumes
+    /// the returned [`FrameUpload`] through its own existing path.
+    pub fn frame(&mut self, delta_seconds: f32) -> FrameUpload {
+        self.frame_secs(Seconds::new(delta_seconds))
+    }
+
+    /// Runs one frame with a [`Seconds`] delta and returns its CPU-side
+    /// render payload (same contract as [`Self::frame`]: finite and
+    /// non-negative).
+    pub fn frame_secs(&mut self, delta: Seconds) -> FrameUpload {
+        ornis_core::install_transform_propagation(self.engine_mut());
+        self.engine.run_frame_secs(delta);
+        self.frame_upload()
+    }
+
     /// Creates an empty replica world with no scene entities.
     pub fn new_replica() -> Self {
         Self::new_in_role()
@@ -278,8 +427,10 @@ impl<Role: SceneRole> GameWorld<Role> {
             engine: Engine::new(),
             entities: SceneEntities::new(),
             environment_entities: Vec::new(),
+            spawned_scene_roots: Vec::new(),
             version: SceneVersion::ZERO,
             assets: ornis_assets::AssetServer::new(),
+            screens: None,
             title: "Ornis Engine".to_owned(),
             role: PhantomData,
         }
@@ -544,26 +695,9 @@ impl<Role: SceneRole> GameWorld<Role> {
             None => FrameUpload::default(),
         }
     }
+}
 
-    /// Runs one frame and returns its CPU-side render payload.
-    ///
-    /// The engine advances bounded fixed steps first, then the
-    /// once-per-frame schedule; extraction observes the final poses.
-    /// Platform GPU presentation (`RenderFrame3D` / WASM adapter) consumes
-    /// the returned [`FrameUpload`] through its own existing path.
-    pub fn frame(&mut self, delta_seconds: f32) -> FrameUpload {
-        self.frame_secs(Seconds::new(delta_seconds))
-    }
-
-    /// Runs one frame with a [`Seconds`] delta and returns its CPU-side
-    /// render payload (same contract as [`Self::frame`]: finite and
-    /// non-negative).
-    pub fn frame_secs(&mut self, delta: Seconds) -> FrameUpload {
-        ornis_core::install_transform_propagation(self.engine_mut());
-        self.engine.run_frame_secs(delta);
-        self.frame_upload()
-    }
-
+impl<Role: SceneRole> GameWorld<Role> {
     /// Parents `child` under `parent`, updating [`ChildOf`](ornis_core::ChildOf)
     /// and the parent's [`Children`](ornis_core::Children) together.
     ///
@@ -594,6 +728,111 @@ impl<Role: SceneRole> GameWorld<Role> {
             return;
         };
         ornis_core::clear_parent(store, child);
+    }
+
+    /// Destroys the current screen's world content and bumps [`Self::version`].
+    ///
+    /// **Removed:**
+    /// - Authored scene entities ([`Self::entities`]) and environment entities
+    ///   ([`Self::environment_entities`]).
+    /// - Synthetic roots returned by [`Self::spawn_scene`].
+    /// - Every live entity carrying [`Transform`](ornis_core::Transform),
+    ///   [`GlobalTransform`](ornis_core::GlobalTransform),
+    ///   [`Name`](ornis_core::Name), [`Children`](ornis_core::Children), or
+    ///   [`ChildOf`](ornis_core::ChildOf), together with all descendants.
+    ///   Note that this heuristic removes placed entities even if they were
+    ///   spawned outside a screen before the first transition.
+    /// - The [`ornis_render::RenderLights`] resource.
+    ///
+    /// **Preserved:**
+    /// - Pure data/marker entities that carry none of the components above.
+    /// - All other world resources (cross-level state stored via
+    ///   [`Self::save_state`] / [`crate::screen::ScreenContext::set_state`],
+    ///   `InputState`, `Time`, camera resource, etc.).
+    ///
+    /// Called automatically when switching between [`crate::screen::GameScreen`]s.
+    pub fn clear_scene(&mut self) {
+        let previous = std::mem::take(&mut self.entities);
+        let previous_environment = std::mem::take(&mut self.environment_entities);
+        let previous_roots = std::mem::take(&mut self.spawned_scene_roots);
+        // Models (`spawn(ModelSpawn)`) and scenes spawned with `spawn_scene`
+        // are not listed in `entities`, so also collect synthetic roots and
+        // every entity in the spatial/name/hierarchy lanes.
+        let mut doomed: Vec<Entity> = previous
+            .iter()
+            .copied()
+            .chain(previous_environment)
+            .chain(previous_roots)
+            .collect();
+        if let Some(store) = self.engine.world().store() {
+            if let Some(lane) = store.read_lane::<ornis_core::Transform>() {
+                doomed.extend(lane.entities.iter().copied());
+            }
+            if let Some(lane) = store.read_lane::<ornis_core::GlobalTransform>() {
+                doomed.extend(lane.entities.iter().copied());
+            }
+            if let Some(lane) = store.read_lane::<ornis_core::Name>() {
+                doomed.extend(lane.entities.iter().copied());
+            }
+            if let Some(lane) = store.read_lane::<ornis_core::Children>() {
+                doomed.extend(lane.entities.iter().copied());
+            }
+            if let Some(lane) = store.read_lane::<ornis_core::ChildOf>() {
+                doomed.extend(lane.entities.iter().copied());
+            }
+        }
+        doomed.retain(|entity| {
+            self.engine
+                .world()
+                .store()
+                .is_some_and(|store| store.is_alive(*entity))
+        });
+        doomed.sort_unstable();
+        doomed.dedup();
+        let had_entities = !doomed.is_empty();
+        if let Some(store) = self.engine.world_mut().store_mut() {
+            for entity in doomed {
+                if store.is_alive(entity) {
+                    ornis_core::despawn_recursive(store, entity);
+                }
+            }
+        }
+        let _ = self
+            .engine
+            .world_mut()
+            .resources_mut()
+            .remove::<RenderLights>();
+        if had_entities {
+            self.version.bump();
+        }
+    }
+
+    /// Releases one reference per asset id in [`Self::assets_mut`], unloading
+    /// only those whose reference count reaches zero. Returns how many assets
+    /// were actually freed (shared/global assets stay loaded).
+    pub fn unload_assets(&mut self, ids: &[ornis_assets::AssetId]) -> usize {
+        ids.iter().filter(|&&id| self.assets.release_id(id)).count()
+    }
+
+    /// Sets the fullscreen transition fade applied at the end of the frame.
+    ///
+    /// [`ornis_render::ScreenFade::OFF`] skips the final fade pass completely so
+    /// the rendered frame stays bit-identical.
+    pub fn set_screen_fade(&mut self, fade: ornis_render::ScreenFade) {
+        let _ = self.engine.world_mut().insert(fade);
+    }
+
+    /// Current fullscreen transition fade (defaults to
+    /// [`ornis_render::ScreenFade::OFF`]).
+    #[must_use]
+    // qual:api — public screen-switching API; in-tree callers are tests or examples.
+    pub fn screen_fade(&self) -> ornis_render::ScreenFade {
+        self.engine
+            .world()
+            .resources()
+            .get::<ornis_render::ScreenFade>()
+            .copied()
+            .unwrap_or(ornis_render::ScreenFade::OFF)
     }
 
     /// Destroys `entity` and its descendants, and drops them from the scene

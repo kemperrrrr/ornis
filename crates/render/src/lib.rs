@@ -163,6 +163,7 @@ pub use ao::{
     linear_view_depth, ssao_sample,
 };
 pub use color_grading::{ColorGrading, Lut3d, LutError, Tonemapper, Vignette, WhiteBalance};
+pub use ornis_render_postfx::ScreenFade;
 pub use recording::{
     CaptureGate, FramePacer, FrameRate, FrameSize, RecordingError, RecordingSettings,
     RecordingSummary, RgbaFrame, VideoSink,
