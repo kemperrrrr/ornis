@@ -23,6 +23,8 @@ mod frame_cull_ab;
 mod frame_cull_parity;
 mod gbuffer_parity;
 mod hdr_composite_parity;
+mod height_fog;
+mod height_fog_bench;
 mod ibl_split_sum;
 mod ik_parity;
 mod large_world;

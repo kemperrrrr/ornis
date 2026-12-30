@@ -293,6 +293,8 @@ pub struct SceneEnvironment {
     pub ambient: [f32; 3],
     /// Sky / environment map. Default is off.
     pub sky: ornis_assets::scene::SkyDesc,
+    /// Atmospheric fog. Default is off.
+    pub fog: ornis_assets::scene::FogDesc,
 }
 
 impl Default for SceneEnvironment {
@@ -302,6 +304,7 @@ impl Default for SceneEnvironment {
             camera: CameraDesc::default(),
             ambient: DEFAULT_AMBIENT,
             sky: ornis_assets::scene::SkyDesc::default(),
+            fog: ornis_assets::scene::FogDesc::default(),
         }
     }
 }
@@ -314,6 +317,7 @@ impl SceneEnvironment {
             camera: environment.camera.unwrap_or_default(),
             ambient: environment.ambient.color,
             sky: environment.sky,
+            fog: environment.fog,
         }
     }
 }
@@ -3094,10 +3098,12 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
     let camera_lane = store.read_lane::<CameraDesc>();
     let ambient_lane = store.read_lane::<AmbientDesc>();
     let sky_lane = store.read_lane::<ornis_assets::scene::SkyDesc>();
+    let fog_lane = store.read_lane::<ornis_assets::scene::FogDesc>();
     let mut lights = Vec::new();
     let mut cameras: Vec<CameraDesc> = Vec::new();
     let mut ambient = None;
     let mut sky = None;
+    let mut fog = None;
     for entity in alive {
         if let Some(light) = lights_lane.as_ref().and_then(|lane| lane.get(*entity)) {
             lights.push(light.clone());
@@ -3115,11 +3121,17 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
                 .as_ref()
                 .and_then(|lane| lane.get(*entity).cloned());
         }
+        if fog.is_none() {
+            fog = fog_lane
+                .as_ref()
+                .and_then(|lane| lane.get(*entity).cloned());
+        }
     }
     drop(lights_lane);
     drop(camera_lane);
     drop(ambient_lane);
     drop(sky_lane);
+    drop(fog_lane);
     let ambients: Vec<AmbientDesc> = ambient.into_iter().collect();
     EnvironmentDesc {
         ambient: select_ambient(&ambients).unwrap_or_default(),
@@ -3127,6 +3139,7 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
         // The one camera rule, shared with `Scene::environment_checked`.
         camera: select_active_camera(&cameras),
         sky: sky.unwrap_or_default(),
+        fog: fog.unwrap_or_default(),
     }
 }
 

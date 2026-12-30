@@ -1422,6 +1422,7 @@ impl System for RenderSubmit {
             .reads_lane::<crate::decal::Decal>()
             .reads_lane::<ornis_assets::scene::CameraDesc>()
             .reads_lane::<ornis_assets::scene::SkyDesc>()
+            .reads_lane::<ornis_assets::scene::FogDesc>()
             .reads_lane::<crate::extraction::RenderLayer>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<crate::particles::ParticleEmitter>()
@@ -1624,6 +1625,7 @@ impl System for RenderSubmit {
                 .set_explicit_environment_weight(&queue.0, weight.get());
         }
         apply_scene_sky(&mut fs.renderer, &device.0, &queue.0, resources);
+        apply_scene_fog(&fs.renderer, resources);
         fs.renderer
             .upload_materials(&device.0, &queue.0, &extracted.materials);
         // Custom geometry (loaded `.glb` / sculpted soups, incl. skinned):
@@ -2470,6 +2472,28 @@ fn apply_scene_sky(
         return;
     }
     renderer.remember_sky_desc(desc);
+}
+
+/// Applies the scene `Fog` component, if any. Missing or disabled leaves the
+/// renderer on the master path (zero GPU commands).
+fn apply_scene_fog(renderer: &crate::renderer::Renderer3D, resources: &Resources) {
+    let Some(store) = resources.get::<SmartStore>() else {
+        renderer.set_fog(crate::frame_passes::FogState::Disabled);
+        return;
+    };
+    let desc = first_fog_desc(store);
+    let lights = resources
+        .get::<RenderLights>()
+        .map(|l| l.lights.as_slice())
+        .unwrap_or(&[]);
+    renderer.set_fog(crate::fog::fog_state_from_desc(&desc, lights));
+}
+
+fn first_fog_desc(store: &SmartStore) -> ornis_assets::scene::FogDesc {
+    store
+        .read_lane::<ornis_assets::scene::FogDesc>()
+        .and_then(|lane| lane.iter().next().cloned())
+        .unwrap_or_default()
 }
 
 fn first_sky_desc(store: &SmartStore) -> ornis_assets::scene::SkyDesc {

@@ -1,10 +1,13 @@
-//! Distance-fog pass on the stable Rust → LLVM IR → WGSL path.
+//! Exponential distance & height-fog pass with Henyey–Greenstein directional
+//! sun inscattering on the stable Rust → LLVM IR → WGSL path (#165).
 //!
 //! The pass reconstructs the world position of every covered pixel from the
-//! hardware depth buffer and the camera's inverse view-projection, takes the
-//! Euclidean distance to the eye, and blends the fog colour in by
-//! `1 - exp(-density * distance)`. The result goes through the same ACES curve
-//! the composite uses, because this pass replaces it on the swapchain.
+//! hardware depth buffer and the camera's inverse view-projection, integrates
+//! exponential height-dependent density `density * exp(-falloff * (y - base_height))`
+//! analytically along the view ray (degrading identically to classic
+//! `1 - exp(-density * distance)` when `falloff <= 0`), adds optional
+//! Henyey–Greenstein forward scattering toward the directional sun, and
+//! applies the composite's ACES curve.
 //!
 //! `xtask build-shaders --package ornis-gpu-fog --entry all` writes the
 //! single-sample artifact; `--multisampled-textures 0:2` writes the one whose
@@ -20,11 +23,14 @@ use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::Sampler;
 use ornis_gpu_shader::Texture2d;
 use ornis_gpu_shader::Uniform;
+use ornis_gpu_shader::clamp;
+use ornis_gpu_shader::dot3;
 use ornis_gpu_shader::exp;
 use ornis_gpu_shader::fragment_input_lane;
 use ornis_gpu_shader::fragment_store_at;
 use ornis_gpu_shader::gpu_entry;
 use ornis_gpu_shader::length3;
+use ornis_gpu_shader::sqrt;
 
 /// Composite sampler binding (the HDR fetch).
 const FOG_SAMPLER: u32 = 1;
@@ -43,15 +49,36 @@ const Y_LANE: usize = 1;
 const Z_LANE: usize = 2;
 /// Offset of the last column in a `mat4x4` uniform: four `vec4` slots.
 const LAST_COLUMN: usize = 3;
-/// `FogUniform` field holding colour and density in one std140 slot.
+/// `FogUniform` field holding colour and density in the first std140 slot.
 const FOG_PARAMS: usize = 0;
-/// Lane of that slot the density sits in.
+/// `FogUniform` field holding `[height_falloff, base_height, inscatter_intensity, anisotropy]`.
+const HEIGHT_PARAMS: usize = 1;
+/// `FogUniform` field holding the unit direction toward the sun.
+const SUN_DIR: usize = 2;
+/// `FogUniform` field holding the linear sun inscattering colour.
+const SUN_COLOR: usize = 3;
+/// Lane of `FOG_PARAMS` the density sits in.
 const DENSITY_LANE: usize = 3;
 /// `camera_pos.w` below this marks reverse-Z (`0` reverse, `1` standard).
 const REVERSE_Z_W: f32 = 0.5;
 /// Reverse-Z background is depth `0`; unprojecting it is undefined at an
 /// infinite far plane, so fog reconstructs this tiny positive stand-in.
 const REVERSE_Z_FAR_STANDIN: f32 = 1.0e-4;
+/// Clamp for `exp` arguments so extreme heights never overflow `f32`.
+const MAX_EXPONENT: f32 = 80.0;
+/// Threshold for `|falloff * dy|` below which `(1 - exp(-t)) / t` uses its
+/// quadratic Taylor series `1 - t/2 + t^2/6` (error < 4e-11, well below `f32` ulp).
+const SMALL_SLOPE_EPS: f32 = 1.0e-4;
+/// Linear coefficient of the Taylor series `(1 - exp(-t)) / t = 1 - t/2 + t^2/6`.
+const TAYLOR_HALF: f32 = 0.5;
+/// Quadratic coefficient `1/6` of the Taylor series `(1 - exp(-t)) / t`.
+const TAYLOR_INV_SIX: f32 = 1.0 / 6.0;
+/// Minimum ray distance below which view direction normalization is skipped.
+const MIN_RAY_DIST: f32 = 1.0e-5;
+/// `4 * pi` normalization constant for the Henyey–Greenstein phase function.
+const FOUR_PI: f32 = 4.0 * core::f32::consts::PI;
+/// Maximum absolute anisotropy `|g|` so the phase denominator stays positive.
+const MAX_ANISOTROPY: f32 = 0.99;
 
 /// ACES fit coefficients (`x * (a·x + b) / (x · (c·x + d) + e)`).
 const ACES_FIT_A: f32 = 2.51;
@@ -91,12 +118,18 @@ impl GpuStruct for Camera {
     ];
 }
 
-/// Fog colour and density, packed into the first std140 slot.
+/// Fog colour, density, height falloff, and sun inscattering parameters
+/// packed into four std140 `vec4` slots (64 bytes, matching `FogUniform`).
 pub struct FogParams;
 
 impl GpuStruct for FogParams {
     const ID: u32 = 1;
-    const FIELD_TAGS: &'static [u8] = &[ornis_gpu_shader::TYPE_TAG_VEC4];
+    const FIELD_TAGS: &'static [u8] = &[
+        ornis_gpu_shader::TYPE_TAG_VEC4,
+        ornis_gpu_shader::TYPE_TAG_VEC4,
+        ornis_gpu_shader::TYPE_TAG_VEC4,
+        ornis_gpu_shader::TYPE_TAG_VEC4,
+    ];
 }
 
 /// One lane of the ACES fit.
@@ -104,6 +137,51 @@ impl GpuStruct for FogParams {
 fn aces_lane(value: f32) -> f32 {
     value * (ACES_FIT_A * value + ACES_FIT_B)
         / (value * (ACES_FIT_C * value + ACES_FIT_D) + ACES_FIT_E)
+}
+
+/// Analytical optical depth of exponential height fog along a ray from
+/// `cam_y` to `world_y` of Euclidean length `dist`.
+///
+/// Uses the symmetric identity
+/// `(exp(u0) - exp(u1)) / (u0 - u1) = exp(max(u0, u1)) * (1 - exp(-|u0 - u1|)) / |u0 - u1|`
+/// so the inner exponential argument is always `<= 0` (never overflows) and
+/// switches to the quadratic Taylor series when `|u0 - u1| < 1e-4`.
+#[inline(always)]
+fn height_optical_depth(
+    cam_y: f32,
+    world_y: f32,
+    dist: f32,
+    density: f32,
+    falloff: f32,
+    base_height: f32,
+) -> f32 {
+    if falloff <= 0.0 {
+        return density * dist;
+    }
+    let u0 = -falloff * (cam_y - base_height);
+    let u1 = -falloff * (world_y - base_height);
+    let max_u = if u0 >= u1 { u0 } else { u1 };
+    let diff = if u0 >= u1 { u0 - u1 } else { u1 - u0 };
+    let clamped_max = clamp(max_u, -MAX_EXPONENT, MAX_EXPONENT);
+    let line_avg = if diff < SMALL_SLOPE_EPS {
+        1.0 - TAYLOR_HALF * diff + (diff * diff) * TAYLOR_INV_SIX
+    } else {
+        (1.0 - exp(0.0 - diff)) / diff
+    };
+    let tau = density * dist * exp(clamped_max) * line_avg;
+    clamp(tau, 0.0, MAX_EXPONENT)
+}
+
+/// Normalized Henyey–Greenstein phase function `p(cos_theta, g)` whose
+/// integral over the unit sphere is `1.0`.
+#[inline(always)]
+fn henyey_greenstein(cos_theta: f32, anisotropy: f32) -> f32 {
+    let g = clamp(anisotropy, -MAX_ANISOTROPY, MAX_ANISOTROPY);
+    let g2 = g * g;
+    let c = clamp(cos_theta, -1.0, 1.0);
+    let denom_base = 1.0 + g2 - 2.0 * g * c;
+    let denom = denom_base * sqrt(denom_base);
+    (1.0 - g2) / (FOUR_PI * denom)
 }
 
 /// One lane of `inv_view_proj * (x, y, z, 1)`.
@@ -129,7 +207,8 @@ pub fn vs_main() {
     standard_quad();
 }
 
-/// Fog fragment stage: HDR + depth → world position → exponential mix → ACES.
+/// Fog fragment stage: HDR + depth → world position → height-fog integral +
+/// sun inscattering → ACES.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "fs_main")]`.
 #[gpu_entry(fragment)]
@@ -166,16 +245,41 @@ pub fn fs_main(
     let world_x = view_lane::<X_LANE>(&camera, ndc_x, ndc_y, sample_z) / w;
     let world_y = view_lane::<Y_LANE>(&camera, ndc_x, ndc_y, sample_z) / w;
     let world_z = view_lane::<Z_LANE>(&camera, ndc_x, ndc_y, sample_z) / w;
-    let dist = length3(
-        camera.vec4_lane::<CAMERA_POS, X_LANE>() - world_x,
-        camera.vec4_lane::<CAMERA_POS, Y_LANE>() - world_y,
-        camera.vec4_lane::<CAMERA_POS, Z_LANE>() - world_z,
-    );
+    let cam_x = camera.vec4_lane::<CAMERA_POS, X_LANE>();
+    let cam_y = camera.vec4_lane::<CAMERA_POS, Y_LANE>();
+    let cam_z = camera.vec4_lane::<CAMERA_POS, Z_LANE>();
+    let dx = world_x - cam_x;
+    let dy = world_y - cam_y;
+    let dz = world_z - cam_z;
+    let dist = length3(dx, dy, dz);
     let density = fog_params.vec4_lane::<FOG_PARAMS, DENSITY_LANE>();
-    let factor = 1.0 - exp(0.0 - density * dist);
-    let fog_r = fog_params.vec4_lane::<FOG_PARAMS, X_LANE>();
-    let fog_g = fog_params.vec4_lane::<FOG_PARAMS, Y_LANE>();
-    let fog_b = fog_params.vec4_lane::<FOG_PARAMS, Z_LANE>();
+    let falloff = fog_params.vec4_lane::<HEIGHT_PARAMS, X_LANE>();
+    let base_height = fog_params.vec4_lane::<HEIGHT_PARAMS, Y_LANE>();
+    let optical_depth = height_optical_depth(cam_y, world_y, dist, density, falloff, base_height);
+    let factor = 1.0 - exp(0.0 - optical_depth);
+    let mut fog_r = fog_params.vec4_lane::<FOG_PARAMS, X_LANE>();
+    let mut fog_g = fog_params.vec4_lane::<FOG_PARAMS, Y_LANE>();
+    let mut fog_b = fog_params.vec4_lane::<FOG_PARAMS, Z_LANE>();
+    let inscatter_intensity = fog_params.vec4_lane::<HEIGHT_PARAMS, Z_LANE>();
+    if inscatter_intensity > 0.0 && dist > MIN_RAY_DIST {
+        let inv_dist = 1.0 / dist;
+        let sun_x = fog_params.vec4_lane::<SUN_DIR, X_LANE>();
+        let sun_y = fog_params.vec4_lane::<SUN_DIR, Y_LANE>();
+        let sun_z = fog_params.vec4_lane::<SUN_DIR, Z_LANE>();
+        let cos_theta = dot3(
+            dx * inv_dist,
+            dy * inv_dist,
+            dz * inv_dist,
+            sun_x,
+            sun_y,
+            sun_z,
+        );
+        let anisotropy = fog_params.vec4_lane::<HEIGHT_PARAMS, W_LANE>();
+        let scale = inscatter_intensity * henyey_greenstein(cos_theta, anisotropy);
+        fog_r += fog_params.vec4_lane::<SUN_COLOR, X_LANE>() * scale;
+        fog_g += fog_params.vec4_lane::<SUN_COLOR, Y_LANE>() * scale;
+        fog_b += fog_params.vec4_lane::<SUN_COLOR, Z_LANE>() * scale;
+    }
     let hdr_r = hdr_tex.sample_lane::<0, { FOG_SAMPLER }, { X_LANE as u32 }>(fog_sampler, u, v);
     let hdr_g = hdr_tex.sample_lane::<0, { FOG_SAMPLER }, { Y_LANE as u32 }>(fog_sampler, u, v);
     let hdr_b = hdr_tex.sample_lane::<0, { FOG_SAMPLER }, { Z_LANE as u32 }>(fog_sampler, u, v);

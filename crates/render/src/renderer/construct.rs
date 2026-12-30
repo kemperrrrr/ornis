@@ -291,6 +291,7 @@ impl Renderer3D {
                 crate::auto_exposure::DEFAULT_FRAME_DT_SECONDS,
             ),
             fog,
+            fog_state: std::sync::RwLock::new(crate::frame_passes::FogState::Disabled),
             sky,
             sky_state: super::sky::SkyState::default(),
             ao_passes,

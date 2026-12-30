@@ -1306,41 +1306,121 @@ impl From<FogDensity> for f32 {
     }
 }
 
-/// Distance-fog settings for the enabled state.
+/// Atmospheric fog settings for the enabled state (#165).
 ///
 /// `color` is the linear-space fog color ([`LinearRgb`](ornis_core::units::LinearRgb));
-/// `density` is the exponential falloff rate. There is no zero-density
-/// instance — disabled fog is [`FogState::Disabled`].
+/// `density` is the base exponential density at `base_height`. When
+/// `height_falloff <= 0` and `inscatter_intensity <= 0`, this reduces to
+/// classic uniform distance fog. There is no zero-density instance —
+/// disabled fog is [`FogState::Disabled`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FogSettings {
-    /// Fog color mixed toward with depth.
+    /// Fog color mixed toward with depth (or fallback when sky is off).
     pub color: ornis_core::units::LinearRgb,
-    /// Fog density (always positive).
+    /// Base fog density at `base_height` (always positive, in 1/m).
     pub density: FogDensity,
+    /// Exponential vertical falloff in 1/m (`0.0` = uniform distance fog).
+    pub height_falloff: f32,
+    /// Reference elevation in meters where density equals `density`.
+    pub base_height: f32,
+    /// Unit direction toward the directional sun for inscattering.
+    pub sun_direction: [f32; 3],
+    /// Linear-space directional sun colour for Henyey–Greenstein inscattering.
+    pub sun_color: ornis_core::units::LinearRgb,
+    /// Directional sun inscattering multiplier (`0.0` disables sun scattering).
+    pub inscatter_intensity: f32,
+    /// Henyey–Greenstein phase asymmetry `g` in `(-1, 1)`.
+    pub inscatter_anisotropy: f32,
+    /// When `true` and an active sky (#157) is bound on the renderer, derive
+    /// the base fog colour from the sky's horizon radiance.
+    pub use_sky_color: bool,
 }
 
 impl FogSettings {
-    /// Builds settings from typed color + density.
+    /// Builds classic uniform distance-fog settings from typed color + density.
     pub const fn new(color: ornis_core::units::LinearRgb, density: FogDensity) -> Self {
-        Self { color, density }
+        Self {
+            color,
+            density,
+            height_falloff: 0.0,
+            base_height: 0.0,
+            sun_direction: [0.0, 1.0, 0.0],
+            sun_color: ornis_core::units::LinearRgb::new([1.0, 1.0, 1.0]),
+            inscatter_intensity: 0.0,
+            inscatter_anisotropy: 0.7,
+            use_sky_color: false,
+        }
     }
 
-    /// Fallible raw constructor: `None` when `density` is not finite and
-    /// `> 0`.
+    /// Fallible raw constructor for uniform distance fog: `None` when
+    /// `density` is not finite and `> 0`.
     pub fn try_from_raw(color: [f32; 3], density: f32) -> Option<Self> {
-        Some(Self {
-            color: ornis_core::units::LinearRgb::new(color),
-            density: FogDensity::try_new(density)?,
-        })
+        Some(Self::new(
+            ornis_core::units::LinearRgb::new(color),
+            FogDensity::try_new(density)?,
+        ))
+    }
+
+    /// Configures exponential height falloff `exp(-falloff * (y - base_height))`.
+    #[must_use]
+    pub const fn with_height(mut self, height_falloff: f32, base_height: f32) -> Self {
+        self.height_falloff = height_falloff;
+        self.base_height = base_height;
+        self
+    }
+
+    /// Configures directional sun inscattering using the Henyey–Greenstein
+    /// phase function.
+    #[must_use]
+    pub fn with_inscattering(
+        mut self,
+        sun_direction: [f32; 3],
+        sun_color: ornis_core::units::LinearRgb,
+        intensity: f32,
+        anisotropy: f32,
+    ) -> Self {
+        const MIN_DIR_LEN: f32 = 1.0e-6;
+        let len = (sun_direction[0] * sun_direction[0]
+            + sun_direction[1] * sun_direction[1]
+            + sun_direction[2] * sun_direction[2])
+            .sqrt();
+        self.sun_direction = if len > MIN_DIR_LEN {
+            [
+                sun_direction[0] / len,
+                sun_direction[1] / len,
+                sun_direction[2] / len,
+            ]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        self.sun_color = sun_color;
+        self.inscatter_intensity = if intensity.is_finite() {
+            intensity.max(0.0)
+        } else {
+            0.0
+        };
+        self.inscatter_anisotropy = if anisotropy.is_finite() {
+            anisotropy.clamp(-crate::fog::MAX_ANISOTROPY, crate::fog::MAX_ANISOTROPY)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Enables or disables sampling the active sky's horizon colour (#157).
+    #[must_use]
+    pub const fn with_sky_color(mut self, use_sky_color: bool) -> Self {
+        self.use_sky_color = use_sky_color;
+        self
     }
 }
 
 impl Default for FogSettings {
     fn default() -> Self {
-        Self {
-            color: ornis_core::units::LinearRgb::new(DEFAULT_FOG_RGB),
-            density: FogDensity::expect_valid(DEFAULT_FOG_DENSITY),
-        }
+        Self::new(
+            ornis_core::units::LinearRgb::new(DEFAULT_FOG_RGB),
+            FogDensity::expect_valid(DEFAULT_FOG_DENSITY),
+        )
     }
 }
 
@@ -1467,6 +1547,16 @@ impl FogWiring {
     pub fn new(placement: FogPlacement, state: FogState) -> Self {
         Self { placement, state }
     }
+
+    /// Fog node for this wiring. Enabled settings go through
+    /// [`FogPass::with_settings`]; disabled fog keeps the no-op node.
+    #[must_use]
+    pub fn pass(self) -> FogPass {
+        match self.state {
+            FogState::Enabled(settings) => FogPass::with_settings(settings),
+            FogState::Disabled => FogPass::new(self.state),
+        }
+    }
 }
 
 /// Optional distance-fog pass over the deferred HDR layer.
@@ -1543,13 +1633,7 @@ impl FramePass for FogPass {
             frame.device,
             frame.queue,
             frame.encoder,
-            crate::renderer::FogInputs {
-                hdr,
-                depth,
-                target,
-                color: settings.color.as_array(),
-                density: settings.density.get(),
-            },
+            crate::renderer::FogInputs::from_settings(hdr, depth, target, settings),
         );
     }
 }
@@ -1744,9 +1828,21 @@ impl<M: CompositeMode, O: FrameResource> FramePass for Composite<M, O> {
                     return;
                 }
             }
+            let fog_hdr = inputs.hdr;
+            let fog_depth = inputs.depth;
             frame
                 .renderer
                 .render_composite(frame.device, frame.queue, frame.encoder, inputs, dt);
+            if let FogState::Enabled(settings) = frame.renderer.fog_state()
+                && let Some(depth) = fog_depth
+            {
+                frame.renderer.render_fog(
+                    frame.device,
+                    frame.queue,
+                    frame.encoder,
+                    crate::renderer::FogInputs::from_settings(fog_hdr, depth, target, settings),
+                );
+            }
         };
         if writes_target {
             record();

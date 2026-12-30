@@ -1926,6 +1926,7 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
     let gpu_scene = build_gpu_scene(&ctx.device, &render_world, &scene);
     let renderer = Renderer3D::new(&ctx.device, &ctx.config, 1);
     renderer.set_anti_alias(AntiAliasMode::Fxaa); // WASM has no hardware MSAA.
+    sync_scene_fog(&renderer, &scene);
     let location = web_sys::window().map(|window| window.location());
     let search = location.and_then(|location| location.search().ok());
     let search = search.unwrap_or_default();
@@ -2153,6 +2154,16 @@ fn sync_scene_sky(
     sky.desc = next;
     sky.sun = sky_sun(scene);
     bind_current_sky(renderer, device, queue, sky);
+    sync_scene_fog(renderer, scene);
+}
+
+/// Applies the scene's `Fog` component (#165) to the renderer.
+fn sync_scene_fog(renderer: &Renderer3D, scene: &Scene) {
+    let env = scene.environment();
+    renderer.set_fog(ornis_render::fog::fog_state_from_desc(
+        &env.fog,
+        &env.lights,
+    ));
 }
 
 /// Applies the current sky. Missing HDRI bytes leave the previous sky until

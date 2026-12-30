@@ -140,7 +140,6 @@ impl Renderer3D {
     }
 
     /// Last baked sky, if the source is on.
-    // qual:api — fog (#165) and the editor read the baked cube through this.
     pub fn sky_environment(&self) -> Option<&SkyEnvironment> {
         self.sky_state.cache.current()
     }

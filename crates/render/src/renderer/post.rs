@@ -164,10 +164,78 @@ pub struct FogInputs<'a> {
     pub depth: &'a wgpu::TextureView,
     /// Output view written by the pass (usually the swapchain target).
     pub target: &'a wgpu::TextureView,
-    /// Linear-space fog color.
+    /// Linear-space base fog color (fallback when `use_sky_color` is on and
+    /// no sky is active).
     pub color: [f32; 3],
-    /// Exponential density in 1/m.
+    /// Base exponential density at `base_height` in 1/m.
     pub density: f32,
+    /// Exponential vertical falloff in 1/m (`0.0` = uniform distance fog).
+    pub height_falloff: f32,
+    /// Reference elevation in meters where density equals `density`.
+    pub base_height: f32,
+    /// Unit direction toward the directional sun.
+    pub sun_direction: [f32; 3],
+    /// Linear-space directional sun colour for Henyey–Greenstein inscattering.
+    pub sun_color: [f32; 3],
+    /// Directional sun inscattering multiplier (`0.0` disables sun scattering).
+    pub inscatter_intensity: f32,
+    /// Henyey–Greenstein phase asymmetry `g` in `(-1, 1)`.
+    pub inscatter_anisotropy: f32,
+    /// When `true` and an active sky (#157) is bound, derive base fog colour
+    /// from the sky horizon.
+    pub use_sky_color: bool,
+}
+
+impl<'a> FogInputs<'a> {
+    /// Builds [`FogInputs`] from typed [`FogSettings`](crate::frame_passes::FogSettings).
+    pub fn from_settings(
+        hdr: &'a wgpu::TextureView,
+        depth: &'a wgpu::TextureView,
+        target: &'a wgpu::TextureView,
+        settings: crate::frame_passes::FogSettings,
+    ) -> Self {
+        Self {
+            hdr,
+            depth,
+            target,
+            color: settings.color.as_array(),
+            density: settings.density.get(),
+            height_falloff: settings.height_falloff,
+            base_height: settings.base_height,
+            sun_direction: settings.sun_direction,
+            sun_color: settings.sun_color.as_array(),
+            inscatter_intensity: settings.inscatter_intensity,
+            inscatter_anisotropy: settings.inscatter_anisotropy,
+            use_sky_color: settings.use_sky_color,
+        }
+    }
+}
+
+/// Finite, non-negative height and inscattering parameters for the fog uniform.
+fn sanitized_height_params(inputs: &FogInputs<'_>) -> [f32; 4] {
+    let falloff = if inputs.height_falloff.is_finite() {
+        inputs.height_falloff.max(0.0)
+    } else {
+        0.0
+    };
+    let base = if inputs.base_height.is_finite() {
+        inputs.base_height
+    } else {
+        0.0
+    };
+    let intensity = if inputs.inscatter_intensity.is_finite() {
+        inputs.inscatter_intensity.max(0.0)
+    } else {
+        0.0
+    };
+    let anisotropy = if inputs.inscatter_anisotropy.is_finite() {
+        inputs
+            .inscatter_anisotropy
+            .clamp(-crate::fog::MAX_ANISOTROPY, crate::fog::MAX_ANISOTROPY)
+    } else {
+        0.0
+    };
+    [falloff, base, intensity, anisotropy]
 }
 
 pub(crate) use ornis_render_core::{BloomUniform, FogUniform};
@@ -831,15 +899,47 @@ impl Renderer3D {
         read_lock(&self.output_format).is_some()
     }
 
-    /// Record the opt-in distance-fog mix: `hdr` through the fog blend into
-    /// `target`, with depth from the g-buffer `depth` buffer.
+    /// Updates the renderer's active atmospheric fog state (#165).
     ///
-    /// Depth is the hardware (non-linear) depth: it is linearized through
-    /// `Camera::inv_view_proj` and the Euclidean distance to the eye feeds
-    /// `color + (fog.color - color) * (1 - exp(-density * depth))` — the
-    /// same math as [`crate::frame_passes::apply_fog`]. Non-positive or
-    /// non-finite `density` records no commands (exact no-op, so the
-    /// disabled pass leaves the frame pixel-identical).
+    /// Default is [`FogState::Disabled`](crate::frame_passes::FogState::Disabled),
+    /// which records zero GPU commands.
+    pub fn set_fog(&self, state: crate::frame_passes::FogState) {
+        *write_lock(&self.fog_state) = state;
+    }
+
+    /// Returns the renderer's active atmospheric fog state.
+    pub fn fog_state(&self) -> crate::frame_passes::FogState {
+        *read_lock(&self.fog_state)
+    }
+
+    /// Packs the fog uniform, substituting the active sky horizon colour
+    /// when the settings ask for it and a sky is bound.
+    fn fog_uniform(&self, inputs: &FogInputs<'_>, density: f32) -> FogUniform {
+        let color = if inputs.use_sky_color {
+            self.sky_environment()
+                .map(|sky| crate::fog::sky_horizon_color(sky).as_array())
+                .unwrap_or(inputs.color)
+        } else {
+            inputs.color
+        };
+        FogUniform::pack_height(
+            color,
+            density,
+            sanitized_height_params(inputs),
+            inputs.sun_direction,
+            inputs.sun_color,
+        )
+    }
+
+    /// Record the opt-in atmospheric fog pass (#165): mixes `hdr` with
+    /// exponential distance/height fog and optional Henyey–Greenstein
+    /// directional sun inscattering into `target`, linearizing hardware
+    /// `depth` through `Camera::inv_view_proj`.
+    ///
+    /// Matches [`crate::fog::apply_height_fog`] (and classic
+    /// [`crate::frame_passes::apply_fog`] when `height_falloff <= 0` and
+    /// `inscatter_intensity <= 0`). Non-positive or non-finite `density`
+    /// records no commands (exact no-op).
     pub fn render_fog(
         &self,
         device: &wgpu::Device,
@@ -851,11 +951,8 @@ impl Renderer3D {
         if !density.is_finite() || density <= 0.0 {
             return;
         }
-        queue.write_buffer(
-            &self.fog.params_buffer,
-            0,
-            bytemuck::bytes_of(&FogUniform::pack(inputs.color, density)),
-        );
+        let uniform = self.fog_uniform(&inputs, density);
+        queue.write_buffer(&self.fog.params_buffer, 0, bytemuck::bytes_of(&uniform));
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fog bind group"),
             layout: &self.fog.bind_group_layout,
@@ -1012,11 +1109,18 @@ mod tests {
     #[test]
     fn fog_uniform_layout_matches_wgsl() {
         // Layout gates (precedent: Camera/Lighting via `WgslStruct`):
-        // `color: vec3<f32>` at 0, `density: f32` at 12, 16 bytes total.
-        assert_eq!(std::mem::size_of::<FogUniform>(), 16);
+        // `color: vec3<f32>` at 0, `density: f32` at 12, `height_params` at 16,
+        // `sun_dir` at 32, `sun_color` at 48, 64 bytes total.
+        assert_eq!(std::mem::size_of::<FogUniform>(), 64);
         assert_eq!(std::mem::offset_of!(FogUniform, color), 0);
         assert_eq!(std::mem::offset_of!(FogUniform, density), 12);
-        assert_eq!(FogUniform::FIELD_NAMES, &["color", "density"]);
+        assert_eq!(std::mem::offset_of!(FogUniform, height_params), 16);
+        assert_eq!(std::mem::offset_of!(FogUniform, sun_dir), 32);
+        assert_eq!(std::mem::offset_of!(FogUniform, sun_color), 48);
+        assert_eq!(
+            FogUniform::FIELD_NAMES,
+            &["color", "density", "height_params", "sun_dir", "sun_color"]
+        );
         assert!(
             FogUniform::WGSL_SOURCE.contains("color: vec3<f32>"),
             "{}",
@@ -1029,7 +1133,7 @@ mod tests {
         );
         let packed = FogUniform::pack([HALF, 0.6, 0.7], 0.1);
         let bytes = bytemuck::bytes_of(&packed);
-        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes.len(), 64);
         assert_eq!(
             &bytes[0..12],
             bytemuck::cast_slice::<f32, u8>(&[HALF, 0.6, 0.7])
@@ -1176,13 +1280,12 @@ mod tests {
                 &device,
                 &queue,
                 &mut encoder,
-                FogInputs {
-                    hdr: &hdr,
-                    depth: &depth_view,
-                    target: &target,
-                    color: FOG_COLOR,
-                    density,
-                },
+                FogInputs::from_settings(
+                    &hdr,
+                    &depth_view,
+                    &target,
+                    crate::frame_passes::FogSettings::try_from_raw(FOG_COLOR, density).unwrap(),
+                ),
             );
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("fog parity readback"),

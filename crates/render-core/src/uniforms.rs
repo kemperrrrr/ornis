@@ -165,25 +165,64 @@ impl Default for BloomUniform {
     }
 }
 
-/// Per-frame fog parameters for the opt-in distance-fog pass.
+/// Per-frame fog parameters for the opt-in atmospheric fog pass (#165).
 ///
 /// The WGSL `FogParams` declaration is generated from this layout
 /// ([`FogUniform::WGSL_SOURCE`]); the field list here is the single source
 /// of truth for the buffer layout.
+///
+/// Slot 0 holds base linear colour and density (compatible with classic
+/// distance fog when slots 1..3 are zeroed). Slot 1 packs
+/// `[height_falloff, base_height, inscatter_intensity, inscatter_anisotropy]`.
+/// Slots 2 and 3 carry the directional sun vector (toward the sun) and linear
+/// sun inscattering colour.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
 #[wgsl(name = "FogParams")]
 pub struct FogUniform {
     /// Linear-space fog color.
     pub color: [f32; 3],
-    /// Exponential density (1/m, `> 0`).
+    /// Base exponential density at `base_height` (1/m, `> 0`).
     pub density: f32,
+    /// Height fog and phase parameters:
+    /// `[height_falloff, base_height, inscatter_intensity, inscatter_anisotropy]`.
+    pub height_params: [f32; 4],
+    /// Unit direction toward the directional sun (`xyz`) + padding (`w`).
+    pub sun_dir: [f32; 4],
+    /// Linear-space directional sun inscattering colour (`rgb`) + padding (`w`).
+    pub sun_color: [f32; 4],
 }
 
 impl FogUniform {
-    /// Packs raw fog color + density for upload.
+    /// Packs classic uniform distance fog (zero height falloff, no sun
+    /// inscattering).
     pub const fn pack(color: [f32; 3], density: f32) -> Self {
-        Self { color, density }
+        Self {
+            color,
+            density,
+            height_params: [0.0; 4],
+            sun_dir: [0.0; 4],
+            sun_color: [0.0; 4],
+        }
+    }
+
+    /// Packs exponential height fog with optional directional sun inscattering.
+    ///
+    /// `height_params` is `[height_falloff, base_height, inscatter_intensity, inscatter_anisotropy]`.
+    pub const fn pack_height(
+        color: [f32; 3],
+        density: f32,
+        height_params: [f32; 4],
+        sun_dir: [f32; 3],
+        sun_color: [f32; 3],
+    ) -> Self {
+        Self {
+            color,
+            density,
+            height_params,
+            sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
+            sun_color: [sun_color[0], sun_color[1], sun_color[2], 0.0],
+        }
     }
 }
 

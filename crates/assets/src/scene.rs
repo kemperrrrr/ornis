@@ -1345,6 +1345,77 @@ impl Default for SkyDesc {
     }
 }
 
+/// Default linear-space atmospheric fog colour.
+const DEFAULT_FOG_COLOR: [f32; 3] = [0.5, 0.55, 0.65];
+/// Default base atmospheric fog density (1/m).
+const DEFAULT_FOG_DENSITY: f32 = 0.02;
+/// Default Henyey–Greenstein forward scattering asymmetry `g`.
+const DEFAULT_INSCATTER_ANISOTROPY: f32 = 0.7;
+
+fn default_fog_color() -> [f32; 3] {
+    DEFAULT_FOG_COLOR
+}
+
+fn default_fog_density() -> f32 {
+    DEFAULT_FOG_DENSITY
+}
+
+fn default_use_sky_color() -> bool {
+    true
+}
+
+fn default_inscatter_anisotropy() -> f32 {
+    DEFAULT_INSCATTER_ANISOTROPY
+}
+
+/// Authored atmospheric fog (#165). Default is disabled, so a scene without a
+/// `Fog` component stays bit-identical to master.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "Fog")]
+pub struct FogDesc {
+    /// Whether atmospheric fog is active (`false` by default).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Linear-space base fog color (used directly or as fallback when sky is off).
+    #[serde(default = "default_fog_color")]
+    pub color: [f32; 3],
+    /// Base exponential density at [`Self::base_height`] in 1/m.
+    #[serde(default = "default_fog_density")]
+    pub density: f32,
+    /// Exponential vertical falloff in 1/m (`0.0` = uniform distance fog).
+    #[serde(default)]
+    pub height_falloff: f32,
+    /// Reference elevation in meters where density equals [`Self::density`].
+    #[serde(default)]
+    pub base_height: f32,
+    /// When `true` and the scene has an active sky (#157), derive the base fog
+    /// colour from the sky's horizon radiance.
+    #[serde(default = "default_use_sky_color")]
+    pub use_sky_color: bool,
+    /// Directional sun inscattering multiplier (`0.0` disables sun scattering).
+    #[serde(default)]
+    pub inscatter_intensity: f32,
+    /// Henyey–Greenstein phase asymmetry `g` in `(-1, 1)`.
+    #[serde(default = "default_inscatter_anisotropy")]
+    pub inscatter_anisotropy: f32,
+}
+
+impl Default for FogDesc {
+    /// Fog off: zero GPU cost and pixel-identical to master.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: default_fog_color(),
+            density: default_fog_density(),
+            height_falloff: 0.0,
+            base_height: 0.0,
+            use_sky_color: default_use_sky_color(),
+            inscatter_intensity: 0.0,
+            inscatter_anisotropy: default_inscatter_anisotropy(),
+        }
+    }
+}
+
 /// Environment of a scene read from its components (ADR 0002).
 ///
 /// This is the single runtime view: the loader materializes legacy root
@@ -1363,6 +1434,8 @@ pub struct EnvironmentDesc {
     pub camera: Option<CameraDesc>,
     /// Sky / environment map (`Sky` component, or off).
     pub sky: SkyDesc,
+    /// Atmospheric fog (`Fog` component, or off).
+    pub fog: FogDesc,
 }
 
 impl Default for EnvironmentDesc {
@@ -1374,6 +1447,7 @@ impl Default for EnvironmentDesc {
             lights: Vec::new(),
             camera: None,
             sky: SkyDesc::default(),
+            fog: FogDesc::default(),
         }
     }
 }
@@ -2826,6 +2900,7 @@ impl Scene {
                 },
                 camera: select_active_camera(&cameras),
                 sky: first_sky(self),
+                fog: first_fog(self),
             },
             parts => parts.lenient(self),
         }
@@ -2863,6 +2938,7 @@ impl Scene {
             },
             camera: select_active_camera(&cameras),
             sky: first_sky(self),
+            fog: first_fog(self),
         })
     }
 
@@ -3070,6 +3146,7 @@ impl EnvironmentParts {
             lights,
             camera,
             sky: first_sky(scene),
+            fog: first_fog(scene),
         }
     }
 }
@@ -3078,6 +3155,15 @@ impl EnvironmentParts {
 fn first_sky(scene: &Scene) -> SkyDesc {
     scene
         .component_values::<SkyDesc>("Sky")
+        .ok()
+        .and_then(|values| values.into_iter().next())
+        .unwrap_or_default()
+}
+
+/// First `Fog` component, or the off default.
+fn first_fog(scene: &Scene) -> FogDesc {
+    scene
+        .component_values::<FogDesc>("Fog")
         .ok()
         .and_then(|values| values.into_iter().next())
         .unwrap_or_default()

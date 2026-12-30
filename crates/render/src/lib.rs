@@ -44,9 +44,10 @@ pub mod detail_cull;
 pub mod extraction;
 /// Typed replacements for `bool`/`u32` frame-plan flags.
 pub use ornis_render_graph::flags;
+/// Typed pass implementations wired into the frame plan.
+pub mod fog;
 /// wgpu executor mapping plan slots to textures and running passes.
 pub mod frame_exec;
-/// Typed pass implementations wired into the frame plan.
 pub mod frame_passes;
 /// Shared golden-frame helpers of the in-crate 2D pixel gates.
 #[cfg(test)]
@@ -306,6 +307,10 @@ pub use extraction::{
 pub use flags::{
     Access as AccessKind, AnisotropyLevel, Bloom, CompositeTechnique, DepthOwnership, PassState,
     ResourceBacking, SamplerKind, ShadowCast,
+};
+pub use fog::{
+    HeightFogProfile, HeightFogRay, apply_height_fog, fog_state_from_desc, height_fog_factor,
+    height_fog_optical_depth, henyey_greenstein_phase, sky_horizon_color,
 };
 pub use frame_exec::{FrameExecutor, FrameIds, PassViews, RenderFrame3D, Technique};
 pub use frame_passes::{
