@@ -117,16 +117,12 @@ pub(super) struct AdaptiveState {
     monitor: CalibrationMonitor,
     pub(super) action: MonitorAction,
     probe_selector: Option<CalibratedSelector>,
-    correction: Option<Correction>,
-    automatic_recalibrations: u8,
     pub(super) unavailable: Option<GpuUnavailable>,
     #[cfg(test)]
     pub(super) injected: Option<Arc<Calibration>>,
 }
 
 const CLASS_NAMES: [&str; 4] = [SPHERES, MIXED, SPARSE, SPARSE_MIXED];
-const MAX_AUTOMATIC_RECALIBRATIONS: u8 = 2;
-const CORRECTION_PASSES: u16 = 256;
 
 /// Calibration data prepared once, when a background result becomes ready.
 #[derive(Clone, Debug)]
@@ -134,21 +130,13 @@ struct Prepared {
     calibration: Arc<Calibration>,
     threads: usize,
     density: [Option<CalibrationBand>; 2],
+    source: Option<(CalibrationHandle, u32)>,
 }
 
 #[derive(Clone, Debug)]
 struct Pending {
     handle: CalibrationHandle,
     threads: usize,
-}
-
-/// Temporary correction learned from actual passes.
-#[derive(Clone, Copy, Debug)]
-struct Correction {
-    class: usize,
-    workload: u64,
-    on_gpu: bool,
-    remaining: u16,
 }
 
 fn density_band(c: &Calibration, dense: &str, sparse: &str) -> Option<CalibrationBand> {
@@ -173,6 +161,7 @@ impl Prepared {
             calibration,
             threads,
             density,
+            source: None,
         }
     }
 
@@ -191,9 +180,26 @@ impl Prepared {
     }
 }
 
-fn similar(a: u64, b: u64) -> bool {
-    const TOLERANCE: f64 = 0.25;
-    a.abs_diff(b) as f64 <= a.max(b).max(1) as f64 * TOLERANCE
+impl Prepared {
+    /// Pick up a correction made by another engine sharing this calibration.
+    fn refresh(&mut self) {
+        let Some((handle, revision)) = &self.source else {
+            return;
+        };
+        if handle.revision() == *revision {
+            return;
+        }
+        if let Some((current, latest)) = handle.updated() {
+            let handle = handle.clone();
+            if let Some(latest) = latest {
+                let mut next = Prepared::new(latest, self.threads);
+                next.source = Some((handle, current));
+                *self = next;
+            } else {
+                self.source = Some((handle, current));
+            }
+        }
+    }
 }
 
 fn path_choice(on_gpu: bool) -> PairDiscoveryChoice {
@@ -267,11 +273,13 @@ impl AdaptiveState {
             self.generation = generation;
             self.prepared = None;
             self.pending = None;
-            self.correction = None;
             self.monitor.reset();
         }
         if self.prepared.is_none() || self.pending.is_some() {
             self.update_calibration(threads);
+        }
+        if let Some(prepared) = &mut self.prepared {
+            prepared.refresh();
         }
     }
 
@@ -285,9 +293,11 @@ impl AdaptiveState {
             && pending.handle.is_finished()
         {
             if let Some(cal) = pending.handle.completed() {
-                self.prepared = Some(Prepared::new(cal.clone(), threads));
+                let mut prepared = Prepared::new(cal.clone(), threads);
+                prepared.source = Some((pending.handle.clone(), 0));
+                prepared.refresh();
+                self.prepared = Some(prepared);
                 self.selector.reset();
-                self.correction = None;
                 self.monitor.reset();
             }
             self.pending = None;
@@ -324,9 +334,38 @@ impl AdaptiveState {
         usize::from(self.mixed_hint.is_some())
     }
 
+    /// Reuse contacts already present in the engine to start directly on GPU,
+    /// avoiding an initial CPU pass that also disrupts subsequent GPU passes.
+    fn seed_from_existing(
+        &mut self,
+        scene_bodies: &[ornis_physics_core::body::RigidBody],
+        existing_pairs: usize,
+    ) {
+        if self.previous.is_some() || existing_pairs == 0 || self.prepared.is_none() {
+            return;
+        }
+        let mixed = self.mixed(scene_bodies);
+        let Some(prepared) = &self.prepared else {
+            return;
+        };
+        let pairs = existing_pairs as u64;
+        let bodies = scene_bodies.len() as u64;
+        let class = prepared.class(pairs, bodies, mixed, false);
+        let gpu = prepared
+            .calibration
+            .classes
+            .get(CLASS_NAMES[class])
+            .and_then(|c| c.band)
+            .is_some_and(|band| pairs >= band.to_gpu);
+        if gpu {
+            self.previous = Some((pairs, bodies));
+        }
+    }
+
     pub(super) fn choose(
         &mut self,
         scene_bodies: &[ornis_physics_core::body::RigidBody],
+        existing_pairs: usize,
     ) -> PairDiscoveryChoice {
         use ornis_wgpu_backend::calibration::{AdaptiveExecution, Selection};
 
@@ -338,6 +377,7 @@ impl AdaptiveState {
         }
         let threads = rayon::current_num_threads();
         self.sync_calibration(threads);
+        self.seed_from_existing(scene_bodies, existing_pairs);
         let Some((pairs, bodies)) = self.previous else {
             self.selector.reset();
             return PairDiscoveryChoice::InitialCpu;
@@ -390,13 +430,6 @@ impl AdaptiveState {
         {
             return choice;
         }
-        if let Some(mut correction) = self.correction {
-            correction.remaining = correction.remaining.saturating_sub(1);
-            if correction.class == self.class && similar(correction.workload, pairs) {
-                choice = path_choice(correction.on_gpu);
-            }
-            self.correction = (correction.remaining > 0).then_some(correction);
-        }
         #[cfg(test)]
         if self.injected.is_some() {
             return choice;
@@ -404,6 +437,12 @@ impl AdaptiveState {
         if cfg!(target_arch = "wasm32") {
             return choice;
         }
+        self.monitor.track(
+            CLASS_NAMES[self.class],
+            pairs,
+            choice.is_device(),
+            self.prepared.as_ref().map(|p| p.calibration.as_ref()),
+        );
         self.action = self.monitor.tick();
         if self.action == MonitorAction::Probe {
             self.probe_selector = Some(self.selector);
@@ -469,22 +508,42 @@ impl AdaptiveState {
     }
 
     fn apply_correction(&mut self, workload: u64, on_gpu: bool) {
-        self.correction = Some(Correction {
-            class: self.class,
+        let Some((cpu_ns, gpu_ns)) = self.monitor.last_times() else {
+            return;
+        };
+        let Some(prepared) = &self.prepared else {
+            return;
+        };
+        let correction = ornis_wgpu_backend::calibration::OnlineCorrection {
+            class: CLASS_NAMES[self.class].to_owned(),
             workload,
             on_gpu,
-            remaining: CORRECTION_PASSES,
-        });
-        self.selector.reset();
-        if self.pending.is_none()
-            && self.automatic_recalibrations < MAX_AUTOMATIC_RECALIBRATIONS
-            && let Some(subsystem) = &self.calibration
-        {
-            let threads = rayon::current_num_threads();
-            let handle = subsystem.recalibrate(threads);
-            self.generation = subsystem.generation();
-            self.pending = Some(Pending { handle, threads });
-            self.automatic_recalibrations += 1;
+            cpu_ns,
+            gpu_ns,
+        };
+        let updated = match (&self.calibration, &prepared.source) {
+            (Some(subsystem), Some((handle, _))) => {
+                subsystem.correct(handle, &prepared.calibration, correction)
+            }
+            _ => {
+                let mut calibration = (*prepared.calibration).clone();
+                correction
+                    .apply(&mut calibration)
+                    .then(|| Arc::new(calibration))
+            }
+        };
+        if let Some(updated) = updated {
+            let mut next = Prepared::new(updated, prepared.threads);
+            next.source = prepared
+                .source
+                .as_ref()
+                .map(|(handle, _)| (handle.clone(), handle.revision()));
+            #[cfg(test)]
+            if self.injected.is_some() {
+                self.injected = Some(next.calibration.clone());
+            }
+            self.prepared = Some(next);
+            self.selector.reset();
         }
     }
 
@@ -502,7 +561,6 @@ impl AdaptiveState {
         self.previous = None;
         self.selector.reset();
         self.monitor.reset();
-        self.correction = None;
         self.probe_selector = None;
     }
 }

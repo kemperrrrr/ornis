@@ -2,24 +2,27 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Minimum relative advantage required to prefer GPU.
-const MIN_ADVANTAGE: f64 = 0.05;
-const QUARTILE_TO_SIGMA: f64 = 1.349;
-const MEDIAN_EFFICIENCY: f64 = 1.253;
-const CONFIDENCE_Z: f64 = 1.96;
+/// Lower equivalence bound of CPU time divided by GPU time.
+const EQUIVALENCE_LOW: f64 = 0.95;
+/// Upper equivalence bound of CPU time divided by GPU time.
+const EQUIVALENCE_HIGH: f64 = 1.05;
+const BOOTSTRAP_RESAMPLES: usize = 400;
+const BOOTSTRAP_SEED: u64 = 0x5eed_0675_1234_abcd;
 const Q1: f64 = 0.25;
 const Q3: f64 = 0.75;
 
 /// Comparison of CPU and GPU for one workload.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CalibrationWinner {
-    /// CPU is significantly faster.
+    /// CPU is faster.
     #[default]
     Cpu,
-    /// GPU is significantly faster.
+    /// GPU is faster.
     Gpu,
-    /// The difference is not significant; CPU is the conservative choice.
+    /// CPU and GPU are equivalent within 5%.
     Tie,
+    /// The confidence interval does not establish equivalence or a winner.
+    Uncertain,
 }
 
 /// Spread and confidence of one calibration sample.
@@ -35,6 +38,9 @@ pub struct CalibrationSpread {
     pub ratio_low: f64,
     /// Upper confidence bound of CPU time divided by GPU time.
     pub ratio_high: f64,
+    /// Median of paired CPU/GPU time ratios.
+    #[serde(default)]
+    pub median_ratio: f64,
 }
 
 pub(super) fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -62,6 +68,43 @@ fn iqr(values: &[f64]) -> f64 {
     percentile(&v, Q3) - percentile(&v, Q1)
 }
 
+struct Random(u64);
+
+impl Random {
+    fn index(&mut self, len: usize) -> usize {
+        let mut x = self.0;
+        const SHIFT_A: u32 = 13;
+        const SHIFT_B: u32 = 7;
+        const SHIFT_C: u32 = 17;
+        x ^= x << SHIFT_A;
+        x ^= x >> SHIFT_B;
+        x ^= x << SHIFT_C;
+        self.0 = x;
+        (x % len as u64) as usize
+    }
+}
+
+/// Deterministic percentile bootstrap interval of the median paired log ratio.
+fn bootstrap(logs: &[f64]) -> (f64, f64) {
+    const LOW: f64 = 0.025;
+    const HIGH: f64 = 0.975;
+    if logs.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut random = Random(BOOTSTRAP_SEED);
+    let mut resample = vec![0.0; logs.len()];
+    let mut medians = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
+    for _ in 0..BOOTSTRAP_RESAMPLES {
+        for value in &mut resample {
+            *value = logs[random.index(logs.len())];
+        }
+        resample.sort_unstable_by(f64::total_cmp);
+        medians.push(percentile(&resample, Q1 * 2.0));
+    }
+    medians.sort_unstable_by(f64::total_cmp);
+    (percentile(&medians, LOW), percentile(&medians, HIGH))
+}
+
 impl CalibrationSpread {
     /// Compute spread from paired, interleaved timings.
     pub fn from_timings(cpu: &[f64], gpu: &[f64]) -> Self {
@@ -70,31 +113,49 @@ impl CalibrationSpread {
             .zip(gpu)
             .map(|(&c, &g)| (c.max(1.0) / g.max(1.0)).ln())
             .collect();
-        let center = median(&logs);
-        let n = logs.len().max(1) as f64;
-        let error = CONFIDENCE_Z * MEDIAN_EFFICIENCY * iqr(&logs) / QUARTILE_TO_SIGMA / n.sqrt();
-        // The central interval of the observed ratios also limits confidence:
-        // a comparison is significant only if most paired observations agree.
-        let v = sorted(&logs);
-        let inner_low = percentile(&v, Q1);
-        let inner_high = percentile(&v, Q3);
+        let (low, high) = bootstrap(&logs);
         Self {
             iterations: logs.len(),
             cpu_iqr_ns: iqr(cpu),
             gpu_iqr_ns: iqr(gpu),
-            ratio_low: (center - error).min(inner_low).exp(),
-            ratio_high: (center + error).max(inner_high).exp(),
+            ratio_low: low.exp(),
+            ratio_high: high.exp(),
+            median_ratio: median(&logs).exp(),
         }
     }
 }
 
-/// Compare medians and spread. GPU must be significantly faster by a margin.
+/// Classify the confidence interval. Only an interval entirely inside the
+/// equivalence bounds is a tie.
 pub fn compare(cpu_ns: f64, gpu_ns: f64, spread: Option<CalibrationSpread>) -> CalibrationWinner {
-    let gpu = gpu_ns < cpu_ns * (1.0 - MIN_ADVANTAGE) && spread.is_none_or(|s| s.ratio_low > 1.0);
-    let cpu = cpu_ns < gpu_ns * (1.0 - MIN_ADVANTAGE) && spread.is_none_or(|s| s.ratio_high < 1.0);
-    match (gpu, cpu) {
-        (true, _) => CalibrationWinner::Gpu,
-        (_, true) => CalibrationWinner::Cpu,
-        _ => CalibrationWinner::Tie,
+    let ratio = cpu_ns.max(1.0) / gpu_ns.max(1.0);
+    let (low, high) = spread.map_or((ratio, ratio), |s| (s.ratio_low, s.ratio_high));
+    if low >= EQUIVALENCE_LOW && high <= EQUIVALENCE_HIGH {
+        CalibrationWinner::Tie
+    } else if low > EQUIVALENCE_HIGH {
+        CalibrationWinner::Gpu
+    } else if high < EQUIVALENCE_LOW {
+        CalibrationWinner::Cpu
+    } else {
+        CalibrationWinner::Uncertain
+    }
+}
+
+/// Resolve a comparison to an execution path. An uncertain comparison uses
+/// the median of its paired ratios.
+pub fn resolve(cpu_ns: f64, gpu_ns: f64, spread: Option<CalibrationSpread>) -> CalibrationWinner {
+    match compare(cpu_ns, gpu_ns, spread) {
+        CalibrationWinner::Uncertain => {
+            let ratio = spread
+                .map(|s| s.median_ratio)
+                .filter(|r| *r > 0.0)
+                .unwrap_or(cpu_ns.max(1.0) / gpu_ns.max(1.0));
+            if ratio > 1.0 {
+                CalibrationWinner::Gpu
+            } else {
+                CalibrationWinner::Cpu
+            }
+        }
+        winner => winner,
     }
 }

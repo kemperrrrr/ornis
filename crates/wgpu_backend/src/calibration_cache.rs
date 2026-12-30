@@ -289,6 +289,31 @@ impl CalibrationCache {
         })
     }
 
+    /// Apply an online correction to the exact cached entry in one
+    /// interprocess transaction. If the entry is missing, store the corrected
+    /// in-memory calibration.
+    pub fn correct(
+        &self,
+        base: &Calibration,
+        correction: &super::OnlineCorrection,
+    ) -> Result<(), String> {
+        self.update(|all| {
+            for item in all.iter_mut() {
+                if let Some(mut entry) = serde_json::from_value::<Calibration>(item.clone()).ok()
+                    && entry.key == base.key
+                {
+                    correction.apply(&mut entry);
+                    *item = serde_json::to_value(entry).map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+            }
+            let mut entry = base.clone();
+            correction.apply(&mut entry);
+            all.push(serde_json::to_value(entry).map_err(|e| e.to_string())?);
+            Ok(())
+        })
+    }
+
     /// Mark an exact cached result for recalibration without deleting it.
     pub fn mark_for_recalibration(&self, key: &CalibrationKey) -> Result<(), String> {
         self.update(|all| {

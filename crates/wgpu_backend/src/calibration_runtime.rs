@@ -24,6 +24,8 @@ struct Shared {
     status: Mutex<CalibrationStatus>,
     completed: OnceLock<CalibrationStatus>,
     changed: Condvar,
+    latest: Mutex<Option<Arc<Calibration>>>,
+    revision: std::sync::atomic::AtomicU32,
 }
 
 /// Shared handle to one calibration, including cache loading.
@@ -39,6 +41,8 @@ impl CalibrationHandle {
                 status: Mutex::new(CalibrationStatus::Pending),
                 completed: OnceLock::new(),
                 changed: Condvar::new(),
+                latest: Mutex::new(None),
+                revision: std::sync::atomic::AtomicU32::new(0),
             }),
         }
     }
@@ -319,6 +323,7 @@ impl Job {
             metadata: CalibrationMetadata {
                 duration_ns,
                 needs_recalibration,
+                online_corrections: 0,
             },
         };
         // A read-only user directory must not disable an otherwise valid
@@ -337,3 +342,6 @@ fn report_cache(result: Result<(), String>) {
 #[path = "calibration_measure.rs"]
 mod measure;
 use measure::measure_kernel;
+
+#[path = "calibration_runtime_correct.rs"]
+mod online_correct;

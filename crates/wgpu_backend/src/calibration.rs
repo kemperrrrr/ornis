@@ -36,6 +36,9 @@ mod select;
 #[path = "calibration_stats.rs"]
 mod stats;
 pub use stats::{CalibrationSpread, CalibrationWinner};
+#[path = "calibration_correct.rs"]
+mod correct;
+pub use correct::{MAX_ONLINE_CORRECTIONS, OnlineCorrection};
 #[path = "calibration_online.rs"]
 mod online;
 pub use online::{CalibrationMonitor, MonitorAction, MonitorPass};
@@ -233,27 +236,26 @@ pub struct CalibrationSample {
 }
 
 impl CalibrationSample {
-    /// Statistical winner. A tie conservatively prefers CPU.
+    /// Statistical classification of the confidence interval.
     pub fn winner(&self) -> CalibrationWinner {
         stats::compare(self.cpu_ns, self.gpu_ns, self.spread)
     }
 
-    fn gpu_faster(&self) -> bool {
-        self.winner() == CalibrationWinner::Gpu
+    /// Resolved execution path. Uncertainty itself never selects a path:
+    /// an uncertain interval is resolved by the median paired ratio.
+    pub fn decision(&self) -> CalibrationWinner {
+        stats::resolve(self.cpu_ns, self.gpu_ns, self.spread)
     }
 
-    /// Whether timing noise makes this sample unsuitable for persistent reuse.
+    fn gpu_faster(&self) -> bool {
+        self.decision() == CalibrationWinner::Gpu
+    }
+
+    /// Whether this sample remained uncertain after all measurements.
     pub fn is_unstable(&self) -> bool {
-        self.spread.is_some_and(|s| {
-            let noisy_cpu = s.cpu_iqr_ns > self.cpu_ns.max(1.0) * MAX_RELATIVE_IQR;
-            let noisy_gpu = s.gpu_iqr_ns > self.gpu_ns.max(1.0) * MAX_RELATIVE_IQR;
-            (noisy_cpu || noisy_gpu) && self.winner() == CalibrationWinner::Tie
-                || noisy_cpu && noisy_gpu
-        })
+        self.spread.is_some() && self.winner() == CalibrationWinner::Uncertain
     }
 }
-
-const MAX_RELATIVE_IQR: f64 = 0.25;
 
 /// Hysteresis thresholds derived from measurements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,8 +280,12 @@ pub struct ClassCalibration {
 pub struct CalibrationMetadata {
     /// Duration of the measurement, in nanoseconds.
     pub duration_ns: u64,
-    /// The result is usable for this process but must be measured again later.
+    /// Some samples remained uncertain and were resolved by their median.
+    /// The next load measures again.
     pub needs_recalibration: bool,
+    /// Number of persistent corrections learned from actual passes.
+    #[serde(default)]
+    pub online_corrections: u32,
 }
 
 /// Persisted calibration of one subsystem.
