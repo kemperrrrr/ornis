@@ -6,7 +6,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use ornis_animation::SampleGpuReady;
-use ornis_animation::{SAMPLE_ROOT_WORDS, SampleScene};
+use ornis_animation::SampleScene;
 #[cfg(not(target_arch = "wasm32"))]
 use ornis_core::{Entity, SmartStore};
 
@@ -82,8 +82,6 @@ pub const SAMPLE_ENTRY: &str = "cs_main";
 
 /// Invocations per workgroup: the kernel's `@workgroup_size(64)`.
 const WORKGROUP: u32 = 64;
-/// Bytes per storage word.
-const WORD_BYTES: u64 = 4;
 /// Binding: root playback records.
 const BIND_ROOTS: u32 = 0;
 /// Binding: flattened clip library.
@@ -123,6 +121,7 @@ pub struct SampleBuffers {
 pub struct SampleCompute {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    cache: std::sync::Mutex<crate::sample_upload::SampleUploadCache>,
 }
 
 impl SampleCompute {
@@ -167,10 +166,18 @@ impl SampleCompute {
             compilation_options: Default::default(),
             cache: None,
         });
-        Self { pipeline, layout }
+        Self {
+            pipeline,
+            layout,
+            cache: std::sync::Mutex::new(crate::sample_upload::SampleUploadCache::default()),
+        }
     }
 
     /// Uploads `scene` and returns the buffers the dispatch writes.
+    ///
+    /// Buffers are reused across frames. The clip tables are rewritten
+    /// only when they differ from the previous upload; the playback tail
+    /// is written every frame.
     pub fn upload(
         &self,
         device: &wgpu::Device,
@@ -180,25 +187,11 @@ impl SampleCompute {
         if scene.roots.is_empty() {
             return None;
         }
-        let roots = upload_words(device, queue, "sample roots", &scene.roots, false);
-        let library = upload_words(device, queue, "sample library", &scene.library, false);
-        let scratch = empty_words(device, "sample scratch", scene.scratch_words.max(1), true);
-        let locals = empty_words(device, "sample locals", scene.locals_words.max(1), true);
-        let anim = empty_words(
-            device,
-            "sample anim rotations",
-            scene.anim_words.max(1),
-            true,
-        );
-        Some(SampleBuffers {
-            roots,
-            library,
-            scratch,
-            locals,
-            anim,
-            root_count: (scene.roots.len() as u32) / SAMPLE_ROOT_WORDS,
-            slices: scene.slices.clone(),
-        })
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::sample_upload::upload_cached(&mut cache, device, queue, scene)
     }
 
     /// Records the sample dispatch.
@@ -245,32 +238,4 @@ impl SampleCompute {
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups(buffers.root_count.div_ceil(WORKGROUP), 1, 1);
     }
-}
-
-fn upload_words(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    words: &[u32],
-    readback: bool,
-) -> wgpu::Buffer {
-    let buffer = empty_words(device, label, words.len().max(1) as u32, readback);
-    if !words.is_empty() {
-        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(words));
-    }
-    buffer
-}
-
-fn empty_words(device: &wgpu::Device, label: &str, words: u32, readback: bool) -> wgpu::Buffer {
-    let mut usage =
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-    if readback {
-        usage |= wgpu::BufferUsages::COPY_SRC;
-    }
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: u64::from(words) * WORD_BYTES,
-        usage,
-        mapped_at_creation: false,
-    })
 }
