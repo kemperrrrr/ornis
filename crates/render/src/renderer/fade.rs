@@ -16,7 +16,7 @@ use crate::ScreenFade;
 use crate::shaders;
 
 /// Binding index of `FadeParams` in `hdr_composite_generated.wgsl`.
-const FADE_UNIFORM_BINDING: u32 = 8;
+const FADE_UNIFORM_BINDING: u32 = shaders::hdr_composite_generated::FADE_UNIFORM_BINDING;
 /// Vertex count of the fullscreen quad strip emitted by `vs_main`.
 const FULLSCREEN_QUAD_VERTICES: u32 = 4;
 
@@ -136,7 +136,7 @@ impl ScreenFadePass {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &self.shader,
-                entry_point: Some("fs_main_fade"),
+                entry_point: Some(shaders::hdr_composite_generated::FADE_FS_ENTRY),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
