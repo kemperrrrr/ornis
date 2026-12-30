@@ -23,6 +23,55 @@ use ornis_physics_gpu_avbd::GpuPairDiscoveryInput;
 use crate::AvbdEngine;
 use crate::Discovered;
 
+#[path = "gpu_pairs/adaptive.rs"]
+mod adaptive;
+
+pub use adaptive::{GpuPairDiscoveryMode, GpuPairDiscoveryStats, PairDiscoveryChoice};
+
+/// State of the opt-in device pair generator, kept out of the engine's
+/// simulation fields.
+#[derive(Clone, Debug, Default)]
+pub(super) struct GpuPairState {
+    solver: Option<Arc<GpuPairDiscovery>>,
+    stats: GpuPairDiscoveryStats,
+    adaptive: adaptive::AdaptiveState,
+}
+
+impl GpuPairState {
+    fn attach(
+        &mut self,
+        solver: Option<Arc<GpuPairDiscovery>>,
+        mode: Option<GpuPairDiscoveryMode>,
+    ) {
+        if let Some(solver) = &solver {
+            self.adaptive.software = solver.software_adapter();
+            self.adaptive.mode = mode.unwrap_or_default();
+        }
+        self.adaptive.clear_history();
+        self.solver = solver;
+    }
+
+    fn record_adaptive(&mut self, pairs: usize, bodies: usize) {
+        self.adaptive.observe(pairs, bodies);
+        self.stats.last_adaptive_pairs = pairs as u64;
+    }
+
+    fn record_choice(&mut self, choice: PairDiscoveryChoice) {
+        let previous = self.stats.last_choice;
+        self.stats.last_choice = choice;
+        let had_previous = !matches!(
+            previous,
+            PairDiscoveryChoice::DetachedCpu | PairDiscoveryChoice::Device
+        );
+        if self.adaptive.mode == GpuPairDiscoveryMode::Auto
+            && had_previous
+            && previous.is_device() != choice.is_device()
+        {
+            self.stats.adaptive_switches += 1;
+        }
+    }
+}
+
 /// Why device pair discovery declined a step and used the CPU reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuPairFallbackReason {
@@ -60,8 +109,8 @@ impl AvbdEngine {
     /// and sorted into canonical `(ia, ib)` order on the host, then fed to the
     /// same ordered merge as the CPU reference. Unsupported scenes
     /// and capacity overflows are never silently degraded: they increment
-    /// [`Self::gpu_pair_fallback_steps`], record
-    /// [`Self::gpu_pair_last_fallback_reason`], and run the CPU reference.
+    /// [`GpuPairDiscoveryStats::fallback_steps`], record
+    /// [`GpuPairDiscoveryStats::last_fallback_reason`], and run the CPU reference.
     ///
     /// **Default stays off.** The device generator is independent of
     /// [`Self::set_gpu_multi_solver`] and can be attached to either a CPU or
@@ -69,36 +118,27 @@ impl AvbdEngine {
     #[cfg(feature = "gpu")]
     // qual:api
     pub fn set_gpu_pair_discovery(&mut self, solver: Option<Arc<GpuPairDiscovery>>) {
-        self.gpu_pair_discovery = solver;
+        self.gpu_pair_state.attach(solver, None);
     }
 
-    /// Completed steps where an attached device pair generator declined work
-    /// and the CPU reference ran instead.
+    /// Attach a device pair generator in adaptive mode: sparse or small
+    /// scenes run CPU sweep-and-prune, dense scenes with enough discovered
+    /// pairs run on the device. The first pass runs on the CPU and records
+    /// the discovered pair count; later passes decide from the previous
+    /// pass, with hysteresis between the two paths.
     #[cfg(feature = "gpu")]
     // qual:api
-    pub fn gpu_pair_fallback_steps(&self) -> u64 {
-        self.gpu_pair_fallback_steps
+    pub fn set_adaptive_gpu_pair_discovery(&mut self, solver: Arc<GpuPairDiscovery>) {
+        self.gpu_pair_state
+            .attach(Some(solver), Some(GpuPairDiscoveryMode::Auto));
     }
 
-    /// Completed steps where the device pair generator produced the pairs.
+    /// Diagnostics of device and adaptive pair discovery: pass counters,
+    /// fallback reason and the path chosen by the last pass.
     #[cfg(feature = "gpu")]
     // qual:api
-    pub fn gpu_pair_device_steps(&self) -> u64 {
-        self.gpu_pair_device_steps
-    }
-
-    /// Last reason the device pair generator declined work (diagnostic only).
-    #[cfg(feature = "gpu")]
-    // qual:api
-    pub fn gpu_pair_last_fallback_reason(&self) -> Option<GpuPairFallbackReason> {
-        self.gpu_pair_last_fallback_reason
-    }
-
-    /// Candidate pairs and discovered pairs from the last device pass.
-    #[cfg(feature = "gpu")]
-    // qual:api
-    pub fn gpu_pair_last_counts(&self) -> (u64, u64) {
-        (self.gpu_pair_last_candidates, self.gpu_pair_last_discovered)
+    pub fn gpu_pair_stats(&self) -> GpuPairDiscoveryStats {
+        self.gpu_pair_state.stats
     }
 
     /// Steps where the CPU broadphase had to use the exhaustive O(n²) scan
@@ -165,15 +205,48 @@ impl AvbdEngine {
         })
     }
 
-    /// Generate pairs on the device, or fall back to the CPU reference with
-    /// observable diagnostics. Returns the trigger overlaps for this step.
+    /// Generate pairs on the device or, in adaptive mode, choose the path
+    /// from the previous pass; fall back to the CPU reference with observable
+    /// diagnostics. Returns the trigger overlaps for this step.
     #[cfg(feature = "gpu")]
     pub(super) fn generate_pairs_gpu_or_cpu(&mut self) -> BTreeSet<(usize, usize)> {
-        let Some(solver) = self.gpu_pair_discovery.clone() else {
+        let Some(solver) = self.gpu_pair_state.solver.clone() else {
             return self.generate_pairs();
         };
-        match self.try_discover_pairs_on_device(&solver) {
-            Ok(output) => self.commit_gpu_pair_output(output),
+        if self.gpu_pair_state.adaptive.mode == GpuPairDiscoveryMode::Auto {
+            let bodies = &self.bodies;
+            let choice = self.gpu_pair_state.adaptive.choose(|| {
+                bodies
+                    .iter()
+                    .any(|b| !matches!(b.shape, Shape::Sphere { .. }))
+            });
+            if choice.is_device() {
+                return self.run_device_pair_discovery(&solver, choice);
+            }
+            self.gpu_pair_state.stats.last_fallback_reason = None;
+            self.gpu_pair_state.stats.adaptive_cpu_steps += 1;
+            self.gpu_pair_state.record_choice(choice);
+            return self.generate_cpu_pairs_recording();
+        }
+        self.run_device_pair_discovery(&solver, PairDiscoveryChoice::Device)
+    }
+
+    fn generate_cpu_pairs_recording(&mut self) -> BTreeSet<(usize, usize)> {
+        let (triggers, discovered) = self.generate_pairs_counted();
+        if self.gpu_pair_state.adaptive.mode == GpuPairDiscoveryMode::Auto {
+            self.gpu_pair_state
+                .record_adaptive(discovered, self.bodies.len());
+        }
+        triggers
+    }
+
+    fn run_device_pair_discovery(
+        &mut self,
+        solver: &GpuPairDiscovery,
+        choice: PairDiscoveryChoice,
+    ) -> BTreeSet<(usize, usize)> {
+        match self.try_discover_pairs_on_device(solver) {
+            Ok(output) => self.commit_gpu_pair_output(output, choice),
             Err(reason) => self.fallback_gpu_pairs_to_cpu(reason),
         }
     }
@@ -194,11 +267,17 @@ impl AvbdEngine {
     fn commit_gpu_pair_output(
         &mut self,
         output: ornis_physics_gpu_avbd::GpuPairDiscoveryOutput,
+        choice: PairDiscoveryChoice,
     ) -> BTreeSet<(usize, usize)> {
-        self.gpu_pair_last_fallback_reason = None;
-        self.gpu_pair_device_steps += 1;
-        self.gpu_pair_last_candidates = output.candidates as u64;
-        self.gpu_pair_last_discovered = output.pairs.len() as u64;
+        let state = &mut self.gpu_pair_state;
+        state.stats.last_fallback_reason = None;
+        state.stats.device_steps += 1;
+        state.stats.last_candidates = output.candidates as u64;
+        state.stats.last_discovered = output.pairs.len() as u64;
+        state.record_choice(choice);
+        if state.adaptive.mode == GpuPairDiscoveryMode::Auto {
+            state.record_adaptive(output.pairs.len(), self.bodies.len());
+        }
         self.merge_gpu_discoveries(output.pairs)
     }
 
@@ -207,9 +286,11 @@ impl AvbdEngine {
         &mut self,
         reason: GpuPairFallbackReason,
     ) -> BTreeSet<(usize, usize)> {
-        self.gpu_pair_last_fallback_reason = Some(reason);
-        self.gpu_pair_fallback_steps += 1;
-        self.generate_pairs()
+        let state = &mut self.gpu_pair_state;
+        state.stats.last_fallback_reason = Some(reason);
+        state.stats.fallback_steps += 1;
+        state.record_choice(PairDiscoveryChoice::FallbackCpu);
+        self.generate_cpu_pairs_recording()
     }
 
     /// Pack body, pin-joint and existing-pair records for one device pass.

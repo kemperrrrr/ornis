@@ -73,23 +73,24 @@ pub(super) struct Staging {
 pub struct GpuPairDiscovery {
     pub(super) device: Arc<wgpu::Device>,
     pub(super) queue: Arc<wgpu::Queue>,
+    pub(super) resources: DiscoveryDeviceResources,
+    pub(in crate::pair_discovery) layout: DiscoveryLayout,
+    pub(super) staging: Mutex<Staging>,
+}
+
+/// Buffers, pipelines and bind groups allocated for one discovery dispatcher.
+#[derive(Debug)]
+pub(super) struct DiscoveryDeviceResources {
     pub(super) pipelines: [wgpu::ComputePipeline; PIPELINE_COUNT],
     pub(super) ro_buf: wgpu::Buffer,
     pub(super) rw_buf: wgpu::Buffer,
     pub(super) occupancy_buf: wgpu::Buffer,
     pub(super) grid_buf: wgpu::Buffer,
     pub(super) readback: wgpu::Buffer,
-    pub(in crate::pair_discovery) layout: DiscoveryLayout,
     pub(super) clear_group: wgpu::BindGroup,
     pub(super) insert_group: wgpu::BindGroup,
     pub(super) pin_edges: Mutex<PinEdgesState>,
     pub(super) narrow_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) max_bodies: u32,
-    pub(super) max_pairs: u32,
-    pub(super) cells: u32,
-    pub(super) slot_cap: u32,
-    pub(super) capacity: u32,
-    pub(super) staging: Mutex<Staging>,
 }
 
 impl GpuPairDiscovery {
@@ -152,34 +153,41 @@ impl GpuPairDiscovery {
         Ok(Self {
             device,
             queue,
-            pipelines,
-            ro_buf,
-            rw_buf,
-            occupancy_buf,
-            grid_buf,
-            readback,
-            max_bodies: layout.max_bodies,
-            max_pairs: layout.max_pairs,
-            cells: layout.cells,
-            slot_cap: layout.slot_cap,
-            capacity: layout.capacity,
+            resources: DiscoveryDeviceResources {
+                pipelines,
+                ro_buf,
+                rw_buf,
+                occupancy_buf,
+                grid_buf,
+                readback,
+                clear_group,
+                insert_group,
+                pin_edges,
+                narrow_bind_group_layout,
+            },
             layout,
-            clear_group,
-            insert_group,
-            pin_edges,
-            narrow_bind_group_layout,
             staging: Mutex::new(Staging::default()),
         })
     }
 
     /// Maximum body count accepted by this dispatcher.
     pub fn max_bodies(&self) -> u32 {
-        self.max_bodies
+        self.layout.max_bodies
+    }
+
+    /// Whether the underlying adapter is a software (CPU) implementation,
+    /// such as lavapipe. Adaptive path selection uses separate thresholds
+    /// for software and hardware adapters.
+    pub fn software_adapter(&self) -> bool {
+        matches!(
+            self.device.adapter_info().device_type,
+            wgpu::DeviceType::Cpu
+        )
     }
 
     /// Maximum discovered-pair count accepted by this dispatcher.
     pub fn max_pairs(&self) -> u32 {
-        self.max_pairs
+        self.layout.max_pairs
     }
 
     /// Run the whole discovery pipeline in one submission and return the
@@ -198,7 +206,34 @@ impl GpuPairDiscovery {
         &self,
         input: &GpuPairDiscoveryInput,
     ) -> Result<GpuPairDiscoveryOutput, GpuPairDiscoveryError> {
-        self.discover_inner(input)
+        let counts = self.validate_counts(input)?;
+        self.discover_inner(input, counts)
+    }
+
+    pub(super) fn validate_counts(
+        &self,
+        input: &GpuPairDiscoveryInput,
+    ) -> Result<(u32, u32), GpuPairDiscoveryError> {
+        let bodies =
+            u32::try_from(input.bodies.len()).map_err(|_| GpuPairDiscoveryError::Capacity {
+                resource: "body count",
+                needed: input.bodies.len() as u64,
+                capacity: self.layout.max_bodies as u64,
+            })?;
+        if bodies > self.layout.max_bodies {
+            return Err(GpuPairDiscoveryError::Capacity {
+                resource: "body count",
+                needed: bodies as u64,
+                capacity: self.layout.max_bodies as u64,
+            });
+        }
+        let pin_count =
+            u32::try_from(input.pin_edges.len()).map_err(|_| GpuPairDiscoveryError::Capacity {
+                resource: "pin edge count",
+                needed: input.pin_edges.len() as u64,
+                capacity: u32::MAX as u64,
+            })?;
+        Ok((bodies, pin_count))
     }
 }
 

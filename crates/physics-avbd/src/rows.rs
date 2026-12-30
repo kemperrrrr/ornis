@@ -644,7 +644,13 @@ impl AvbdEngine {
     /// of pair state. The sweep itself stays single-threaded
     /// (Gauss-Seidel order is load-bearing), so thread count cannot leak
     /// into the simulation anywhere: 1-vs-N threads is bit-identical.
+    #[inline]
     pub(super) fn generate_pairs(&mut self) -> BTreeSet<(usize, usize)> {
+        self.generate_pairs_counted().0
+    }
+
+    #[inline]
+    pub(super) fn generate_pairs_counted(&mut self) -> (BTreeSet<(usize, usize)>, usize) {
         let pair_index = self.pair_index();
         let spans = self.sweep_spans();
         if spans.is_none() {
@@ -652,7 +658,8 @@ impl AvbdEngine {
         }
         let mut discovered = self.collect_discovered_pairs(&pair_index, spans.as_deref());
         discovered.sort_by_key(|d| (d.ia, d.ib));
-        self.merge_discovered_pairs(discovered, &pair_index)
+        let count = discovered.len();
+        (self.merge_discovered_pairs(discovered, &pair_index), count)
     }
 
     /// Raw canonically ordered CPU discoveries, before the shared merge
