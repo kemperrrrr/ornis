@@ -8,7 +8,8 @@ use std::time::Instant;
 
 const WARMUP_ITERATIONS: usize = 3;
 const TIMED_ITERATIONS: usize = 5;
-const MAX_TIMED_ITERATIONS: usize = 9;
+const MAX_TIMED_ITERATIONS: usize = 17;
+const ITERATION_STEP: usize = 4;
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 
 #[derive(Default)]
@@ -33,15 +34,16 @@ pub(super) fn measure_kernel(
     };
     collect(kernel, &mut t, TIMED_ITERATIONS)?;
     let mut sample = summarize(&t, size);
-    if needs_more(&sample) {
-        collect(kernel, &mut t, MAX_TIMED_ITERATIONS)?;
+    while needs_more(&sample) && t.cpu.len() < MAX_TIMED_ITERATIONS {
+        let target = (t.cpu.len() + ITERATION_STEP).min(MAX_TIMED_ITERATIONS);
+        collect(kernel, &mut t, target)?;
         sample = summarize(&t, size);
     }
     Ok(sample)
 }
 
 fn needs_more(sample: &CalibrationSample) -> bool {
-    sample.winner() == CalibrationWinner::Tie || sample.is_unstable()
+    sample.winner() == CalibrationWinner::Uncertain
 }
 
 fn collect(

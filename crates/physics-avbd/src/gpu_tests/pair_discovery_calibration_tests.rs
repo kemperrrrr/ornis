@@ -129,7 +129,7 @@ fn gpu_pair_discovery_calibrated_ab() {
         for s in &class.samples {
             let spread = s.spread.unwrap_or_default();
             eprintln!(
-                "calibration {name}: bodies {}, pairs {}, CPU {:.3} ms, GPU {:.3} ms, CPU IQR {:.3} ms, GPU IQR {:.3} ms, iterations {}, ratio CI [{:.3}, {:.3}], {:?}",
+                "calibration {name}: bodies {}, pairs {}, CPU {:.3} ms, GPU {:.3} ms, CPU IQR {:.3} ms, GPU IQR {:.3} ms, iterations {}, ratio CI [{:.3}, {:.3}], {:?}, decision {:?}",
                 s.items,
                 s.workload,
                 s.cpu_ns / 1_000_000.0,
@@ -139,7 +139,8 @@ fn gpu_pair_discovery_calibrated_ab() {
                 spread.iterations,
                 spread.ratio_low,
                 spread.ratio_high,
-                s.winner()
+                s.winner(),
+                s.decision()
             );
         }
         match class.band {

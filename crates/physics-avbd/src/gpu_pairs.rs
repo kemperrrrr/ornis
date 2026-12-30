@@ -241,9 +241,11 @@ impl AvbdEngine {
 
     /// Attach a device pair generator in adaptive mode: sparse or small
     /// scenes run CPU sweep-and-prune, dense scenes with enough discovered
-    /// pairs run on the device. The first pass runs on the CPU and records
-    /// the discovered pair count; later passes decide from the previous
-    /// pass, with hysteresis between the two paths.
+    /// pairs run on the device. If the engine already has contacts and a ready
+    /// calibration selects the device for them, the first pass runs on the
+    /// device. Otherwise the first pass runs on the CPU and records the
+    /// discovered pair count. Later passes decide from the previous pass,
+    /// with hysteresis between the two paths.
     ///
     /// Thresholds are measured on this device by running real CPU and GPU
     /// pair discovery on synthetic scenes. Separate thresholds are stored for
@@ -408,7 +410,10 @@ impl AvbdEngine {
             return self.generate_pairs();
         };
         if self.gpu_pair_state.adaptive.mode != GpuPairDiscoveryMode::Device {
-            let choice = self.gpu_pair_state.adaptive.choose(&self.bodies);
+            let choice = self
+                .gpu_pair_state
+                .adaptive
+                .choose(&self.bodies, self.pairs.len());
             if choice.is_device() {
                 let requirements = self.adaptive_requirements();
                 if let Err(unavailable) = self

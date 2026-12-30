@@ -168,15 +168,16 @@ fn rotated<T: Copy>(values: &[T], shift: usize) -> Vec<T> {
 #[test]
 fn noisy_ties_keep_the_same_conservative_path() {
     let cpu = [3.68, 3.31, 4.25, 3.90, 3.50];
-    let gpu_runs = [
-        [3.90, 3.40, 3.93, 3.60, 4.04],
-        [3.20, 3.95, 3.80, 3.70, 3.85],
-        [4.10, 3.25, 3.55, 4.20, 3.45],
+    let ratios = [
+        [0.98, 1.01, 1.02, 0.99, 1.00],
+        [1.02, 0.98, 1.00, 1.01, 0.99],
+        [0.99, 1.00, 1.02, 0.98, 1.01],
     ];
-    for gpu in gpu_runs {
+    for gpu in ratios {
         for shift in 0..cpu.len() {
             let c = rotated(&cpu, shift);
-            let tie = measured(8_000, &c, &gpu);
+            let g: Vec<f64> = c.iter().zip(gpu).map(|(c, r)| c / r).collect();
+            let tie = measured(8_000, &c, &g);
             assert_eq!(tie.winner(), CalibrationWinner::Tie, "{tie:?}");
 
             let mut cal = calibration();

@@ -401,3 +401,6 @@ fn background_calibration_reuses_cache_and_recalculates_changed_keys() {
     ready(&sub.recalibrate(1));
     assert_eq!(runs.load(Ordering::Relaxed), before + 2);
 }
+
+#[path = "calibration_decision_tests.rs"]
+mod decision_tests;
