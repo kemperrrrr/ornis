@@ -9,8 +9,8 @@ use ornis_core::{Entity, SmartStore};
 use crate::sample_gpu::{SampleGpuRequest, SampleMode, ragdoll_gpu, ragdoll_live};
 use crate::{
     IkLocalPose, IkMode, IkNodeTrack, JointMask, RagdollBlend, RagdollCompute, RetargetMap,
-    SkelClip, SkelFade, SkelLayerStack, SkelPlayer, SkelTree, SkelTreePlayer, Skeleton,
-    TreeNodeDef,
+    SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree, SkelTreePlayer,
+    Skeleton, TreeNodeDef,
 };
 
 /// One admitted root's slice of the concatenated output buffers.
@@ -43,17 +43,43 @@ pub struct SampleScene {
 
 /// Whether the CPU sampler may skip `root` this frame.
 ///
-/// Admission is required. A live ragdoll also waits for
+/// Admission is required. A pending [`SkelInertia`] stays on the CPU so
+/// the capture can run. A live ragdoll also waits for
 /// [`crate::SampleGpuReady`]: the first admitted frame still samples on the
 /// CPU so the drive tick has `anim_rotations` before the GPU buffer exists.
+///
+/// Call this only when the sample pass is not already holding the
+/// [`RagdollBlend`] or [`SkelInertia`] write lock. The sample pass itself
+/// uses the held-guard skip so those lanes are not locked a second time.
 pub fn sample_gpu_skips_cpu(store: &SmartStore, root: Entity) -> bool {
-    if !sample_gpu_admitted(store, root) {
-        return false;
-    }
     let blend = store
         .read_lane::<RagdollBlend>()
         .and_then(|lane| lane.get(root).cloned());
-    if !ragdoll_live(blend.as_ref()) {
+    let inertia = store
+        .read_lane::<SkelInertia>()
+        .and_then(|lane| lane.get(root).cloned());
+    sample_gpu_skips_cpu_held(store, root, blend.as_ref(), inertia.as_ref())
+}
+
+/// Same skip verdict as [`sample_gpu_skips_cpu`], using the blend and
+/// inertia the sample pass already borrowed.
+///
+/// `collect_pose_work` holds the [`RagdollBlend`] and [`SkelInertia`] write
+/// locks for the whole pose walk. Re-reading those lanes would deadlock
+/// the non-reentrant `RwLock`.
+pub(crate) fn sample_gpu_skips_cpu_held(
+    store: &SmartStore,
+    root: Entity,
+    blend: Option<&RagdollBlend>,
+    inertia: Option<&SkelInertia>,
+) -> bool {
+    if inertia.is_some_and(SkelInertia::pending) {
+        return false;
+    }
+    if !sample_gpu_admitted_with_blend(store, root, blend) {
+        return false;
+    }
+    if !ragdoll_live(blend) {
         return true;
     }
     store
@@ -63,6 +89,17 @@ pub fn sample_gpu_skips_cpu(store: &SmartStore, root: Entity) -> bool {
 
 /// Whether `root` asked for GPU sample and admission accepts it.
 pub fn sample_gpu_admitted(store: &SmartStore, root: Entity) -> bool {
+    let blend = store
+        .read_lane::<RagdollBlend>()
+        .and_then(|lane| lane.get(root).cloned());
+    sample_gpu_admitted_with_blend(store, root, blend.as_ref())
+}
+
+fn sample_gpu_admitted_with_blend(
+    store: &SmartStore,
+    root: Entity,
+    blend: Option<&RagdollBlend>,
+) -> bool {
     let Some(skeleton) = store
         .read_lane::<Skeleton>()
         .and_then(|lane| lane.get(root).cloned())
@@ -80,10 +117,7 @@ pub fn sample_gpu_admitted(store: &SmartStore, root: Entity) -> bool {
     let retargeted = store
         .read_cold_lane::<RetargetMap>()
         .is_some_and(|lane| lane.contains(root));
-    let blend = store
-        .read_lane::<RagdollBlend>()
-        .and_then(|lane| lane.get(root).cloned());
-    let ragdoll = ragdoll_live(blend.as_ref());
+    let ragdoll = ragdoll_live(blend);
     let compute = store
         .read_lane::<RagdollCompute>()
         .and_then(|lane| lane.get(root).copied());

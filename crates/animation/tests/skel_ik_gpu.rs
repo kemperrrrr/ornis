@@ -7,7 +7,7 @@
 use glam::{Mat4, Vec3};
 use ornis_animation::{
     BasePull, Effector, IkLocalPose, IkMode, IkStack, JointId, JointPose, JointTrack, JointTrs,
-    Key, KeyTrack, SkelClip, SkelPlayer, SkelSampleSystem, Skeleton, TwoBoneIk,
+    Key, KeyTrack, RagdollBlend, SkelClip, SkelPlayer, SkelSampleSystem, Skeleton, TwoBoneIk,
 };
 use ornis_assets::scene::TransformDesc;
 use ornis_core::units::{Clamped01, Seconds};
@@ -337,4 +337,19 @@ fn published_locals_are_the_input_of_the_cpu_solver() {
         assert_eq!(record.to_trs(), *trs);
     }
     let _ = JointTrs::IDENTITY;
+}
+
+/// `skel_sample` holds the ragdoll write lock for the pose walk. The
+/// default CPU path must finish when that lane exists.
+#[test]
+fn sample_finishes_when_a_ragdoll_blend_lane_exists() {
+    let mut engine = test_engine();
+    let root = spawn_root(&mut engine, 2, Vec::new(), false, IkMode::Cpu);
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.register::<RagdollBlend>();
+        store.insert(root, RagdollBlend::default());
+    }
+    engine.run_frame(0.0);
+    assert_eq!(matrices(&engine, root).len(), 2);
 }

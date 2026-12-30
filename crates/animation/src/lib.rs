@@ -3061,7 +3061,12 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         let inertia = inertias
             .as_deref_mut()
             .and_then(|lane| lane.get_mut(*entity));
-        if crate::sample_gpu_skips_cpu(store, *entity) {
+        if crate::sample_pack::sample_gpu_skips_cpu_held(
+            store,
+            *entity,
+            blend.as_deref(),
+            inertia.as_deref(),
+        ) {
             if let Some(poses) = ik_poses.as_deref_mut() {
                 crate::sample_pack::fill_gpu_sample_pose(store, *entity, poses);
             }
@@ -3115,16 +3120,16 @@ fn sample_tree_roots(
     let mut sampled = 0;
     let mut skipped = 0;
     for (entity, player) in tree_players.entities.iter().zip(tree_players.data.iter()) {
-        if crate::sample_gpu_skips_cpu(store, *entity) {
+        let blend = ragdolls
+            .as_deref_mut()
+            .and_then(|lane| lane.get_mut(*entity));
+        if crate::sample_pack::sample_gpu_skips_cpu_held(store, *entity, blend.as_deref(), None) {
             if let Some(poses) = ik_poses.as_deref_mut() {
                 crate::sample_pack::fill_gpu_sample_pose(store, *entity, poses);
             }
             sampled += 1;
             continue;
         }
-        let blend = ragdolls
-            .as_deref_mut()
-            .and_then(|lane| lane.get_mut(*entity));
         match sample_tree_entity(
             *entity,
             player,
