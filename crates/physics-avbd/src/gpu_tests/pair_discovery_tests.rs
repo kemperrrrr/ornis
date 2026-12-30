@@ -397,9 +397,9 @@ fn dense_3d_lattice_matches_cpu_reference() {
 
 /// A/B measurement harness for 1k / 4k / 10k bodies on M1 or lavapipe.
 ///
-/// Ignored by default; run with
-/// `ORNIS_REQUIRE_GPU=1 cargo test -p ornis-physics-avbd --features gpu \
-///   gpu_pair_discovery_ab -- --ignored --nocapture`.
+/// Ignored by default; meaningful timings need a release build:
+/// `ORNIS_REQUIRE_GPU=1 cargo test --release -p ornis-physics-avbd --features gpu --lib \
+///   gpu_pair_discovery_ab -- --ignored --nocapture --test-threads=1`.
 /// Each size is measured on a dense 3D lattice (all spheres and mixed
 /// sphere/box, `side` = 10 / 16 / 22 at spacing 0.95) and on a sparse 1D
 /// chain; compares CPU `generate_pairs()` (sweep-and-prune + narrowphase +
@@ -409,6 +409,13 @@ fn dense_3d_lattice_matches_cpu_reference() {
 #[test]
 #[ignore = "benchmark"]
 fn gpu_pair_discovery_ab_1k_4k_10k() {
+    eprintln!(
+        "A/B environment: os {} arch {}, rayon threads {}, debug_assertions {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        rayon::current_num_threads(),
+        cfg!(debug_assertions)
+    );
     let Some((device, queue)) = device() else {
         return;
     };
@@ -481,6 +488,11 @@ fn gpu_pair_discovery_ab_1k_4k_10k() {
                 &mut cpu,
                 &solver,
                 (n, label, &contacts_cpu),
+                iterations,
+            );
+            super::pair_discovery_breakdown::measure_cpu_breakdown(
+                &mut cpu,
+                (n, label),
                 iterations,
             );
             let mut gpu_discover_times = Vec::new();
