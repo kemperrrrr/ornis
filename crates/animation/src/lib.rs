@@ -121,13 +121,13 @@ pub use sample_gpu::{
     PackedClip, SAMPLE_ANIM_WORDS, SAMPLE_CHILD_WORDS, SAMPLE_CLIP_NONE, SAMPLE_CLIP_WORDS,
     SAMPLE_FLAG_FADE, SAMPLE_FLAG_INERTIA, SAMPLE_FLAG_LAYERS, SAMPLE_FLAG_TREE,
     SAMPLE_INTERP_CUBIC, SAMPLE_INTERP_LINEAR, SAMPLE_INTERP_STEP, SAMPLE_JOINT_WORDS,
-    SAMPLE_LAYER_WORDS, SAMPLE_LIB_HEADER_WORDS, SAMPLE_MAX_LAYERS, SAMPLE_MAX_NODES,
-    SAMPLE_NODE_BLEND1D, SAMPLE_NODE_BLEND2D, SAMPLE_NODE_CLIP, SAMPLE_NODE_FREEFORM,
-    SAMPLE_NODE_MACHINE, SAMPLE_NODE_SWITCH, SAMPLE_NODE_WORDS, SAMPLE_QUAT_KEY_WORDS,
-    SAMPLE_ROOT_USED_WORDS, SAMPLE_ROOT_WORDS, SAMPLE_TRACK_WORDS, SAMPLE_VEC3_KEY_WORDS,
-    SampleClipLibrary, SampleGpuFallback, SampleGpuPlan, SampleGpuReady, SampleGpuRequest,
-    SampleMode, SamplePlayback, SampleRootPack, flatten_sample_library, pack_sample_clip,
-    pack_sample_rest, pack_sample_root, ragdoll_gpu, ragdoll_live,
+    SAMPLE_LAYER_WORDS, SAMPLE_LIB_HEADER_WORDS, SAMPLE_LIB_REST_BASE, SAMPLE_MAX_LAYERS,
+    SAMPLE_MAX_NODES, SAMPLE_NODE_BLEND1D, SAMPLE_NODE_BLEND2D, SAMPLE_NODE_CLIP,
+    SAMPLE_NODE_FREEFORM, SAMPLE_NODE_MACHINE, SAMPLE_NODE_SWITCH, SAMPLE_NODE_WORDS,
+    SAMPLE_QUAT_KEY_WORDS, SAMPLE_ROOT_USED_WORDS, SAMPLE_ROOT_WORDS, SAMPLE_TRACK_WORDS,
+    SAMPLE_VEC3_KEY_WORDS, SampleClipLibrary, SampleGpuFallback, SampleGpuPlan, SampleGpuReady,
+    SampleGpuRequest, SampleMode, SamplePlayback, SampleRootPack, flatten_sample_library,
+    pack_sample_clip, pack_sample_rest, pack_sample_root, ragdoll_gpu, ragdoll_live,
 };
 pub use sample_pack::{
     SampleRootSlice, SampleScene, publish_gpu_sample_pose, sample_gpu_admitted,
@@ -2990,6 +2990,7 @@ struct SampleLanes<'a> {
     tree_players: Option<&'a ComponentStore<SkelTreePlayer>>,
     ik: Option<&'a ComponentStore<IkStack>>,
     ik_mode: Option<&'a ComponentStore<IkMode>>,
+    sample_mode: Option<&'a ComponentStore<crate::SampleMode>>,
     limits: Option<&'a ComponentStore<JointLimits>>,
     curves: Option<&'a ComponentStore<SpineCurves>>,
     lut: Option<&'a ComponentStore<SpineLut>>,
@@ -3019,6 +3020,7 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
     let tree_players = store.read_lane::<SkelTreePlayer>();
     let ik = store.read_lane::<IkStack>();
     let ik_mode = store.read_lane::<IkMode>();
+    let sample_mode = store.read_lane::<crate::SampleMode>();
     let limits = store.read_lane::<JointLimits>();
     let curves = store.read_lane::<SpineCurves>();
     let lut = store.read_lane::<SpineLut>();
@@ -3040,6 +3042,7 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         tree_players: tree_players.as_deref(),
         ik: ik.as_deref(),
         ik_mode: ik_mode.as_deref(),
+        sample_mode: sample_mode.as_deref(),
         limits: limits.as_deref(),
         curves: curves.as_deref(),
         lut: lut.as_deref(),
@@ -3298,7 +3301,15 @@ fn publish_ik_local_pose(
         .ik_mode
         .and_then(|lane| lane.get(entity))
         .is_some_and(|mode| mode.is_gpu());
-    if !gpu || lanes.ik.and_then(|lane| lane.get(entity)).is_none() {
+    // A GPU-sample root with no `IkStack` still publishes its pre-IK
+    // locals: the render pass builds the skinning palette from them.
+    // The default CPU path has no sample mode and no stack, so it still
+    // returns here and stays bit-exact with the previous publication.
+    let sample_gpu = lanes
+        .sample_mode
+        .and_then(|lane| lane.get(entity))
+        .is_some_and(|mode| mode.is_gpu());
+    if !gpu || (lanes.ik.and_then(|lane| lane.get(entity)).is_none() && !sample_gpu) {
         return;
     }
     let Some(pose) = ik_pose.and_then(|lane| lane.get_mut(entity)) else {

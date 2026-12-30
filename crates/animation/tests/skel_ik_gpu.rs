@@ -353,3 +353,141 @@ fn sample_finishes_when_a_ragdoll_blend_lane_exists() {
     engine.run_frame(0.0);
     assert_eq!(matrices(&engine, root).len(), 2);
 }
+
+/// A crowd root has no `IkStack`. GPU sample still packs it, and the CPU
+/// pose stays at the spawn identity because `finish_pose` is skipped.
+#[test]
+fn gpu_sample_packs_a_root_without_an_ik_stack() {
+    let mut engine = test_engine();
+    let root = spawn_root(
+        &mut engine,
+        2,
+        vec![translate(0, Vec3::new(0.4, 0.0, 0.0), None)],
+        false,
+        IkMode::Gpu,
+    );
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.register::<IkMode>();
+        store.register::<ornis_animation::SampleMode>();
+        store.insert(root, IkMode::Gpu);
+        store.insert(root, IkLocalPose::default());
+        store.insert(root, ornis_animation::SampleMode::Gpu);
+    }
+    engine.run_frame(0.0);
+    let store = engine.world().store().expect("store");
+    let scene = ornis_animation::pack_sample_scene(store);
+    assert_eq!(scene.slices.len(), 1, "the root without a stack packs");
+    assert_eq!(scene.slices[0].root, root);
+    assert!(
+        matrices(&engine, root)
+            .iter()
+            .all(|matrix| matrix.abs_diff_eq(Mat4::IDENTITY, 1e-6)),
+        "the skipped CPU pose stays at the spawn identity"
+    );
+}
+
+/// The inertia capture frame stays on the CPU and out of the sample scene.
+#[test]
+fn inertia_capture_frame_stays_on_the_cpu() {
+    let mut engine = test_engine();
+    let root = spawn_root(
+        &mut engine,
+        2,
+        vec![translate(0, Vec3::new(0.4, 0.0, 0.0), None)],
+        true,
+        IkMode::Gpu,
+    );
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.register::<ornis_animation::SampleMode>();
+        store.register::<ornis_animation::SkelInertia>();
+        store.insert(root, ornis_animation::SampleMode::Gpu);
+        let player = store
+            .read_lane::<SkelPlayer>()
+            .and_then(|lane| lane.get(root).cloned())
+            .expect("player");
+        store.insert(
+            root,
+            ornis_animation::SkelInertia::new(player, Seconds::new(1.0)),
+        );
+    }
+    {
+        let store = engine.world().store().expect("store");
+        assert!(
+            !ornis_animation::sample_gpu_skips_cpu(store, root),
+            "the capture frame still samples on the CPU"
+        );
+        assert!(
+            ornis_animation::pack_sample_scene(store).slices.is_empty(),
+            "pending inertia is not packed"
+        );
+    }
+    engine.run_frame(0.0);
+    assert!(
+        matrices(&engine, root)
+            .iter()
+            .any(|matrix| !matrix.abs_diff_eq(Mat4::IDENTITY, 1e-5)),
+        "the CPU sample wrote the capture pose"
+    );
+    let store = engine.world().store().expect("store");
+    let captured = store
+        .read_lane::<ornis_animation::SkelInertia>()
+        .and_then(|lane| lane.get(root).map(|inertia| !inertia.pending()))
+        .unwrap_or(false);
+    assert!(captured, "the capture frame filled the inertia offsets");
+}
+
+/// A tree `pack_tree` rejects stays on the CPU and out of the scene.
+#[test]
+fn unpackable_tree_stays_on_the_cpu() {
+    let mut engine = test_engine();
+    let root = spawn_root(
+        &mut engine,
+        2,
+        vec![translate(0, Vec3::new(0.4, 0.0, 0.0), None)],
+        true,
+        IkMode::Gpu,
+    );
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.register::<ornis_animation::SampleMode>();
+        store.register::<ornis_animation::SkelTreePlayer>();
+        store.register_cold::<ornis_animation::SkelTree>();
+        store.insert(root, ornis_animation::SampleMode::Gpu);
+        let clip = store
+            .read_lane::<SkelPlayer>()
+            .and_then(|lane| lane.get(root).map(|player| player.clip))
+            .expect("clip");
+        let leaf = store
+            .read_lane::<SkelPlayer>()
+            .and_then(|lane| lane.get(root).cloned())
+            .expect("player");
+        store.insert_cold(
+            root,
+            ornis_animation::SkelTree {
+                nodes: vec![
+                    ornis_animation::TreeNodeDef::Clip { clip },
+                    ornis_animation::TreeNodeDef::Blend1d {
+                        axis: 4,
+                        children: vec![ornis_animation::TreeChild {
+                            node: 0,
+                            position: 0.0,
+                        }],
+                    },
+                ],
+                params: Vec::new(),
+            },
+        );
+        let mut tree_player = ornis_animation::SkelTreePlayer::default();
+        tree_player.leaves = vec![leaf];
+        store.insert(root, tree_player);
+    }
+    engine.run_frame(1.0 / 60.0);
+    let store = engine.world().store().expect("store");
+    assert!(
+        ornis_animation::pack_sample_scene(store).slices.is_empty(),
+        "an unpackable tree is not packed"
+    );
+    assert!(!ornis_animation::sample_gpu_skips_cpu(store, root));
+}

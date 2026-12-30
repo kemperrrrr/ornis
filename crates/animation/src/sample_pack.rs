@@ -39,14 +39,20 @@ pub struct SampleScene {
     pub anim_words: u32,
     /// Per-root output slices, in dispatch order.
     pub slices: Vec<SampleRootSlice>,
+    /// Words of [`Self::library`] that are the clip tables, including the
+    /// header. The playback tail after this prefix changes every frame;
+    /// the clip tables change only when a clip changes.
+    pub clip_words: u32,
 }
 
 /// Whether the CPU sampler may skip `root` this frame.
 ///
-/// Admission is required. A pending [`SkelInertia`] stays on the CPU so
-/// the capture can run. A live ragdoll also waits for
-/// [`crate::SampleGpuReady`]: the first admitted frame still samples on the
-/// CPU so the drive tick has `anim_rotations` before the GPU buffer exists.
+/// The root must pack into this frame's sample scene — the same verdict
+/// [`crate::pack_sample_scene`] uses, including a pending [`SkelInertia`],
+/// a layer stack whose mask lane is missing, and a tree [`crate::pack_sample_root`]
+/// rejects. A live ragdoll also waits for [`crate::SampleGpuReady`]: the
+/// first admitted frame still samples on the CPU so the drive tick has
+/// `anim_rotations` before the GPU buffer exists.
 ///
 /// Call this only when the sample pass is not already holding the
 /// [`RagdollBlend`] or [`SkelInertia`] write lock. The sample pass itself
@@ -73,10 +79,7 @@ pub(crate) fn sample_gpu_skips_cpu_held(
     blend: Option<&RagdollBlend>,
     inertia: Option<&SkelInertia>,
 ) -> bool {
-    if inertia.is_some_and(SkelInertia::pending) {
-        return false;
-    }
-    if !sample_gpu_admitted_with_blend(store, root, blend) {
+    if !crate::sample_scene::sample_root_packs_held(store, root, blend, inertia) {
         return false;
     }
     if !ragdoll_live(blend) {
@@ -93,6 +96,14 @@ pub fn sample_gpu_admitted(store: &SmartStore, root: Entity) -> bool {
         .read_lane::<RagdollBlend>()
         .and_then(|lane| lane.get(root).cloned());
     sample_gpu_admitted_with_blend(store, root, blend.as_ref())
+}
+
+pub(crate) fn sample_gpu_admitted_held(
+    store: &SmartStore,
+    root: Entity,
+    blend: Option<&RagdollBlend>,
+) -> bool {
+    sample_gpu_admitted_with_blend(store, root, blend)
 }
 
 fn sample_gpu_admitted_with_blend(
@@ -249,6 +260,9 @@ pub(crate) fn fill_gpu_sample_pose(
     else {
         return;
     };
+    if poses.get(root).is_none() {
+        poses.insert(root, IkLocalPose::default());
+    }
     let Some(pose) = poses.get_mut(root) else {
         return;
     };

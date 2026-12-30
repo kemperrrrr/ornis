@@ -48,9 +48,59 @@ pub struct SampleRootPack<'a> {
     pub scratch_offset: u32,
 }
 
+/// Lengths of `out` before one root's pack, restored when that pack fails.
+struct PlaybackMark {
+    rest: usize,
+    inertia: usize,
+    layers: usize,
+    masks: usize,
+    nodes: usize,
+    children: usize,
+    params: usize,
+    roots: usize,
+}
+
+impl PlaybackMark {
+    fn capture(out: &SamplePlayback) -> Self {
+        Self {
+            rest: out.rest.len(),
+            inertia: out.inertia.len(),
+            layers: out.layers.len(),
+            masks: out.masks.len(),
+            nodes: out.nodes.len(),
+            children: out.children.len(),
+            params: out.params.len(),
+            roots: out.roots.len(),
+        }
+    }
+
+    fn restore(self, out: &mut SamplePlayback) {
+        out.rest.truncate(self.rest);
+        out.inertia.truncate(self.inertia);
+        out.layers.truncate(self.layers);
+        out.masks.truncate(self.masks);
+        out.nodes.truncate(self.nodes);
+        out.children.truncate(self.children);
+        out.params.truncate(self.params);
+        out.roots.truncate(self.roots);
+    }
+}
+
 /// Packs one root's playback into `out`. Returns `false` when a mask or
 /// tree cannot be packed (the caller then falls back to the CPU).
+///
+/// A failed pack restores `out` to its length on entry, so a later root
+/// never reads a partial rest, layer or tree record.
 pub fn pack_sample_root(pack: &SampleRootPack<'_>, out: &mut SamplePlayback) -> bool {
+    let mark = PlaybackMark::capture(out);
+    if pack_sample_root_into(pack, out) {
+        return true;
+    }
+    mark.restore(out);
+    false
+}
+
+fn pack_sample_root_into(pack: &SampleRootPack<'_>, out: &mut SamplePlayback) -> bool {
     let joints = pack.skeleton.joint_count();
     if pack.skeleton.rest.len() != joints {
         return false;
@@ -297,5 +347,35 @@ mod tests {
         assert_eq!(playback.roots.len(), SAMPLE_ROOT_WORDS as usize);
         assert_eq!(playback.rest.len(), 2 * SAMPLE_JOINT_WORDS as usize);
         assert_eq!(playback.roots[0], 2);
+    }
+
+    #[test]
+    fn failed_pack_restores_playback() {
+        let skeleton = skeleton(2);
+        let mut playback = SamplePlayback::default();
+        playback.rest.push(7);
+        let packed = pack_sample_root(
+            &SampleRootPack {
+                skeleton: &skeleton,
+                player: None,
+                clip_index: 0,
+                fade: None,
+                fade_clip: SAMPLE_CLIP_NONE,
+                layers: None,
+                layer_clips: &[],
+                layer_masks: &[],
+                tree: None,
+                tree_player: None,
+                leaf_clips: &[],
+                inertia: None,
+                locals_offset: 0,
+                anim_offset: 0,
+                scratch_offset: 0,
+            },
+            &mut playback,
+        );
+        assert!(!packed);
+        assert_eq!(playback.rest, vec![7]);
+        assert!(playback.roots.is_empty());
     }
 }

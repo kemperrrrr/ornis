@@ -81,6 +81,8 @@ pub const SAMPLE_NODE_WORDS: u32 = 16;
 pub const SAMPLE_CHILD_WORDS: u32 = 4;
 /// Words of the concatenated library header (bases of every table).
 pub const SAMPLE_LIB_HEADER_WORDS: u32 = 16;
+/// Header word holding the rest-table base. Clip tables end there.
+pub const SAMPLE_LIB_REST_BASE: usize = 4;
 /// Sentinel clip index: this root is tree-driven.
 pub const SAMPLE_CLIP_NONE: u32 = u32::MAX;
 /// Interpolation tag: linear.
