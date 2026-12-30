@@ -7,5 +7,7 @@
 pub mod ik;
 /// Morph targets ("blend shapes"): staging + GPU layout (morphs before skinning).
 pub mod morph;
+/// GPU clip / layer / tree sample compute pass (issue #636).
+pub mod sample;
 /// Phase D GPU skinning: joint-palette layout, skinned vertex stage, and wasm2gpu harness.
 pub mod skinning;
