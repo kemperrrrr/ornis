@@ -41,9 +41,9 @@ $$\tau = \rho_0 \cdot d \cdot e^{\max(u_0, u_1)} \cdot \frac{1 - e^{-\Delta}}{\D
 
 ## Настройка в сцене и проброс в приложения
 
-- В `crates/assets/src/scene.rs` добавлен компонент `Fog` (`FogDesc`), поле `EnvironmentDesc::fog` и единая функция выбора `select_fog` (первый компонент в порядке сущностей).
+- В `crates/assets/src/scene.rs` добавлен компонент `Fog` (`FogDesc`), поле `EnvironmentDesc::fog` и единая функция выбора `select_fog`. Если компонентов `Fog` несколько, `select_fog` не зависит от порядка слотов ECS (в том числе переиспользованных), списка живых сущностей и порядка в файле: включённый компонент имеет приоритет над выключенным, а среди одинаковых по `enabled` выбирается лексикографически наименьший набор значений по порядку полей `density`, `height_falloff`, `base_height`, `color` (R, G, B), `inscatter_intensity`, `inscatter_anisotropy`, `use_sky_color`. Нативный рендерер не хранит стабильные id сцены, поэтому правило основано на значениях компонента. Пустой список даёт выключенный туман.
 - В `crates/app` компонент зарегистрирован в реестре (`components.rs`), отражён в `SceneEnvironment` (`session.rs`, через `select_fog`) и `RenderComponents` (`scene_snapshot.rs`).
-- В `crates/render/src/gpu_resources.rs` (`apply_scene_fog`, через `select_fog` в порядке сущностей) и `crates/wasm/src/lib.rs` (`sync_scene_fog`) компонент `Fog` вместе с направленным светом сцены преобразуется в `FogState` и передаётся в `Renderer3D::set_fog`.
+- В `crates/render/src/gpu_resources.rs` (`apply_scene_fog`, через `select_fog`) и `crates/wasm/src/lib.rs` (`sync_scene_fog`) компонент `Fog` вместе с направленным светом сцены преобразуется в `FogState` и передаётся в `Renderer3D::set_fog`.
 - В `Renderer3D::prepare_composite` (`crates/render/src/renderer/post.rs`) линейный HDR-туман выполняется перед экспозицией и композитом для всех техник (`Deferred`, `Forward`, `Hybrid`, `Bloom::On/Off`, AA-планов `LdrLayer` и планов с обводкой редактора `render_composite_with_outline` — сцена туманится, обводка рисуется поверх без тумана).
 
 ## Тестирование и замеры

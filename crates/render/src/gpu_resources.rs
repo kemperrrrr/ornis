@@ -2526,11 +2526,17 @@ fn first_fog_desc(store: &SmartStore) -> ornis_assets::scene::FogDesc {
     let Some(lane) = store.read_lane::<ornis_assets::scene::FogDesc>() else {
         return ornis_assets::scene::FogDesc::default();
     };
-    let mut entries: Vec<_> = lane.entities.iter().copied().zip(lane.iter()).collect();
-    entries.sort_by_key(|(entity, _)| *entity);
-    let ordered: Vec<ornis_assets::scene::FogDesc> =
-        entries.into_iter().map(|(_, desc)| desc.clone()).collect();
-    ornis_assets::scene::select_fog(&ordered)
+    let fogs: Vec<ornis_assets::scene::FogDesc> = lane.iter().cloned().collect();
+    ornis_assets::scene::select_fog(&fogs)
+}
+
+/// Fog component that the native renderer selects from `store`, exposed so
+/// session tests can compare it with the scene and editor paths.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+#[must_use]
+pub fn scene_fog_for_test(store: &SmartStore) -> ornis_assets::scene::FogDesc {
+    first_fog_desc(store)
 }
 
 fn first_sky_desc(store: &SmartStore) -> ornis_assets::scene::SkyDesc {
@@ -2573,24 +2579,38 @@ mod fog_wiring_tests {
     use ornis_assets::scene::{FogDesc, select_fog};
 
     #[test]
-    fn first_fog_desc_matches_select_fog_in_entity_order() {
+    fn first_fog_desc_is_independent_of_recycled_slots() {
         let mut store = SmartStore::new();
-        let e0 = ornis_core::Entity::new(1);
-        let e1 = ornis_core::Entity::new(2);
-        let first = FogDesc {
-            enabled: true,
-            density: 0.11,
-            ..FogDesc::default()
-        };
-        let second = FogDesc {
+        let a = store.create_entity();
+        let b = store.create_entity();
+        let higher = FogDesc {
             enabled: true,
             density: 0.44,
             ..FogDesc::default()
         };
-        // Insert out of entity order to verify sorting matches Scene::environment().
-        store.insert(e1, second.clone());
-        store.insert(e0, first.clone());
-        assert_eq!(first_fog_desc(&store), select_fog(&[first, second]));
+        let lower = FogDesc {
+            enabled: true,
+            density: 0.11,
+            ..FogDesc::default()
+        };
+        store.insert(a, lower.clone());
+        store.insert(b, lower.clone());
+        store.destroy_entity(a);
+        let recycled = store.create_entity();
+        assert_eq!(recycled.id(), a.id());
+        assert_ne!(recycled.generation(), a.generation());
+        store.insert(recycled, higher.clone());
+        assert_eq!(first_fog_desc(&store), lower);
+        assert_eq!(select_fog(&[higher.clone(), lower.clone()]), lower);
+
+        let disabled = FogDesc {
+            enabled: false,
+            ..lower
+        };
+        store.insert(b, disabled.clone());
+        assert_eq!(first_fog_desc(&store), higher);
+        store.destroy_entity(recycled);
+        assert_eq!(first_fog_desc(&store), disabled);
     }
 
     #[test]

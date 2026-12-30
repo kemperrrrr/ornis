@@ -4264,6 +4264,10 @@ fn editor_world_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<GameEvent>) {
 }
 
 #[cfg(test)]
+#[path = "session/fog_selection_tests.rs"]
+mod fog_selection_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crossbeam_channel::unbounded;

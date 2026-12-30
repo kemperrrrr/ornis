@@ -388,13 +388,8 @@ fn lut_rgba16f(lut: &crate::color_grading::Lut3d) -> Vec<u8> {
     bytes
 }
 
-/// Opt-in distance-fog fullscreen pass (see [`crate::shaders::fog_generated`]).
-///
-/// Reads the deferred HDR layer plus the g-buffer depth buffer, mixes toward
-/// the fog color by `1 - exp(-density * depth)` (depth = view-space distance
-/// reconstructed from hardware depth), and writes the swapchain target.
-/// Disabled state records no commands (exact no-op); only the enabled mix
-/// draws.
+/// Description of one fog fragment stage: its debug label, shader resource
+/// bindings, fragment entry point, output format and render-target sample count.
 struct FogStageSpec<'a> {
     label: &'static str,
     resources: &'a [shaders::Resource],
@@ -489,6 +484,13 @@ struct FogHdrScratch {
     view: wgpu::TextureView,
 }
 
+/// Opt-in distance-fog fullscreen pass (see [`crate::shaders::fog_generated`]).
+///
+/// Reads the deferred HDR layer plus the g-buffer depth buffer, mixes toward
+/// the fog color by `1 - exp(-density * depth)` (depth = view-space distance
+/// reconstructed from hardware depth), and writes the swapchain target.
+/// Disabled state records no commands (exact no-op); only the enabled mix
+/// draws.
 pub(crate) struct FogPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,

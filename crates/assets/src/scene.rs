@@ -1434,7 +1434,7 @@ pub struct EnvironmentDesc {
     pub camera: Option<CameraDesc>,
     /// Sky / environment map (`Sky` component, or off).
     pub sky: SkyDesc,
-    /// Atmospheric fog (`Fog` component, or off).
+    /// Atmospheric fog: the `Fog` component chosen by [`select_fog`], or off.
     pub fog: FogDesc,
 }
 
@@ -3160,15 +3160,74 @@ fn first_sky(scene: &Scene) -> SkyDesc {
         .unwrap_or_default()
 }
 
-/// Shared selection rule for scene `Fog` components across native, runner,
-/// editor session, and wasm: picks the first component in entity order (or
-/// the disabled default when none is present).
+/// Selects the scene `Fog` component for native, runner, editor session and
+/// wasm, independently of the order of `fogs` (ECS slots, alive list or file).
+///
+/// An enabled component wins over a disabled one. Among components with the
+/// same [`FogDesc::enabled`], the lexicographically smallest values win, in
+/// this order: `density`, `height_falloff`, `base_height`, `color` (red,
+/// green, blue), `inscatter_intensity`, `inscatter_anisotropy`,
+/// `use_sky_color` (`false` before `true`). Floats are compared with
+/// [`f32::total_cmp`]. No component gives the disabled default; a single
+/// component is returned unchanged.
+///
+/// The rule uses the component values because the native renderer's
+/// component store does not carry the stable scene ids kept by the scene file
+/// and the editor session.
 #[must_use]
 pub fn select_fog(fogs: &[FogDesc]) -> FogDesc {
-    fogs.first().cloned().unwrap_or_default()
+    fogs.iter()
+        .min_by(|a, b| compare_fogs(a, b))
+        .cloned()
+        .unwrap_or_default()
 }
 
-/// First `Fog` component, or the off default.
+/// Total order of fog components used by [`select_fog`].
+fn compare_fogs(a: &FogDesc, b: &FogDesc) -> std::cmp::Ordering {
+    // Exhaustive pattern: a new field must be given a place in this order.
+    let FogDesc {
+        enabled,
+        color,
+        density,
+        height_falloff,
+        base_height,
+        use_sky_color,
+        inscatter_intensity,
+        inscatter_anisotropy,
+    } = a;
+    let left = [
+        *density,
+        *height_falloff,
+        *base_height,
+        color[0],
+        color[1],
+        color[2],
+        *inscatter_intensity,
+        *inscatter_anisotropy,
+    ];
+    let right = [
+        b.density,
+        b.height_falloff,
+        b.base_height,
+        b.color[0],
+        b.color[1],
+        b.color[2],
+        b.inscatter_intensity,
+        b.inscatter_anisotropy,
+    ];
+    b.enabled
+        .cmp(enabled)
+        .then_with(|| {
+            left.iter()
+                .zip(right.iter())
+                .map(|(l, r)| l.total_cmp(r))
+                .find(|order| order.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .then_with(|| use_sky_color.cmp(&b.use_sky_color))
+}
+
+/// Selected `Fog` component of `scene`, or the off default.
 fn first_fog(scene: &Scene) -> FogDesc {
     scene
         .component_values::<FogDesc>("Fog")
