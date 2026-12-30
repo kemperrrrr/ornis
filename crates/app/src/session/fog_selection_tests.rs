@@ -235,3 +235,43 @@ fn session_environment_fog_is_blended_at_the_active_scene_camera() {
         env_fog
     );
 }
+
+#[test]
+fn session_fog_filter_reuses_buffers_and_excludes_non_session_volumes() {
+    let mut world = EditorSession::new();
+    let first = world.spawn(Some("first".to_owned()));
+    let second = world.spawn(Some("second".to_owned()));
+    let external = world.store_mut().expect("store").create_entity();
+    let vol = |priority: f32, density: f32| {
+        global_vol(
+            priority,
+            1.0,
+            FogOverrides {
+                enabled: FogParameter::overridden(true),
+                density: FogParameter::overridden(density),
+                ..FogOverrides::default()
+            },
+        )
+    };
+    attach_volume(&mut world, first, &vol(1.0, 0.2), Vec3::ZERO);
+    attach_volume(&mut world, second, &vol(2.0, 0.4), Vec3::ZERO);
+    attach_volume(&mut world, external, &vol(9.0, 0.9), Vec3::ZERO);
+
+    for (alive, count, density) in [
+        (vec![first, second], 2, 0.4),
+        (vec![first], 1, 0.2),
+        (vec![], 0, FogDesc::default().density),
+        (vec![first, second], 2, 0.4),
+    ] {
+        let store = world.store().expect("store");
+        let env =
+            super::environment_from_store(store, &alive, &world.scene_ids, &world.fog_scratch);
+        assert!((env.fog.density - density).abs() < 1e-6, "{:?}", env.fog);
+        assert_eq!(world.fog_scratch.lock().unwrap().volumes.len(), count);
+    }
+    let scratch = world.fog_scratch.lock().unwrap();
+    assert!(scratch.volumes.capacity() >= 2);
+    drop(scratch);
+
+    assert!((world.to_scene().fog_at(Vec3::ZERO).density - 0.4).abs() < 1e-6);
+}

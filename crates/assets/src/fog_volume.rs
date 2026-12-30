@@ -34,6 +34,10 @@ pub use collect::{
     collect_store_fog_volumes_into,
 };
 
+#[path = "fog_volume_filter.rs"]
+mod filter;
+pub use filter::{FogEntityFilter, collect_store_fog_volumes_filtered_into};
+
 #[cfg(test)]
 #[path = "fog_volume_tests.rs"]
 mod tests;

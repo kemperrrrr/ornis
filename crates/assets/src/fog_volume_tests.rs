@@ -5,7 +5,7 @@ use ornis_core::units::UnitQuat;
 use super::{
     FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode, FogVolumeShape, PlacedFogVolume,
     blend_fog_volumes, blend_fog_volumes_in_order, collect_store_fog_volumes,
-    collect_store_fog_volumes_into, sort_fog_volume_order,
+    collect_store_fog_volumes_filtered_into, collect_store_fog_volumes_into, sort_fog_volume_order,
 };
 use crate::scene::{EntityDesc, FogDesc, Scene, TransformDesc};
 
@@ -300,3 +300,6 @@ Scene(
 
 #[path = "fog_volume_review_tests.rs"]
 mod review;
+
+#[path = "fog_volume_filter_tests.rs"]
+mod filter;

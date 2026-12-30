@@ -26,10 +26,10 @@ use ornis_core::units::{
 };
 
 pub use crate::fog_volume::{
-    FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode, FogVolumeShape, PlacedFogVolume,
-    blend_fog_volumes, blend_fog_volumes_in_order, collect_scene_fog_volumes,
-    collect_scene_fog_volumes_into, collect_store_fog_volumes, collect_store_fog_volumes_into,
-    sort_fog_volume_order,
+    FogEntityFilter, FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode, FogVolumeShape,
+    PlacedFogVolume, blend_fog_volumes, blend_fog_volumes_in_order, collect_scene_fog_volumes,
+    collect_scene_fog_volumes_into, collect_store_fog_volumes,
+    collect_store_fog_volumes_filtered_into, collect_store_fog_volumes_into, sort_fog_volume_order,
 };
 #[cfg(not(feature = "gltf"))]
 pub use crate::tri::{TriIndex, Triangle};

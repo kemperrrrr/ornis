@@ -38,6 +38,21 @@ pub fn collect_store_fog_volumes_into(
     extra_ids: Option<&HashMap<Entity, String>>,
     out: &mut Vec<PlacedFogVolume>,
 ) {
+    match filter {
+        Some(alive) => {
+            let mut indexed = super::FogEntityFilter::default();
+            collect_store_indexed(store, Some((alive, &mut indexed)), extra_ids, out);
+        }
+        None => collect_store_indexed(store, None, extra_ids, out),
+    }
+}
+
+pub(super) fn collect_store_indexed(
+    store: &SmartStore,
+    filter: Option<(&[Entity], &mut super::FogEntityFilter)>,
+    extra_ids: Option<&HashMap<Entity, String>>,
+    out: &mut Vec<PlacedFogVolume>,
+) {
     let volume_lane = store.read_lane::<FogVolumeDesc>();
     let legacy_lane = store.read_lane::<FogDesc>();
     let has_volumes = volume_lane
@@ -50,6 +65,10 @@ pub fn collect_store_fog_volumes_into(
         out.clear();
         return;
     }
+    let filter = filter.map(|(alive, indexed)| {
+        indexed.rebuild(alive);
+        &*indexed
+    });
     let id_lane = store.read_lane::<SceneEntityId>();
     let global_lane = store.read_lane::<GlobalTransform>();
     let local_lane = store.read_lane::<TransformDesc>();
@@ -125,8 +144,8 @@ fn write_placed(
     }
 }
 
-fn entity_included(entity: Entity, filter: Option<&[Entity]>) -> bool {
-    filter.is_none_or(|alive| alive.contains(&entity))
+fn entity_included(entity: Entity, filter: Option<&super::FogEntityFilter>) -> bool {
+    filter.is_none_or(|alive| alive.contains(entity))
 }
 
 /// Resolves the tie-break key of `entity` into `out`.
@@ -137,8 +156,11 @@ fn entity_included(entity: Entity, filter: Option<&[Entity]>) -> bool {
 /// slot generation: a slot index is unique among live entities and does not
 /// change while an entity lives, whereas the generation grows every time the
 /// slot is recycled, which could reorder equal-priority ties. The `~slot:`
-/// prefix sorts after ordinary scene ids, so authored ids keep winning ties
-/// against runtime-only entities deterministically.
+/// prefix sorts after ordinary scene ids, so runtime-only entities are applied after authored volumes
+/// of the same priority and override them (volumes are applied in ascending
+/// order). Among runtime entities, the larger slot index wins. Ids sorting
+/// after the fallback keys, such as non-ASCII ids, are applied still later.
+/// An explicit different priority overrides this order.
 fn resolve_store_id(
     entity: Entity,
     id_lane: Option<&ComponentStore<SceneEntityId>>,
