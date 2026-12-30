@@ -657,7 +657,7 @@ impl AvbdEngine {
 
     /// Raw canonically ordered CPU discoveries, before the shared merge
     /// applies stuck-point retention. Used by device parity tests.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gpu"))]
     pub(super) fn raw_discovered_pairs(&self) -> Vec<Discovered> {
         let pair_index = self.pair_index();
         let spans = self.sweep_spans();
