@@ -111,6 +111,30 @@ pub use ik_gpu::{
 };
 pub use ik_limits::{ConeLimit, HingeLimit, JointLimits, SwingTwistLimit, apply_joint_limits};
 
+mod sample_gpu;
+mod sample_pack;
+mod sample_root;
+mod sample_scene;
+mod sample_tables;
+mod sample_tree_pack;
+pub use sample_gpu::{
+    PackedClip, SAMPLE_ANIM_WORDS, SAMPLE_CHILD_WORDS, SAMPLE_CLIP_NONE, SAMPLE_CLIP_WORDS,
+    SAMPLE_FLAG_FADE, SAMPLE_FLAG_INERTIA, SAMPLE_FLAG_LAYERS, SAMPLE_FLAG_TREE,
+    SAMPLE_INTERP_CUBIC, SAMPLE_INTERP_LINEAR, SAMPLE_INTERP_STEP, SAMPLE_JOINT_WORDS,
+    SAMPLE_LAYER_WORDS, SAMPLE_LIB_HEADER_WORDS, SAMPLE_MAX_LAYERS, SAMPLE_MAX_NODES,
+    SAMPLE_NODE_BLEND1D, SAMPLE_NODE_BLEND2D, SAMPLE_NODE_CLIP, SAMPLE_NODE_FREEFORM,
+    SAMPLE_NODE_MACHINE, SAMPLE_NODE_SWITCH, SAMPLE_NODE_WORDS, SAMPLE_QUAT_KEY_WORDS,
+    SAMPLE_ROOT_USED_WORDS, SAMPLE_ROOT_WORDS, SAMPLE_TRACK_WORDS, SAMPLE_VEC3_KEY_WORDS,
+    SampleClipLibrary, SampleGpuFallback, SampleGpuPlan, SampleGpuReady, SampleGpuRequest,
+    SampleMode, SamplePlayback, SampleRootPack, flatten_sample_library, pack_sample_clip,
+    pack_sample_rest, pack_sample_root, ragdoll_gpu, ragdoll_live,
+};
+pub use sample_pack::{
+    SampleRootSlice, SampleScene, publish_gpu_sample_pose, sample_gpu_admitted,
+    sample_gpu_skips_cpu,
+};
+pub use sample_scene::pack_sample_scene;
+
 mod retarget;
 pub use retarget::RetargetMap;
 
