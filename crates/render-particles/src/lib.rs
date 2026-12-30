@@ -450,6 +450,12 @@ pub enum ParticleField {
         octaves: u32,
         /// Scroll rate of the potential along its z axis per second of
         /// simulation time; `0` keeps the field static.
+        ///
+        /// The renderer and the CPU reference accumulate simulation time in
+        /// `f64`. The noise is not periodic in time, so the time is never
+        /// wrapped: the GPU receives the whole lattice cells of
+        /// `evolution · time` as an integer and only the fraction as `f32`,
+        /// which keeps the field continuous and precise over long runs.
         #[serde(default)]
         evolution: f32,
     },

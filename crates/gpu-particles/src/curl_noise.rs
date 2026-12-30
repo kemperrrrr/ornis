@@ -38,8 +38,8 @@ const FADE_CUBIC: f32 = 10.0;
 /// Coefficient of the fade derivative `30t^2 (1 - t)^2`.
 const FADE_DERIVATIVE: f32 = 30.0;
 
-/// Bit layout of a gradient hash: two sign bits, one axis selector and one
-/// sign bit for the third lane; the bits above them select the zero lane.
+/// Bit layout of a gradient hash: the three lowest bits (0, 1 and 2) give
+/// the signs; the bits above them select the zero lane as (hash >> 3) % 3.
 const GRADIENT_Z_BIT: u32 = 4;
 const GRADIENT_AXIS_SHIFT: u32 = 3;
 
@@ -114,7 +114,7 @@ fn gradient(hash: u32) -> Vec3 {
 /// 3D gradient noise at `(x, y, z)` for one `channel`, plus its partial
 /// derivatives `(value, d/dx, d/dy, d/dz)`.
 #[inline(always)]
-fn noise_with_gradient(x: f32, y: f32, z: f32, channel: u32) -> (f32, f32, f32, f32) {
+fn noise_with_gradient(x: f32, y: f32, z: f32, channel: u32, z_cell: u32) -> (f32, f32, f32, f32) {
     let x0 = floor(x) as i32;
     let y0 = floor(y) as i32;
     let z0 = floor(z) as i32;
@@ -142,7 +142,12 @@ fn noise_with_gradient(x: f32, y: f32, z: f32, channel: u32) -> (f32, f32, f32, 
         let dwx = if dx == 0 { -dux } else { dux };
         let dwy = if dy == 0 { -duy } else { duy };
         let dwz = if dz == 0 { -duz } else { duz };
-        let g = gradient(lattice_hash(x0 + dx, y0 + dy, z0 + dz, channel));
+        let g = gradient(lattice_hash(
+            x0 + dx,
+            y0 + dy,
+            (z0 + dz).wrapping_add(z_cell as i32),
+            channel,
+        ));
         let rx = fx - dx as f32;
         let ry = fy - dy as f32;
         let rz = fz - dz as f32;
@@ -164,10 +169,10 @@ fn noise_with_gradient(x: f32, y: f32, z: f32, channel: u32) -> (f32, f32, f32, 
 /// curl is the exact derivative field of that potential: its divergence is
 /// analytically zero.
 #[inline(always)]
-fn potential_and_curl(x: f32, y: f32, z: f32) -> (Vec3, Vec3) {
-    let (n0, _, n0_dy, n0_dz) = noise_with_gradient(x, y, z, 0);
-    let (n1, n1_dx, _, n1_dz) = noise_with_gradient(x, y, z, 1);
-    let (n2, n2_dx, n2_dy, _) = noise_with_gradient(x, y, z, 2);
+fn potential_and_curl(x: f32, y: f32, z: f32, z_cell: u32) -> (Vec3, Vec3) {
+    let (n0, _, n0_dy, n0_dz) = noise_with_gradient(x, y, z, 0, z_cell);
+    let (n1, n1_dx, _, n1_dz) = noise_with_gradient(x, y, z, 1, z_cell);
+    let (n2, n2_dx, n2_dy, _) = noise_with_gradient(x, y, z, 2, z_cell);
     let potential = Vec3::new(n0, n1, n2);
     let curl = Vec3::new(n2_dy - n1_dz, n0_dz - n2_dx, n1_dx - n0_dy);
     (potential, curl)
@@ -185,15 +190,21 @@ fn potential_and_curl(x: f32, y: f32, z: f32) -> (Vec3, Vec3) {
 /// `evolution · time`; `time` is the simulation time in seconds (the sum of
 /// the frame steps recorded so far), so the whole field evolves as the
 /// simulation advances and every particle sees the same field at one instant.
+///
+/// The host splits that shift into whole lattice cells `z_cell` and the
+/// fractional part `fraction` in `0..1`, because the noise is not periodic
+/// in time. Whole cells move only the lattice index, so when the fractional
+/// part crosses from `1` back to `0` the next cell is selected and the field
+/// stays continuous, while neither part loses f32 precision after a long run.
 #[inline(always)]
-// qual:allow(srp, max_parameters=6) reason: "one parameter per field uniform lane plus the simulation time"
+// qual:allow(srp, max_parameters=6) reason: "one parameter per field uniform lane plus the two parts of the evolution shift"
 pub(crate) fn turbulence(
     offset: Vec3,
     strength: f32,
     frequency: f32,
     octaves: u32,
-    evolution: f32,
-    time: f32,
+    fraction: f32,
+    z_cell: u32,
 ) -> Vec3 {
     let distance2 = offset.x * offset.x + offset.y * offset.y + offset.z * offset.z;
     let f2 = frequency * frequency;
@@ -215,7 +226,8 @@ pub(crate) fn turbulence(
         let (potential, c) = potential_and_curl(
             offset.x * frequency_octave,
             offset.y * frequency_octave,
-            offset.z * frequency_octave + evolution * time,
+            offset.z * frequency_octave + fraction,
+            z_cell,
         );
         let potential_weight = amplitude / frequency_octave;
         potential_x += potential.x * potential_weight;

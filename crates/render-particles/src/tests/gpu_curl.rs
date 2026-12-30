@@ -211,3 +211,120 @@ fn gpu_curl_noise_is_deterministic_and_follows_the_simulation_clock() {
         "evolution changes the trajectories against a static field: {moved}"
     );
 }
+
+/// Runs a burst of particles from simulation time `start` on the GPU and
+/// returns their positions sorted by birth.
+fn late_gpu_run(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    placed: &crate::EmitterInstance,
+    settings: ParticleSettings,
+    start: f64,
+    frames: u32,
+) -> Vec<Vec3> {
+    let camera = particle_camera(&camera_uniform());
+    let (_target, target_view) = target_texture(device);
+    let (_depth, depth_view) = depth_texture(device);
+    let mut state = ParticleState::default();
+    state.start_clock_at(start);
+    for _ in 0..frames {
+        state.update(std::slice::from_ref(placed), settings);
+        super::submit_frame(
+            device,
+            queue,
+            &mut state,
+            &camera,
+            &depth_view,
+            &target_view,
+        );
+    }
+    let (words, count) = read_list(device, queue, &state);
+    let mut records: Vec<(u32, Vec3)> = (0..count as usize)
+        .map(|index| {
+            let base = index * abi::RECORD_WORDS as usize;
+            (
+                words[base + abi::BIRTH as usize].to_bits(),
+                Vec3::new(words[base], words[base + 1], words[base + 2]),
+            )
+        })
+        .collect();
+    records.sort_by_key(|record| record.0);
+    records.into_iter().map(|record| record.1).collect()
+}
+
+#[test]
+fn gpu_curl_noise_matches_the_reference_after_a_long_run() {
+    let Some((device, queue)) = try_headless_device() else {
+        return;
+    };
+    let emitter = ParticleEmitter {
+        spawn_rate: 120.0,
+        burst: 4,
+        lifetime: [5.0, 5.0],
+        speed: [0.5, 0.5],
+        size: [0.1, 0.1],
+        max_particles: 256,
+        seed: 13,
+        ..Default::default()
+    };
+    let placed = instance(emitter);
+    let camera = particle_camera(&camera_uniform());
+    let frames = 12;
+    for evolution in [0.75_f32, -0.9] {
+        let settings = ParticleSettings {
+            dt: 1.0 / 60.0,
+            gravity: Vec3::ZERO,
+            field: ParticleField::Turbulence {
+                center: Vec3::new(0.25, -0.5, 0.75),
+                strength: 2.5,
+                frequency: 1.2,
+                octaves: 3,
+                evolution,
+            },
+            ..Default::default()
+        };
+        let start = 131_072.375;
+        let actual = late_gpu_run(&device, &queue, &placed, settings, start, frames);
+        let again = late_gpu_run(&device, &queue, &placed, settings, start, frames);
+        assert_eq!(actual, again, "late run is deterministic");
+
+        let clean = placed.emitter.sanitized();
+        let clean_settings = settings.sanitized();
+        let input = crate::reference::SpawnInput::new(
+            &clean,
+            placed.origin,
+            placed.direction,
+            camera.position,
+            camera.forward,
+        );
+        let env = crate::reference::StepEnv::new(clean_settings, camera.position, camera.forward);
+        let mut runtime = crate::EmitterRuntime::default();
+        let mut expected: Vec<crate::reference::SimParticle> = Vec::new();
+        let mut time = start;
+        for _ in 0..frames {
+            for particle in &mut expected {
+                crate::reference::integrate_at_time(particle, &env, time);
+            }
+            let batch = runtime.advance(&clean, clean_settings.dt);
+            for index in 0..batch.count {
+                expected.push(crate::reference::spawn(
+                    &input,
+                    batch.first_birth.wrapping_add(index),
+                ));
+            }
+            time += f64::from(clean_settings.dt);
+        }
+        expected.sort_by_key(|particle| particle.birth);
+        assert!(!expected.is_empty());
+        assert_eq!(actual.len(), expected.len());
+        let mut max_drift = 0.0_f32;
+        for (gpu, cpu) in actual.iter().zip(expected.iter()) {
+            max_drift = max_drift.max((*gpu - cpu.position).length());
+        }
+        std::println!("late parity at {start} s, evolution {evolution}: max drift {max_drift:e}");
+        assert!(
+            max_drift < MAX_PARITY_DRIFT,
+            "late GPU run drifted by {max_drift} at evolution {evolution}"
+        );
+    }
+}

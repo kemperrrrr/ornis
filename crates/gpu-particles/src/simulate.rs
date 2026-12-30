@@ -133,12 +133,13 @@ pub struct FieldDesc {
     pub frequency: f32,
     /// Turbulence octave count (clamped by the kernel).
     pub octaves: u32,
-    /// Turbulence temporal evolution rate, in noise units per second.
-    pub evolution: f32,
+    /// Whole lattice cells of the evolution shift, as wrapping `u32` bits
+    /// matching the lattice hash.
+    pub evolution_cell: u32,
 }
 
-/// Acceleration of the force field at `position` and simulation `time` (in
-/// seconds since the first recorded step).
+/// Acceleration of the force field at `position` for the fractional part
+/// `time` of the evolution shift (see [`crate::StepDesc::evolution_fraction`]).
 ///
 /// [`FIELD_NONE`](ornis_gpu_abi::particles::FIELD_NONE) adds nothing; an
 /// attractor pulls toward its centre and turbulence curls a gradient-noise
@@ -182,8 +183,8 @@ fn turbulence(position: Vec3, field: FieldDesc, time: f32) -> Vec3 {
         field.strength,
         field.frequency,
         field.octaves,
-        field.evolution,
         time,
+        field.evolution_cell,
     )
 }
 
@@ -595,9 +596,8 @@ pub fn cs_main_simulate(
     let (wx, wy, wz, _) = column::<{ COL_WIND }>(params);
     let (drag, _, _, _) = column::<{ COL_STEP }>(params);
     let (field_kind, field_x, field_y, field_z) = column::<{ COL_FIELD }>(params);
-    let (field_strength, field_radius, field_frequency, field_evolution) =
-        column::<{ COL_FIELD_PARAMS }>(params);
-    let (_, _, simulation_time, _) = column::<{ COL_ANGULAR }>(params);
+    let (field_strength, field_radius, field_frequency, _) = column::<{ COL_FIELD_PARAMS }>(params);
+    let (_, _, evolution_fraction, evolution_cell) = column::<{ COL_ANGULAR }>(params);
     let (collision_mode, restitution, friction, _) = column::<{ COL_COLLISION }>(params);
     let collider_count = collider_budget(params);
     let (camera, forward) = camera_axes(params);
@@ -621,11 +621,11 @@ pub fn cs_main_simulate(
                 radius: field_radius,
                 frequency: field_frequency,
                 octaves: field_radius as u32,
-                evolution: field_evolution,
+                evolution_cell: f32::to_bits(evolution_cell),
             },
             camera,
             forward,
-            time: simulation_time,
+            evolution_fraction,
         };
         let next = integrate_particle(previous, step);
         // Whether the lifetime ran out before the collision response: the

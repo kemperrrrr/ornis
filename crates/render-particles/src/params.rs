@@ -86,3 +86,53 @@ impl ParticleParams {
         }
     }
 }
+
+/// Number of distinct lattice indices of the 32-bit lattice hash.
+const LATTICE_PERIOD: f64 = 4_294_967_296.0;
+
+/// Evolution shift `evolution · time` of the turbulence potential, split
+/// into whole lattice cells and the remaining fraction.
+///
+/// The curl noise is not periodic in time, so wrapping the simulation time
+/// itself would make the field jump. Instead the whole cells advance the
+/// integer lattice index and only the fraction is added as a float: the
+/// field continues across every cell boundary, and the fraction keeps `f32`
+/// precision however long the simulation runs. The cells wrap modulo `2^32`,
+/// which is how the lattice hash already indexes its cells, so that wrap is
+/// continuous too.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct EvolutionShift {
+    /// Fractional part in `0..1`.
+    pub fraction: f32,
+    /// Whole lattice cells modulo `2^32`.
+    pub cell: u32,
+}
+
+impl EvolutionShift {
+    /// Splits the shift of `field` at simulation `time` in seconds. Fields
+    /// other than turbulence have no shift.
+    pub(crate) fn new(evolution: f32, time: f64) -> Self {
+        let shift = f64::from(evolution) * time;
+        if !shift.is_finite() {
+            return Self::default();
+        }
+        let whole = shift.floor();
+        let fraction = (shift - whole) as f32;
+        let cell = whole.rem_euclid(LATTICE_PERIOD) as u32;
+        if fraction >= 1.0 {
+            // Rounding to `f32` carried the fraction into the next cell.
+            Self {
+                fraction: 0.0,
+                cell: cell.wrapping_add(1),
+            }
+        } else {
+            Self { fraction, cell }
+        }
+    }
+
+    /// Evolution shift of `field` at simulation `time`.
+    pub(crate) fn for_field(field: super::ParticleField, time: f64) -> Self {
+        let (_, _, _, evolution) = field.params();
+        Self::new(evolution, time)
+    }
+}

@@ -594,9 +594,9 @@ pub struct StepEnv {
     pub drag: f32,
     /// Force field evaluated at the particle position.
     pub field: ParticleField,
-    /// Simulation time at the start of the step, in seconds: the sum of the
-    /// frame deltas of the preceding steps, mirroring the kernel's
-    /// simulation-time lane.
+    /// Simulation time at the start of the step, in seconds, rounded to
+    /// `f32`. The reference loop accumulates the same time in `f64` and
+    /// splits the turbulence shift from that sum, mirroring the kernel.
     pub time: f32,
     /// Camera eye.
     pub camera: Vec3,
@@ -648,7 +648,12 @@ pub fn field_acceleration_at(position: Vec3, field: ParticleField, time: f32) ->
             octaves,
             evolution,
         } => turbulence(
-            position, center, strength, frequency, octaves, evolution, time,
+            position,
+            center,
+            strength,
+            frequency,
+            octaves,
+            crate::params::EvolutionShift::new(evolution, f64::from(time)),
         ),
     }
 }
@@ -668,7 +673,7 @@ fn attractor(position: Vec3, center: Vec3, strength: f32, radius: f32) -> Vec3 {
 }
 
 /// Curl-noise turbulence, mirroring the kernel's `turbulence` helper.
-// qual:allow(srp, max_parameters=7) reason: "the field parameters plus the particle time, one scalar each as the uniform carries them"
+// qual:allow(srp, max_parameters=6) reason: "the field parameters plus the split evolution shift"
 #[allow(clippy::too_many_arguments)]
 fn turbulence(
     position: Vec3,
@@ -676,16 +681,15 @@ fn turbulence(
     strength: f32,
     frequency: f32,
     octaves: u32,
-    evolution: f32,
-    time: f32,
+    shift: crate::params::EvolutionShift,
 ) -> Vec3 {
     super::reference_curl::turbulence(
         position - center,
         strength,
         frequency,
         octaves,
-        evolution,
-        time,
+        shift.fraction,
+        shift.cell,
     )
 }
 
@@ -695,8 +699,29 @@ fn turbulence(
 /// the step (and after [`collide`], when one runs), exactly like the kernel
 /// does after its collision response.
 pub fn integrate(particle: &mut SimParticle, env: &StepEnv) {
-    let accel =
-        env.gravity + env.wind + field_acceleration_at(particle.position, env.field, env.time);
+    integrate_at(particle, env, f64::from(env.time));
+}
+
+/// [`integrate`] at an `f64` simulation time, as the reference loop runs it.
+fn integrate_at(particle: &mut SimParticle, env: &StepEnv, time: f64) {
+    let force = match env.field.sanitized() {
+        ParticleField::Turbulence {
+            center,
+            strength,
+            frequency,
+            octaves,
+            evolution,
+        } => turbulence(
+            particle.position,
+            center,
+            strength,
+            frequency,
+            octaves,
+            crate::params::EvolutionShift::new(evolution, time),
+        ),
+        _ => field_acceleration_at(particle.position, env.field, env.time),
+    };
+    let accel = env.gravity + env.wind + force;
     let vx = particle.velocity.x + (accel.x - particle.velocity.x * env.drag) * env.dt;
     let vy = particle.velocity.y + (accel.y - particle.velocity.y * env.drag) * env.dt;
     let vz = particle.velocity.z + (accel.z - particle.velocity.z * env.drag) * env.dt;
@@ -931,15 +956,18 @@ pub(super) fn simulate_core(
     let mut runtime = EmitterRuntime::default();
     let mut list: Vec<SimParticle> = Vec::new();
     let mut events = EventRing::new(event_capacity);
-    let mut time = 0.0_f32;
+    // `f64` like the renderer's clock: the shift is split from this sum, so
+    // long runs do not lose the precision of a frame step.
+    let mut time = 0.0_f64;
     for _ in 0..frames {
-        env.time = time;
-        time += env.dt;
+        let step_time = time;
+        env.time = time as f32;
+        time += f64::from(env.dt);
         events = EventRing::new(event_capacity);
         let mut next: Vec<SimParticle> = Vec::with_capacity(list.len());
         for particle in &list {
             let mut stepped = *particle;
-            integrate(&mut stepped, &env);
+            integrate_at(&mut stepped, &env, step_time);
             collide_bodies(&mut stepped, colliders, settings.collision);
             push_trail(&mut stepped);
             if stepped.age < stepped.lifetime {
@@ -966,6 +994,13 @@ pub(super) fn simulate_core(
         list = next;
     }
     (list, events)
+}
+
+/// One reference integration step at an `f64` simulation time, for the
+/// late-time GPU parity test.
+#[cfg(test)]
+pub(crate) fn integrate_at_time(particle: &mut SimParticle, env: &StepEnv, time: f64) {
+    integrate_at(particle, env, time);
 }
 
 /// Bitonic reference: sorts `list` far-to-near (ascending key) with the

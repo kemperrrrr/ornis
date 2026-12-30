@@ -233,3 +233,23 @@ pub(crate) fn gradient_direction_shares() -> ([f64; 12], f64) {
     }
     (shares, worst)
 }
+
+#[test]
+fn evolution_shift_crosses_lattice_cells_continuously() {
+    let point = Vec3::new(0.6, -0.4, 1.1);
+    let evaluate = |time: f64, evolution: f32| {
+        let shift = crate::params::EvolutionShift::new(evolution, time);
+        crate::reference_curl::turbulence(point, 2.0, 1.2, 3, shift.fraction, shift.cell)
+    };
+    for evolution in [1.0_f32, -1.0, 0.75] {
+        for cell in [1.0_f64, 7.0, 131_072.0] {
+            let boundary = cell / f64::from(evolution).abs();
+            let before = evaluate(boundary - 1.0e-5, evolution);
+            let after = evaluate(boundary + 1.0e-5, evolution);
+            assert!(
+                (before - after).length() < 1.0e-3,
+                "field jumped across a cell boundary at evolution {evolution}: {before} vs {after}"
+            );
+        }
+    }
+}

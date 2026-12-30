@@ -347,11 +347,11 @@ pub struct StepDesc {
     pub drag: f32,
     /// Force field evaluated at the particle position.
     pub field: crate::simulate::FieldDesc,
-    /// Simulation time at the start of this step, in seconds: the sum of the
-    /// frame deltas of the steps recorded before it. Turbulence evolution
-    /// follows it, so the field is one function of position and time for
-    /// every particle.
-    pub time: f32,
+    /// Fractional part, in `0..1`, of the evolution shift `evolution · time`,
+    /// where `time` is the simulation time at the start of this step. The
+    /// whole lattice cells are in [`crate::simulate::FieldDesc::evolution_cell`].
+    /// Every particle of the step sees the same field.
+    pub evolution_fraction: f32,
     /// Camera eye, for the sort key.
     pub camera: Vec3,
     /// Camera forward axis, for the sort key.
@@ -370,7 +370,11 @@ pub struct StepDesc {
 #[must_use]
 // qual:allow(test_quality, untested) reason: "shader helper: it runs only in the GPU module; the device gate in ornis-render executes the lowered WGSL"
 pub fn integrate_particle(particle: Particle, step: StepDesc) -> Particle {
-    let field = crate::simulate::field_acceleration_at(particle.position, step.field, step.time);
+    let field = crate::simulate::field_acceleration_at(
+        particle.position,
+        step.field,
+        step.evolution_fraction,
+    );
     let accel = vec_add(vec_add(step.gravity, step.wind), field);
     let velocity = Vec3::new(
         integrate_velocity(particle.velocity.x, accel.x, step.drag, step.dt),

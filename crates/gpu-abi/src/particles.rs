@@ -232,16 +232,23 @@ pub const COL_FIELD: usize = 24;
 /// turbulence spatial frequency and `evolution` its temporal evolution rate;
 /// lanes the kind does not use are zero.
 pub const COL_FIELD_PARAMS: usize = 25;
-/// `(angular_speed_min, angular_speed_max, simulation_time, reserved)`.
+/// `(angular_speed_min, angular_speed_max, evolution_fraction, evolution_cell)`.
 ///
-/// The spawn samples the particle's rotation speed uniformly from the range;
-/// lane 2 of the frame block is the simulation time in seconds (the sum of
-/// the frame deltas of the steps recorded before this one), which drives the
-/// turbulence evolution; lane 3 is reserved and zero. The emitter spawn
+/// The spawn samples the particle's rotation speed uniformly from the range.
+/// The host sums the frame deltas in `f64` and splits the turbulence shift
+/// `evolution · time` into two parts: lane 2 of the frame block is its
+/// fractional part in `0..1`, lane 3 its whole lattice cells as a bitcast
+/// `u32`. The noise is not periodic in time, so the time itself is not
+/// wrapped; moving whole cells through the integer lattice index keeps the
+/// field continuous and preserves `f32` precision over long runs. The index
+/// wraps modulo `2^32`, exactly as the lattice hash does. The emitter spawn
 /// blocks overlay the whole column and leave lanes 2 and 3 zero.
 pub const COL_ANGULAR: usize = 26;
-/// Lane of [`COL_ANGULAR`] that carries the simulation time in the frame block.
-pub const LANE_SIMULATION_TIME: usize = 2;
+/// Lane of [`COL_ANGULAR`] that carries the fractional evolution shift.
+pub const LANE_EVOLUTION_FRACTION: usize = 2;
+/// Lane of [`COL_ANGULAR`] that carries the whole cells of the evolution
+/// shift as a bitcast `u32`.
+pub const LANE_EVOLUTION_CELL: usize = 3;
 /// `(spawn_offset, total_spawns, owner, reserved)`.
 ///
 /// `spawn_offset` is the cumulative spawn count of the emitters before this
