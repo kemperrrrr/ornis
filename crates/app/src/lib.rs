@@ -27,8 +27,6 @@ pub use ornis_gameplay::{
 
 /// Pure `ornis-gltf` mirror → `ornis-animation` converters.
 pub mod anim_wiring;
-/// Host-side calibration lifecycle: cache-first startup, separate clean
-/// measurement, loading-screen window and shutdown flush.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod calibration_boot;
 mod components;

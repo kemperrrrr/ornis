@@ -1,25 +1,51 @@
 //! Integration and benchmark tests for device-specific pair calibration.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use ornis_physics_gpu_avbd::GpuPairDiscovery;
 use ornis_wgpu_backend::calibration::{CalibrationStatus, cache::CalibrationCache};
 
 use super::pair_discovery_tests::{build_dense_lattice, device};
-use crate::{GpuPairDiscoveryMode, PairDiscoveryChoice};
+use crate::{AvbdEngine, GpuPairDiscoveryMode, PairDiscoveryChoice};
 
 const TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Serializes tests that share the global calibration window and prepare
+/// counter, so parallel test threads cannot open or close each other's window.
+static CALIBRATION_TESTS: Mutex<()> = Mutex::new(());
+
+/// Locks the calibration test mutex and builds an adaptive CPU/GPU pair of
+/// engines around a fresh solver. The returned guard must stay alive for the
+/// whole test.
+fn adaptive_scene(
+    side: usize,
+    solver_bodies: usize,
+    solver_pairs: usize,
+) -> Option<(
+    MutexGuard<'static, ()>,
+    AvbdEngine,
+    AvbdEngine,
+    Arc<GpuPairDiscovery>,
+)> {
+    let guard = CALIBRATION_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (device, queue) = device()?;
+    let solver = Arc::new(
+        GpuPairDiscovery::new(device, queue, solver_bodies, solver_pairs).expect("solver"),
+    );
+    let mut cpu = build_dense_lattice(side, false);
+    cpu.ensure_scratch();
+    let auto = cpu.clone();
+    Some((guard, cpu, auto, solver))
+}
+
 #[test]
 fn adaptive_engine_calibrates_on_device_and_persists_result() {
-    let Some((device, queue)) = device() else {
+    let Some((_guard, mut cpu, mut auto, solver)) = adaptive_scene(16, 4_097, 40_960) else {
         return;
     };
-    let solver = Arc::new(GpuPairDiscovery::new(device, queue, 4_097, 40_960).expect("solver"));
-    let mut cpu = build_dense_lattice(16, false);
-    cpu.ensure_scratch();
-    let mut auto = cpu.clone();
     crate::gpu_pairs::allow_test_calibration();
     auto.set_adaptive_gpu_pair_discovery(solver);
 
@@ -129,13 +155,9 @@ fn adaptive_engine_calibrates_on_device_and_persists_result() {
 /// calibration passes at all and match the CPU reference.
 #[test]
 fn adaptive_game_steps_without_window_do_not_calibrate() {
-    let Some((device, queue)) = device() else {
+    let Some((_guard, mut cpu, mut auto, solver)) = adaptive_scene(11, 2_049, 20_480) else {
         return;
     };
-    let solver = Arc::new(GpuPairDiscovery::new(device, queue, 2_049, 20_480).expect("solver"));
-    let mut cpu = build_dense_lattice(11, false);
-    cpu.ensure_scratch();
-    let mut auto = cpu.clone();
     crate::gpu_pairs::disallow_test_calibration();
     crate::gpu_pairs::reset_calibration_prepare_count();
     auto.set_adaptive_gpu_pair_discovery(solver);
@@ -164,6 +186,9 @@ fn adaptive_game_steps_without_window_do_not_calibrate() {
 /// cache file.
 #[test]
 fn separate_clean_measurement_uses_and_reuses_the_cached_result() {
+    let _guard = CALIBRATION_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some((device, queue)) = device() else {
         return;
     };
@@ -197,6 +222,9 @@ fn separate_clean_measurement_uses_and_reuses_the_cached_result() {
 #[test]
 #[ignore = "benchmark"]
 fn gpu_pair_discovery_calibrated_ab() {
+    let _guard = CALIBRATION_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some((device, queue)) = device() else {
         panic!("calibrated benchmark requires a GPU adapter");
     };

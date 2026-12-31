@@ -4,8 +4,8 @@
 //! Startup ([`begin_session`]) reads reusable results from
 //! `profiler_config.json` into memory once, before the first game frame. Game
 //! steps then use a saved result without touching the disk or measuring. The
-//! desktop main path ([`clean_measurement`], `ornis calibrate`, or
-//! [`ensure_clean_measurement`] on first launch) measures on a fresh headless
+//! desktop main path (`clean_measurement`, `ornis calibrate`, or
+//! `ensure_clean_measurement` on first launch) measures on a fresh headless
 //! device before the game starts; the game only reads its result. If no saved
 //! result exists and the separate measurement did not run, the loading screen
 //! opens the calibration window ([`begin_loading`]): registered subsystems
@@ -14,8 +14,6 @@
 //! corrections are written at the next loading screen or at shutdown
 //! ([`shutdown`], also called when the [`GameWorld`](crate::GameWorld) is
 //! dropped).
-
-#![cfg(not(target_arch = "wasm32"))]
 
 use ornis_wgpu_backend::calibration::{CalibrationManager, global_calibration_manager};
 
@@ -278,8 +276,10 @@ mod tests {
     }
 
     fn stored_calibration(key: CalibrationKey, needs_recalibration: bool) -> Calibration {
-        let mut metadata = CalibrationMetadata::default();
-        metadata.needs_recalibration = needs_recalibration;
+        let metadata = CalibrationMetadata {
+            needs_recalibration,
+            ..CalibrationMetadata::default()
+        };
         Calibration {
             key,
             classes: BTreeMap::from([("work".to_owned(), ClassCalibration::default())]),
