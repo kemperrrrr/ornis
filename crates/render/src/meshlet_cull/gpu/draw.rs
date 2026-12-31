@@ -166,6 +166,12 @@ impl MeshletDraws {
         self.per_object.as_ref()
     }
 
+    /// The meshlets the frame draws: the culled levels' count, the prefix
+    /// of the list groups a draw walks.
+    pub(crate) fn drawn(&self) -> u32 {
+        self.drawn
+    }
+
     /// Draws the kept meshlets: the meshlet-ordered indices as the index
     /// buffer, then one multi-draw over every list, or per drawn meshlet
     /// its list group and its `draw_indexed_indirect`. The indirect

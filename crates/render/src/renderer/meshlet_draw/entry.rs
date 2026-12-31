@@ -132,6 +132,16 @@ pub(crate) struct EntryState {
     /// Entry meshlet draws the last record recorded (test readback).
     #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
     recorded: u32,
+    /// Entry meshlets the last record drew, over all entries: the sum of
+    /// the culls' list meshlets, which the per-meshlet draw walks (test
+    /// readback, the frame A/B's per-draw cost).
+    #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
+    pub(super) drawn: u32,
+    /// Whether the g-buffer pass skips the recorded entry meshlets'
+    /// draws (`Renderer3D::set_entry_meshlet_draws`): the culling still
+    /// stages and records, so a frame measures the draws' cost alone.
+    /// Off by default.
+    pub(super) draws_off: bool,
     /// Posed meshlet uploads so far (test readback: the refresh
     /// cache's thrash guard).
     #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
@@ -253,7 +263,9 @@ impl MeshletDraw {
             return None;
         }
         let draws = cull.meshlet.draws(device, layout, geometry);
-        Some(draws.with_per_object(cull.per_object.clone()))
+        let per_object = cull.per_object.clone();
+        self.entry.drawn = self.entry.drawn.saturating_add(draws.drawn());
+        Some(draws.with_per_object(per_object))
     }
 }
 
@@ -377,6 +389,7 @@ impl Renderer3D {
         {
             let mut state = self.meshlet_state();
             state.entry.recorded = 0;
+            state.entry.drawn = 0;
             for (index, custom) in customs.iter().enumerate() {
                 if !matches!(custom.draw, SkinnedDraw::Gpu(_)) {
                     continue;

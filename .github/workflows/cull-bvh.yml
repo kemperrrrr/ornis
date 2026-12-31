@@ -219,6 +219,28 @@ jobs:
           cargo test --locked --release -p ornis-render-tests --test gpu write_buffer_cost:: -- \
             --include-ignored --nocapture --test-threads=1 2>&1 | tee -a target/frame-ab.log
 
+      # The numbers as check-run annotations: the step summary below is not
+      # readable through the API, the annotations are, so a scene's lines
+      # (the `entry` decomposition in particular) can be quoted without the
+      # log. One notice per arm/line, trimmed to the readable prefix.
+      - name: Frame A/B numbers (notices)
+        if: always()
+        shell: bash
+        run: |
+          notice() {
+            grep -oE "$1.*" target/frame-ab.log \
+              | head -n 40 \
+              | awk 'BEGIN{ORS="%0A"} {print}' \
+              | sed "s/^/::notice title=$2::/;s/%0A\$//" || true
+            echo
+          }
+          notice 'frame ab entry [a-z_]+:' 'frame-ab entry'
+          notice 'frame ab entry [a-z_]+ triangles:' 'frame-ab entry triangles'
+          notice 'frame ab entry [a-z_]+ meshlets:' 'frame-ab entry meshlets'
+          notice 'frame ab dag [a-z_]+:' 'frame-ab dag'
+          notice 'frame ab dag_fine [a-z_]+:' 'frame-ab dag_fine'
+          notice 'frame ab dense [a-z_]+:' 'frame-ab dense'
+
       - name: Frame A/B gate (ratios within this run)
         if: always()
         shell: bash
