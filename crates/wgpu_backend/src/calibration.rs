@@ -19,11 +19,11 @@
 //! an unknown device type are calibrated identically, without device-specific
 //! thresholds. The adapter device type is part of the cache key, so results
 //! measured on an integrated adapter are never reused for a discrete one.
-//! [`CalibrationAdapter::memory_kind`] derives a best-effort shared/dedicated
+//! [`CalibrationAdapter::memory_kind`](crate::calibration::CalibrationAdapter::memory_kind) derives a best-effort shared/dedicated
 //! memory classification from the device type for policy decisions.
 //!
 //! Calibration measurements run only inside an explicit host window
-//! ([`CalibrationManager::allow_calibration`], for example a loading screen,
+//! ([`CalibrationManager::allow_calibration`](crate::calibration::CalibrationManager::allow_calibration), for example a loading screen,
 //! menu, pause or idle state). The window is closed by default; while it is
 //! closed automatic selection uses CPU or a previously ready result, and
 //! never reads the cache or measures inside a game frame. Closing the window
@@ -36,12 +36,12 @@
 //!
 //! ## WebAssembly
 //!
-//! There is no background thread in the browser: [`CalibratedSubsystem::request`]
-//! and [`CalibratedSubsystem::request_stepped`] queue a job advanced only by
-//! explicit [`CalibrationManager::step_calibration`] calls (one kernel pass or
+//! There is no background thread in the browser: [`CalibratedSubsystem::request`](crate::calibration::CalibratedSubsystem::request)
+//! and [`CalibratedSubsystem::request_stepped`](crate::calibration::CalibratedSubsystem::request_stepped) queue a job advanced only by
+//! explicit [`CalibrationManager::step_calibration`](crate::calibration::CalibrationManager::step_calibration) calls (one kernel pass or
 //! one cache/finalize action per call). The host drives it from a loading
 //! screen and yields to the event loop between steps; on WebAssembly
-//! [`drive_stepped_calibration`] does this asynchronously with a zero-delay
+//! `drive_stepped_calibration` (wasm32 only) does this asynchronously with a zero-delay
 //! timer. Timing uses the monotonic browser `performance.now()` clock
 //! (`std::time::Instant` is not implemented on `wasm32-unknown-unknown`);
 //! coarse browser timers are handled by repeating a timed series and
@@ -55,9 +55,9 @@
 //!
 //! Each class stores a linear time model `T(N) = a + bN` for CPU and GPU,
 //! fitted with a robust non-negative weighted least squares over the
-//! measured samples ([`TimeModel`]). `N` is the subsystem workload signal
+//! measured samples ([`TimeModel`](crate::calibration::TimeModel)). `N` is the subsystem workload signal
 //! (discovered pairs for physics). Coefficients, measured range and median
-//! relative fit error are persisted in [`ClassCalibration`]. The hysteresis
+//! relative fit error are persisted in [`ClassCalibration`](crate::calibration::ClassCalibration). The hysteresis
 //! band is derived from the two models: GPU is selected only when its
 //! predicted time is more than 5% below CPU, CPU is selected when GPU is
 //! more than 5% slower, and the current path is kept inside that band.
@@ -70,18 +70,18 @@
 //! ## System load
 //!
 //! Before measuring, the manager samples foreign CPU load through a
-//! [`SystemLoadSource`] (`PlatformLoad` by default) and defers automatic
+//! [`SystemLoadSource`](crate::calibration::SystemLoadSource) (`PlatformLoad` by default) and defers automatic
 //! calibration when the fraction of busy logical CPUs exceeds the configured
-//! threshold (0.30 by default, [`CalibrationManager::set_load_threshold`]).
+//! threshold (0.30 by default, [`CalibrationManager::set_load_threshold`](crate::calibration::CalibrationManager::set_load_threshold)).
 //! Own process CPU time is subtracted so the calibration itself is not taken
 //! for foreign load. Load is checked again between workload sizes and after
 //! the measurement; a rise above the threshold discards the result and keeps
 //! the previous cache entry. A deferred attempt reports
-//! [`CalibrationStatus::Deferred`] with the reason and measured load, does not
+//! [`CalibrationStatus::Deferred`](crate::calibration::CalibrationStatus::Deferred) with the reason and measured load, does not
 //! touch the cache and does not consume the recalibration limit; it is retried
-//! once in the next allowed window. [`CalibratedSubsystem::recalibrate_forced`]
+//! once in the next allowed window. [`CalibratedSubsystem::recalibrate_forced`](crate::calibration::CalibratedSubsystem::recalibrate_forced)
 //! bypasses the gate and marks the result with `forced` in
-//! [`CalibrationMetadata`]. Platforms without a probe, including WebAssembly,
+//! [`CalibrationMetadata`](crate::calibration::CalibrationMetadata). Platforms without a probe, including WebAssembly,
 //! report `unknown` and run automatic calibration without a load gate.
 //!
 //! See docs/adr/0003-calibrated-cpu-gpu-selection.md.

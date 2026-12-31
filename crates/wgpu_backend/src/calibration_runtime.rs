@@ -336,7 +336,7 @@ struct ManagerInner {
 
 /// Process-wide or isolated registry of background calibrations.
 #[derive(Clone, Debug)]
-// qual:allow(srp, max_independent_clusters=4) reason: "manager facade: window control, load gate configuration, registration and status queries share one Arc<ManagerInner>"
+// qual:allow(srp, god_struct) reason: "manager facade: window control, load gate configuration, registration and status queries share one Arc<ManagerInner>"
 pub struct CalibrationManager {
     inner: Arc<ManagerInner>,
 }
