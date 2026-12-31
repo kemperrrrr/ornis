@@ -1,5 +1,6 @@
 use super::BTreeMap;
 use super::cache::CalibrationCache;
+use super::load::{PlatformLoad, SharedLoadSource, SystemLoadSource};
 use super::{
     Calibration, CalibrationAdapter, CalibrationBenchmark, CalibrationKey, CalibrationMetadata,
     CalibrationSample, ClassCalibration, MAX_RECALIBRATIONS,
@@ -14,6 +15,38 @@ use std::time::{Duration, Instant};
 pub enum DeferredReason {
     /// The host has not opened a calibration window.
     OutsideWindow,
+    /// Foreign system load exceeded the configured threshold before measuring.
+    Load {
+        /// Measured foreign CPU load fraction.
+        busy_fraction: f64,
+        /// Configured threshold.
+        threshold: f64,
+    },
+    /// Foreign system load exceeded the threshold during measurement; the
+    /// result was discarded instead of being stored as stable.
+    LoadDuringMeasurement {
+        /// Measured foreign CPU load fraction.
+        busy_fraction: f64,
+        /// Configured threshold.
+        threshold: f64,
+    },
+}
+
+/// Default foreign CPU load threshold for automatic calibration.
+pub const DEFAULT_LOAD_THRESHOLD: f64 = 0.30;
+
+struct LoadConfig {
+    threshold: f64,
+    source: SharedLoadSource,
+}
+
+impl std::fmt::Debug for LoadConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadConfig")
+            .field("threshold", &self.threshold)
+            .field("source", &self.source.source())
+            .finish()
+    }
 }
 
 /// State of a calibration attempt.
@@ -292,6 +325,7 @@ struct ManagerInner {
     jobs: Mutex<std::collections::HashMap<Request, CalibrationHandle>>,
     schedule: Arc<Schedule>,
     pending: Mutex<Vec<PendingWrite>>,
+    load: Mutex<LoadConfig>,
 }
 
 /// Process-wide or isolated registry of background calibrations.
@@ -311,6 +345,10 @@ impl CalibrationManager {
                 jobs: Mutex::new(std::collections::HashMap::new()),
                 schedule: Arc::new(Schedule::default()),
                 pending: Mutex::new(Vec::new()),
+                load: Mutex::new(LoadConfig {
+                    threshold: DEFAULT_LOAD_THRESHOLD,
+                    source: Arc::new(PlatformLoad::new()),
+                }),
             }),
         }
     }
@@ -361,6 +399,48 @@ impl CalibrationManager {
     /// opens a window, so a deferred calibration is retried once per window.
     pub fn calibration_window(&self) -> u64 {
         self.inner.schedule.window()
+    }
+
+    /// Set the maximum foreign CPU load fraction allowed for automatic
+    /// calibration. Values are clamped to `0.0..=1.0`.
+    pub fn set_load_threshold(&self, threshold: f64) {
+        let threshold = if threshold.is_finite() {
+            threshold.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_LOAD_THRESHOLD
+        };
+        self.inner
+            .load
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .threshold = threshold;
+    }
+
+    /// Configured maximum foreign CPU load fraction.
+    pub fn load_threshold(&self) -> f64 {
+        self.inner
+            .load
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .threshold
+    }
+
+    /// Replace the system load probe, for example in tests or tools.
+    pub fn set_load_source(&self, source: Arc<dyn SystemLoadSource>) {
+        self.inner
+            .load
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .source = source;
+    }
+
+    fn sample_load(&self) -> (Option<f64>, String, f64) {
+        let (source, threshold) = {
+            let load = self.inner.load.lock().unwrap_or_else(|e| e.into_inner());
+            (load.source.clone(), load.threshold)
+        };
+        let sample = source.sample();
+        (sample, source.source().to_owned(), threshold)
     }
 
     /// Write queued online corrections and recalibration marks to disk.
@@ -424,13 +504,23 @@ struct Job {
     adapter: CalibrationAdapter,
     threads: usize,
     recalibrate: bool,
+    forced: bool,
     schedule: Arc<Schedule>,
     generation: u64,
 }
 
 enum JobError {
     Cancelled,
+    Deferred(DeferredReason),
     Failed(String),
+}
+
+/// Manager with a deterministic unknown-load probe for unit tests.
+#[cfg(test)]
+pub(crate) fn test_manager(cache: CalibrationCache) -> CalibrationManager {
+    let manager = CalibrationManager::new(cache);
+    manager.set_load_source(Arc::new(super::load::UnknownLoad));
+    manager
 }
 
 /// Manager using the user's configuration directory.
@@ -481,7 +571,7 @@ impl CalibratedSubsystem {
             local.insert(threads, handle.clone());
             return Some(handle);
         }
-        let handle = self.start(threads, false);
+        let handle = self.start(threads, false, false);
         local.insert(threads, handle.clone());
         Some(handle)
     }
@@ -492,7 +582,27 @@ impl CalibratedSubsystem {
     pub fn recalibrate(&self, threads: usize) -> CalibrationHandle {
         let threads = threads.max(1);
         let handle = if self.manager.inner.schedule.is_allowed() {
-            let handle = self.start(threads, true);
+            let handle = self.start(threads, true, false);
+            self.generation.fetch_add(1, Ordering::Release);
+            handle
+        } else {
+            let handle = CalibrationHandle::new(self.manager.inner.schedule.window());
+            handle.finish(CalibrationStatus::Deferred(DeferredReason::OutsideWindow));
+            handle
+        };
+        self.local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(threads, handle.clone());
+        handle
+    }
+
+    /// Measure again even if the machine is busy; the result is marked as
+    /// forced in its metadata. Still requires an open calibration window.
+    pub fn recalibrate_forced(&self, threads: usize) -> CalibrationHandle {
+        let threads = threads.max(1);
+        let handle = if self.manager.inner.schedule.is_allowed() {
+            let handle = self.start(threads, true, true);
             self.generation.fetch_add(1, Ordering::Release);
             handle
         } else {
@@ -522,7 +632,7 @@ impl CalibratedSubsystem {
         self.manager.inner.schedule.window()
     }
 
-    fn start(&self, threads: usize, recalibrate: bool) -> CalibrationHandle {
+    fn start(&self, threads: usize, recalibrate: bool, forced: bool) -> CalibrationHandle {
         let request = Request {
             path: self.manager.inner.cache.path().to_path_buf(),
             subsystem: self.benchmark.subsystem(),
@@ -562,6 +672,7 @@ impl CalibratedSubsystem {
             adapter: self.adapter.clone(),
             threads,
             recalibrate,
+            forced,
             schedule,
             generation,
         };
@@ -581,6 +692,7 @@ impl CalibratedSubsystem {
                         Err(JobError::Cancelled) => {
                             CalibrationStatus::Deferred(DeferredReason::OutsideWindow)
                         }
+                        Err(JobError::Deferred(reason)) => CalibrationStatus::Deferred(reason),
                         Err(JobError::Failed(error)) => CalibrationStatus::Failed(error),
                     });
                 });
@@ -616,9 +728,17 @@ impl Job {
         {
             return Ok(entry.clone());
         }
+        let (load_before, load_source, threshold) = self.manager.sample_load();
+        if !self.forced
+            && let Some(busy) = load_before
+            && busy > threshold
+        {
+            return Err(JobError::Deferred(DeferredReason::Load {
+                busy_fraction: busy,
+                threshold,
+            }));
+        }
         let recalibrations = if self.recalibrate {
-            fallback::clear(&self.manager.inner.cache, &key);
-            report_cache(self.manager.inner.cache.mark_for_recalibration(&key));
             0
         } else {
             previous
@@ -630,6 +750,9 @@ impl Job {
         let schedule = self.schedule.clone();
         let generation = self.generation;
         let benchmark = self.benchmark.as_ref();
+        let manager = self.manager.clone();
+        let forced = self.forced;
+        let load_spike = Mutex::new(None);
         let result = with_pass_context(schedule, generation, || {
             let mut measure = || {
                 // Measure the same size of different classes one after another,
@@ -647,12 +770,29 @@ impl Job {
                             .or_insert_with(Vec::new)
                             .push(sample);
                     }
+                    // Check between classes so a busy machine does not leave
+                    // a distorted result marked as stable.
+                    if !forced {
+                        let (sample, _, threshold) = manager.sample_load();
+                        if let Some(busy) = sample
+                            && busy > threshold
+                        {
+                            *load_spike.lock().unwrap_or_else(|e| e.into_inner()) = Some(busy);
+                            return Err(CANCELLED.to_owned());
+                        }
+                    }
                 }
                 benchmark.finish();
                 Ok(())
             };
             benchmark.run_with_threads(self.threads, &mut measure)
         });
+        if let Some(busy) = *load_spike.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(JobError::Deferred(DeferredReason::LoadDuringMeasurement {
+                busy_fraction: busy,
+                threshold,
+            }));
+        }
         if let Err(error) = result {
             if error == CANCELLED || !self.schedule.is_allowed() {
                 return Err(JobError::Cancelled);
@@ -661,6 +801,16 @@ impl Job {
         }
         if checkpoint().is_err() {
             return Err(JobError::Cancelled);
+        }
+        let (load_after, _, _) = self.manager.sample_load();
+        if !self.forced
+            && let Some(busy) = load_after
+            && busy > threshold
+        {
+            return Err(JobError::Deferred(DeferredReason::LoadDuringMeasurement {
+                busy_fraction: busy,
+                threshold,
+            }));
         }
         let duration_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         let classes: BTreeMap<String, ClassCalibration> = classes
@@ -676,6 +826,11 @@ impl Job {
             needs_recalibration,
             online_corrections: 0,
             recalibrations,
+            load_before,
+            load_after,
+            load_threshold: threshold,
+            load_source,
+            forced: self.forced,
         };
         metadata.report(&key.subsystem);
         let calibration = Calibration {

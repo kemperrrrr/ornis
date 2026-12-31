@@ -198,7 +198,11 @@ fn calibration_manager() -> ornis_wgpu_backend::calibration::CalibrationManager 
                         .join(format!("ornis-physics-calibration-{}", std::process::id()))
                         .join("profiler_config.json");
                     let _ = std::fs::remove_file(&path);
-                    CalibrationManager::new(CalibrationCache::new(path))
+                    let manager = CalibrationManager::new(CalibrationCache::new(path));
+                    manager.set_load_source(std::sync::Arc::new(
+                        ornis_wgpu_backend::calibration::UnknownLoad,
+                    ));
+                    manager
                 })
                 .clone();
         }

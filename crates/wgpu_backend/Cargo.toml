@@ -21,6 +21,10 @@ dirs = "7"
 # Typed sync errors (`thiserror::Error` on `CpuSyncError`).
 thiserror = "2.0"
 
+[target.'cfg(unix)'.dependencies]
+# `getrusage`/`getloadavg` for the system load probe on macOS and generic unix.
+libc = "0.2"
+
 [features]
 # Opt-in helpers shared by integration tests and benchmarks, not production API.
 # `ornis-gpu-abi` is optional in the normal graph (the `gpu_env` contract is

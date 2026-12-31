@@ -55,9 +55,3 @@ pub(super) fn correct(
     }
     result
 }
-
-pub(super) fn clear(cache: &CalibrationCache, key: &CalibrationKey) {
-    if let Some(entries) = map().as_mut() {
-        entries.remove(&id(cache, key));
-    }
-}

@@ -409,11 +409,6 @@ struct FakeKernel {
 
 impl CalibrationKernel for FakeKernel {
     fn run_cpu(&mut self) -> Result<CalibrationWork, String> {
-        // Long enough that timer resolution does not make the cache test flaky.
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_micros(40) {
-            std::hint::spin_loop();
-        }
         Ok(CalibrationWork {
             units: self.size as u64,
             items: self.size as u64,
@@ -421,6 +416,9 @@ impl CalibrationKernel for FakeKernel {
     }
     fn run_gpu(&mut self) -> Result<CalibrationWork, String> {
         self.run_cpu()
+    }
+    fn synthetic_ns(&self) -> Option<f64> {
+        Some(1_000_000.0)
     }
 }
 
@@ -465,7 +463,7 @@ fn background_calibration_reuses_cache_and_recalculates_changed_keys() {
             gate: gate.clone(),
         })
     };
-    let manager = CalibrationManager::new(temp.cache());
+    let manager = test_manager(temp.cache());
     manager.allow_calibration();
     let sub = manager.register(make(1), CalibrationAdapter::default());
     let handle = sub.request(1).unwrap();
@@ -477,7 +475,7 @@ fn background_calibration_reuses_cache_and_recalculates_changed_keys() {
     assert_eq!(runs.load(Ordering::Relaxed), 2);
 
     // A new process-like manager reads the persisted result.
-    let manager = CalibrationManager::new(temp.cache());
+    let manager = test_manager(temp.cache());
     manager.allow_calibration();
     let cached = ready(
         &manager

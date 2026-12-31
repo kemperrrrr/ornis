@@ -35,10 +35,29 @@
 //! memory for the lifetime of the process. On WebAssembly no background
 //! thread is started, so this mechanism also stays on CPU.
 //!
+//! ## System load
+//!
+//! Before measuring, the manager samples foreign CPU load through a
+//! [`SystemLoadSource`] (`PlatformLoad` by default) and defers automatic
+//! calibration when the fraction of busy logical CPUs exceeds the configured
+//! threshold (0.30 by default, [`CalibrationManager::set_load_threshold`]).
+//! Own process CPU time is subtracted so the calibration itself is not taken
+//! for foreign load. Load is checked again between workload sizes and after
+//! the measurement; a rise above the threshold discards the result and keeps
+//! the previous cache entry. A deferred attempt reports
+//! [`CalibrationStatus::Deferred`] with the reason and measured load, does not
+//! touch the cache and does not consume the recalibration limit; it is retried
+//! once in the next allowed window. [`CalibratedSubsystem::recalibrate_forced`]
+//! bypasses the gate and marks the result with `forced` in
+//! [`CalibrationMetadata`]. Platforms without a probe, including WebAssembly,
+//! report `unknown` and run automatic calibration without a load gate.
+//!
 //! See docs/adr/0003-calibrated-cpu-gpu-selection.md.
 
 #[path = "calibration_cache.rs"]
 pub mod cache;
+#[path = "calibration_load.rs"]
+pub mod load;
 #[path = "calibration_runtime.rs"]
 mod runtime;
 #[path = "calibration_select.rs"]
@@ -54,8 +73,12 @@ mod foreground;
 pub use foreground::{CalibrationForegroundGuard, calibration_foreground};
 #[path = "calibration_online.rs"]
 mod online;
+pub use load::{PlatformLoad, SystemLoadSource, UnknownLoad};
 pub use online::{CalibrationMonitor, MonitorEvent, MonitorPass};
 pub use select::*;
+#[cfg(test)]
+#[path = "calibration_load_tests.rs"]
+mod load_tests;
 #[cfg(test)]
 #[path = "calibration_tests.rs"]
 mod tests;
@@ -63,9 +86,11 @@ mod tests;
 #[path = "calibration_window_tests.rs"]
 mod window_tests;
 
+#[cfg(test)]
+pub(crate) use runtime::test_manager;
 pub use runtime::{
-    CalibratedSubsystem, CalibrationHandle, CalibrationManager, CalibrationStatus, DeferredReason,
-    global_calibration_manager,
+    CalibratedSubsystem, CalibrationHandle, CalibrationManager, CalibrationStatus,
+    DEFAULT_LOAD_THRESHOLD, DeferredReason, global_calibration_manager,
 };
 
 use serde::{Deserialize, Serialize};
@@ -404,7 +429,7 @@ pub struct ClassCalibration {
 }
 
 /// Persistence metadata and elapsed time of a calibration.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationMetadata {
     /// Duration of the measurement, in nanoseconds.
     pub duration_ns: u64,
@@ -418,6 +443,22 @@ pub struct CalibrationMetadata {
     /// remained uncertain.
     #[serde(default)]
     pub recalibrations: u32,
+    /// Foreign CPU load fraction before calibration, or None when unknown.
+    #[serde(default)]
+    pub load_before: Option<f64>,
+    /// Foreign CPU load fraction after calibration, or None when unknown.
+    #[serde(default)]
+    pub load_after: Option<f64>,
+    /// Maximum foreign CPU load allowed for an automatic calibration.
+    #[serde(default)]
+    pub load_threshold: f64,
+    /// Identifier of the load probe used for this calibration.
+    #[serde(default)]
+    pub load_source: String,
+    /// The calibration was started explicitly by the user, bypassing the
+    /// load gate.
+    #[serde(default)]
+    pub forced: bool,
 }
 
 /// Maximum automatic recalibrations for one calibration key.

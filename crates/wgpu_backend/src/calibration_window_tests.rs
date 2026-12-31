@@ -41,10 +41,6 @@ struct CountingKernel {
 impl CalibrationKernel for CountingKernel {
     fn run_cpu(&mut self) -> Result<CalibrationWork, String> {
         self.runs.fetch_add(1, Ordering::SeqCst);
-        let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_micros(20) {
-            std::hint::spin_loop();
-        }
         Ok(CalibrationWork {
             units: self.size as u64,
             items: self.size as u64,
@@ -52,6 +48,9 @@ impl CalibrationKernel for CountingKernel {
     }
     fn run_gpu(&mut self) -> Result<CalibrationWork, String> {
         self.run_cpu()
+    }
+    fn synthetic_ns(&self) -> Option<f64> {
+        Some(1_000_000.0)
     }
 }
 
@@ -91,7 +90,7 @@ fn ready(handle: &CalibrationHandle) -> Arc<Calibration> {
 fn closed_window_defers_without_reading_or_measuring() {
     let temp = TempCache::new();
     let runs = Arc::new(AtomicUsize::new(0));
-    let manager = CalibrationManager::new(temp.cache());
+    let manager = test_manager(temp.cache());
     let sub = manager.register(
         Arc::new(CountingBenchmark { runs: runs.clone() }),
         CalibrationAdapter::default(),
@@ -186,7 +185,7 @@ fn closing_window_waits_for_running_pass_and_discards_partial_calibration() {
     let runs = Arc::new(AtomicUsize::new(0));
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    let manager = CalibrationManager::new(temp.cache());
+    let manager = test_manager(temp.cache());
     let sub = manager.register(
         Arc::new(BlockingBenchmark {
             runs: runs.clone(),
@@ -305,7 +304,7 @@ impl CalibrationBenchmark for UncertainBenchmark {
 fn recalibration_runs_only_in_new_windows_and_respects_limit() {
     let temp = TempCache::new();
     let count = Arc::new(AtomicUsize::new(0));
-    let manager = CalibrationManager::new(temp.cache());
+    let manager = test_manager(temp.cache());
     let sub = manager.register(
         Arc::new(UncertainBenchmark {
             calibrations: count.clone(),
@@ -347,7 +346,7 @@ fn recalibration_runs_only_in_new_windows_and_respects_limit() {
 fn online_corrections_are_written_only_in_allowed_window() {
     let temp = TempCache::new();
     let runs = Arc::new(AtomicUsize::new(0));
-    let manager = CalibrationManager::new(temp.cache());
+    let manager = test_manager(temp.cache());
     let sub = manager.register(
         Arc::new(CountingBenchmark { runs: runs.clone() }),
         CalibrationAdapter::default(),
@@ -381,7 +380,7 @@ fn online_corrections_are_written_only_in_allowed_window() {
 fn recalibration_mark_is_written_only_in_allowed_window() {
     let temp = TempCache::new();
     let runs = Arc::new(AtomicUsize::new(0));
-    let manager = CalibrationManager::new(temp.cache());
+    let manager = test_manager(temp.cache());
     let sub = manager.register(
         Arc::new(CountingBenchmark { runs: runs.clone() }),
         CalibrationAdapter::default(),
