@@ -390,11 +390,21 @@ impl CustomMeshCache {
     }
 
     /// Drops the buffers and levels of entities not staged since
-    /// [`Self::begin_frame`].
-    pub(crate) fn end_frame(&mut self) {
+    /// [`Self::begin_frame`], returning the evicted entities (the
+    /// animated DAG registrations share this lifetime, see
+    /// `stage_custom_meshes_at`).
+    pub(crate) fn end_frame(&mut self) -> Vec<Entity> {
         let frame = self.frame;
-        self.meshes.retain(|_, m| m.seen_frame == frame);
+        let mut evicted = Vec::new();
+        self.meshes.retain(|entity, m| {
+            let keep = m.seen_frame == frame;
+            if !keep {
+                evicted.push(*entity);
+            }
+            keep
+        });
         self.lods.end_frame(frame);
+        evicted
     }
 
     /// Color level of the staged `entry` in `view` (see

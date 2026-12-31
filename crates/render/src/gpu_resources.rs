@@ -1691,6 +1691,10 @@ impl System for RenderSubmit {
             &known_slots,
             custom_base,
         );
+        // Entries that may cull through the meshlets (#385) capture
+        // their candidates now; the prepare stages them.
+        fs.renderer
+            .stage_entry_candidates(&extracted.custom_meshes, &staged);
         // Mesh LOD of the static customs (#126): one color level per entry.
         fs.renderer.select_custom_lods(&view_proj, &mut staged);
         let mut instances = Vec::with_capacity(extracted.instances.len() + staged.len());
@@ -2143,6 +2147,7 @@ fn present_plain_frame(
             inputs.device,
             inputs.queue,
             crate::gpu_culling::LevelRanges::of(inputs.mesh),
+            inputs.mesh,
         );
         // E2: encoder context as frame data — per-pass encoders
         // land in FrameCommandBuffers; submit + present live in

@@ -105,6 +105,7 @@ impl Renderer3D {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         ranges: impl Into<LevelRanges>,
+        mesh: &Mesh,
     ) {
         let ranges = ranges.into();
         if !self
@@ -141,7 +142,8 @@ impl Renderer3D {
             .store(ready, std::sync::atomic::Ordering::Relaxed);
         if ready {
             self.prepare_occlusion((device, queue), &view_proj);
-            self.stage_meshlets((device, queue), view_proj);
+            self.stage_meshlets((device, queue), view_proj, mesh);
+            self.stage_entry_culls((device, queue), view_proj);
         }
     }
 
@@ -176,7 +178,7 @@ impl Renderer3D {
         mesh: &Mesh,
     ) -> bool {
         self.stage_batch_inputs(view_proj, instance_count);
-        self.prepare_indirect_batch(device, queue, LevelRanges::of(mesh));
+        self.prepare_indirect_batch(device, queue, LevelRanges::of(mesh), mesh);
         self.indirect_batch_ready()
     }
 
@@ -269,7 +271,8 @@ mod tests {
             BatchDraw::Direct { .. }
         ));
         let renderer = Renderer3D::new(&device, &test_surface_config(), 1);
-        renderer.prepare_indirect_batch(&device, &queue, 42);
+        let mesh = crate::mesh::create_sphere(&device, 1.0, 8, 6);
+        renderer.prepare_indirect_batch(&device, &queue, 42, &mesh);
         assert!(
             !renderer.indirect_batch_ready(),
             "an unarmed frame must stay on the direct fallback"

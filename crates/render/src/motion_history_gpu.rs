@@ -207,7 +207,8 @@ fn compact_indirect_batch(
     queue: &wgpu::Queue,
 ) -> Vec<PerObjectGpu> {
     with_renderer(engine, |renderer| {
-        renderer.prepare_indirect_batch(device, queue, INDEX_COUNT);
+        let mesh = crate::mesh::create_sphere(device, 1.0, 8, 6);
+        renderer.prepare_indirect_batch(device, queue, INDEX_COUNT, &mesh);
         assert!(
             renderer.indirect_batch_ready(),
             "the indirect batch must be armed after the prepare"
@@ -426,7 +427,8 @@ fn opting_back_into_indirect_uploads_what_changed_while_out() {
     for _ in 0..2 {
         RenderSubmit.run(engine.world().resources());
         with_renderer(&engine, |renderer| {
-            renderer.prepare_indirect_batch(&device, &queue, INDEX_COUNT);
+            let mesh = crate::mesh::create_sphere(&device, 1.0, 8, 6);
+            renderer.prepare_indirect_batch(&device, &queue, INDEX_COUNT, &mesh);
         });
     }
     with_renderer(&engine, |renderer| renderer.set_indirect_draw(true));

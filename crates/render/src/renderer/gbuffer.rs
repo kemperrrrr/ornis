@@ -1,5 +1,6 @@
 //! G-buffer targets, resolve views, the geometry pipeline, and the geometry pre-pass (`render_gbuffer`) behind `Renderer3D`.
 use super::*;
+use crate::meshlet_cull::MeshletDraws;
 /// G-buffer texture views, fed either from persistent textures (legacy
 /// path) or from render-plan pool slots (plan path).
 pub struct GbufferTargets<'a> {
@@ -778,6 +779,9 @@ impl Renderer3D {
         }
         // Meshlet culling (#235): its dispatches follow the compaction.
         let meshlets = self.record_meshlets((device, encoder), batch, (mesh, listed.is_some()));
+        // The shared entries' meshlet culling (#385): its dispatches
+        // ride the same encoder, before the pass begins.
+        let entry_draws = self.record_entry_meshlets((device, encoder), customs);
         let mut rpass = begin_gbuffer_pass(
             encoder,
             &color_attachments,
@@ -790,7 +794,7 @@ impl Renderer3D {
             (None, Some(meshlets)) => self.draw_meshlet_batch(&mut rpass, mesh, meshlets, motion),
             (None, None) => self.draw_shared_batch(device, &mut rpass, mesh, batch, motion),
         }
-        self.draw_gbuffer_customs(device, &mut rpass, (customs, g.depth), motion);
+        self.draw_gbuffer_customs(device, &mut rpass, (customs, g.depth, &entry_draws), motion);
     }
 
     /// Test-only second shared batch, loading the first batch's colour and
@@ -867,11 +871,12 @@ impl Renderer3D {
     ) {
         let source = self.indirect_source_group(device, culler);
         pass.record_test(encoder, false);
+        let entry = self.record_entry_meshlets((device, encoder), customs);
         {
             let cleared = wgpu::LoadOp::Clear(self.scene_clear_depth());
             let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
             self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.early, motion);
-            self.draw_gbuffer_customs(device, &mut rpass, (customs, depth), motion);
+            self.draw_gbuffer_customs(device, &mut rpass, (customs, depth, &entry), motion);
         }
         pass.pyramid.record(encoder);
         pass.record_test(encoder, true);
@@ -900,13 +905,14 @@ impl Renderer3D {
         let source = self.indirect_source_group(device, culler);
         let coarse = meshlets.coarse_from();
         pass.record_test(encoder, false);
+        let entry = self.record_entry_meshlets((device, encoder), customs);
         {
             let cleared = wgpu::LoadOp::Clear(self.scene_clear_depth());
             let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
             self.draw_kept_meshlets(&mut rpass, mesh, meshlets, motion);
             let early = pass.early.get(coarse..).unwrap_or_default();
             self.draw_occlusion_lists(&mut rpass, (mesh, &source), early, motion);
-            self.draw_gbuffer_customs(device, &mut rpass, (customs, depth), motion);
+            self.draw_gbuffer_customs(device, &mut rpass, (customs, depth, &entry), motion);
         }
         pass.pyramid.record(encoder);
         pass.record_test(encoder, true);
@@ -926,12 +932,18 @@ impl Renderer3D {
     /// Records the custom entries of a g-buffer pass over `depth` in order:
     /// CPU-skinned and static meshes through the classic pipeline (from
     /// their culled copy when the frame culled them, #235), GPU-skinned
-    /// ones through the skinned pipeline with their palette slot bound.
+    /// ones through the skinned pipeline with their palette slot bound —
+    /// or, with recorded meshlet draws in `entry`, through the skinned
+    /// indirect pipelines over their kept meshlets (#385).
     fn draw_gbuffer_customs(
         &self,
         device: &wgpu::Device,
         rpass: &mut wgpu::RenderPass<'_>,
-        (customs, depth): (&[CustomGbufferDraw<'_>], &wgpu::TextureView),
+        (customs, depth, entry): (
+            &[CustomGbufferDraw<'_>],
+            &wgpu::TextureView,
+            &[Option<MeshletDraws>],
+        ),
         motion: bool,
     ) {
         let culled = self.culled_frame(depth.texture());
@@ -962,6 +974,12 @@ impl Renderer3D {
                             .load(std::sync::atomic::Ordering::Relaxed)
                             as usize
                     {
+                        continue;
+                    }
+                    // The entry's kept meshlets (#385), when the
+                    // meshlet culling recorded them this frame.
+                    if let Some(draws) = entry.get(index).and_then(|draw| draw.as_ref()) {
+                        self.draw_entry_meshlets(device, rpass, custom, handle, draws, motion);
                         continue;
                     }
                     let palette = read_lock(&self.palette_buffer);
@@ -1118,6 +1136,115 @@ fn palette_slot(palette: &wgpu::Buffer, offset: u64) -> wgpu::BindingResource<'_
         offset,
         size: std::num::NonZeroU64::new(PALETTE_BYTE_SIZE as u64),
     })
+}
+
+impl Renderer3D {
+    /// The skinned g-buffer pipelines (whole and indirect) over
+    /// `layouts`: the classic and motion fragment targets over the
+    /// skinned vertex stage. The caller supplies `layouts` — the
+    /// single-group layout for the whole-level draws
+    /// ([`create_skinned_pipeline`](Self::create_skinned_pipeline)),
+    /// or the two-group layout (the skinned bind-group layout, then
+    /// the g-buffer's indices layout) for the meshlet entry draws.
+    /// `labels` names the two pipelines.
+    pub(super) fn create_skinned_gbuffer_pipelines(
+        device: &wgpu::Device,
+        layouts: &[Option<&wgpu::BindGroupLayout>],
+        sample_count: u32,
+        depth_compare: wgpu::CompareFunction,
+        labels: (&'static str, &'static str),
+    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        let vs_module = gbuffer_shader_module(
+            device,
+            "skinned gbuffer vertex",
+            wgsl_vertex_source_skinned(),
+        );
+        let fs_module = gbuffer_shader_module(
+            device,
+            "skinned gbuffer fragment",
+            shaders::gbuffer_fragment(),
+        );
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("skinned gbuffer pipeline layout"),
+            bind_group_layouts: layouts,
+            immediate_size: 0,
+        });
+        let mut targets = vec![
+            gbuffer_float_target(wgpu::TextureFormat::Rgba8Unorm),
+            gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
+            gbuffer_integer_target(wgpu::TextureFormat::R16Uint),
+            gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
+            gbuffer_float_target(wgpu::TextureFormat::Rgba16Float),
+            None,
+            None,
+        ];
+        let create_pipeline = |label: &'static str, targets: &[Option<wgpu::ColorTargetState>]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &vs_module,
+                    entry_point: Some(skinned_entry_point()),
+                    buffers: &[Some(SkinnedVertex::desc())],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &fs_module,
+                    entry_point: Some(shaders::gbuffer_generated::FS_ENTRY),
+                    targets,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(depth_compare),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = create_pipeline(labels.0, &targets);
+        targets[5] = gbuffer_float_target(wgpu::TextureFormat::Rg16Float);
+        targets[6] = gbuffer_integer_target(wgpu::TextureFormat::R16Uint);
+        let motion_pipeline = create_pipeline(labels.1, &targets);
+        (pipeline, motion_pipeline)
+    }
+    /// The indirect variant of [`Self::create_skinned_gbuffer_pipelines`]:
+    /// the indices layout rides as group 1 for the kept meshlets' lists.
+    pub(crate) fn create_skinned_indirect_pipelines(
+        device: &wgpu::Device,
+        skinned_layout: &wgpu::BindGroupLayout,
+        indices_layout: &wgpu::BindGroupLayout,
+        sample_count: u32,
+        depth_compare: wgpu::CompareFunction,
+    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        Self::create_skinned_gbuffer_pipelines(
+            device,
+            &[Some(skinned_layout), Some(indices_layout)],
+            sample_count,
+            depth_compare,
+            (
+                "skinned indirect gbuffer pipeline",
+                "skinned indirect gbuffer motion pipeline",
+            ),
+        )
+    }
 }
 
 /// The color attachments, the depth view and the motion switch of a

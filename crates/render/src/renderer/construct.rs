@@ -154,6 +154,14 @@ impl Renderer3D {
                 sample_count,
                 large_world.depth.depth_compare(),
             );
+        let (skinned_indirect_pipeline, skinned_indirect_motion_pipeline) =
+            Self::create_skinned_indirect_pipelines(
+                device,
+                &skinned_bind_group_layout,
+                &gbuffer_indices_bind_group_layout,
+                sample_count,
+                large_world.depth.depth_compare(),
+            );
         let skinned_shadow_pipeline =
             Self::create_skinned_shadow_pipeline(device, &skinned_bind_group_layout, false);
         let skinned_shadow_cube_pipeline =
@@ -236,6 +244,8 @@ impl Renderer3D {
             indirect_indices_bind_group: std::sync::RwLock::new(Vec::new()),
             skinned_pipeline,
             skinned_motion_pipeline,
+            skinned_indirect_pipeline,
+            skinned_indirect_motion_pipeline,
             skinned_bind_group_layout,
             skinned_shadow_pipeline,
             skinned_shadow_cube_pipeline,

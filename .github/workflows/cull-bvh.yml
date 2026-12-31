@@ -181,9 +181,9 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            scenes: cpu,vertex,cluster,occluded,dense,dag,dag_large,dag_fine,custom
+            scenes: cpu,vertex,cluster,occluded,dense,dag,dag_large,dag_fine,custom,entry
           - os: ubuntu-latest
-            scenes: cpu,cluster,dag,dag_large,dag_fine,custom
+            scenes: cpu,cluster,dag,dag_large,dag_fine,custom,entry
     env:
       # A missing adapter fails the job instead of skipping the A/B.
       ORNIS_REQUIRE_GPU: "1"

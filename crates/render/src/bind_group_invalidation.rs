@@ -41,7 +41,7 @@ fn stage_and_prepare(
     let (view_proj, instances) = staged;
     renderer.set_indirect_draw(true);
     renderer.stage_batch_inputs(view_proj, instances.len());
-    renderer.prepare_indirect_batch(device, queue, mesh.num_indices);
+    renderer.prepare_indirect_batch(device, queue, mesh.num_indices, mesh);
     assert!(
         renderer.indirect_batch_ready(),
         "batch must be armed after prepare"
@@ -59,7 +59,7 @@ fn direct_reference_frame(
     instance_count: u32,
 ) -> Vec<u8> {
     renderer.set_indirect_draw(false);
-    renderer.prepare_indirect_batch(device, queue, mesh.num_indices);
+    renderer.prepare_indirect_batch(device, queue, mesh.num_indices, mesh);
     assert!(!renderer.indirect_batch_ready());
     let direct = render_existing_frame(device, queue, renderer, mesh, instance_count);
     assert!(

@@ -217,8 +217,9 @@ impl MeshletDraw {
         device: &wgpu::Device,
         (gbuffer, sample_count): (&wgpu::BindGroupLayout, u32),
         depth_compare: wgpu::CompareFunction,
+        at: usize,
     ) -> Option<TriangleStreamConfig> {
-        let shared = self.shared.as_mut()?;
+        let shared = &mut self.shared[at];
         let vertices = (shared.vertices.usage(), shared.vertices.size());
         let limit = device.limits().max_storage_buffer_binding_size;
         let config = stream_config(self.stream_room, vertices, limit)?;

@@ -11,7 +11,7 @@ The sources under `src/` are unmodified. Changes are limited to
 `Cargo.toml`:
 
 - the package is renamed `ornis-meshopt` (library `ornis_meshopt`), so it
-  can sit next to the crates.io `meshopt-rs = "=0.1.2"` that the mesh LOD
+  can sit next to the crates.io `meshopt-rs = "=0.2.0"` that the mesh LOD
   levels (`crates/assets/src/mesh_lod.rs`) stay pinned to: an update would
   change those generated levels;
 - the dev-dependencies, benches and the `codec_bench` binary are dropped
@@ -26,8 +26,8 @@ with its border locked, so neighbouring groups never crack. That needs
 `simplify_with_attributes` with `vertex_lock`, and the
 `SimplifyErrorAbsolute` option with the resulting error (each group is
 simplified over its own compacted vertices, so `SimplifySparse` is not
-needed). meshopt-rs 0.1.2, the latest release, has neither; upstream
-master has both but no release yet. Vendoring keeps the
+needed). meshopt-rs 0.1.2 lacked both; upstream master has both (the
+LOD levels since moved to the 0.2.0 release carrying them). Vendoring keeps the
 build pure Rust (no C++ toolchain, wasm32 included) and pins the exact
 simplifier the DAG tests were written against. The vendor goes once a
 release carries these APIs: #423.
@@ -59,7 +59,7 @@ appears is tracked in #423 along with the two meshopt copies.
 All of it is upstream's. The DAG calls only `simplify_with_attributes`
 (with `[f32; 3]` positions and `u32` indices), which reaches only the
 position hash below; meshlet bounds and the spatial sort still come from
-the crates.io `meshopt-rs` 0.1.2.
+the crates.io `meshopt-rs` 0.2.0.
 
 - `src/util.rs`, `as_bytes` / `as_mut_bytes`: `slice::from_raw_parts(_mut)`
   views of a `&[T]` as bytes (used by the vertex/index codecs, which the

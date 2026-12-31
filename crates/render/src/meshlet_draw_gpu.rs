@@ -204,7 +204,7 @@ pub(super) fn frame(
 ) -> Vec<u8> {
     renderer.upload_instances(device, queue, instances);
     renderer.stage_batch_inputs(camera_vp(), instances.len());
-    renderer.prepare_indirect_batch(device, queue, LevelRanges::of(mesh));
+    renderer.prepare_indirect_batch(device, queue, LevelRanges::of(mesh), mesh);
     assert!(renderer.indirect_batch_ready(), "the compaction is armed");
     let count = instances.len() as u32;
     offscreen_frame(device, queue, renderer, |encoder, g| {
