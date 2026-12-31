@@ -435,7 +435,7 @@ fn mark_wave(body_waves: &mut FxHashMap<usize, Vec<u64>>, body: usize, wave: usi
 /// runs one wave can never have two workgroups update the same body. The old
 /// flat packing only kept bodies disjoint inside one batch, and every contact
 /// of a stack chain landed in a different batch — those batches shared
-/// bodies across workgroups and raced. Within a wave up to [`BATCH_LANES`]
+/// bodies across workgroups and raced. Within a wave up to `BATCH_LANES`
 /// contacts share one batch. Wave order is the solve order, so the sweep is
 /// deterministic.
 ///

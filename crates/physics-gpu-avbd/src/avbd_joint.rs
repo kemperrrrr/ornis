@@ -355,7 +355,7 @@ impl GpuContactScene {
     /// Returns [`GpuContactSceneError::Adjacency`] when a joint endpoint is
     /// outside `bodies`, [`GpuContactSceneError::IndexNotExact`] when a joint
     /// index does not fit an exact `f32` lane, and the gear reference errors of
-    /// [`GpuJoint::device_bodies`] for a malformed gear.
+    /// `GpuJoint::device_bodies` for a malformed gear.
     pub fn attach_joint_incidence(
         &mut self,
         bodies: usize,

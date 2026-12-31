@@ -21,7 +21,7 @@ pub(super) const EXISTING_PROBES: usize = 8;
 /// section holds one slot per probe of every discovered-pair slot.
 pub(super) const EXISTING_SLOTS_PER_PAIR: u32 = EXISTING_PROBES as u32;
 
-/// Failure returned by [`GpuPairDiscovery::discover`].
+/// Failure returned by `GpuPairDiscovery::discover`.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum GpuPairDiscoveryError {
     /// Device dispatch, buffer mapping or poll failed.
