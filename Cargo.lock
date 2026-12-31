@@ -106,7 +106,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -199,7 +199,7 @@ checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -437,7 +437,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -463,7 +463,7 @@ checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -1041,7 +1041,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -1229,7 +1229,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "percent-encoding",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1314,7 +1314,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subsecond",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tracing",
  "tungstenite 0.28.0",
 ]
@@ -1394,7 +1394,7 @@ dependencies = [
  "serde_json",
  "serde_qs",
  "serde_urlencoded",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio-util",
  "tracing",
  "tungstenite 0.27.0",
@@ -1429,7 +1429,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tracing",
 ]
@@ -1667,7 +1667,7 @@ checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -1745,7 +1745,7 @@ dependencies = [
  "ornis-input",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tiny_http",
  "tungstenite 0.30.0",
 ]
@@ -1756,7 +1756,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -1940,7 +1940,7 @@ checksum = "ea5190182e6915eb873ddbc16e23b711b6eb1f9c00a0d0a3a91b5f6228475225"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -2014,7 +2014,7 @@ checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -2249,7 +2249,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -2392,7 +2392,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "windows",
 ]
 
@@ -2444,7 +2444,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -2480,7 +2480,7 @@ dependencies = [
  "rustc_version",
  "serde",
  "serde_json",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -2937,7 +2937,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "windows-link 0.100.0",
 ]
 
@@ -2951,7 +2951,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "simd_cesu8",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -3411,7 +3411,7 @@ dependencies = [
  "petgraph",
  "rustc-hash 1.1.0",
  "spirv",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "unicode-ident",
 ]
 
@@ -3576,7 +3576,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -3977,9 +3977,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openh264"
-version = "0.9.10"
+version = "0.9.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a30840cd2b2cd6ae39af2544f66adf55357f68e0e4938a096fe0e9f8f412b59"
+checksum = "064e88fc6c8d222594c132d1634bd2b752cc2c0be9d395c319aaaa526fec688a"
 dependencies = [
  "openh264-sys2",
  "wide",
@@ -3987,9 +3987,9 @@ dependencies = [
 
 [[package]]
 name = "openh264-sys2"
-version = "0.9.10"
+version = "0.9.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8de206369120cab1be98e587adad1389e2ec00b63c62cdb3c13238000c1290a"
+checksum = "98c7fb8d2aa342c5ca41cea470a9c8bde6c4f98b2ae954c9b2d4ad98b6d17716"
 dependencies = [
  "cc",
  "nasm-rs",
@@ -4048,7 +4048,7 @@ dependencies = [
  "ornis-core",
  "ornis-gameplay",
  "ornis-render",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4070,7 +4070,7 @@ dependencies = [
  "ornis-render",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4090,7 +4090,7 @@ dependencies = [
  "rustix 1.1.7",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4104,7 +4104,7 @@ dependencies = [
  "ornis-core",
  "ornis-gameplay",
  "symphonia",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -4127,7 +4127,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4138,7 +4138,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4149,7 +4149,7 @@ dependencies = [
  "ornis-assets",
  "ornis-core",
  "serde",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4190,7 +4190,7 @@ dependencies = [
  "ornis-core",
  "ornis-texture",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4223,7 +4223,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "trybuild",
 ]
 
@@ -4450,7 +4450,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -4558,7 +4558,7 @@ dependencies = [
  "pollster",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "trybuild",
  "wgpu",
 ]
@@ -4573,7 +4573,7 @@ dependencies = [
  "quick-xml 0.43.0",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4582,7 +4582,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "manifold-rust",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4640,7 +4640,7 @@ dependencies = [
  "pollster",
  "rayon",
  "rustc-hash 2.1.5",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4653,7 +4653,7 @@ dependencies = [
  "ornis-gpu-abi",
  "ornis-physics-gpu-avbd",
  "rustc-hash 2.1.5",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -4668,7 +4668,7 @@ dependencies = [
  "ornis-macros",
  "ornis-wgpu-backend",
  "pollster",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4788,7 +4788,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4798,7 +4798,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "ornis-render-core",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4816,7 +4816,7 @@ dependencies = [
  "ornis-render-core",
  "ornis-render-shaders",
  "ornis-wasm2gpu-testkit",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4861,7 +4861,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4877,7 +4877,7 @@ dependencies = [
  "ornis-render-core",
  "ornis-wasm2gpu-testkit",
  "serde",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4889,7 +4889,7 @@ dependencies = [
  "mp4",
  "openh264",
  "ornis-render-core",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4935,7 +4935,7 @@ dependencies = [
  "ornis-core",
  "ornis-render-core",
  "ornis-texture",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4972,7 +4972,7 @@ dependencies = [
  "ornis-assets",
  "ornis-render-core",
  "ornis-texture",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -4999,7 +4999,7 @@ version = "0.1.0"
 dependencies = [
  "fixedbitset",
  "rayon",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -5022,7 +5022,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
  "winit",
  "wry",
@@ -5040,7 +5040,7 @@ dependencies = [
  "proptest",
  "ruzstd",
  "texture2ddecoder",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -5053,7 +5053,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -5124,7 +5124,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu",
 ]
 
@@ -5292,7 +5292,7 @@ checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -5453,7 +5453,7 @@ dependencies = [
  "proc-macro-error-attr3",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -5564,7 +5564,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "rustls",
  "socket2",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tokio",
  "tracing",
  "web-time",
@@ -5586,7 +5586,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "tinyvec",
  "tracing",
  "web-time",
@@ -5778,7 +5778,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -6001,9 +6001,9 @@ checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "ryu"
-version = "1.0.23"
+version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+checksum = "a0b8895c1ea5a2cc23198273983716ed391a85079b6e38dc29fcbe4a9e4afe94"
 
 [[package]]
 name = "same-file"
@@ -6098,7 +6098,7 @@ checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -6133,7 +6133,7 @@ checksum = "f3faaf9e727533a19351a43cc5a8de957372163c7d35cc48c90b75cdda13c352"
 dependencies = [
  "percent-encoding",
  "serde",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -6442,7 +6442,7 @@ dependencies = [
  "memmap2",
  "serde",
  "subsecond-types",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -6587,9 +6587,9 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "3.0.14"
+version = "3.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb102dd243519ded5f695c9d8e4dcf10756668fc35e65f6ed224d41b6f616c01"
+checksum = "6748d478e5cb88a3b8c8c10c8fc0923473780cb4dd5daab8a4218d868aa75347"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6613,7 +6613,7 @@ checksum = "901704edd0dfe137f1987838ee4f259e4e063c31371bdb423f7ae38ec6f77f02"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -6722,11 +6722,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.28"
+version = "2.0.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4dc5c747d4823c24c0773989248e657999da4f3e6eba09d54d797c5f3f74dced"
+checksum = "c1dfcc3ba68cfafb6c61ba4d65260ba1bc77fc3491e9f6f29de85a9f48131259"
 dependencies = [
- "thiserror-impl 2.0.28",
+ "thiserror-impl 2.0.29",
 ]
 
 [[package]]
@@ -6742,13 +6742,13 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.28"
+version = "2.0.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "285a655135c72c8fd80c76908cedb9aeff76faef0b3dc113efee16578a50aa0d"
+checksum = "eadf10195abdb4749cc4199321ffc9da4ec62c481aa6d067817aa9ae5b730a15"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "unicode-ident",
 ]
 
@@ -7009,7 +7009,7 @@ checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
@@ -7084,7 +7084,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1 0.10.7",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "utf-8",
 ]
 
@@ -7101,7 +7101,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1 0.10.7",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "utf-8",
 ]
 
@@ -7118,7 +7118,7 @@ dependencies = [
  "log",
  "rand 0.10.5",
  "sha1 0.11.0",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
 ]
 
 [[package]]
@@ -7342,7 +7342,7 @@ dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "wasm-bindgen-shared",
 ]
 
@@ -7636,7 +7636,7 @@ version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b3a07132775117d6065853d9d1178157b8c90e228de47129d6bce2c7edebedfb"
 dependencies = [
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "windows",
  "windows-core",
 ]
@@ -7695,7 +7695,7 @@ dependencies = [
  "rustc-hash 1.1.0",
  "scopeguard",
  "smallvec",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-linux-android-bsd",
@@ -7784,7 +7784,7 @@ dependencies = [
  "scopeguard",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
@@ -8279,7 +8279,7 @@ dependencies = [
  "sha2",
  "soup3",
  "tao-macros",
- "thiserror 2.0.28",
+ "thiserror 2.0.29",
  "url",
  "webkit2gtk",
  "webkit2gtk-sys",
@@ -8387,7 +8387,7 @@ checksum = "ec8ebde2db3681e8c9980cc27822030e68752690ddfa9473e739aeb4dbde6d71"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "synstructure",
 ]
 
@@ -8428,7 +8428,7 @@ checksum = "f75b4683f6c7f45248d4d64056a24298c6281e0993356d7d1b4a1a962ef10d4a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
  "synstructure",
 ]
 
@@ -8468,7 +8468,7 @@ checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.14",
+ "syn 3.0.15",
 ]
 
 [[package]]
