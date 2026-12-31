@@ -23,7 +23,7 @@ pub(crate) fn push_f32(out: &mut Vec<u32>, value: f32) {
     out.push(value.to_bits());
 }
 
-fn interp_tag<T>(interpolation: &Interpolation<T>) -> u32 {
+pub(crate) fn interp_tag<T>(interpolation: &Interpolation<T>) -> u32 {
     match interpolation {
         Interpolation::Linear => SAMPLE_INTERP_LINEAR,
         Interpolation::Step => SAMPLE_INTERP_STEP,
@@ -33,24 +33,14 @@ fn interp_tag<T>(interpolation: &Interpolation<T>) -> u32 {
 
 fn pack_vec3_keys(track: &KeyTrack<Vec3>, out: &mut Vec<u32>) -> (u32, u32) {
     let offset = (out.len() as u32) / SAMPLE_VEC3_KEY_WORDS;
-    let (ins, outs) = match &track.interpolation {
-        Interpolation::Cubic {
-            in_tangents,
-            out_tangents,
-        } => (Some(in_tangents.as_slice()), Some(out_tangents.as_slice())),
-        _ => (None, None),
-    };
+    let (ins, outs) = cubic_tangents(&track.interpolation);
     for (index, key) in track.keys.iter().enumerate() {
         push_f32(out, key.time);
         push_f32(out, key.value.x);
         push_f32(out, key.value.y);
         push_f32(out, key.value.z);
-        let incoming = ins
-            .and_then(|v| v.get(index).copied())
-            .unwrap_or(Vec3::ZERO);
-        let outgoing = outs
-            .and_then(|v| v.get(index).copied())
-            .unwrap_or(Vec3::ZERO);
+        let incoming = tangent_or_zero(ins, index, Vec3::ZERO);
+        let outgoing = tangent_or_zero(outs, index, Vec3::ZERO);
         push_f32(out, incoming.x);
         push_f32(out, incoming.y);
         push_f32(out, incoming.z);
@@ -66,21 +56,15 @@ fn pack_vec3_keys(track: &KeyTrack<Vec3>, out: &mut Vec<u32>) -> (u32, u32) {
 fn pack_quat_keys(track: &KeyTrack<Quat>, out: &mut Vec<u32>) -> (u32, u32) {
     let offset = (out.len() as u32) / SAMPLE_QUAT_KEY_WORDS;
     let zero = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
-    let (ins, outs) = match &track.interpolation {
-        Interpolation::Cubic {
-            in_tangents,
-            out_tangents,
-        } => (Some(in_tangents.as_slice()), Some(out_tangents.as_slice())),
-        _ => (None, None),
-    };
+    let (ins, outs) = cubic_tangents(&track.interpolation);
     for (index, key) in track.keys.iter().enumerate() {
         push_f32(out, key.time);
         push_f32(out, key.value.x);
         push_f32(out, key.value.y);
         push_f32(out, key.value.z);
         push_f32(out, key.value.w);
-        let incoming = ins.and_then(|v| v.get(index).copied()).unwrap_or(zero);
-        let outgoing = outs.and_then(|v| v.get(index).copied()).unwrap_or(zero);
+        let incoming = tangent_or_zero(ins, index, zero);
+        let outgoing = tangent_or_zero(outs, index, zero);
         push_f32(out, incoming.x);
         push_f32(out, incoming.y);
         push_f32(out, incoming.z);
@@ -94,6 +78,24 @@ fn pack_quat_keys(track: &KeyTrack<Quat>, out: &mut Vec<u32>) -> (u32, u32) {
         out.push(0);
     }
     (offset, track.keys.len() as u32)
+}
+
+/// Cubic tangents of the interpolation, or none for linear and step tracks.
+pub(crate) fn cubic_tangents<T>(interpolation: &Interpolation<T>) -> (Option<&[T]>, Option<&[T]>) {
+    match interpolation {
+        Interpolation::Cubic {
+            in_tangents,
+            out_tangents,
+        } => (Some(in_tangents), Some(out_tangents)),
+        Interpolation::Linear | Interpolation::Step => (None, None),
+    }
+}
+
+/// Tangent at the key index, or zero when the track has none, as the packed key stores it.
+pub(crate) fn tangent_or_zero<T: Copy>(tangents: Option<&[T]>, index: usize, zero: T) -> T {
+    tangents
+        .and_then(|values| values.get(index).copied())
+        .unwrap_or(zero)
 }
 
 /// Packs one [`SkelClip`] into `library` and returns its clip index.

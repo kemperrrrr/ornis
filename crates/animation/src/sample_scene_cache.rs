@@ -6,12 +6,14 @@
 
 use std::cell::RefCell;
 
+use glam::{Quat, Vec3};
 use ornis_core::{Entity, SmartStore};
 
 use crate::sample_pack::SampleScene;
+use crate::sample_tables::{cubic_tangents, interp_tag, tangent_or_zero};
 use crate::{
-    ClipId, SampleClipLibrary, SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer,
-    SkelTree, Skeleton, fade_progress, pack_sample_clip,
+    ClipId, SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree, Skeleton,
+    fade_progress,
 };
 
 /// Root-record word of the base player cursor.
@@ -204,27 +206,63 @@ impl CachedScene {
         record[ROOT_FADE_PROGRESS] = fade_progress(fade.duration, fade.elapsed).to_bits();
     }
 
-    // qual:allow(iosp) reason: "the stamp hashes the clip duration, every track's key counts, key values and tangents"
+    // qual:allow(iosp) reason: "the stamp hashes the clip duration and every track's interpolation, key times, key values and tangents in place"
     fn clip_stamp(clip: &SkelClip) -> u64 {
-        let mut library = SampleClipLibrary::default();
-        pack_sample_clip(clip, &mut library);
-        let mut hash = Self::hash_word(FNV_OFFSET, library.clips.len() as u32);
-        for &word in library
-            .clips
-            .iter()
-            .chain(&library.tracks)
-            .chain(&library.vec3_keys)
-            .chain(&library.quat_keys)
-        {
-            hash = Self::hash_word(hash, word);
+        let mix = |hash: u64, word: u32| (hash ^ u64::from(word)).wrapping_mul(FNV_PRIME);
+        let mut hash = mix(
+            mix(FNV_OFFSET, clip.duration.to_bits()),
+            clip.tracks.len() as u32,
+        );
+        for track in &clip.tracks {
+            hash = mix(hash, track.joint.as_u32());
+            for channel in [&track.translation, &track.scale] {
+                hash = mix(
+                    mix(hash, interp_tag(&channel.interpolation)),
+                    channel.keys.len() as u32,
+                );
+                let (ins, outs) = cubic_tangents(&channel.interpolation);
+                for (index, key) in channel.keys.iter().enumerate() {
+                    let value = key.value;
+                    for word in [key.time, value.x, value.y, value.z] {
+                        hash = mix(hash, word.to_bits());
+                    }
+                    for tangent in [
+                        tangent_or_zero(ins, index, Vec3::ZERO),
+                        tangent_or_zero(outs, index, Vec3::ZERO),
+                    ] {
+                        for word in [tangent.x, tangent.y, tangent.z] {
+                            hash = mix(hash, word.to_bits());
+                        }
+                    }
+                }
+            }
+            let rotation = &track.rotation;
+            hash = mix(
+                mix(hash, interp_tag(&rotation.interpolation)),
+                rotation.keys.len() as u32,
+            );
+            let (ins, outs) = cubic_tangents(&rotation.interpolation);
+            for (index, key) in rotation.keys.iter().enumerate() {
+                let value = key.value;
+                for word in [key.time, value.x, value.y, value.z, value.w] {
+                    hash = mix(hash, word.to_bits());
+                }
+                for tangent in [
+                    tangent_or_zero(ins, index, ZERO_QUAT),
+                    tangent_or_zero(outs, index, ZERO_QUAT),
+                ] {
+                    for word in [tangent.x, tangent.y, tangent.z, tangent.w] {
+                        hash = mix(hash, word.to_bits());
+                    }
+                }
+            }
         }
         hash
     }
-
-    fn hash_word(hash: u64, word: u32) -> u64 {
-        (hash ^ u64::from(word)).wrapping_mul(FNV_PRIME)
-    }
 }
+
+/// Quaternion packed for a missing cubic tangent, as the packed key stores it.
+const ZERO_QUAT: Quat = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
 
 /// FNV-1a 64-bit offset basis.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
