@@ -496,6 +496,12 @@ pub struct Renderer3D {
     skinned_pipeline: wgpu::RenderPipeline,
     /// Motion-vector variant of the skinned g-buffer pipeline.
     skinned_motion_pipeline: wgpu::RenderPipeline,
+    /// Skinned g-buffer pipeline over the two-group layout (skinned,
+    /// then the g-buffer's indices) for the meshlet entry draws (see
+    /// the `meshlet_draw::entry` module).
+    skinned_indirect_pipeline: wgpu::RenderPipeline,
+    /// Motion-vector variant of the skinned indirect pipeline.
+    skinned_indirect_motion_pipeline: wgpu::RenderPipeline,
     /// Bind-group layout of the skinned passes (see
     /// [`GBUFFER_SKINNED_RESOURCES`]: camera, per-objects, materials plus
     /// current/previous palettes at bindings 3 and 4).
@@ -1706,6 +1712,10 @@ mod meshlet_dag_posed_gpu;
 #[cfg(test)]
 #[path = "../meshlet_dag_animated_gpu.rs"]
 mod meshlet_dag_animated_gpu;
+
+#[cfg(test)]
+#[path = "../meshlet_dag_entry_gpu.rs"]
+mod meshlet_dag_entry_gpu;
 
 #[cfg(test)]
 #[path = "../mannequin_dag_gpu.rs"]

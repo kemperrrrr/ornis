@@ -89,9 +89,10 @@ impl Renderer3D {
         queue: &wgpu::Queue,
         view_proj: glam::Mat4,
         (record_count, ranges): (usize, impl Into<crate::gpu_culling::LevelRanges>),
+        mesh: &crate::mesh::Mesh,
     ) -> bool {
         self.stage_batch_inputs(view_proj, record_count);
-        self.prepare_indirect_batch(device, queue, ranges);
+        self.prepare_indirect_batch(device, queue, ranges, mesh);
         self.indirect_batch_ready()
     }
 

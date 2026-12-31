@@ -22,11 +22,13 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use super::lists::ListLimits;
 use super::{ListGroupKey, MeshletCull, WORD_BYTES};
 use crate::meshlet_cull::{MESHLET_DRAW_WORDS, MeshletGeometry};
 
 /// What one frame draws its kept meshlets with, self-contained so the
 /// draw does not depend on the culling's or the geometry's later state.
+// qual:allow(srp, god_struct) reason: "the entry per-object copy rides with the draws it binds in group 0; its accessor pair beside the draw is the whole second cluster"
 pub(crate) struct MeshletDraws {
     /// The list groups (see [`MeshletCull::draws`]): one over every list
     /// for [`Self::at_once`], else one per meshlet the lists have room for,
@@ -40,6 +42,9 @@ pub(crate) struct MeshletDraws {
     indices: wgpu::Buffer,
     /// The draw records the frame's culling counted into.
     records: wgpu::Buffer,
+    /// The entry per-object copy the skinned indirect draws bind
+    /// (custom entries only; `None` on the shared paths).
+    per_object: Option<wgpu::Buffer>,
 }
 
 impl MeshletCull {
@@ -79,7 +84,20 @@ impl MeshletCull {
             groups,
             indices: geometry.indices.clone(),
             records: self.draw.clone(),
+            per_object: None,
         }
+    }
+
+    /// Forces per-meshlet draws ([`MeshletDraws::draw`] per meshlet
+    /// over its own list, `instance_index` from `0`): the list limits
+    /// as of a device without the multi-draw features (their real
+    /// alignment, no packed stride), so a vertex stage indexing
+    /// per-object records by `instance_index` reads the template's
+    /// instance (the entry draws of `meshlet_draw::entry`). The
+    /// cached list groups are dropped; call before the first stage.
+    pub(crate) fn force_each_draws(&mut self, device: &wgpu::Device) {
+        self.list_limits = ListLimits::of(&device.limits(), wgpu::Features::empty());
+        self.list_groups = None;
     }
 
     /// Forgets the template last copied into the draw buffer, so the
@@ -136,6 +154,18 @@ impl MeshletCull {
 }
 
 impl MeshletDraws {
+    /// Sets the entry per-object copy the skinned indirect draws bind
+    /// at group 0 (the custom-entry record's one-record buffer).
+    pub(crate) fn with_per_object(mut self, per_object: wgpu::Buffer) -> Self {
+        self.per_object = Some(per_object);
+        self
+    }
+
+    /// The entry per-object copy, when the draws carry one.
+    pub(crate) fn per_object(&self) -> Option<&wgpu::Buffer> {
+        self.per_object.as_ref()
+    }
+
     /// Draws the kept meshlets: the meshlet-ordered indices as the index
     /// buffer, then one multi-draw over every list, or per drawn meshlet
     /// its list group and its `draw_indexed_indirect`. The indirect

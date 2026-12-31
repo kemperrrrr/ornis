@@ -473,7 +473,7 @@ fn submit_stages_spheres_only_for_indirect() {
     // the dispatch into its own encoder instead), then read back.
     let sphere_mesh = create_sphere(&device, 1.0, 24, 16);
     fs.renderer
-        .prepare_indirect_batch(&device, &queue, sphere_mesh.num_indices);
+        .prepare_indirect_batch(&device, &queue, sphere_mesh.num_indices, &sphere_mesh);
     assert!(fs.renderer.indirect_batch_ready());
     {
         let culler = super::read_lock(&fs.renderer.culler);
@@ -517,7 +517,7 @@ fn armed_with_custom_matches_direct_and_indirect() {
     let staged = instances.len() as u32;
     renderer.set_indirect_draw(true);
     renderer.stage_batch_inputs(view_proj, instances.len());
-    renderer.prepare_indirect_batch(&device, &queue, mesh.num_indices);
+    renderer.prepare_indirect_batch(&device, &queue, mesh.num_indices, &mesh);
     assert!(renderer.indirect_batch_ready());
     let routed = offscreen_frame(&device, &queue, &renderer, |encoder, g| {
         renderer.render_gbuffer_with_custom(&device, encoder, g, &mesh, staged, &[]);

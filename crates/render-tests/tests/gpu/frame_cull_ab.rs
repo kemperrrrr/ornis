@@ -118,14 +118,18 @@
 //! drawn at their source mesh (`off`) and at their per-entity LOD (`lod`).
 //!
 //! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `occluded`, `dense`, `dag`,
-//! `dag_large`, `dag_fine`, `custom`, a comma list) runs those scenes only.
+//! `dag_large`, `dag_fine`, `custom`, `entry`, a comma list) runs those scenes only.
 
 #[path = "frame_cull_ab/arms.rs"]
 mod arms;
+#[path = "frame_cull_ab/bench.rs"]
+mod bench;
 #[path = "frame_cull_ab/custom.rs"]
 mod custom;
 #[path = "frame_cull_ab/dag.rs"]
 mod dag;
+#[path = "frame_cull_ab/entry.rs"]
+mod entry;
 #[path = "frame_cull_ab/ratios.rs"]
 mod ratios;
 #[path = "frame_cull_ab/report.rs"]
@@ -138,6 +142,7 @@ mod stamps;
 use std::time::{Duration, Instant};
 
 use arms::{ARMS, Arm, BENCH_LOD, BVH, round_order, runs};
+use bench::bench_headless;
 use glam::{Mat4, Vec3};
 use ornis_assets::cluster_dag::ClusterDag;
 use ornis_assets::meshlets::MeshletSet;
@@ -281,7 +286,8 @@ impl Bench {
         // Every level: the GPU compaction splits by them under the `lod`
         // arms' selection (one region otherwise).
         let indirect = (self.instances.len(), LevelRanges::of(&self.mesh));
-        let armed = renderer.profile_prepare_indirect(device, queue, self.view_proj, indirect);
+        let armed =
+            renderer.profile_prepare_indirect(device, queue, self.view_proj, indirect, &self.mesh);
         let mut gbuffer = device.create_command_encoder(&Default::default());
         let targets = renderer.profile_gbuffer_targets();
         timed_passes(stamps, &mut gbuffer, 0, |encoder| {
@@ -647,13 +653,7 @@ fn frame_ab_reports_every_culling_mode() {
 #[test]
 #[ignore = "frame A/B on a GPU; run with --release --features test-util --ignored --nocapture"]
 fn frame_ab_reports_the_custom_mesh_lod() {
-    let filter = std::env::var(SCENES_ENV).unwrap_or_default();
-    if !filter.is_empty() && !filter.split(',').any(|name| name == "custom") {
-        println!("frame ab custom: skipped by {SCENES_ENV}={filter}");
-        return;
-    }
-    let Some((device, queue)) = ornis_render::try_profile_headless_device() else {
-        println!("SKIP frame ab custom: no wgpu adapter");
+    let Some((device, queue)) = bench_headless("custom") else {
         return;
     };
     custom::run_custom(device, queue);

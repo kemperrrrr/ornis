@@ -79,7 +79,12 @@ pub(super) fn stage_joint(
         }
         if !matches!(mode, JointMode::Source) {
             renderer.stage_batch_inputs(vp, 1);
-            renderer.prepare_indirect_batch(device, queue, LevelRanges::of(&meshes[index]));
+            renderer.prepare_indirect_batch(
+                device,
+                queue,
+                LevelRanges::of(&meshes[index]),
+                &meshes[index],
+            );
             assert!(
                 renderer.indirect_batch_ready(),
                 "part {index}: indirect fallback"

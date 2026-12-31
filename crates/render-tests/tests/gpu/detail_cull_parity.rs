@@ -189,6 +189,7 @@ fn gpu_parity_detail_compaction_renders_the_scene_without_the_far_and_tiny_spher
         &queue,
         common::cull_scene::camera_vp(),
         indirect,
+        &mesh,
     );
     assert!(armed, "the compaction is armed");
     let pixels = render_batch(&device, &queue, &renderer, (&instances, &mesh, &lights()));
