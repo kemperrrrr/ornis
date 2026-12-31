@@ -2400,6 +2400,13 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
     check_shader_artifact(
         stages,
+        Some("ornis-gpu-volume-probe"),
+        Some("cs_main_texture_3d_store"),
+        "crates/render-shaders/src/texture_3d_store_generated.wgsl",
+        "cargo xtask build-shaders --check (3D storage-texture probe WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
         Some("ornis-gpu-gbuffer"),
         Some("all"),
         "crates/render-shaders/src/gbuffer_generated.wgsl",

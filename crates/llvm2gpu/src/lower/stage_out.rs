@@ -49,6 +49,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if let Some(import) = io_import(callee) {
             return self.stage_store(out, import, args);
         }
+        if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_STORE_3D_F32X4 {
+            return self.texture_store_volume(out, args);
+        }
         if symbol::imported(callee) == "storage_write_u32x4" {
             return self.storage_write_vec4(out, args);
         }

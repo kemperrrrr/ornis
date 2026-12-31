@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=921) reason: "one shim per ornis_gpu import, grouped by the operation they lower to"
+// qual:allow(srp, file_length=954) reason: "one shim per ornis_gpu import, grouped by the operation they lower to"
 //! The `ornis_gpu` imports the SDK methods lower to.
 //!
 //! This is the SDK's only `unsafe` module, mirroring `ornis-gpu-abi`'s rule that
@@ -235,6 +235,18 @@ unsafe extern "C" {
     ) -> f32;
     #[link_name = "texture_load_3d_f32x4"]
     fn texture_load_3d_f32x4(group: u32, binding: u32, x: u32, y: u32, z: u32, lane: u32) -> f32;
+    #[link_name = "texture_store_3d_f32x4"]
+    fn texture_store_3d_f32x4(
+        group: u32,
+        binding: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    );
     #[link_name = "texture_width_3d_f32x4"]
     fn texture_width_3d_f32x4(group: u32, binding: u32) -> i32;
     #[link_name = "texture_height_3d_f32x4"]
@@ -900,6 +912,24 @@ pub(crate) fn texture_load_volume(
     lane: u32,
 ) -> f32 {
     call!(texture_load_3d_f32x4(group, binding, x, y, z, lane))
+}
+
+/// Write one RGBA texel of a write-only 3D storage texture.
+// qual:allow(srp, max_parameters=9) reason: "one operand per import argument: binding, coordinate, and RGBA lanes"
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn texture_store_volume(
+    group: u32,
+    binding: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    call!(texture_store_3d_f32x4(group, binding, x, y, z, r, g, b, a))
 }
 
 /// Width (x) of a 3D texture.

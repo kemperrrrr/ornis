@@ -52,6 +52,7 @@ mod skinning_bench;
 mod skinning_parity;
 mod sky_environment;
 mod texture_3d_pixel;
+mod texture_3d_store;
 mod textured_frame_pixel;
 mod triangle_cull_parity;
 mod unlit_sprite;

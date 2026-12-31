@@ -363,6 +363,7 @@ mod stage_out;
 mod storage;
 mod texture;
 mod texture_ops;
+mod texture_store;
 mod uniform_fields;
 mod uniforms;
 mod word_ops;

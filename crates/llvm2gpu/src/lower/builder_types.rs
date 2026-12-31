@@ -8,7 +8,7 @@ use super::VEC4_LANES;
 use super::WORD_2;
 use super::WORD_3;
 use super::WORD_BYTES;
-use super::builders::Builders;
+use super::builders::{Builders, ResourceClass};
 use super::emit::scalar;
 use super::helpers::missing_struct;
 use crate::error::TranslateError;
@@ -20,9 +20,10 @@ impl Builders {
         group: u32,
         binding: u32,
         len: u32,
-    ) -> naga::Handle<naga::GlobalVariable> {
+    ) -> Result<naga::Handle<naga::GlobalVariable>, TranslateError> {
+        self.claim_binding(group, binding, ResourceClass::Uniform)?;
         if let Some(handle) = self.uniform_cache.get(&(group, binding)) {
-            return *handle;
+            return Ok(*handle);
         }
         let scalar_ty = scalar(&mut self.module, naga::ScalarKind::Float);
         let lane_ty = self.module.types.insert(
@@ -100,7 +101,7 @@ impl Builders {
             naga::Span::default(),
         );
         self.uniform_cache.insert((group, binding), handle);
-        handle
+        Ok(handle)
     }
 
     /// Uniform struct `SID` at `(group, binding)`, laid out with
@@ -112,6 +113,7 @@ impl Builders {
         binding: u32,
         sid: u32,
     ) -> Result<naga::Handle<naga::GlobalVariable>, TranslateError> {
+        self.claim_binding(group, binding, ResourceClass::Uniform)?;
         if let Some(handle) = self.uniform_struct_cache.get(&(group, binding, sid)) {
             return Ok(*handle);
         }
