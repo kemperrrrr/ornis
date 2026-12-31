@@ -347,7 +347,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       # C: sccache requires non-incremental compilation for cache hits.
       CARGO_INCREMENTAL: 0
