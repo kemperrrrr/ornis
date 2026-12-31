@@ -32,6 +32,16 @@ Run `53034726980` (frame-ab jobs 164219468165 and 164219467753), commit
 `43603bad`, both jobs green. The arms' invariants are asserted in
 `assert_entry` (`crates/render-tests/tests/gpu/frame_cull_ab/entry.rs`).
 
+A second run of the same code (run `53037346369`'s frame-ab jobs, commit
+`405df64b`) puts the same shape at a larger magnitude: macOS `whole` 9.985 /
+`cull` 220.769 / `meshlet` 288.465 ms → culling 210.8 ms (76 % of the extra),
+draws 67.7 ms (1.25 µs each); llvmpipe `whole` 309.896 / `cull` 378.884 /
+`meshlet` 188.841 ms → culling 69.0 ms, the meshlet arm still 121 ms ahead.
+The **shares** agree between the runs (78/22 and 76/24) while the absolute
+values move by up to ~1.5×, so what is stable here is the proportion, not the
+milliseconds — this runner is noisy, and the numbers above are quoted per run
+with their ids rather than as "the" cost of the arm.
+
 Derived, macOS:
 
 * **the per-entry culling** — `cull − whole` = **143.3 ms**, 0.56 ms per
