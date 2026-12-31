@@ -140,8 +140,8 @@ towards their parent surface (a much larger change; Nanite's answer).
   modelled.
 * The research probes (`cluster-dag-pose-selection.md`,
   `cluster-dag-conservative-followup.md`, `cluster-dag-animated-quality.md`,
-  in `ornis-app`) are CPU experiments with fixture poses: they are not gates
-  of the production path and do not certify it.
+  in `docs/quality/`) are CPU experiments with fixture poses: they are not
+  gates of the production path and do not certify it.
 
 ## What a "complete" animated DAG-LOD would need, as a checklist
 

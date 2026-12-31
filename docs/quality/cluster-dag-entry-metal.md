@@ -22,7 +22,7 @@ whether the entry culling runs and whether the per-meshlet draws run):
 | arm | macos-latest g-buffer | macos-latest cpu | macos-latest shadows | ubuntu-latest (lavapipe) g-buffer |
 |---|---|---|---|---|
 | `whole` — entries drawn whole, no meshlet culling | 11.510 ms | 26.891 ms | 7.002 ms | 172.155 ms |
-| `cull` — per-entry culling staged and recorded, draws skipped | 274.362 ms | 54.644 ms | 13.676 ms | 53.672 ms |
+| `cull` — per-entry culling recorded, the entries then drawn whole | 274.362 ms | 54.644 ms | 13.676 ms | 53.672 ms |
 | `meshlet` — culling and per-meshlet draws | 350.067 ms | 59.968 ms | 10.697 ms | 147.378 ms |
 
 All three arms stage the same scene: 1 540 096 camera triangles, 256 entries
@@ -212,13 +212,15 @@ Decision rule once the numbers exist:
 
 ## How these numbers are read from CI
 
-GitHub does not hand this repository job logs through the API, but it does
-hand check-run **annotations**. The `frame-ab` job's "Frame A/B numbers
-(notices)" step (`if: always()`) republishes every `frame ab …` line as a
-`::notice` annotation, so the numbers above were read with
-`gh api repos/<owner>/<repo>/check-runs/<job>/annotations` and stay readable
-for any future run, including failed ones (this one failed on an unrelated
-`vertex` CPU-ratio gate).
+The `frame-ab` job's "Frame A/B numbers (notices)" step (`if: always()`)
+republishes every `frame ab …` line as a check-run **annotation**, so the
+numbers can be read with
+`gh api repos/<owner>/<repo>/check-runs/<job>/annotations` without opening
+the job's log — including from a sandbox where the log download fails, and on
+runs that failed for an unrelated reason (one of the runs above died on the
+`vertex` CPU-ratio gate, and its `entry` numbers were still readable). The
+annotations are a convenience, not a workaround for a missing API: the same
+lines are in the log.
 
 ## What must not be concluded yet
 

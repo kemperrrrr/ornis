@@ -13,7 +13,10 @@ impl Renderer3D {
     /// `per_objects` the entry's one-record copy (the template's
     /// `instance_index` 0 reads it), the meshlet draws indexing
     /// into the entry's list slice. A draws value without the copy
-    /// (never recorded here) draws nothing.
+    /// (never recorded here) draws nothing. The caller decides whether
+    /// the frame draws the meshlets at all: with them switched off (a
+    /// frame A/B arm) it records the culling here and draws the entry
+    /// whole instead.
     pub(crate) fn draw_entry_meshlets(
         &self,
         device: &wgpu::Device,
@@ -23,9 +26,6 @@ impl Renderer3D {
         draws: &MeshletDraws,
         motion: bool,
     ) {
-        if self.meshlet_state().entry.draws_off {
-            return;
-        }
         let palette = read_lock(&self.palette_buffer);
         let previous_palette = read_lock(&self.previous_palette_buffer);
         let material = read_lock(&self.material_buffer);
@@ -82,24 +82,26 @@ impl Renderer3D {
         self.meshlet_state().entry.posed_uploads
     }
 
-    /// Entry meshlets the last g-buffer record drew, over all entries
-    /// (the per-meshlet draws it walked; `0` while the culling is off):
-    /// the denominator of the frame A/B's per-draw cost.
+    /// Entry meshlets the last g-buffer record listed, over all entries:
+    /// the per-meshlet draws the frame's `meshlet` arm issues, and the
+    /// number a `cull` arm (which lists the same meshlets and draws none
+    /// of them) still reports (`0` while the culling is off). The
+    /// denominator of the frame A/B's per-draw cost.
     // qual:api — the frame A/B (a separate crate root) reads it; hidden test-util surface like `entry_meshlet_draws_recorded`.
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
-    pub fn entry_meshlets_drawn(&self) -> u32 {
-        self.meshlet_state().entry.drawn
+    pub fn entry_meshlets_listed(&self) -> u32 {
+        self.meshlet_state().entry.listed
     }
 
-    /// Whether the g-buffer pass draws the recorded entry meshlets.
+    /// Whether the g-buffer pass draws the entries' recorded meshlets.
     /// [`false`] still stages and records the culling (its compute
-    /// passes, the per-object copies, the list groups) and skips the
-    /// draws, so a frame's cost splits into "culling" and "draws": the
-    /// frame A/B's arm for the per-meshlet draw overhead on a backend
-    /// where one indirect draw per meshlet may be the whole bill.
-    /// Default on; a measurement aid, never a shipping mode — with it off
-    /// the entries draw no geometry at all.
+    /// passes, the per-object copies, the list groups) and draws each
+    /// entry **whole** instead of through its meshlets, so a frame's cost
+    /// splits into "the culling" and "the per-meshlet draws" over the same
+    /// geometry: the frame A/B's arm for the draw-side overhead on a
+    /// backend where one indirect draw per meshlet may be the whole bill.
+    /// Default on; a measurement aid, never a shipping mode.
     // qual:api — public bench seam; the frame A/B (a separate crate root) switches it.
     #[doc(hidden)]
     pub fn set_entry_meshlet_draws(&self, enabled: bool) {

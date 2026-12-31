@@ -5,25 +5,27 @@
 //! `stage_entry_candidates`, and the g-buffer with the recorded entry
 //! meshlets). Three arms interleave: `whole` (the meshlet culling off:
 //! every entry drawn whole), `cull` (the culling on: every entry staged
-//! and recorded through its clusters, the draws skipped) and `meshlet`
-//! (the culling on and drawn: the back-facing and off-screen clusters
-//! dropped and the DAG cut drawn). The palettes are static identities,
+//! and recorded through its clusters, then drawn whole — the culling's
+//! cost without the per-meshlet draws) and `meshlet` (the culling on and
+//! drawn: the back-facing and off-screen clusters dropped and the DAG cut
+//! drawn). The three rasterize the same geometry, so the differences are
+//! the culling's and the per-meshlet draws'. The palettes are static identities,
 //! so the staging refresh poses each shared DAG once and the arms
 //! measure the draw, not the deformation. The `triangles` lines give the
 //! drawn level-0 triangles and the entry culls recorded by the block's
-//! last frame; the `meshlets` lines give the entry meshlets drawn — the
-//! per-meshlet draws the arm issued, so `(meshlet − cull) / meshlets` is
-//! one draw's cost on the runner.
+//! last frame; the `meshlets` lines give the entry meshlets listed — the
+//! per-meshlet draws the `meshlet` arm issues, so `(meshlet − cull) /
+//! meshlets` is one draw's cost on the runner.
 //!
-//! Measured on the CI runners with the three arms (medians; the table is
-//! `docs/quality/cluster-dag-entry-metal.md`): on ubuntu/lavapipe the
-//! meshlet arm beats the whole one (gbuffer 147.4 ms vs 172.2 ms) with
-//! the culling alone at 53.7 ms; on macos-latest (Apple Paravirtual
-//! Metal) the whole arm wins (11.5 ms vs 350.1 ms), but the split says
-//! the per-meshlet draws cost 75.7 ms of it (`meshlet − cull`: ≈1.4 µs
-//! per draw, 54 016 draws) while the 256 per-entry culls cost 262.9 ms
-//! (`cull − whole`). The scene only reports; the custom-entry meshlet
-//! draw stays opt-in and off by default.
+//! Measured on the CI runners with the three arms (medians; the runs and
+//! their spread are in `docs/quality/cluster-dag-entry-metal.md`): on
+//! macos-latest (Apple Paravirtual Metal) the culling costs several times
+//! the per-meshlet draws (`cull − whole` 137–335 ms against `meshlet −
+//! cull` 55–76 ms over 54 016 draws, order 1 µs per draw), so 256
+//! per-entry culls — not the draw count — are that path's bill; on
+//! ubuntu/lavapipe the same arm's draws cost more per meshlet than on
+//! Metal. The scene only reports; the custom-entry meshlet draw stays
+//! opt-in and off by default.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -46,14 +48,15 @@ use super::{BLOCK_FRAMES, ROUNDS, WARM_FRAMES};
 const ENTRY_COUNT: usize = 256;
 /// Sectors and stacks of the entry sphere (radius 1, scaled to the
 /// grid's 0.5 by each instance): the posed gates' tessellation, whose
-/// DAG holds ~140 clusters per entry.
+/// DAG holds ~210 clusters per entry (the scene reports the exact count).
 const ENTRY_TESSELLATION: (u32, u32) = (64, 48);
 /// Camera far plane (m): past the farthest grid corner.
 const ENTRY_FAR: f32 = 400.0;
 /// The arms: name, whether the meshlet culling is on, and whether the
 /// g-buffer draws the kept meshlets. The `cull` arm stages and records the
-/// culling and skips the draws, so `meshlet − cull` is the per-meshlet
-/// draws' cost alone and `cull − whole` the culling's.
+/// culling, then draws each entry whole — the same geometry the other arms
+/// rasterize — so `meshlet − cull` is the per-meshlet draws' cost alone and
+/// `cull − whole` the culling's.
 const ENTRY_ARMS: [(&str, bool, bool); 3] = [
     ("whole", false, true),
     ("cull", true, false),
@@ -68,11 +71,11 @@ struct EntryBench {
     entries: Vec<CustomMeshEntry>,
     view_proj: glam::Mat4,
     stamps: Option<Stamps>,
-    /// Triangles, recorded entry culls and drawn entry meshlets of the
+    /// Triangles, recorded entry culls and listed entry meshlets of the
     /// latest frame.
     triangles: usize,
     recorded: u32,
-    drawn: u32,
+    listed: u32,
 }
 
 /// The scene's entries and their shared cluster DAG: one GPU-skinned
@@ -163,7 +166,7 @@ impl EntryBench {
             view_proj,
             triangles: 0,
             recorded: 0,
-            drawn: 0,
+            listed: 0,
         }
     }
 
@@ -201,7 +204,7 @@ impl EntryBench {
             .map(|entry| entry.color_level().triangles() as usize)
             .sum();
         self.recorded = renderer.entry_meshlet_draws_recorded();
-        self.drawn = renderer.entry_meshlets_drawn();
+        self.listed = renderer.entry_meshlets_listed();
         sample
     }
 
@@ -232,26 +235,26 @@ pub(super) fn run_entry(device: wgpu::Device, queue: wgpu::Queue) {
                 false => ENTRY_ARMS.len() - 1 - slot,
             };
             bench.block(ENTRY_ARMS[index], &mut series[index]);
-            last[index] = (bench.triangles, bench.recorded, bench.drawn);
+            last[index] = (bench.triangles, bench.recorded, bench.listed);
         }
     }
     for (&(name, ..), series) in ENTRY_ARMS.iter().zip(&series) {
         assert!(series.occlusion.is_none());
         println!("{}", report("entry", name, series));
     }
-    for (&(name, ..), (triangles, recorded, drawn)) in ENTRY_ARMS.iter().zip(last) {
+    for (&(name, ..), (triangles, recorded, listed)) in ENTRY_ARMS.iter().zip(last) {
         println!("frame ab entry {name} triangles: camera {triangles} recorded {recorded}");
-        println!("frame ab entry {name} meshlets: drawn {drawn}");
+        println!("frame ab entry {name} meshlets: listed {listed}");
     }
     assert_entry(last);
 }
 
 /// Panics unless only the meshlet arms record an entry per entry, both
-/// cull the same entry meshlets, the whole arm draws none, and every arm
-/// stages the same level-0 triangles.
+/// list the same entry meshlets, the whole arm lists none, and every arm
+/// stages the same level-0 triangles (the `cull` arm's are drawn whole).
 fn assert_entry([whole, cull, meshlet]: [(usize, u32, u32); ENTRY_ARMS.len()]) {
     assert_eq!(whole.1, 0, "the whole draw records no entry meshlets");
-    assert_eq!(whole.2, 0, "the whole draw draws no entry meshlets");
+    assert_eq!(whole.2, 0, "the whole arm lists no entry meshlets");
     assert_eq!(
         cull.1, ENTRY_COUNT as u32,
         "the cull arm recorded every entry"
@@ -260,14 +263,14 @@ fn assert_entry([whole, cull, meshlet]: [(usize, u32, u32); ENTRY_ARMS.len()]) {
         meshlet.1, ENTRY_COUNT as u32,
         "the meshlet arm recorded every entry"
     );
-    assert!(cull.2 > 0, "the cull arm culls entry meshlets");
+    assert!(cull.2 > 0, "the cull arm lists entry meshlets");
     assert_eq!(
         cull.2, meshlet.2,
-        "both meshlet arms cull the same meshlets"
+        "both meshlet arms list the same meshlets"
     );
     assert!(
         whole.0 == cull.0 && whole.0 == meshlet.0,
-        "the arms draw one scene"
+        "the arms stage one scene"
     );
     assert!(whole.0 > 0, "the entries draw triangles");
 }
