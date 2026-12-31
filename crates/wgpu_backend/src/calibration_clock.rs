@@ -7,6 +7,12 @@
 //! origin is fine; the reduced resolution of the browser timer is handled by
 //! repeating short timed passes.
 
+/// Nanoseconds in one second.
+const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+/// Nanoseconds in one millisecond, for the browser clock.
+#[cfg(target_arch = "wasm32")]
+const NANOS_PER_MILLI: f64 = 1_000_000.0;
+
 /// Monotonic timestamp.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stamp {
@@ -35,7 +41,7 @@ impl Stamp {
     pub(crate) fn elapsed_ns(self) -> f64 {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.instant.elapsed().as_secs_f64() * 1_000_000_000.0
+            self.instant.elapsed().as_secs_f64() * NANOS_PER_SECOND
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -50,7 +56,7 @@ impl Stamp {
             self.instant
                 .saturating_duration_since(earlier.instant)
                 .as_secs_f64()
-                * 1_000_000_000.0
+                * NANOS_PER_SECOND
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -64,7 +70,7 @@ fn wasm_now_ns() -> f64 {
     web_sys::window()
         .and_then(|window| window.performance())
         .map_or_else(
-            || js_sys::Date::now() * 1_000_000.0,
-            |performance| performance.now() * 1_000_000.0,
+            || js_sys::Date::now() * NANOS_PER_MILLI,
+            |performance| performance.now() * NANOS_PER_MILLI,
         )
 }

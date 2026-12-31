@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=372) reason: "one profiler_config cache: atomic JSON read-modify-write, locking, legacy AutoProfiler interop and typed entries share one file format"
 //! Persistent calibration entries in the user's profiler configuration.
 //!
 //! Additional entries live under the calibrations field of
@@ -432,6 +433,7 @@ impl CalibrationCache {
     }
 
     /// Remove the entry for an exact key.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn invalidate(&self, key: &CalibrationKey) -> Result<(), String> {
         self.update(|all| {
             remove_matching(all, |entry| &entry.key == key);

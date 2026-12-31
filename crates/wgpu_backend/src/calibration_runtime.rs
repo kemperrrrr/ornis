@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=409) reason: "one calibration runtime: manager facade, background job execution, stepped job state machine and cache fallback share the generation and window invariants"
 use super::BTreeMap;
 use super::cache::CalibrationCache;
 use super::load::{PlatformLoad, SharedLoadSource, SystemLoadSource};
@@ -67,6 +68,7 @@ pub enum CalibrationStatus {
 
 impl CalibrationStatus {
     /// Whether the attempt finished without a ready calibration.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn is_deferred(&self) -> bool {
         matches!(self, Self::Deferred(_))
     }
@@ -270,6 +272,7 @@ impl CalibrationHandle {
     }
 
     /// Whether this calibration attempt has finished.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn is_finished(&self) -> bool {
         self.shared.completed.get().is_some()
     }
@@ -333,6 +336,7 @@ struct ManagerInner {
 
 /// Process-wide or isolated registry of background calibrations.
 #[derive(Clone, Debug)]
+// qual:allow(srp, max_independent_clusters=4) reason: "manager facade: window control, load gate configuration, registration and status queries share one Arc<ManagerInner>"
 pub struct CalibrationManager {
     inner: Arc<ManagerInner>,
 }
@@ -358,6 +362,7 @@ impl CalibrationManager {
 
     /// Register a subsystem benchmark. No measurement starts until the
     /// subsystem requests a calibration in an allowed window.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn register(
         &self,
         benchmark: Arc<dyn CalibrationBenchmark>,
@@ -394,18 +399,21 @@ impl CalibrationManager {
     }
 
     /// Whether a calibration window is open.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn calibration_allowed(&self) -> bool {
         self.inner.schedule.is_allowed()
     }
 
     /// Current calibration window number. It changes whenever the host
     /// opens a window, so a deferred calibration is retried once per window.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn calibration_window(&self) -> u64 {
         self.inner.schedule.window()
     }
 
     /// Set the maximum foreign CPU load fraction allowed for automatic
     /// calibration. Values are clamped to `0.0..=1.0`.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn set_load_threshold(&self, threshold: f64) {
         let threshold = if threshold.is_finite() {
             threshold.clamp(0.0, 1.0)
@@ -420,6 +428,7 @@ impl CalibrationManager {
     }
 
     /// Configured maximum foreign CPU load fraction.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn load_threshold(&self) -> f64 {
         self.inner
             .load
@@ -429,6 +438,7 @@ impl CalibrationManager {
     }
 
     /// Replace the system load probe, for example in tests or tools.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn set_load_source(&self, source: Arc<dyn SystemLoadSource>) {
         self.inner
             .load
@@ -448,6 +458,7 @@ impl CalibrationManager {
 
     /// Number of calibration jobs waiting for explicit
     /// [`Self::step_calibration`] calls.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn pending_steps(&self) -> usize {
         stepped::pending(self)
     }
@@ -599,29 +610,21 @@ impl CalibratedSubsystem {
     /// in the background when a calibration window is open. Outside a window
     /// the request is deferred and the previous result stays active.
     pub fn recalibrate(&self, threads: usize) -> CalibrationHandle {
-        let threads = threads.max(1);
-        let handle = if self.manager.inner.schedule.is_allowed() {
-            let handle = self.start(threads, true, false);
-            self.generation.fetch_add(1, Ordering::Release);
-            handle
-        } else {
-            let handle = CalibrationHandle::new(self.manager.inner.schedule.window());
-            handle.finish(CalibrationStatus::Deferred(DeferredReason::OutsideWindow));
-            handle
-        };
-        self.local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(threads, handle.clone());
-        handle
+        self.force_recalibration(threads, false)
     }
 
     /// Measure again even if the machine is busy; the result is marked as
     /// forced in its metadata. Still requires an open calibration window.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn recalibrate_forced(&self, threads: usize) -> CalibrationHandle {
+        self.force_recalibration(threads, true)
+    }
+
+    /// Restart the background calibration, discarding the in-memory result.
+    fn force_recalibration(&self, threads: usize, forced: bool) -> CalibrationHandle {
         let threads = threads.max(1);
         let handle = if self.manager.inner.schedule.is_allowed() {
-            let handle = self.start(threads, true, true);
+            let handle = self.start(threads, true, forced);
             self.generation.fetch_add(1, Ordering::Release);
             handle
         } else {
@@ -641,6 +644,7 @@ impl CalibratedSubsystem {
     /// thread. Used by hosts without threads (WebAssembly); returns a handle
     /// that stays pending until the host drives it. Outside a calibration
     /// window the request is deferred.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn request_stepped(&self, threads: usize) -> CalibrationHandle {
         let threads = threads.max(1);
         let handle = if self.manager.inner.schedule.is_allowed() {
@@ -663,11 +667,13 @@ impl CalibratedSubsystem {
     }
 
     /// Whether the manager currently allows calibration measurements.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn calibration_allowed(&self) -> bool {
         self.manager.inner.schedule.is_allowed()
     }
 
     /// Current calibration window number of the manager.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn calibration_window(&self) -> u64 {
         self.manager.inner.schedule.window()
     }

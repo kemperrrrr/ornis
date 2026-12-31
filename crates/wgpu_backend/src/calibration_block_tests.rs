@@ -1,21 +1,5 @@
+use super::super::test_rng::Rng;
 use super::*;
-
-struct Rng(u64);
-
-impl Rng {
-    fn uniform(&mut self) -> f64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
-    }
-
-    fn normal(&mut self) -> f64 {
-        let a = self.uniform();
-        let b = self.uniform();
-        (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()
-    }
-}
 
 struct Synthetic {
     cpu: f64,

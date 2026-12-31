@@ -6,14 +6,21 @@
 //! (for example during a loading screen) and yields to its event loop between
 //! steps. On WebAssembly this replaces the background thread.
 
+use super::fallback;
 use super::measure::{
     BLOCK_PASSES, BLOCK_WARMUP, CONFIRMATION_ITERATIONS, ITERATION_STEP, MAX_TIMED_ITERATIONS,
     TIMED_ITERATIONS,
 };
-use super::*;
+use super::{
+    Arc, BTreeMap, CalibrationAdapter, CalibrationKey, CalibrationManager, CalibrationMetadata,
+    CalibrationSample, ClassCalibration, Schedule, with_pass_context,
+};
 use crate::calibration::clock::Stamp;
 use crate::calibration::stats;
-use crate::calibration::{CalibrationKernel, CalibrationSpread, CalibrationWork};
+use crate::calibration::{
+    Calibration, CalibrationBenchmark, CalibrationHandle, CalibrationKernel, CalibrationSpread,
+    CalibrationStatus, CalibrationWork, DeferredReason,
+};
 use std::cell::RefCell;
 
 /// Shortest timed pass used before repeating a series to beat timer
@@ -21,6 +28,8 @@ use std::cell::RefCell;
 const MIN_TIMER_SAMPLE_NS: f64 = 100_000.0;
 /// Largest series repetition used when the timer resolution is coarse.
 const MAX_REPEAT: usize = 64;
+/// Series total above which the repetition factor is halved again.
+const REPEAT_OVERSHOOT: f64 = 8.0;
 
 /// Outcome of one explicit calibration step.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,7 +161,9 @@ impl SteppedMeasure {
                 work: CalibrationWork::default(),
             });
         }
-        let mut block = self.active.take().expect("active block");
+        let Some(mut block) = self.active.take() else {
+            return MeasureStep::Failed("stepped calibration lost its active block".to_owned());
+        };
         let warmup = block.warmup_left > 0;
         let path = usize::from(block.gpu);
         let repeats = if warmup { 1 } else { self.repeat[path] };
@@ -209,7 +220,8 @@ impl SteppedMeasure {
             self.active = Some(block);
             return MeasureStep::Pending;
         }
-        if allow_repeat && elapsed > MIN_TIMER_SAMPLE_NS * 8.0 && self.repeat[path] > 1 {
+        if allow_repeat && elapsed > MIN_TIMER_SAMPLE_NS * REPEAT_OVERSHOOT && self.repeat[path] > 1
+        {
             self.repeat[path] /= 2;
         }
         block.times[block.timed_index] = elapsed;
@@ -494,7 +506,6 @@ impl SteppedJob {
 /// Only available on WebAssembly: native builds use the background worker
 /// started by [`CalibratedSubsystem::request`].
 #[cfg(target_arch = "wasm32")]
-// qual:allow(test_quality, untested) reason: "browser event-loop driver; stepping and cache logic are host-tested, yielding needs a browser timer"
 pub async fn drive_stepped_calibration(manager: &CalibrationManager) -> Option<CalibrationStatus> {
     use wasm_bindgen_futures::JsFuture;
     let mut last = None;

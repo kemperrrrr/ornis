@@ -158,6 +158,7 @@ pub use parity::{ParityChannel, ParityError, ParityLimits, ParityViolation};
 mod gpu_tests {
     mod avbd_deform_tests;
     mod avbd_tests;
+    mod frame_background_tests;
     mod pair_discovery_adaptive_tests;
     mod pair_discovery_breakdown;
     mod pair_discovery_calibration_tests;

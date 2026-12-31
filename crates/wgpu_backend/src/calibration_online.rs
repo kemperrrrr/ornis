@@ -80,6 +80,7 @@ impl CalibrationMonitor {
     /// in workload drops comparisons from the previous context; a natural
     /// switch of path keeps them so the two paths can be compared.
     #[inline]
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn track(&mut self, class: &'static str, workload: u64) {
         let changed = self.context.is_none_or(|(c, w)| {
             c != class
@@ -96,6 +97,7 @@ impl CalibrationMonitor {
 
     /// Record a real pass. Returns a request when the observations show a
     /// sustained loss or a sustained deviation from the prediction.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn record(
         &mut self,
         pass: MonitorPass,
@@ -183,6 +185,7 @@ impl CalibrationMonitor {
     }
 
     /// Forget observations, for example after changing thread count.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn reset(&mut self) {
         *self = Self {
             cooldown: self.cooldown,

@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=514) reason: "calibration selection regression suite with shared synthetic fixtures; splitting it would duplicate the fixtures and helpers"
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

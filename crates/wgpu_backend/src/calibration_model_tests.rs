@@ -1,25 +1,10 @@
 //! Tests of the linear time model T(N) = a + bN and model-based selection.
 
+use super::test_rng::Rng;
 use super::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct Rng(u64);
-
-impl Rng {
-    fn uniform(&mut self) -> f64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
-    }
-
-    /// Uniform relative noise in `-fraction..=fraction`.
-    fn noise(&mut self, fraction: f64) -> f64 {
-        1.0 + (self.uniform() * 2.0 - 1.0) * fraction
-    }
-}
 
 fn sample(workload: u64, cpu_ns: f64, gpu_ns: f64) -> CalibrationSample {
     CalibrationSample {
@@ -145,13 +130,59 @@ fn no_crossover_keeps_cpu() {
     }
 }
 
+/// Fit a linear class and return it with its crossover band.
+fn class_with_band(
+    sizes: &[u64],
+    cpu: impl Fn(u64) -> f64,
+    gpu: impl Fn(u64) -> f64,
+) -> (ClassCalibration, CalibrationBand) {
+    let class = linear_class(sizes, cpu, gpu);
+    let band = class.band.expect("band");
+    (class, band)
+}
+
+/// Select at `workload` and require the expected choice.
+fn expect(
+    selector: &mut CalibratedSelector,
+    cal: &Calibration,
+    workload: u64,
+    choice: CalibratedChoice,
+) {
+    assert_eq!(
+        select(selector, cal, workload),
+        choice,
+        "workload {workload}"
+    );
+}
+
+/// Oscillate 1000 steps inside the band and count path switches.
+fn oscillate(
+    selector: &mut CalibratedSelector,
+    cal: &Calibration,
+    inside: &[u64],
+    expected: CalibratedChoice,
+) -> usize {
+    let mut switches = 0;
+    let mut previous = selector.on_gpu();
+    for step in 0..1_000 {
+        let workload = inside[step % inside.len()];
+        let choice = select(selector, cal, workload);
+        assert_eq!(choice, expected, "step {step}");
+        if selector.on_gpu() != previous {
+            switches += 1;
+        }
+        previous = selector.on_gpu();
+    }
+    switches
+}
+
 #[test]
 fn crossover_boundary_and_five_percent_tie() {
     // CPU(N) = 1000 + N, GPU(N) = 1500 + 0.5N.
     // GPU is faster by more than 5% from 1223, CPU by more than 5% below 819.
     let sizes = [256u64, 512, 1_000, 2_048, 4_096];
-    let class = linear_class(&sizes, |n| 1_000.0 + n as f64, |n| 1_500.0 + 0.5 * n as f64);
-    let band = class.band.expect("crossover");
+    let (class, band) =
+        class_with_band(&sizes, |n| 1_000.0 + n as f64, |n| 1_500.0 + 0.5 * n as f64);
     assert_eq!(
         band,
         CalibrationBand {
@@ -161,27 +192,15 @@ fn crossover_boundary_and_five_percent_tie() {
     );
     let cal = calibration_with(class);
     let mut selector = CalibratedSelector::default();
-    assert_eq!(select(&mut selector, &cal, 818), CalibratedChoice::SmallCpu);
-    assert_eq!(
-        select(&mut selector, &cal, 819),
-        CalibratedChoice::HysteresisCpu
-    );
+    expect(&mut selector, &cal, 818, CalibratedChoice::SmallCpu);
+    expect(&mut selector, &cal, 819, CalibratedChoice::HysteresisCpu);
     // At 1222 GPU is faster by exactly 5% within noise: CPU is kept.
-    assert_eq!(
-        select(&mut selector, &cal, 1_222),
-        CalibratedChoice::HysteresisCpu
-    );
-    assert_eq!(select(&mut selector, &cal, 1_223), CalibratedChoice::Gpu);
+    expect(&mut selector, &cal, 1_222, CalibratedChoice::HysteresisCpu);
+    expect(&mut selector, &cal, 1_223, CalibratedChoice::Gpu);
     // Once on GPU, the lower threshold keeps it inside the hysteresis band.
-    assert_eq!(
-        select(&mut selector, &cal, 1_222),
-        CalibratedChoice::HysteresisGpu
-    );
-    assert_eq!(
-        select(&mut selector, &cal, 819),
-        CalibratedChoice::HysteresisGpu
-    );
-    assert_eq!(select(&mut selector, &cal, 818), CalibratedChoice::SmallCpu);
+    expect(&mut selector, &cal, 1_222, CalibratedChoice::HysteresisGpu);
+    expect(&mut selector, &cal, 819, CalibratedChoice::HysteresisGpu);
+    expect(&mut selector, &cal, 818, CalibratedChoice::SmallCpu);
 
     // GPU already faster at the smallest measured workload: band starts at min.
     let fast = linear_class(&sizes, |n| 1_000.0 + n as f64, |n| 100.0 + 0.5 * n as f64);
@@ -293,12 +312,11 @@ fn degenerate_and_invalid_data_keeps_cpu() {
 #[test]
 fn thousand_hysteresis_oscillations_do_not_switch() {
     let sizes = [1_000u64, 2_000, 4_000, 8_000, 16_000];
-    let class = linear_class(
+    let (class, band) = class_with_band(
         &sizes,
         |n| 1_000.0 + n as f64,
         |n| 2_000.0 + 0.25 * n as f64,
     );
-    let band = class.band.expect("band");
     let cal = calibration_with(class);
     let inside = [
         band.to_cpu,
@@ -308,38 +326,25 @@ fn thousand_hysteresis_oscillations_do_not_switch() {
 
     // Starting on CPU: 1000 oscillations inside the band never switch to GPU.
     let mut selector = CalibratedSelector::default();
-    let mut switches = 0;
-    let mut previous = selector.on_gpu();
-    for step in 0..1_000 {
-        let workload = inside[step % inside.len()];
-        let choice = select(&mut selector, &cal, workload);
-        assert!(!choice.is_gpu(), "step {step}: {choice:?}");
-        if selector.on_gpu() != previous {
-            switches += 1;
-        }
-        previous = selector.on_gpu();
-    }
+    let switches = oscillate(
+        &mut selector,
+        &cal,
+        &inside,
+        CalibratedChoice::HysteresisCpu,
+    );
     assert_eq!(switches, 0);
     assert!(!selector.on_gpu());
 
     // Starting on GPU: switching to GPU at the upper threshold, then 1000
     // oscillations inside the band keep GPU.
     let mut selector = CalibratedSelector::default();
-    assert_eq!(
-        select(&mut selector, &cal, band.to_gpu),
-        CalibratedChoice::Gpu
+    expect(&mut selector, &cal, band.to_gpu, CalibratedChoice::Gpu);
+    let switches = oscillate(
+        &mut selector,
+        &cal,
+        &inside,
+        CalibratedChoice::HysteresisGpu,
     );
-    let mut switches = 0;
-    let mut previous = selector.on_gpu();
-    for step in 0..1_000 {
-        let workload = inside[step % inside.len()];
-        let choice = select(&mut selector, &cal, workload);
-        assert_eq!(choice, CalibratedChoice::HysteresisGpu, "step {step}");
-        if selector.on_gpu() != previous {
-            switches += 1;
-        }
-        previous = selector.on_gpu();
-    }
     assert_eq!(switches, 0);
     assert!(selector.on_gpu());
 }

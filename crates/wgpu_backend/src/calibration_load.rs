@@ -9,7 +9,19 @@ use super::clock::Stamp;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Nanoseconds in one second.
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+/// Shortest baseline window that yields a meaningful own-CPU fraction.
+const MIN_OWN_WINDOW_SECONDS: f64 = 0.05;
+/// Tick window of one instantaneous system-busy sample.
+#[cfg(any(target_os = "linux", windows))]
+const SAMPLE_WINDOW: Duration = Duration::from_millis(50);
+/// CPU counter fields read from `/proc/stat` (`user` through `steal`).
+#[cfg(target_os = "linux")]
+const PROC_STAT_FIELDS: usize = 8;
+/// Bit position of the high word of a Windows `FILETIME`.
+#[cfg(windows)]
+const FILETIME_HIGH_SHIFT: u32 = 32;
 
 /// Source of system load measurements.
 pub trait SystemLoadSource: Send + Sync {
@@ -82,7 +94,7 @@ impl SystemLoadSource for PlatformLoad {
         } else {
             (after.saturating_sub(before).as_secs_f64(), elapsed)
         };
-        let own_fraction = if window > 0.05 {
+        let own_fraction = if window > MIN_OWN_WINDOW_SECONDS {
             own / window / self.cpus
         } else {
             0.0
@@ -109,13 +121,68 @@ impl SystemLoadSource for UnknownLoad {
     }
 }
 
+/// Busy fraction from two consecutive `(total, idle)` tick counters.
+#[cfg(any(target_os = "linux", windows))]
+fn busy_fraction(first: (u64, u64), second: (u64, u64)) -> Option<f64> {
+    let total = second.0.checked_sub(first.0)?;
+    let idle = second.1.checked_sub(first.1)?;
+    if total == 0 {
+        return Some(0.0);
+    }
+    let busy = total.saturating_sub(idle);
+    Some((busy as f64 / total as f64).clamp(0.0, 1.0))
+}
+
+/// Take two counters [`SAMPLE_WINDOW`] apart and return their busy fraction.
+#[cfg(any(target_os = "linux", windows))]
+fn sampled_busy_fraction(sample: impl Fn() -> Option<(u64, u64)>) -> Option<f64> {
+    let first = sample()?;
+    std::thread::sleep(SAMPLE_WINDOW);
+    let second = sample()?;
+    busy_fraction(first, second)
+}
+
 fn own_cpu_time() -> Duration {
-    platform::own_cpu_time().unwrap_or(Duration::ZERO)
+    platform_own_cpu_time().unwrap_or(Duration::ZERO)
+}
+
+#[cfg(unix)]
+fn platform_own_cpu_time() -> Option<Duration> {
+    unix_own_cpu_time()
+}
+
+#[cfg(windows)]
+fn platform_own_cpu_time() -> Option<Duration> {
+    platform::own_cpu_time()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn platform_own_cpu_time() -> Option<Duration> {
+    None
+}
+
+/// Process CPU time from `getrusage(RUSAGE_SELF)`.
+#[cfg(unix)]
+// qual:allow(unsafe) - getrusage(RUSAGE_SELF) writes into the zeroed rusage struct
+fn unix_own_cpu_time() -> Option<Duration> {
+    // SAFETY: `getrusage` with RUSAGE_SELF writes into the zeroed struct.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
+            return None;
+        }
+        let user = Duration::from_secs(usage.ru_utime.tv_sec.max(0) as u64)
+            + Duration::from_micros(usage.ru_utime.tv_usec.max(0) as u64);
+        let system = Duration::from_secs(usage.ru_stime.tv_sec.max(0) as u64)
+            + Duration::from_micros(usage.ru_stime.tv_usec.max(0) as u64);
+        Some(user + system)
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod platform {
     use super::Duration;
+    use super::PROC_STAT_FIELDS;
 
     pub(super) const NAME: &str = "linux-procstat";
     pub(super) const WINDOW: Duration = Duration::from_millis(200);
@@ -123,17 +190,7 @@ mod platform {
 
     /// System busy fraction over a short `/proc/stat` interval.
     pub(super) fn system_busy_fraction() -> Option<f64> {
-        const SAMPLE: Duration = Duration::from_millis(50);
-        let first = read_cpu()?;
-        std::thread::sleep(SAMPLE);
-        let second = read_cpu()?;
-        let total = second.0.checked_sub(first.0)?;
-        let idle = second.1.checked_sub(first.1)?;
-        if total == 0 {
-            return Some(0.0);
-        }
-        let busy = total.saturating_sub(idle);
-        Some((busy as f64 / total as f64).clamp(0.0, 1.0))
+        super::sampled_busy_fraction(read_cpu)
     }
 
     fn read_cpu() -> Option<(u64, u64)> {
@@ -143,25 +200,13 @@ mod platform {
         if fields.next()? != "cpu" {
             return None;
         }
-        let mut values = [0u64; 8];
+        let mut values = [0u64; PROC_STAT_FIELDS];
         for value in &mut values {
             *value = fields.next()?.parse().ok()?;
         }
         let idle = values[3].saturating_add(values[4]);
         let total: u64 = values.iter().sum();
         Some((total, idle))
-    }
-
-    pub(super) fn own_cpu_time() -> Option<Duration> {
-        let text = std::fs::read_to_string("/proc/self/stat").ok()?;
-        let end = text.rfind(')')?;
-        let rest: Vec<&str> = text[end + 1..].split_whitespace().collect();
-        // Fields after comm: state is field 3, so utime (14) is index 11 and
-        // stime (15) is index 12.
-        let utime: u64 = rest.get(11)?.parse().ok()?;
-        let stime: u64 = rest.get(12)?.parse().ok()?;
-        let ticks = 100.0;
-        Some(Duration::from_secs_f64((utime + stime) as f64 / ticks))
     }
 }
 
@@ -186,21 +231,6 @@ mod platform {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         Some((load / cpus).clamp(0.0, 1.0))
     }
-
-    pub(super) fn own_cpu_time() -> Option<Duration> {
-        // SAFETY: `getrusage` with RUSAGE_SELF writes into the zeroed struct.
-        unsafe {
-            let mut usage: libc::rusage = std::mem::zeroed();
-            if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
-                return None;
-            }
-            let user = Duration::from_secs(usage.ru_utime.tv_sec.max(0) as u64)
-                + Duration::from_micros(usage.ru_utime.tv_usec.max(0) as u64);
-            let system = Duration::from_secs(usage.ru_stime.tv_sec.max(0) as u64)
-                + Duration::from_micros(usage.ru_stime.tv_usec.max(0) as u64);
-            Some(user + system)
-        }
-    }
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
@@ -211,6 +241,8 @@ mod platform {
     pub(super) const WINDOW: Duration = Duration::from_secs(60);
     pub(super) const AVERAGED: bool = true;
 
+    /// One-minute load average divided by the number of logical CPUs.
+    // qual:allow(unsafe) - getloadavg writes at most one value into the array
     pub(super) fn system_busy_fraction() -> Option<f64> {
         // SAFETY: `getloadavg` writes at most three values into the array.
         unsafe {
@@ -222,26 +254,11 @@ mod platform {
             Some((load[0] / cpus).clamp(0.0, 1.0))
         }
     }
-
-    pub(super) fn own_cpu_time() -> Option<Duration> {
-        // SAFETY: `getrusage` with RUSAGE_SELF writes into the zeroed struct.
-        unsafe {
-            let mut usage: libc::rusage = std::mem::zeroed();
-            if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
-                return None;
-            }
-            let user = Duration::from_secs(usage.ru_utime.tv_sec.max(0) as u64)
-                + Duration::from_micros(usage.ru_utime.tv_usec.max(0) as u64);
-            let system = Duration::from_secs(usage.ru_stime.tv_sec.max(0) as u64)
-                + Duration::from_micros(usage.ru_stime.tv_usec.max(0) as u64);
-            Some(user + system)
-        }
-    }
 }
 
 #[cfg(windows)]
 mod platform {
-    use super::Duration;
+    use super::{Duration, FILETIME_HIGH_SHIFT};
 
     pub(super) const NAME: &str = "windows-system-times";
     pub(super) const WINDOW: Duration = Duration::from_millis(200);
@@ -256,7 +273,7 @@ mod platform {
 
     impl FileTime {
         fn ticks(self) -> u64 {
-            (u64::from(self.high) << 32) | u64::from(self.low)
+            (u64::from(self.high) << FILETIME_HIGH_SHIFT) | u64::from(self.low)
         }
     }
 
@@ -273,6 +290,8 @@ mod platform {
         fn GetCurrentProcess() -> *mut core::ffi::c_void;
     }
 
+    /// Kernel plus user ticks and idle ticks since boot.
+    // qual:allow(unsafe) - GetSystemTimes writes three FILETIME out-pointers
     fn system_times() -> Option<(u64, u64)> {
         let (mut idle, mut kernel, mut user) = (
             FileTime::default(),
@@ -285,18 +304,10 @@ mod platform {
     }
 
     pub(super) fn system_busy_fraction() -> Option<f64> {
-        const SAMPLE: Duration = Duration::from_millis(50);
-        let first = system_times()?;
-        std::thread::sleep(SAMPLE);
-        let second = system_times()?;
-        let total = second.0.checked_sub(first.0)?;
-        let idle = second.1.checked_sub(first.1)?;
-        if total == 0 {
-            return Some(0.0);
-        }
-        Some((total.saturating_sub(idle) as f64 / total as f64).clamp(0.0, 1.0))
+        super::sampled_busy_fraction(system_times)
     }
 
+    // qual:allow(unsafe) - GetProcessTimes fills four FILETIME out-pointers
     pub(super) fn own_cpu_time() -> Option<Duration> {
         let (mut creation, mut exit, mut kernel, mut user) = (
             FileTime::default(),
@@ -327,10 +338,6 @@ mod platform {
     pub(super) const AVERAGED: bool = false;
 
     pub(super) fn system_busy_fraction() -> Option<f64> {
-        None
-    }
-
-    pub(super) fn own_cpu_time() -> Option<Duration> {
         None
     }
 }

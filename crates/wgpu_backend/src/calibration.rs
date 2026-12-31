@@ -111,6 +111,9 @@ pub use load::{PlatformLoad, SystemLoadSource, UnknownLoad};
 pub use online::{CalibrationMonitor, MonitorEvent, MonitorPass};
 pub use select::*;
 #[cfg(test)]
+#[path = "calibration_frame_tests.rs"]
+mod frame_tests;
+#[cfg(test)]
 #[path = "calibration_load_tests.rs"]
 mod load_tests;
 #[cfg(test)]
@@ -119,6 +122,12 @@ mod model_tests;
 #[cfg(test)]
 #[path = "calibration_stepped_tests.rs"]
 mod stepped_tests;
+#[cfg(test)]
+#[path = "calibration_synthetic.rs"]
+mod synthetic;
+#[cfg(test)]
+#[path = "calibration_test_rng.rs"]
+mod test_rng;
 #[cfg(test)]
 #[path = "calibration_tests.rs"]
 mod tests;
@@ -162,6 +171,7 @@ pub enum AdapterDeviceType {
 
 impl AdapterDeviceType {
     /// Map the type reported by wgpu.
+    // qual:allow(dry, boilerplate) reason: "one-to-one mapping of wgpu::DeviceType variants; a lookup table would be less clear"
     pub fn from_wgpu(kind: wgpu::DeviceType) -> Self {
         match kind {
             wgpu::DeviceType::DiscreteGpu => Self::DiscreteGpu,
@@ -173,6 +183,7 @@ impl AdapterDeviceType {
     }
 
     /// Stable string value stored in the cache key.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
@@ -252,6 +263,7 @@ impl CalibrationAdapter {
     }
 
     /// Best-effort memory relation derived from the adapter type.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn memory_kind(&self) -> AdapterMemory {
         match self.device_type {
             AdapterDeviceType::IntegratedGpu | AdapterDeviceType::Cpu => AdapterMemory::Shared,
@@ -492,6 +504,22 @@ const TIE_MARGIN: f64 = 0.05;
 const MAX_LINEAR_FIT_ERROR: f64 = 0.15;
 /// Fewer valid points cannot produce a reliable linear model.
 const MODEL_MIN_POINTS: usize = 3;
+/// Determinant guard of the weighted normal equations, relative to the
+/// matrix scale; below it the slope is not identifiable and only the
+/// intercept is fitted.
+const DETERMINANT_EPSILON: f64 = 1e-12;
+/// Iteration cap of the Huber reweighting loop.
+const HUBER_ITERATIONS: usize = 12;
+/// Scale factor converting the median absolute residual to a normal-
+/// consistent standard deviation estimate.
+const MAD_SCALE: f64 = 1.4826;
+/// Lower bound of the residual scale so a perfect fit does not collapse the
+/// Huber cutoff to zero.
+const MIN_RESIDUAL_SCALE: f64 = 1e-4;
+/// Huber cutoff in units of the residual scale.
+const HUBER_CUTOFF: f64 = 1.5;
+/// Weight change below which the Huber loop counts as converged.
+const WEIGHT_EPSILON: f64 = 1e-6;
 
 fn median_of(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
@@ -499,7 +527,7 @@ fn median_of(values: &[f64]) -> f64 {
     match sorted.len() {
         0 => 0.0,
         n if n % 2 == 1 => sorted[n / 2],
-        n => 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]),
+        n => (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0,
     }
 }
 
@@ -517,7 +545,7 @@ fn weighted_fit(points: &[(f64, f64)], huber: &[f64]) -> Option<(f64, f64)> {
         return None;
     }
     let det = s * sxx - sx * sx;
-    let (mut a, mut b) = if det.abs() > 1e-12 * s * sxx {
+    let (mut a, mut b) = if det.abs() > DETERMINANT_EPSILON * s * sxx {
         ((sy * sxx - sx * sxy) / det, (s * sxy - sx * sy) / det)
     } else {
         (sy / s, 0.0)
@@ -590,7 +618,7 @@ impl TimeModel {
         }
         let mut huber = vec![1.0_f64; points.len()];
         let (mut a, mut b) = (0.0, 0.0);
-        for iteration in 0..12 {
+        for iteration in 0..HUBER_ITERATIONS {
             let (next_a, next_b) = weighted_fit(&points, &huber)?;
             a = next_a;
             b = next_b;
@@ -598,8 +626,8 @@ impl TimeModel {
                 .iter()
                 .map(|(x, y)| ((a + b * x - y) / y.max(1.0)).abs())
                 .collect();
-            let scale = (1.4826 * median_of(&residuals)).max(1e-4);
-            let cutoff = 1.5 * scale;
+            let scale = (MAD_SCALE * median_of(&residuals)).max(MIN_RESIDUAL_SCALE);
+            let cutoff = HUBER_CUTOFF * scale;
             let mut changed = false;
             for (weight, residual) in huber.iter_mut().zip(&residuals) {
                 let next = if *residual <= cutoff {
@@ -607,7 +635,7 @@ impl TimeModel {
                 } else {
                     cutoff / residual.max(f64::MIN_POSITIVE)
                 };
-                if (next - *weight).abs() > 1e-6 {
+                if (next - *weight).abs() > WEIGHT_EPSILON {
                     changed = true;
                 }
                 *weight = next;
@@ -853,6 +881,7 @@ impl ClassCalibration {
     }
 
     /// Time model of one path, if it was fitted.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn model(&self, on_gpu: bool) -> Option<&TimeModel> {
         if on_gpu {
             self.gpu_model.as_ref()

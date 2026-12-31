@@ -1,5 +1,6 @@
 //! Tests of the explicit calibration window, cancellation and deferred writes.
 
+use super::test_rng::Rng;
 use super::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -225,22 +226,6 @@ fn closing_window_waits_for_running_pass_and_discards_partial_calibration() {
         !temp.0.exists(),
         "partial calibration must not be stored in the cache"
     );
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn uniform(&mut self) -> f64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        ((self.0 >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
-    }
-    fn normal(&mut self) -> f64 {
-        let a = self.uniform();
-        let b = self.uniform();
-        (-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()
-    }
 }
 
 struct NoisyKernel {

@@ -23,12 +23,14 @@ pub(super) const SPARSE_MIXED: &str = "sparse_mixed";
 /// 2048 so both paths have enough points for a linear time model T(N) = a + bN.
 const SIZES: &[usize] = &[256, 1_000, 2_048, 4_096, 10_648];
 const PAIRS_PER_BODY_CAPACITY: usize = 10;
+/// Exponent of the cubic lattice: `side^3` bodies.
+const LATTICE_DIMENSIONS: u32 = 3;
 
 /// Smallest cubic grid side that holds `size` bodies, preserving the density
 /// of the dense classes for any size.
 fn side_for(size: usize) -> usize {
     let mut side = 1usize;
-    while (side as u128).pow(3) < size as u128 {
+    while (side as u128).pow(LATTICE_DIMENSIONS) < size as u128 {
         side += 1;
     }
     side

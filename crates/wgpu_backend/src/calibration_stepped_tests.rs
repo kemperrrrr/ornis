@@ -366,14 +366,14 @@ fn stepped_calibration_defers_under_load_and_records_low_load() {
     assert_eq!(calibration.metadata.load_threshold, DEFAULT_LOAD_THRESHOLD);
 }
 
-#[test]
-fn stepped_calibration_discards_result_when_load_rises_between_sizes() {
+/// A load rise during measurement discards the result and leaves no cache.
+fn assert_load_rise_discards(sizes: &'static [usize], loads: &[Option<f64>]) {
     let temp = TempCache::new();
     let runs = Arc::new(AtomicUsize::new(0));
     let manager = test_manager(temp.cache());
-    manager.set_load_source(ScriptedLoad::scripted([Some(0.1), Some(0.8)]));
+    manager.set_load_source(ScriptedLoad::scripted(loads.iter().copied()));
     let mut benchmark = CountingBenchmark::new(runs.clone());
-    benchmark.sizes = &[100, 200];
+    benchmark.sizes = sizes;
     let sub = manager.register(Arc::new(benchmark), CalibrationAdapter::default());
     manager.allow_calibration();
     let _handle = sub.request_stepped(1);
@@ -389,25 +389,13 @@ fn stepped_calibration_discards_result_when_load_rises_between_sizes() {
 }
 
 #[test]
+fn stepped_calibration_discards_result_when_load_rises_between_sizes() {
+    assert_load_rise_discards(&[100, 200], &[Some(0.1), Some(0.8)]);
+}
+
+#[test]
 fn stepped_calibration_discards_result_when_load_rises_after_measuring() {
-    let temp = TempCache::new();
-    let runs = Arc::new(AtomicUsize::new(0));
-    let manager = test_manager(temp.cache());
-    manager.set_load_source(ScriptedLoad::scripted([Some(0.1), Some(0.1), Some(0.8)]));
-    let mut benchmark = CountingBenchmark::new(runs.clone());
-    benchmark.sizes = &[100];
-    let sub = manager.register(Arc::new(benchmark), CalibrationAdapter::default());
-    manager.allow_calibration();
-    let _handle = sub.request_stepped(1);
-    assert_eq!(
-        finished(&manager, 10_000),
-        CalibrationStatus::Deferred(DeferredReason::LoadDuringMeasurement {
-            busy_fraction: 0.8,
-            threshold: DEFAULT_LOAD_THRESHOLD,
-        })
-    );
-    assert!(runs.load(Ordering::SeqCst) > 0);
-    assert!(!temp.0.exists());
+    assert_load_rise_discards(&[100], &[Some(0.1), Some(0.1), Some(0.8)]);
 }
 
 #[test]

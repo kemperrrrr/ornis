@@ -135,6 +135,7 @@ pub struct CalibratedSelector {
 
 impl CalibratedSelector {
     /// Forget previous decisions and hysteresis.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn reset(&mut self) {
         self.on_gpu = false;
         self.deferred = false;
@@ -154,6 +155,7 @@ impl CalibratedSelector {
     }
 
     /// Select a path. Changing the thread count resets hysteresis.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn choose(&mut self, selection: Selection<'_>, threads: usize) -> CalibratedChoice {
         if self.threads != threads {
             self.on_gpu = false;
