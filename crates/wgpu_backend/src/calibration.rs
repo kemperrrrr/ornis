@@ -1,6 +1,6 @@
 //! Device-specific calibration shared by all subsystems.
 //!
-//! A subsystem registers a [CalibrationBenchmark] that runs its real CPU and
+//! A subsystem registers a [`CalibrationBenchmark`](crate::calibration::CalibrationBenchmark) that runs its real CPU and
 //! GPU work. The result is stored per subsystem, adapter, CPU, rayon thread
 //! count and subsystem calibration version in the user's profiler_config.json,
 //! next to the legacy [crate::AutoProfiler] data.
