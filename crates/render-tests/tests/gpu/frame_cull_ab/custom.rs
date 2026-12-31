@@ -34,10 +34,11 @@ use ornis_render::{
 };
 
 use super::arms::BENCH_LOD;
-use super::report::{Sample, Series, Writes, report};
-use super::scene::{EYE, grid, lit_renderer};
-use super::stamps::{Stamps, timed_passes};
-use super::{BLOCK_FRAMES, ROUNDS, WARM_FRAMES, submit_and_wait};
+use super::bench::timed_sample;
+use super::report::{Sample, Series, report};
+use super::scene::{grid, lit_renderer};
+use super::stamps::Stamps;
+use super::{BLOCK_FRAMES, ROUNDS, WARM_FRAMES};
 
 /// Custom entities of the scene.
 const CUSTOM_COUNT: usize = 1024;
@@ -161,41 +162,20 @@ impl CustomBench {
         let mut staged = renderer.stage_custom_meshes(device, queue, &self.entries);
         renderer.select_custom_lods(&self.view_proj, &mut staged);
         let upload = clock.elapsed();
-        renderer.set_camera(queue, &self.view_proj.to_cols_array_2d(), EYE);
         let customs = custom_draw_items(&staged, 0);
-        let mut gbuffer = device.create_command_encoder(&Default::default());
-        let targets = renderer.profile_gbuffer_targets();
-        timed_passes(stamps, &mut gbuffer, 0, |encoder| {
-            renderer.render_custom_prepasses(device, encoder, &customs);
-            renderer.render_gbuffer_with_custom(
-                device,
-                encoder,
-                &targets,
-                &self.batch,
-                0,
-                &customs,
-            );
-        });
-        let mut shadows = device.create_command_encoder(&Default::default());
-        timed_passes(stamps, &mut shadows, 1, |encoder| {
-            renderer.render_shadows_with_custom(device, encoder, &self.batch, 0, &customs);
-        });
-        let cpu = clock.elapsed();
-        if let Some(stamps) = stamps {
-            stamps.resolve(&mut shadows);
-        }
-        let gbuffer = submit_and_wait(device, queue, gbuffer);
-        let shadows = submit_and_wait(device, queue, shadows);
-        let gpu = stamps.map_or([None; 2], |stamps| stamps.read(device, queue));
-        self.triangles = frame_triangles(&staged, &customs, renderer.shadow_lod());
-        Sample {
-            cpu,
+        let sample = timed_sample(
+            device,
+            queue,
+            renderer,
+            stamps,
+            self.view_proj,
+            &self.batch,
+            &customs,
             upload,
-            writes: Writes { calls: 0, bytes: 0 },
-            gbuffer,
-            shadows,
-            gpu,
-        }
+            clock,
+        );
+        self.triangles = frame_triangles(&staged, &customs, renderer.shadow_lod());
+        sample
     }
 
     /// A block of [`BLOCK_FRAMES`] frames under `arm`, the warm-up (the

@@ -375,11 +375,16 @@ pub(super) struct RegisteredDag {
     dag: std::sync::Arc<ClusterDag>,
     /// Pose inputs of the last successful refresh, when one took.
     refreshed: Option<RefreshedPose>,
+    /// The vertex buffer of the mesh the pose was refreshed for:
+    /// a re-share of that mesh forgets the pose, other meshes'
+    /// registrations keep theirs (a global clear would refit every
+    /// animated mesh every frame, poses static or not).
+    mesh_vertices: Option<wgpu::Buffer>,
 }
 
 /// The pose inputs one successful refresh uploaded, compared whole:
 /// any palette, joint or weight change refits the records.
-struct RefreshedPose {
+pub(super) struct RefreshedPose {
     /// The frame palette uploaded.
     palette: Vec<[[f32; 4]; 4]>,
     /// The bind influences' joints uploaded (raw, pre-narrowing).
@@ -441,76 +446,16 @@ impl Renderer3D {
             .unwrap_or_default(),
         });
 
-        let vs_module = super::gbuffer::gbuffer_shader_module(
+        let (pipeline, motion_pipeline) = Self::create_skinned_gbuffer_pipelines(
             device,
-            "skinned gbuffer vertex",
-            wgsl_vertex_source_skinned(),
+            &[Some(&bind_group_layout)],
+            sample_count,
+            depth_compare,
+            (
+                "skinned gbuffer pipeline",
+                "skinned gbuffer motion pipeline",
+            ),
         );
-        let fs_module = super::gbuffer::gbuffer_shader_module(
-            device,
-            "skinned gbuffer fragment",
-            shaders::gbuffer_fragment(),
-        );
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("skinned gbuffer pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let mut targets = vec![
-            super::gbuffer::gbuffer_float_target(wgpu::TextureFormat::Rgba8Unorm),
-            super::gbuffer::gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
-            super::gbuffer::gbuffer_integer_target(wgpu::TextureFormat::R16Uint),
-            super::gbuffer::gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
-            super::gbuffer::gbuffer_float_target(wgpu::TextureFormat::Rgba16Float),
-            None,
-            None,
-        ];
-        let create_pipeline = |label: &'static str, targets: &[Option<wgpu::ColorTargetState>]| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &vs_module,
-                    entry_point: Some(skinned_entry_point()),
-                    buffers: &[Some(SkinnedVertex::desc())],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &fs_module,
-                    entry_point: Some(shaders::gbuffer_generated::FS_ENTRY),
-                    targets,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(depth_compare),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: sample_count,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pipeline = create_pipeline("skinned gbuffer pipeline", &targets);
-        targets[5] = super::gbuffer::gbuffer_float_target(wgpu::TextureFormat::Rg16Float);
-        targets[6] = super::gbuffer::gbuffer_integer_target(wgpu::TextureFormat::R16Uint);
-        let motion_pipeline = create_pipeline("skinned gbuffer motion pipeline", &targets);
-
         (pipeline, motion_pipeline, bind_group_layout)
     }
 
@@ -946,6 +891,8 @@ impl Renderer3D {
         let mut staged = Vec::with_capacity(entries.len());
         // Entry index behind each staged mesh (staging may skip entries).
         let mut staged_entries: Vec<usize> = Vec::with_capacity(entries.len());
+        // Entities the cache evicts at this pass's end (see below).
+        let evicted: Vec<Entity>;
         {
             let mut cache = write_lock(&self.custom_mesh_cache);
             cache.begin_frame(!self.lod_selection().is_off());
@@ -1004,7 +951,24 @@ impl Renderer3D {
                     lod: 0,
                 });
             }
-            cache.end_frame();
+            evicted = cache.end_frame();
+        }
+        // Registrations share the mesh cache's lifetime: an entry
+        // evicted above (not staged this pass) loses its DAG
+        // registration with its buffers, so a subset staging drops
+        // exactly what the cache drops (see `share_entry_cluster_dag`).
+        if !evicted.is_empty() {
+            let mut registrations = write_lock(&self.entry_cluster_dags);
+            for entity in &evicted {
+                registrations.remove(entity);
+            }
+            drop(registrations);
+            // The evicted entries' meshlet cullers drop with them:
+            // their buffers must not outlive the mesh cache's.
+            let mut state = self.meshlet_state();
+            for entity in &evicted {
+                state.entry.culls.remove(entity);
+            }
         }
         // Every drawn entity's final per-object slot: the known sphere slots
         // plus the staged customs in draw order. The IK node stage resolves
@@ -1053,17 +1017,20 @@ impl Renderer3D {
     /// Registration alone changes nothing: until a host shares the
     /// DAG for the entry's mesh (the bind setter or its posed
     /// sibling) the refreshes are no-ops. The registration lives
-    /// until [`remove_entry_cluster_dag`](Self::remove_entry_cluster_dag):
-    /// hosts drop it with the entity (the renderer owns no
-    /// entity-lifecycle hook, and a subset staging must not drop
-    /// entries it merely did not stage this frame), and a staged
-    /// mesh that is not the shared one — or a paged shared geometry —
-    /// is skipped, never refreshed into another mesh's records.
+    /// until [`remove_entry_cluster_dag`](Self::remove_entry_cluster_dag)
+    /// or until the entry's mesh leaves the mesh cache: a staging
+    /// pass that does not stage the entity evicts it with its
+    /// buffers (the cache's contract — passes that reuse staged
+    /// draws without staging evict nothing), and the registration
+    /// drops with them, so a later staging re-registers to refresh
+    /// again. A staged mesh that is not the shared one is skipped,
+    /// never refreshed into another mesh's records.
     // qual:api — public host seam; the animated present path registers its skinned entries here.
     pub fn share_entry_cluster_dag(&self, entity: Entity, dag: ClusterDag) {
         let registered = RegisteredDag {
             dag: std::sync::Arc::new(dag),
             refreshed: None,
+            mesh_vertices: None,
         };
         write_lock(&self.entry_cluster_dags).insert(entity, registered);
     }
@@ -1071,7 +1038,8 @@ impl Renderer3D {
     /// Drops `entity`'s registered cluster DAG (see
     /// [`Self::share_entry_cluster_dag`]): staging stops refreshing
     /// its records (and forgets the pose they were last refreshed
-    /// from); the shared meshlets stay as last refreshed.
+    /// from); the shared meshlets stay as last refreshed. The
+    /// entry's mesh-cache eviction drops the registration too.
     /// Whether one was registered.
     // qual:api — public host seam paired with share_entry_cluster_dag; hosts drop registrations here.
     #[must_use]
@@ -1085,7 +1053,7 @@ impl Renderer3D {
     /// taken and released before any setter call (the setters lock
     /// the meshlet state, a different lock) — a refresh never clones
     /// the DAG itself.
-    fn entry_cluster_dag(&self, entity: Entity) -> Option<std::sync::Arc<ClusterDag>> {
+    pub(super) fn entry_cluster_dag(&self, entity: Entity) -> Option<std::sync::Arc<ClusterDag>> {
         read_lock(&self.entry_cluster_dags)
             .get(&entity)
             .map(|registered| registered.dag.clone())
@@ -1094,7 +1062,7 @@ impl Renderer3D {
     /// Whether `entity`'s shared records were last refreshed from
     /// exactly `pose` (see [`RefreshedPose`]): an unchanged pose
     /// skips the refit.
-    fn entry_dag_current(&self, entity: Entity, pose: &RefreshedPose) -> bool {
+    pub(super) fn entry_dag_current(&self, entity: Entity, pose: &RefreshedPose) -> bool {
         let registered = read_lock(&self.entry_cluster_dags);
         let Some(stored) = registered.get(&entity).and_then(|r| r.refreshed.as_ref()) else {
             return false;
@@ -1106,27 +1074,59 @@ impl Renderer3D {
     }
 
     /// Records `pose` as the pose `entity`'s shared records were
-    /// last refreshed from (see [`RefreshedPose`]).
-    fn store_entry_dag_pose(&self, entity: Entity, pose: RefreshedPose) {
+    /// last refreshed from for `mesh` (see [`RefreshedPose`]).
+    fn store_entry_dag_pose(&self, entity: Entity, pose: RefreshedPose, mesh: &Mesh) {
         if let Some(registered) = write_lock(&self.entry_cluster_dags).get_mut(&entity) {
             registered.refreshed = Some(pose);
+            registered.mesh_vertices = Some(mesh.vertex_buffer.clone());
         }
     }
 
-    /// Forgets every registration's refreshed pose: the shared
-    /// records changed under them (a setter re-shared them or the
-    /// fail-closed drop removed them), so each entry's next staging
-    /// refits instead of trusting a pose uploaded into records that
-    /// no longer stand. Called from the share/drop seam
-    /// (`share_meshlets` / `drop_shared_meshlets` in `share.rs`)
-    /// after the meshlet-state lock is released — the refresh never
-    /// holds the registration lock across a setter, so the locks
-    /// never nest.
-    pub(super) fn clear_refreshed_poses(&self) {
+    /// Forgets the refreshed poses of the registrations refreshed
+    /// for `mesh`: its shared records changed under them (a setter
+    /// re-shared them or the fail-closed drop removed them), so the
+    /// next staging of those entries refits instead of trusting a
+    /// pose uploaded into records that no longer stand. Registrations
+    /// refreshed for other meshes keep their poses — a global clear
+    /// would make two animated meshes refit each other forever.
+    /// Called from the share/drop seam (`share_meshlets` /
+    /// `drop_shared_meshlets` in `share.rs`) after the meshlet-state
+    /// lock is released — the refresh never holds the registration
+    /// lock across a setter, so the locks never nest.
+    pub(super) fn clear_refreshed_poses_for(&self, mesh: &Mesh) {
         let mut registrations = write_lock(&self.entry_cluster_dags);
         for registered in registrations.values_mut() {
-            registered.refreshed = None;
+            if registered.mesh_vertices.as_ref() == Some(&mesh.vertex_buffer) {
+                registered.refreshed = None;
+            }
         }
+    }
+
+    /// The pose inputs `entry` would refresh its shared records
+    /// from, or the reason it cannot (the refresh's fail-closed arm
+    /// and the entry capture share this reading).
+    pub(super) fn entry_pose(entry: &CustomMeshEntry) -> Result<RefreshedPose, &'static str> {
+        let MeshPose::Bind(influences) = &entry.pose else {
+            return Err("the pose is not bind");
+        };
+        let Some(palette) = entry.joint_palette.as_deref() else {
+            return Err("no host palette this frame");
+        };
+        if influences.joints.len() != entry.vertices.len()
+            || influences.weights.len() != entry.vertices.len()
+        {
+            return Err("influences disagree with the vertices");
+        }
+        Ok(RefreshedPose {
+            palette: palette.to_vec(),
+            joints: influences.joints.clone(),
+            weights: influences.weights.clone(),
+            positions: entry
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position)
+                .collect(),
+        })
     }
 
     /// Drops `mesh`'s shared meshlets when they still stand, logging
@@ -1151,10 +1151,10 @@ impl Renderer3D {
     /// meshes pair with entries by staging index (an entity staged
     /// twice refreshes each of its meshes from its own entry), a
     /// pose unchanged since the last successful refresh skips the
-    /// refit, and a paged shared geometry is skipped: a posed
-    /// re-upload uploads its indices whole and would silently reset
-    /// the pool, so paged hosts stay bind-culled until posed
-    /// sharing preserves the pool.
+    /// refit, and a paged shared geometry refits posed too: the
+    /// posed share preserves its pool (see `share_meshlets_posed`
+    /// in `meshlet_draw/share.rs`), so resident clusters stay
+    /// resident under the new bounds.
     /// Fail-closed per entry: a palette-less entry (CPU blend or
     /// GPU-IK, whose palette never reaches the host), a non-bind
     /// pose, influences disagreeing with the vertices or past the
@@ -1164,6 +1164,7 @@ impl Renderer3D {
     /// geometry — the mesh draws unculled until a setter shares it
     /// again. Falling back to bind records would be no safer: they
     /// bound the bind pose, not this frame's.
+    // qual:allow(iosp) reason: "one refresh pass: match each staged entry to its registration, pose and re-share or drop stale — the loop is the sequence"
     fn refresh_entry_cluster_dags(
         &self,
         device: &wgpu::Device,
@@ -1176,37 +1177,17 @@ impl Renderer3D {
             let Some(dag) = self.entry_cluster_dag(entry.entity) else {
                 continue;
             };
-            if !self.shared_meshlets_match(&staged.mesh) || self.shared_is_paged() {
+            if !self.shared_meshlets_match(&staged.mesh) {
                 continue;
             }
-            let MeshPose::Bind(influences) = &entry.pose else {
-                self.drop_stale_shared_meshlets(&staged.mesh, "the pose is not bind");
-                continue;
+            let pose = match Self::entry_pose(entry) {
+                Ok(pose) => pose,
+                Err(reason) => {
+                    self.drop_stale_shared_meshlets(&staged.mesh, reason);
+                    continue;
+                }
             };
-            let Some(palette) = entry.joint_palette.as_deref() else {
-                self.drop_stale_shared_meshlets(&staged.mesh, "no host palette this frame");
-                continue;
-            };
-            if influences.joints.len() != entry.vertices.len()
-                || influences.weights.len() != entry.vertices.len()
-            {
-                self.drop_stale_shared_meshlets(
-                    &staged.mesh,
-                    "influences disagree with the vertices",
-                );
-                continue;
-            }
-            let positions: Vec<[f32; POSITION_COMPONENTS]> = entry
-                .vertices
-                .iter()
-                .map(|vertex| vertex.position)
-                .collect();
-            let pose = RefreshedPose {
-                palette: palette.to_vec(),
-                joints: influences.joints.clone(),
-                weights: influences.weights.clone(),
-                positions,
-            };
+
             if self.entry_dag_current(entry.entity, &pose) {
                 continue;
             }
@@ -1218,9 +1199,9 @@ impl Renderer3D {
                     u16::try_from(joint[3]).ok()?,
                 ])
             };
-            let mut joints = Vec::with_capacity(influences.joints.len());
+            let mut joints = Vec::with_capacity(pose.joints.len());
             let mut bounded = true;
-            for joint in &influences.joints {
+            for joint in &pose.joints {
                 let Some(lanes) = narrow(joint) else {
                     bounded = false;
                     break;
@@ -1233,7 +1214,7 @@ impl Renderer3D {
             }
             let skin = DagSkin {
                 joints: &joints,
-                weights: &influences.weights,
+                weights: &pose.weights,
             };
             if self.set_shared_cluster_dag_posed(
                 device,
@@ -1241,9 +1222,9 @@ impl Renderer3D {
                 &dag,
                 &pose.positions,
                 &skin,
-                palette,
+                &pose.palette,
             ) {
-                self.store_entry_dag_pose(entry.entity, pose);
+                self.store_entry_dag_pose(entry.entity, pose, &staged.mesh);
             } else {
                 self.drop_stale_shared_meshlets(&staged.mesh, "the posed upload refused");
             }

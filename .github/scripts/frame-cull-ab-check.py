@@ -76,6 +76,10 @@ a REPORTED scene may lack it). So is `dag_large` (REPORTED, #385 step
 edges, where the walk's frustum test of a node drops parts of the cut.
 So is `dag_fine` (REPORTED, #385 step 5e): spheres about the frustum's
 size over a finer DAG, enough pairs for the automatic choice to walk.
+So is the `entry` scene (REPORTED, #385): GPU-skinned custom entries
+whose registered cluster DAGs cull through the custom-entry meshlet
+draw (`meshlet`) against the whole draw (`whole`), with its
+`triangles` lines (drawn triangles and recorded entry meshlets).
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -103,7 +107,7 @@ RATIO_UPLOAD_FRAME = 1.15
 NOTICES = 10
 NOTICE_CHARS = 4096
 # Scenes in the table but outside the gates.
-REPORTED = {"custom", "dag", "dag_fine", "dag_large", "dense"}
+REPORTED = {"custom", "dag", "dag_fine", "dag_large", "dense", "entry"}
 
 NUM = r"([0-9.]+)"
 PAIR = rf"{NUM} {NUM}"
