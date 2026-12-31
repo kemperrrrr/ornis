@@ -15,18 +15,17 @@
 - Единая точка входа — `cargo xtask quality` (локально и в CI одно и то же).
 - Перед коммитом минимум: тесты и clippy изменённых крейтов — `cargo test -p <крейт>` и `cargo clippy -p <крейт> --all-targets -- -D warnings`; если правка меняет публичный API, добавьте тесты прямых зависимых крейтов.
 - Локально не запускайте `cargo test --workspace` и полные GPU-наборы всего workspace: полный набор и GPU-шарды оставьте CI.
-- Гейт запускайте выборочно: `cargo xtask quality --only fmt,rustqual` (остальные стадии — `cargo xtask quality --list-stages`); изменённые крейты перед пушем дополнительно проверяет hook `cargo xtask install-hooks`.
-- Перед пушем — предпролёт по осям CI (иначе «локально зелёное, в CI
-  красное»): точечные проверки крейта НЕ эквивалентны гейту, гейт шире
-  сразу по трём осям — стадии × фичи × платформа. Обязательно:
-  `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
-  -- -D warnings`, тесты тронутых крейтов с теми же фичами, что
-  CI-шарды (`--features gpu` для физики — шейдерные гейты живут только
-  там), `cargo xtask quality --only rustqual` и
+- Гейт запускайте выборочно: `cargo xtask quality --only fmt,rustqual` (остальные стадии — `cargo xtask quality --list-stages`).
+- Перед пушем проверьте также фичи и платформу, чтобы локально зелёное
+  не стало красным в CI. Обязательно: `cargo fmt --all -- --check`, clippy
+  изменённых крейтов (и прямых зависимых, если изменился публичный API;
+  полный `clippy --workspace` оставьте CI), тесты тронутых крейтов с теми
+  же фичами, что CI-шарды (`--features gpu` для физики — шейдерные гейты
+  живут только там), `cargo xtask quality --only rustqual` и
   `cargo outdated --workspace --exit-code 1` (hard gate: зависимости
-  обязаны быть latest — иначе `cargo update`). Цена ~5–15 минут против
-  нескольких итераций «пуш → красный → чини». Тяжёлые крейты
-  (wasm/physics) проверять через CI, но компилируемость их таргетов
+  обязаны быть latest — иначе `cargo update`). Компилируемость изменённых
+  крейтов проверяет pre-push hook (установка: `cargo xtask install-hooks`). Тяжёлые крейты (wasm/physics)
+  проверять через CI, но компилируемость их таргетов
   (`--all-targets`, wasm32) обязательна до пуша.
 
 ## rustqual
