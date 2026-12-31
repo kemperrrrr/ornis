@@ -85,12 +85,15 @@ mod tests {
     #[test]
     fn background_waits_until_foreground_frame_finishes() {
         let guard = calibration_foreground();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
             wait_until_idle();
             tx.send(()).unwrap();
         });
-        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(5)).is_err());
         drop(guard);
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         worker.join().unwrap();
