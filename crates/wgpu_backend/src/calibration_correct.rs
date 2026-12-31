@@ -42,9 +42,14 @@ impl OnlineCorrection {
         let Some(class) = calibration.classes.get_mut(&self.class) else {
             return false;
         };
-        class.band = self.band(class);
         let sustained = self.sustained();
         self.update_sample(class, sustained.is_some(), sustained.as_ref());
+        class.refit_models();
+        if class.linear_models().is_none() {
+            // Old cache entries and poorly linear classes keep the piecewise
+            // threshold adjusted from the observed workload.
+            class.band = self.band(class);
+        }
         calibration.metadata.online_corrections += 1;
         if sustained.is_some() && was_uncertain && !unstable(calibration) {
             calibration.metadata.needs_recalibration = false;

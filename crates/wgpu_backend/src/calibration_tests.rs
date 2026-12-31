@@ -14,6 +14,17 @@ fn sample(workload: u64, gpu_faster: bool) -> CalibrationSample {
     }
 }
 
+fn linear_sample(workload: u64, cpu_ns: f64, gpu_ns: f64) -> CalibrationSample {
+    CalibrationSample {
+        size: workload as usize,
+        workload,
+        items: workload,
+        cpu_ns,
+        gpu_ns,
+        ..Default::default()
+    }
+}
+
 fn key() -> CalibrationKey {
     CalibrationKey {
         subsystem: "test".to_owned(),
@@ -27,19 +38,23 @@ fn key() -> CalibrationKey {
     }
 }
 
+/// Linear models CPU(N) = 1000 + N and GPU(N) = 2000 + 0.25N.
+/// GPU wins below 0.95*CPU from N = 1501 and CPU wins above 1.05*CPU
+/// below N = 1188, so the hysteresis band is [1188, 1501].
 fn calibration() -> Calibration {
+    let samples = [1_000u64, 2_000, 4_000, 8_000, 16_000]
+        .into_iter()
+        .map(|n| {
+            let cpu = 1_000.0 + n as f64;
+            let gpu = 2_000.0 + 0.25 * n as f64;
+            linear_sample(n, cpu, gpu)
+        })
+        .collect();
     Calibration {
         key: key(),
-        classes: [(
-            "work".to_owned(),
-            ClassCalibration::from_samples(vec![
-                sample(1_000, false),
-                sample(8_000, true),
-                sample(64_000, true),
-            ]),
-        )]
-        .into_iter()
-        .collect(),
+        classes: [("work".to_owned(), ClassCalibration::from_samples(samples))]
+            .into_iter()
+            .collect(),
         metadata: Default::default(),
     }
 }
@@ -74,26 +89,35 @@ fn select(
 fn crossover_and_hysteresis_are_derived_from_measurements() {
     use CalibratedChoice as C;
     let cal = calibration();
-    let band = cal.classes["work"].band.unwrap();
+    let class = &cal.classes["work"];
+    let band = class.band.unwrap();
     assert_eq!(
         band,
         CalibrationBand {
-            to_cpu: 2_000,
-            to_gpu: 4_000
+            to_cpu: 1_188,
+            to_gpu: 1_501
         }
     );
+    let (cpu, gpu) = class.linear_models().expect("linear models");
+    assert!((cpu.a_ns - 1_000.0).abs() < 1e-6);
+    assert!((cpu.b_ns_per_unit - 1.0).abs() < 1e-6);
+    assert!((gpu.a_ns - 2_000.0).abs() < 1e-6);
+    assert!((gpu.b_ns_per_unit - 0.25).abs() < 1e-6);
+    assert!(cpu.fit_error < 1e-9 && gpu.fit_error < 1e-9);
+
     let mut s = CalibratedSelector::default();
     let sequence = [
         (0, C::EmptyCpu),
-        (1_999, C::SmallCpu),
-        (2_000, C::HysteresisCpu),
-        (3_999, C::HysteresisCpu),
-        (4_000, C::Gpu),
-        (4_001, C::Gpu),
-        (3_999, C::HysteresisGpu),
-        (2_000, C::HysteresisGpu),
-        (1_999, C::SmallCpu),
-        (2_001, C::HysteresisCpu),
+        (1, C::SmallCpu),
+        (band.to_cpu - 1, C::SmallCpu),
+        (band.to_cpu, C::HysteresisCpu),
+        (band.to_gpu - 1, C::HysteresisCpu),
+        (band.to_gpu, C::Gpu),
+        (band.to_gpu + 1, C::Gpu),
+        (band.to_gpu - 1, C::HysteresisGpu),
+        (band.to_cpu, C::HysteresisGpu),
+        (band.to_cpu - 1, C::SmallCpu),
+        (band.to_cpu + 1, C::HysteresisCpu),
     ];
     for (workload, expected) in sequence {
         assert_eq!(
@@ -107,12 +131,10 @@ fn crossover_and_hysteresis_are_derived_from_measurements() {
         ClassCalibration::from_samples(vec![sample(10, true), sample(100, false)]).band,
         None
     );
+    // Fewer than three points cannot build a reliable model: CPU is kept.
     assert_eq!(
         ClassCalibration::from_samples(vec![sample(1_000, true), sample(8_000, true)]).band,
-        Some(CalibrationBand {
-            to_cpu: 500,
-            to_gpu: 1_000
-        })
+        None
     );
 }
 
@@ -120,21 +142,36 @@ fn crossover_and_hysteresis_are_derived_from_measurements() {
 fn missing_calibration_fallback_and_thread_changes() {
     use CalibratedChoice as C;
     let cal = calibration();
+    let band = cal.classes["work"].band.unwrap();
+    let gpu_workload = band.to_gpu;
+    let hyst_workload = band.to_gpu - 1;
     let mut s = CalibratedSelector::default();
-    assert_eq!(select(&mut s, None, 8_000, 1), C::UncalibratedCpu);
-    assert_eq!(select(&mut s, Some(&cal), 8_000, 1), C::Gpu);
-    assert_eq!(select(&mut s, Some(&cal), 3_000, 1), C::HysteresisGpu);
-    assert_eq!(select(&mut s, None, 3_000, 2), C::UncalibratedCpu);
-    assert_eq!(select(&mut s, Some(&cal), 3_000, 1), C::HysteresisCpu);
-    assert_eq!(select(&mut s, Some(&cal), 8_000, 5), C::Gpu);
-    assert_eq!(select(&mut s, Some(&cal), 3_000, 6), C::HysteresisCpu);
-    assert_eq!(select(&mut s, Some(&cal), 8_000, 5), C::Gpu);
+    assert_eq!(select(&mut s, None, gpu_workload, 1), C::UncalibratedCpu);
+    assert_eq!(select(&mut s, Some(&cal), gpu_workload, 1), C::Gpu);
+    assert_eq!(
+        select(&mut s, Some(&cal), hyst_workload, 1),
+        C::HysteresisGpu
+    );
+    assert_eq!(select(&mut s, None, hyst_workload, 2), C::UncalibratedCpu);
+    assert_eq!(
+        select(&mut s, Some(&cal), hyst_workload, 1),
+        C::HysteresisCpu
+    );
+    assert_eq!(select(&mut s, Some(&cal), gpu_workload, 5), C::Gpu);
+    assert_eq!(
+        select(&mut s, Some(&cal), hyst_workload, 6),
+        C::HysteresisCpu
+    );
+    assert_eq!(select(&mut s, Some(&cal), gpu_workload, 5), C::Gpu);
 
     s.record_fallback();
     assert!(!s.on_gpu());
-    assert_eq!(select(&mut s, Some(&cal), 8_000, 5), C::DeferredCpu);
-    assert_eq!(select(&mut s, Some(&cal), 3_000, 5), C::HysteresisCpu);
-    assert_eq!(select(&mut s, Some(&cal), 8_000, 5), C::Gpu);
+    assert_eq!(select(&mut s, Some(&cal), gpu_workload, 5), C::DeferredCpu);
+    assert_eq!(
+        select(&mut s, Some(&cal), hyst_workload, 5),
+        C::HysteresisCpu
+    );
+    assert_eq!(select(&mut s, Some(&cal), gpu_workload, 5), C::Gpu);
 }
 
 #[test]

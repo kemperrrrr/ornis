@@ -35,6 +35,22 @@
 //! memory for the lifetime of the process. On WebAssembly no background
 //! thread is started, so this mechanism also stays on CPU.
 //!
+//! ## Time model
+//!
+//! Each class stores a linear time model `T(N) = a + bN` for CPU and GPU,
+//! fitted with a robust non-negative weighted least squares over the
+//! measured samples ([`TimeModel`]). `N` is the subsystem workload signal
+//! (discovered pairs for physics). Coefficients, measured range and median
+//! relative fit error are persisted in [`ClassCalibration`]. The hysteresis
+//! band is derived from the two models: GPU is selected only when its
+//! predicted time is more than 5% below CPU, CPU is selected when GPU is
+//! more than 5% slower, and the current path is kept inside that band.
+//! Below the measured range CPU is kept; above it the decision at the
+//! largest measured workload is kept. Fewer than three valid points, invalid
+//! data or non-finite values leave the class on CPU. When the linear fit
+//! error exceeds 15%, selection falls back to the piecewise band between
+//! measured samples. Online corrections refit the stored models.
+//!
 //! ## System load
 //!
 //! Before measuring, the manager samples foreign CPU load through a
@@ -79,6 +95,9 @@ pub use select::*;
 #[cfg(test)]
 #[path = "calibration_load_tests.rs"]
 mod load_tests;
+#[cfg(test)]
+#[path = "calibration_model_tests.rs"]
+mod model_tests;
 #[cfg(test)]
 #[path = "calibration_tests.rs"]
 mod tests;
@@ -419,13 +438,244 @@ pub struct CalibrationBand {
     pub to_gpu: u64,
 }
 
-/// Measurements and threshold for one workload class.
+/// Linear time model `T(N) = a + b*N` of one execution path.
+///
+/// `N` is the workload signal of the subsystem (for physics, discovered
+/// pairs). The model is fitted on measured samples and predicts the time of a
+/// pass for any workload. Coefficients are non-negative; `fit_error` is the
+/// median relative residual over the measured points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimeModel {
+    /// Fixed overhead `a` in nanoseconds.
+    pub a_ns: f64,
+    /// Cost per workload unit `b` in nanoseconds.
+    pub b_ns_per_unit: f64,
+    /// Smallest workload used for the fit.
+    pub min_workload: u64,
+    /// Largest workload used for the fit.
+    pub max_workload: u64,
+    /// Median relative fit error over the measured points.
+    pub fit_error: f64,
+    /// Number of samples used for the fit.
+    #[serde(default)]
+    pub points: u32,
+}
+
+/// Relative difference within which CPU is kept unless the current path is
+/// already GPU.
+const TIE_MARGIN: f64 = 0.05;
+/// Above this median relative residual the linear model is not trusted for
+/// selection and the piecewise band is used instead.
+const MAX_LINEAR_FIT_ERROR: f64 = 0.15;
+/// Fewer valid points cannot produce a reliable linear model.
+const MODEL_MIN_POINTS: usize = 3;
+
+fn median_of(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    match sorted.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => sorted[n / 2],
+        n => 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]),
+    }
+}
+
+fn weighted_fit(points: &[(f64, f64)], huber: &[f64]) -> Option<(f64, f64)> {
+    let (mut s, mut sx, mut sxx, mut sy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for ((x, y), h) in points.iter().zip(huber) {
+        let w = h / (y * y).max(1.0);
+        s += w;
+        sx += w * x;
+        sxx += w * x * x;
+        sy += w * y;
+        sxy += w * x * y;
+    }
+    if s <= 0.0 || !s.is_finite() {
+        return None;
+    }
+    let det = s * sxx - sx * sx;
+    let (mut a, mut b) = if det.abs() > 1e-12 * s * sxx {
+        ((sy * sxx - sx * sxy) / det, (s * sxy - sx * sy) / det)
+    } else {
+        (sy / s, 0.0)
+    };
+    if a < 0.0 && b < 0.0 {
+        return None;
+    }
+    if a < 0.0 {
+        a = 0.0;
+        b = if sxx > 0.0 { sxy / sxx } else { 0.0 };
+    } else if b < 0.0 {
+        b = 0.0;
+        a = sy / s;
+    }
+    (a.is_finite() && b.is_finite() && a >= 0.0 && b >= 0.0).then_some((a, b))
+}
+
+impl TimeModel {
+    /// Whether the model has finite non-negative coefficients and a valid
+    /// measured range.
+    pub fn is_valid(&self) -> bool {
+        self.a_ns.is_finite()
+            && self.b_ns_per_unit.is_finite()
+            && self.a_ns >= 0.0
+            && self.b_ns_per_unit >= 0.0
+            && self.fit_error.is_finite()
+            && self.fit_error >= 0.0
+            && self.min_workload >= 1
+            && self.max_workload >= self.min_workload
+    }
+
+    /// Predicted time in nanoseconds at any workload, including outside the
+    /// measured range. Zero workload yields the fixed overhead `a`.
+    pub fn predict(&self, workload: u64) -> Option<f64> {
+        self.is_valid().then(|| {
+            let time = self.a_ns + self.b_ns_per_unit * workload as f64;
+            time.max(0.0)
+        })
+    }
+
+    /// Fit a robust non-negative linear model to the valid samples of one
+    /// path. Returns None when there are fewer than three valid points, fewer
+    /// than two distinct workloads, non-finite values or no non-negative
+    /// solution.
+    fn fit(samples: &[CalibrationSample], on_gpu: bool) -> Option<Self> {
+        let mut points: Vec<(f64, f64)> = samples
+            .iter()
+            .filter_map(|sample| {
+                let time = if on_gpu { sample.gpu_ns } else { sample.cpu_ns };
+                (sample.workload > 0 && time.is_finite() && time > 0.0)
+                    .then_some((sample.workload as f64, time))
+            })
+            .collect();
+        if points.len() < MODEL_MIN_POINTS {
+            return None;
+        }
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let distinct = points
+            .windows(2)
+            .filter(|pair| pair[0].0 != pair[1].0)
+            .count()
+            + 1;
+        if distinct < 2 {
+            return None;
+        }
+        let min_workload = points[0].0.round().max(1.0) as u64;
+        let max_workload = points[points.len() - 1].0.round().max(1.0) as u64;
+        if max_workload < min_workload {
+            return None;
+        }
+        let mut huber = vec![1.0_f64; points.len()];
+        let (mut a, mut b) = (0.0, 0.0);
+        for iteration in 0..12 {
+            let (next_a, next_b) = weighted_fit(&points, &huber)?;
+            a = next_a;
+            b = next_b;
+            let residuals: Vec<f64> = points
+                .iter()
+                .map(|(x, y)| ((a + b * x - y) / y.max(1.0)).abs())
+                .collect();
+            let scale = (1.4826 * median_of(&residuals)).max(1e-4);
+            let cutoff = 1.5 * scale;
+            let mut changed = false;
+            for (weight, residual) in huber.iter_mut().zip(&residuals) {
+                let next = if *residual <= cutoff {
+                    1.0
+                } else {
+                    cutoff / residual.max(f64::MIN_POSITIVE)
+                };
+                if (next - *weight).abs() > 1e-6 {
+                    changed = true;
+                }
+                *weight = next;
+            }
+            if !changed && iteration > 0 {
+                break;
+            }
+        }
+        if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 {
+            return None;
+        }
+        let errors: Vec<f64> = points
+            .iter()
+            .map(|(x, y)| (a + b * x - y).abs() / y.max(1.0))
+            .collect();
+        let fit_error = median_of(&errors);
+        if !fit_error.is_finite() || fit_error < 0.0 {
+            return None;
+        }
+        Some(Self {
+            a_ns: a,
+            b_ns_per_unit: b,
+            min_workload,
+            max_workload,
+            fit_error,
+            points: points.len() as u32,
+        })
+    }
+}
+
+/// Derive hysteresis thresholds from linear models.
+///
+/// GPU wins when its predicted time is at least 5% below CPU; CPU wins when
+/// GPU is at least 5% slower. Below the smallest measured workload the model
+/// is not extrapolated and CPU is kept; above the largest measured workload
+/// the decision at the largest measured workload is kept (band thresholds are
+/// clamped to the measured range). None means CPU is kept at every workload.
+fn band_from_models(cpu: &TimeModel, gpu: &TimeModel) -> Option<CalibrationBand> {
+    if !cpu.is_valid() || !gpu.is_valid() {
+        return None;
+    }
+    let min = cpu.min_workload.min(gpu.min_workload).max(1);
+    let max = cpu.max_workload.max(gpu.max_workload);
+    if max < min {
+        return None;
+    }
+    let cpu_at = |n: u64| cpu.a_ns + cpu.b_ns_per_unit * n as f64;
+    let gpu_at = |n: u64| gpu.a_ns + gpu.b_ns_per_unit * n as f64;
+    let wins = |n: u64, margin: f64| {
+        let cpu_time = cpu_at(n).max(f64::MIN_POSITIVE);
+        gpu_at(n) < cpu_time * margin
+    };
+    if !wins(max, 1.0 - TIE_MARGIN) {
+        return None;
+    }
+    let threshold = |margin: f64| -> u64 {
+        if wins(min, margin) {
+            return min;
+        }
+        let (mut low, mut high) = (min, max);
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if wins(mid, margin) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        high
+    };
+    let to_gpu = threshold(1.0 - TIE_MARGIN);
+    let to_cpu = threshold(1.0 + TIE_MARGIN).min(to_gpu);
+    Some(CalibrationBand {
+        to_cpu: to_cpu.max(1),
+        to_gpu: to_gpu.max(1),
+    })
+}
+
+/// Measurements, time models and hysteresis threshold for one workload class.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClassCalibration {
     /// Measured samples.
     pub samples: Vec<CalibrationSample>,
-    /// None means CPU was faster at the largest measured size.
+    /// Hysteresis thresholds. None means CPU is kept for this class.
     pub band: Option<CalibrationBand>,
+    /// Fitted CPU time model, when enough valid samples exist.
+    #[serde(default)]
+    pub cpu_model: Option<TimeModel>,
+    /// Fitted GPU time model, when enough valid samples exist.
+    #[serde(default)]
+    pub gpu_model: Option<TimeModel>,
 }
 
 /// Persistence metadata and elapsed time of a calibration.
@@ -518,20 +768,74 @@ pub fn logarithmic_band(low: u64, high: u64) -> CalibrationBand {
 }
 
 impl ClassCalibration {
-    /// Find the crossover to the final range in which GPU is faster.
+    /// Fit time models and derive the hysteresis threshold from samples.
     ///
-    /// GPU is selected only if it is faster at the largest measured workload.
-    /// If GPU already wins on the smallest measured workload, the upper
-    /// threshold is that workload. Invalid or empty measurements leave the
-    /// class on CPU.
+    /// Each path is fitted with a robust non-negative linear model
+    /// `T(N) = a + bN`. GPU is selected only when its predicted time is more
+    /// than 5% below CPU at the largest measured workload. When the linear fit
+    /// error exceeds 15% for either path, the class falls back to the
+    /// piecewise band between measured samples. Fewer than three valid points
+    /// or invalid measurements leave the class on CPU.
     pub fn from_samples(mut samples: Vec<CalibrationSample>) -> Self {
         samples.sort_by_key(|s| s.workload);
-        let valid = !samples.is_empty()
-            && samples.iter().all(|s| {
+        let mut class = Self {
+            samples,
+            band: None,
+            cpu_model: None,
+            gpu_model: None,
+        };
+        class.refit_models();
+        class
+    }
+
+    /// Recompute time models and the threshold from current samples.
+    pub(crate) fn refit_models(&mut self) {
+        let valid = !self.samples.is_empty()
+            && self.samples.iter().all(|s| {
                 s.cpu_ns.is_finite() && s.gpu_ns.is_finite() && s.cpu_ns >= 0.0 && s.gpu_ns >= 0.0
             });
-        let band = if valid { derive_band(&samples) } else { None };
-        Self { samples, band }
+        if !valid {
+            self.cpu_model = None;
+            self.gpu_model = None;
+            self.band = None;
+            return;
+        }
+        self.cpu_model = TimeModel::fit(&self.samples, false);
+        self.gpu_model = TimeModel::fit(&self.samples, true);
+        self.band = match (self.cpu_model.as_ref(), self.gpu_model.as_ref()) {
+            (Some(cpu), Some(gpu)) if cpu.is_valid() && gpu.is_valid() => {
+                if cpu.fit_error <= MAX_LINEAR_FIT_ERROR && gpu.fit_error <= MAX_LINEAR_FIT_ERROR {
+                    band_from_models(cpu, gpu)
+                } else {
+                    derive_band(&self.samples)
+                }
+            }
+            _ => None,
+        };
+    }
+
+    /// Linear models of both paths when both are valid and fit the class well.
+    pub fn linear_models(&self) -> Option<(&TimeModel, &TimeModel)> {
+        match (self.cpu_model.as_ref(), self.gpu_model.as_ref()) {
+            (Some(cpu), Some(gpu))
+                if cpu.is_valid()
+                    && gpu.is_valid()
+                    && cpu.fit_error <= MAX_LINEAR_FIT_ERROR
+                    && gpu.fit_error <= MAX_LINEAR_FIT_ERROR =>
+            {
+                Some((cpu, gpu))
+            }
+            _ => None,
+        }
+    }
+
+    /// Time model of one path, if it was fitted.
+    pub fn model(&self, on_gpu: bool) -> Option<&TimeModel> {
+        if on_gpu {
+            self.gpu_model.as_ref()
+        } else {
+            self.cpu_model.as_ref()
+        }
     }
 
     /// Median density (work units per input item) over the measured samples.
@@ -547,9 +851,16 @@ impl ClassCalibration {
 
     /// Expected time of one path at a workload, in nanoseconds.
     ///
-    /// Uses the fitted time model when present, otherwise linearly
-    /// interpolates between measured samples and scales outside their range.
+    /// Uses the fitted linear model when it describes the class well,
+    /// otherwise linearly interpolates between measured samples and scales
+    /// outside their range.
     pub fn expected_ns(&self, workload: u64, on_gpu: bool) -> Option<f64> {
+        if let Some((cpu, gpu)) = self.linear_models() {
+            let model = if on_gpu { gpu } else { cpu };
+            if let Some(time) = model.predict(workload.max(1)) {
+                return Some(time);
+            }
+        }
         let time = |sample: &CalibrationSample| {
             if on_gpu { sample.gpu_ns } else { sample.cpu_ns }
         };

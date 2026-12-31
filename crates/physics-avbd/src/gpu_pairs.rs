@@ -107,6 +107,7 @@ impl GpuPairState {
                 ClassCalibration {
                     samples: samples(density),
                     band: class_band,
+                    ..Default::default()
                 },
             )
         })

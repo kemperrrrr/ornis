@@ -27,10 +27,24 @@ fn sample_of(workload: u64, cpu: &[f64], gpu: &[f64]) -> CalibrationSample {
 
 fn selected(s: CalibrationSample) -> bool {
     let mut cal = calibration();
-    cal.classes.insert(
-        "work".into(),
-        ClassCalibration::from_samples(vec![sample(1_000, false), s]),
-    );
+    let gpu_faster = s.decision() == CalibrationWinner::Gpu;
+    let ratio = if gpu_faster { 0.90 } else { 1.10 };
+    let samples = [1_000u64, 8_000, 48_523, 100_000, 200_000]
+        .into_iter()
+        .map(|workload| {
+            let cpu = 10_000.0 + workload as f64;
+            CalibrationSample {
+                size: workload as usize,
+                workload,
+                items: workload,
+                cpu_ns: cpu,
+                gpu_ns: cpu * ratio,
+                spread: None,
+            }
+        })
+        .collect();
+    cal.classes
+        .insert("work".into(), ClassCalibration::from_samples(samples));
     select(&mut CalibratedSelector::default(), Some(&cal), 48_523, 1).is_gpu()
 }
 
@@ -102,11 +116,21 @@ fn online_correction_persistently_shifts_and_saves_threshold() {
     let temp = TempCache::new();
     let cache = temp.cache();
     let mut cal = calibration();
-    let original = ClassCalibration::from_samples(vec![
-        sample(4_176, false),
-        sample(18_148, false),
-        sample(48_523, false),
-    ]);
+    let cpu_time = |n: u64| 20.0e6 + 300.0 * n as f64;
+    let gpu_time = |n: u64| 30.0e6 + 200.0 * n as f64;
+    let original = ClassCalibration::from_samples(
+        [4_176u64, 18_148, 48_523]
+            .into_iter()
+            .map(|n| CalibrationSample {
+                size: n as usize,
+                workload: n,
+                items: n,
+                cpu_ns: cpu_time(n),
+                gpu_ns: gpu_time(n),
+                spread: None,
+            })
+            .collect(),
+    );
     cal.classes.insert("work".into(), original);
     let other = cal.classes.get("work").cloned().unwrap();
     cal.classes.insert("other".into(), other.clone());
@@ -154,7 +178,11 @@ fn online_correction_persistently_shifts_and_saves_threshold() {
     assert_eq!(cal.classes["other"], other);
     let band = cal.classes["work"].band.unwrap();
     assert!(band.to_cpu < band.to_gpu);
-    assert_eq!(band.to_gpu, workload);
+    assert!(band.to_gpu <= workload);
+    let (cpu, gpu) = cal.classes["work"]
+        .linear_models()
+        .expect("online correction refits models");
+    assert!(cpu.a_ns > 0.0 && gpu.a_ns > 0.0);
 
     let to_cpu = OnlineCorrection {
         class: "work".into(),

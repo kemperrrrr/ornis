@@ -45,13 +45,26 @@ fn adaptive_engine_calibrates_on_device_and_persists_result() {
     assert_eq!(calibration.key.rayon_threads, rayon::current_num_threads());
     for class in ["spheres", "mixed", "sparse", "sparse_mixed"] {
         let samples = &calibration.classes[class].samples;
-        assert_eq!(samples.len(), 3, "{class}");
+        assert!(samples.len() >= 5, "{class}: {} samples", samples.len());
+        for old in [1_000usize, 4_096, 10_648] {
+            assert!(
+                samples.iter().any(|s| s.items as usize == old),
+                "{class}: size {old} kept"
+            );
+        }
         assert!(
             samples
                 .iter()
                 .all(|s| s.workload > 0 && s.cpu_ns > 0.0 && s.gpu_ns > 0.0),
             "{class}: {samples:?}"
         );
+        let class = &calibration.classes[class];
+        if !calibration.metadata.needs_recalibration {
+            assert!(
+                class.cpu_model.is_some() && class.gpu_model.is_some(),
+                "models stored for {class:?}"
+            );
+        }
     }
 
     let path = crate::gpu_pairs::calibration_cache_path();
