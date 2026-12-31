@@ -387,6 +387,51 @@ fn gpu_sample_packs_a_root_without_an_ik_stack() {
     );
 }
 
+/// Changing key values without changing key counts must invalidate the
+/// cached sample library.
+#[test]
+fn clip_value_change_invalidates_sample_scene_cache() {
+    let mut engine = test_engine();
+    let root = spawn_root(
+        &mut engine,
+        2,
+        vec![translate(0, Vec3::new(0.4, 0.0, 0.0), None)],
+        true,
+        IkMode::Gpu,
+    );
+    let playlist = {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.register::<ornis_animation::SampleMode>();
+        store.insert(root, ornis_animation::SampleMode::Gpu);
+        store
+            .read_lane::<SkelPlayer>()
+            .and_then(|lane| lane.get(root).map(|player| player.clip.0))
+            .expect("player")
+    };
+    engine.run_frame(0.0);
+    let first = {
+        let store = engine.world().store().expect("store");
+        ornis_animation::pack_sample_scene(store)
+    };
+    assert_eq!(first.slices.len(), 1, "root is packed");
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        let mut clip = store
+            .read_cold_lane::<SkelClip>()
+            .and_then(|lane| lane.get(playlist).cloned())
+            .expect("clip");
+        clip.tracks[0].translation.keys[0].value = Vec3::new(0.9, 0.0, 0.0);
+        store.insert_cold(playlist, clip);
+    }
+    let store = engine.world().store().expect("store");
+    let second = ornis_animation::pack_sample_scene(store);
+    assert_eq!(second.slices.len(), 1, "root stays packed");
+    assert_ne!(
+        second.library, first.library,
+        "new key values must rewrite the cached clip table"
+    );
+}
+
 /// The inertia capture frame stays on the CPU and out of the sample scene.
 #[test]
 fn inertia_capture_frame_stays_on_the_cpu() {

@@ -49,9 +49,6 @@ pub(super) struct Packed {
     pub(super) static_reuse: bool,
     /// Whether any staged root copied node words into scratch.
     pub(super) scratch_nodes: bool,
-    /// Skeleton allocation of each staged root, used to skip a word compare.
-    skeleton_keys: Vec<(usize, usize)>,
-    prev_skeleton_keys: Vec<(usize, usize)>,
 }
 
 /// Word-block capacities kept across crowd frames.
@@ -102,8 +99,6 @@ impl Packed {
             prev_side: Vec::new(),
             static_reuse: false,
             scratch_nodes: false,
-            skeleton_keys: Vec::new(),
-            prev_skeleton_keys: Vec::new(),
         }
     }
 
@@ -113,16 +108,6 @@ impl Packed {
         self.prev_skeleton = skeleton;
         self.prev_effectors = effectors;
         self.prev_side = side;
-    }
-
-    /// Reuses last frame's skeleton keys so a steady root skips the word compare.
-    pub(super) fn reuse_skeleton_keys(&mut self, keys: Vec<(usize, usize)>) {
-        self.prev_skeleton_keys = keys;
-    }
-
-    /// Skeleton keys staged this frame.
-    pub(super) fn skeleton_keys(&self) -> &[(usize, usize)] {
-        &self.skeleton_keys
     }
 
     /// Capacities to reuse on the next frame.
@@ -199,15 +184,6 @@ impl Packed {
     }
 
     fn push_static_skeleton(&mut self, words: &[u32]) {
-        let key = (words.as_ptr() as usize, words.len());
-        let index = self.skeleton_keys.len();
-        self.skeleton_keys.push(key);
-        if self.static_reuse && self.prev_skeleton_keys.get(index) == Some(&key) {
-            self.skeleton_words = self
-                .skeleton_words
-                .saturating_add(u32::try_from(words.len()).unwrap_or(u32::MAX));
-            return;
-        }
         push_static(
             &mut self.static_reuse,
             &mut self.skeleton,

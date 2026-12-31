@@ -416,6 +416,8 @@ pub struct IkCompute {
     /// The per-object model history pass (`cs_main_history_*`, #563).
     history: history::HistoryCompute,
     layout: wgpu::BindGroupLayout,
+    /// Last crowd bind group, reused while its buffers stay the same.
+    crowd_bind: batch::CrowdBindCache,
 }
 
 impl IkCompute {
@@ -466,6 +468,7 @@ impl IkCompute {
             attach_pipeline,
             history: history::HistoryCompute::new(device, &shader),
             layout,
+            crowd_bind: batch::CrowdBindCache::default(),
         }
     }
 

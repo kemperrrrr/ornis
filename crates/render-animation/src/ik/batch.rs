@@ -10,6 +10,64 @@ use super::{
     dispatch,
 };
 
+/// One cached bind group keyed by every buffer it binds.
+struct CachedBind {
+    buffers: IkBuffers,
+    palette: wgpu::Buffer,
+    per_object: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+}
+
+impl CachedBind {
+    fn matches(
+        &self,
+        buffers: &IkBuffers,
+        palette: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
+    ) -> bool {
+        self.buffers.roots == buffers.roots
+            && self.buffers.locals == buffers.locals
+            && self.buffers.skeleton == buffers.skeleton
+            && self.buffers.effectors == buffers.effectors
+            && self.buffers.scratch == buffers.scratch
+            && self.buffers.slots == buffers.slots
+            && self.palette == *palette
+            && self.per_object == *per_object
+    }
+}
+
+/// Last crowd bind group, created once per distinct buffer set.
+#[derive(Default)]
+pub(super) struct CrowdBindCache(std::sync::Mutex<Option<CachedBind>>);
+
+impl CrowdBindCache {
+    fn bind(
+        &self,
+        buffers: &IkBuffers,
+        palette: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
+        create: impl FnOnce() -> wgpu::BindGroup,
+    ) -> wgpu::BindGroup {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref()
+            && cached.matches(buffers, palette, per_object)
+        {
+            return cached.bind.clone();
+        }
+        let bind = create();
+        *cache = Some(CachedBind {
+            buffers: buffers.clone(),
+            palette: palette.clone(),
+            per_object: per_object.clone(),
+            bind: bind.clone(),
+        });
+        bind
+    }
+}
+
 impl IkCompute {
     /// Records every solve in one compute pass.
     ///
@@ -63,7 +121,11 @@ impl IkCompute {
         if crowd.root_count == 0 {
             return;
         }
-        let bind = self.bind_buffers(device, crowd.buffers(), palette, per_object);
+        let bind = self
+            .crowd_bind
+            .bind(crowd.buffers(), palette, per_object, || {
+                self.bind_buffers(device, crowd.buffers(), palette, per_object)
+            });
         dispatch(encoder, &self.pipeline, &bind, crowd.root_count);
         if crowd.palette_attaches {
             dispatch(encoder, &self.attach_pipeline, &bind, crowd.root_count);

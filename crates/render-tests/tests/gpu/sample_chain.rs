@@ -4,7 +4,7 @@
 
 use super::common;
 use super::sample_parity::{JOINTS, admit_gpu, player, sample_cpu, spawn_root, world};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use ornis_animation::{
     CPU_GPU_TOLERANCE, ClipId, IkStack, SampleMode, SkelInertia, SkelPlayer, SkelTree,
     SkelTreePlayer, Skeleton, SkinnedMesh, pack_sample_scene,
@@ -12,7 +12,7 @@ use ornis_animation::{
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::units::{Clamped01, Seconds};
 use ornis_core::{Engine, Entity, SmartStore};
-use ornis_render::extraction::extract_render_data;
+use ornis_render::extraction::{FrameUpload, extract_render_data};
 use ornis_render::ik::{IkBufferCache, IkCompute};
 use ornis_render::sample::SampleCompute;
 use ornis_render::skinning::{PALETTE_BYTE_SIZE, SkinJoint};
@@ -166,26 +166,227 @@ fn solve_sampled_palette(
         0,
         bytes,
     );
-    let palette = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("sample palette"),
-        size: PALETTE_BYTE_SIZE as u64,
+    let palette = palette_buffer(device, 1);
+    let per_object = per_object_buffer(device);
+    IkCompute::new(device).record(device, &mut encoder, &draw, &palette, &per_object);
+    queue.submit(Some(encoder.finish()));
+    read_palette(device, queue, &palette, 0)
+}
+
+/// Staged GPU state reused across crowd frames of one test.
+struct CrowdHarness {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    sample: SampleCompute,
+    compute: IkCompute,
+    cache: IkBufferCache,
+    palette: wgpu::Buffer,
+    per_object: wgpu::Buffer,
+}
+
+impl CrowdHarness {
+    fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        Self {
+            sample: SampleCompute::new(&device),
+            compute: IkCompute::new(&device),
+            palette: palette_buffer(&device, 1),
+            per_object: per_object_buffer(&device),
+            device,
+            queue,
+            cache: IkBufferCache::default(),
+        }
+    }
+
+    /// Runs one extraction through the crowd paths and reads palette slot 0.
+    fn run(&mut self, upload: &FrameUpload) -> Vec<Mat4> {
+        let entry = upload.custom_meshes[0].ik.as_ref().expect("ik entry");
+        self.cache.begin_frame();
+        self.cache
+            .stage(&self.device, &self.queue, entry, &[0], Vec::new());
+        let crowd = self
+            .cache
+            .upload_crowd(&self.device, &self.queue)
+            .expect("crowd");
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        if !upload.sample.slices.is_empty() {
+            let buffers = self
+                .sample
+                .upload(&self.device, &self.queue, &upload.sample)
+                .expect("sample buffers");
+            self.sample.record(&self.device, &mut encoder, &buffers);
+            crowd.copy_sample_locals(&mut encoder, &buffers.locals);
+        }
+        self.compute.record_crowd(
+            &self.device,
+            &mut encoder,
+            &crowd,
+            &self.palette,
+            &self.per_object,
+        );
+        self.queue.submit(Some(encoder.finish()));
+        read_palette(&self.device, &self.queue, &self.palette, 0)
+    }
+}
+
+/// Two GPU sample frames leave the cached IK entry sampled; a CPU-mode
+/// frame reuses that entry and must switch back to CPU locals.
+#[test]
+fn gpu_sample_frames_then_cpu_mode_clears_sample_flag() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let (mut engine, root, playlist) = skinned_world(true);
+    let mut harness = CrowdHarness::new(device, queue);
+    admit_gpu(&mut engine, root);
+    sample_cpu(&mut engine);
+    for frame in 0..2 {
+        if frame == 1 {
+            engine.run_frame(1.0 / 60.0);
+        }
+        let upload = extract_render_data(engine.world().store().expect("store"));
+        assert_eq!(upload.sample.slices.len(), 1);
+        let entry = upload.custom_meshes[0].ik.as_ref().expect("ik entry");
+        assert!(entry.sample_from_gpu, "GPU frame {frame}");
+        let _ = harness.run(&upload);
+    }
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.insert(root, SampleMode::Cpu);
+        store.insert(root, player(playlist, 0.5));
+    }
+    engine.run_frame(1.0 / 60.0);
+    let upload = extract_render_data(engine.world().store().expect("store"));
+    assert!(upload.sample.slices.is_empty(), "CPU frame packs no slice");
+    let entry = upload.custom_meshes[0].ik.as_ref().expect("ik entry");
+    assert!(
+        !entry.sample_from_gpu,
+        "cached entry must drop the GPU sample flag"
+    );
+    assert_eq!(entry.sample_joint_offset, 0);
+    let got = harness.run(&upload);
+    let expect = super::ik_parity::reference_palette(engine.world().store().expect("store"), root);
+    assert_palette(&got, &expect);
+}
+
+/// A pending inertia frame after a GPU frame stays on CPU locals and
+/// renders the host pose, not stale GPU sample locals.
+#[test]
+fn pending_inertia_after_gpu_frame_clears_sample_flag() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let (mut engine, root, playlist) = skinned_world(true);
+    let mut harness = CrowdHarness::new(device, queue);
+    sample_cpu(&mut engine);
+    admit_gpu(&mut engine, root);
+    engine.run_frame(1.0 / 60.0);
+    let upload = extract_render_data(engine.world().store().expect("store"));
+    assert_eq!(upload.sample.slices.len(), 1);
+    let entry = upload.custom_meshes[0].ik.as_ref().expect("ik entry");
+    assert!(entry.sample_from_gpu);
+    let _ = harness.run(&upload);
+    engine.world_mut().store_mut().expect("store").insert(
+        root,
+        SkelInertia::new(player(playlist, 0.0), Seconds::new(1.0)),
+    );
+    engine.run_frame(1.0 / 60.0);
+    let upload = extract_render_data(engine.world().store().expect("store"));
+    assert!(
+        upload.sample.slices.is_empty(),
+        "pending inertia is unpacked"
+    );
+    let entry = upload.custom_meshes[0].ik.as_ref().expect("ik entry");
+    assert!(!entry.sample_from_gpu);
+    assert_eq!(entry.sample_joint_offset, 0);
+    let got = harness.run(&upload);
+    let expect = super::ik_parity::reference_palette(engine.world().store().expect("store"), root);
+    assert_palette(&got, &expect);
+}
+
+/// Replacing a skeleton with another of the same joint count invalidates
+/// both sampled and static cached IK entries.
+#[test]
+fn changed_skeleton_with_same_joint_count_repacks_ik_entry() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let (mut engine, root, _) = skinned_world(true);
+    let mut harness = CrowdHarness::new(device, queue);
+    sample_cpu(&mut engine);
+    admit_gpu(&mut engine, root);
+    for _ in 0..2 {
+        let upload = extract_render_data(engine.world().store().expect("store"));
+        assert_eq!(upload.sample.slices.len(), 1);
+        let _ = harness.run(&upload);
+    }
+    let upload = extract_render_data(engine.world().store().expect("store"));
+    let old_skeleton = upload.custom_meshes[0]
+        .ik
+        .as_ref()
+        .expect("ik entry")
+        .skeleton
+        .clone();
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        let old = store
+            .read_lane::<Skeleton>()
+            .and_then(|lane| lane.get(root).cloned())
+            .expect("skeleton");
+        let mut inverse_bind = old.inverse_bind.to_vec();
+        inverse_bind[1] = Mat4::from_translation(Vec3::new(0.0, 0.25, 0.0));
+        let replacement =
+            Skeleton::new(old.parents.to_vec(), inverse_bind, old.joint_names.to_vec())
+                .with_rest(old.rest.to_vec());
+        store.insert(root, replacement);
+    }
+    let upload = extract_render_data(engine.world().store().expect("store"));
+    assert_eq!(upload.sample.slices.len(), 1);
+    let entry = upload.custom_meshes[0].ik.as_ref().expect("ik entry");
+    assert!(entry.sample_from_gpu);
+    assert_ne!(entry.skeleton, old_skeleton);
+    let got = harness.run(&upload);
+    let expect = super::ik_parity::reference_palette(engine.world().store().expect("store"), root);
+    assert_palette(&got, &expect);
+}
+
+pub(crate) fn palette_buffer(device: &wgpu::Device, meshes: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("crowd palette"),
+        size: PALETTE_BYTE_SIZE as u64 * meshes.max(1) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
-    });
-    let per_object = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("sample per-object"),
+    })
+}
+
+pub(crate) fn per_object_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("crowd per-object"),
         size: 52 * 4,
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
-    });
-    IkCompute::new(device).record(device, &mut encoder, &draw, &palette, &per_object);
+    })
+}
+
+pub(crate) fn read_palette(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    palette: &wgpu::Buffer,
+    slot: u32,
+) -> Vec<Mat4> {
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("sample palette readback"),
+        label: Some("crowd palette readback"),
         size: PALETTE_BYTE_SIZE as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    encoder.copy_buffer_to_buffer(&palette, 0, &readback, 0, PALETTE_BYTE_SIZE as u64);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(
+        palette,
+        u64::from(slot) * PALETTE_BYTE_SIZE as u64,
+        &readback,
+        0,
+        PALETTE_BYTE_SIZE as u64,
+    );
     queue.submit(Some(encoder.finish()));
     let slice = readback.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});

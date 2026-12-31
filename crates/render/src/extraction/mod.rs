@@ -917,6 +917,7 @@ fn extract_with_stats(
         return end_frame(extracted, stats, geometry);
     };
     let skinned = store.read_lane::<SkinnedMesh>();
+    bind_cache::retain_live(skinned.as_deref());
     let surfaces = store.read_lane::<ornis_core::Surface>();
     let material_images = images_guard.as_deref();
     let mesh_attributes = store.read_lane::<ornis_assets::scene::MeshAttributes>();
@@ -976,6 +977,7 @@ fn extract_with_stats(
         .map(|slice| (slice.root, slice.joint_offset))
         .collect();
     let sampled_lanes = ik_reuse::SampledLanes::read(store);
+    sampled_lanes.retain_live();
     for entity in order {
         let Some(mesh) = meshes.get(entity) else {
             stats.skipped_incomplete += 1;

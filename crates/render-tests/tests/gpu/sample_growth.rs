@@ -6,15 +6,14 @@
 
 use super::common;
 use super::ik_parity::reference_palette;
-use super::sample_chain::{assert_palette, crowd};
-use super::sample_parity::{JOINTS, admit_gpu, sample_cpu, spawn_root, world};
-use glam::{Mat4, Vec3};
+use super::sample_chain::{assert_palette, crowd, palette_buffer, per_object_buffer, read_palette};
+use super::sample_parity::{admit_gpu, sample_cpu, spawn_root, world};
+use glam::Vec3;
 use ornis_animation::{SampleMode, pack_sample_scene};
 use ornis_core::{Entity, SmartStore};
 use ornis_render::extraction::extract_render_data;
 use ornis_render::ik::{IkBufferCache, IkCompute};
 use ornis_render::sample::{SampleBuffers, SampleCompute};
-use ornis_render::skinning::{PALETTE_BYTE_SIZE, SkinJoint};
 
 /// Adding roots grows the library. The reused upload must still sample a
 /// nonzero root translation, matching a fresh compute.
@@ -159,59 +158,6 @@ fn palette_slot(upload: &ornis_render::extraction::FrameUpload, root: Entity) ->
         .find(|(_, mesh)| mesh.ik.as_ref().is_some_and(|entry| entry.root == root))
         .map(|(slot, _)| slot as u32)
         .expect("palette slot")
-}
-
-fn read_palette(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    palette: &wgpu::Buffer,
-    slot: u32,
-) -> Vec<Mat4> {
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("crowd palette readback"),
-        size: PALETTE_BYTE_SIZE as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    encoder.copy_buffer_to_buffer(
-        palette,
-        u64::from(slot) * PALETTE_BYTE_SIZE as u64,
-        &readback,
-        0,
-        PALETTE_BYTE_SIZE as u64,
-    );
-    queue.submit(Some(encoder.finish()));
-    let slice = readback.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
-    let data = slice.get_mapped_range().expect("mapped");
-    let joints =
-        bytemuck::cast_slice::<u8, SkinJoint>(&data[..JOINTS * std::mem::size_of::<SkinJoint>()]);
-    joints
-        .iter()
-        .map(|joint| Mat4::from_cols_array_2d(&joint.matrix))
-        .collect()
-}
-
-fn palette_buffer(device: &wgpu::Device, meshes: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("crowd palette"),
-        size: PALETTE_BYTE_SIZE as u64 * meshes.max(1) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    })
-}
-
-fn per_object_buffer(device: &wgpu::Device) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("crowd per-object"),
-        size: 52 * 4,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    })
 }
 
 fn sample_all_tx(

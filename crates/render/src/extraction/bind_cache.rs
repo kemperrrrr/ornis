@@ -4,18 +4,41 @@
 //! lanes are `Arc`s, so a later frame with the same allocations reuses the
 //! staged vertices, indices and influences.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ornis_animation::SkinnedMesh;
-use ornis_core::Entity;
+use ornis_core::{ComponentStore, Entity};
 
 use super::skinning::SkinInfluences;
 use crate::mesh::Vertex;
 
 thread_local! {
     static CACHE: RefCell<HashMap<Entity, CachedBind>> = RefCell::new(HashMap::new());
+    static PRUNE_TICK: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Frames between sweeps that drop cache entries of deleted entities.
+const PRUNE_EVERY: u32 = 64;
+
+/// Drops cached bind poses whose mesh entity no longer carries a [`SkinnedMesh`].
+pub(super) fn retain_live(live: Option<&ComponentStore<SkinnedMesh>>) {
+    let live_count = live.map_or(0, |lane| lane.entities.len());
+    let sweep = CACHE.with(|cache| cache.borrow().len()) > live_count
+        || PRUNE_TICK.with(|tick| {
+            let next = tick.get().wrapping_add(1);
+            tick.set(next);
+            next % PRUNE_EVERY == 0
+        });
+    if !sweep {
+        return;
+    }
+    CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .retain(|entity, _| live.is_some_and(|lane| lane.get(*entity).is_some()));
+    });
 }
 
 struct CachedBind {

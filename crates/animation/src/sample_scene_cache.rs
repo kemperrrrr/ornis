@@ -10,8 +10,8 @@ use ornis_core::{Entity, SmartStore};
 
 use crate::sample_pack::SampleScene;
 use crate::{
-    ClipId, SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree, Skeleton,
-    fade_progress,
+    ClipId, SampleClipLibrary, SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer,
+    SkelTree, Skeleton, fade_progress, pack_sample_clip,
 };
 
 /// Root-record word of the base player cursor.
@@ -104,6 +104,7 @@ impl CachedScene {
         let inertias = store.read_lane::<SkelInertia>();
         let blends = store.read_lane::<crate::RagdollBlend>();
         let mut keys = Vec::new();
+        let mut stamps: std::collections::HashMap<ClipId, u64> = std::collections::HashMap::new();
         for &root in &skeletons.entities {
             let blend = blends.as_ref().and_then(|lane| lane.get(root));
             let inertia = inertias.as_ref().and_then(|lane| lane.get(root));
@@ -140,17 +141,31 @@ impl CachedScene {
             }
             let player = players.get(root)?;
             let fade = fades.as_ref().and_then(|lane| lane.get(root));
+            let clip_stamp = if let Some(stamp) = stamps.get(&player.clip) {
+                *stamp
+            } else {
+                let stamp = Self::clip_stamp(clips.get(player.clip.0)?);
+                stamps.insert(player.clip, stamp);
+                stamp
+            };
+            let fade_stamp = match fade.map(|fade| fade.from.clip) {
+                Some(fade_clip) if fade_clip == player.clip => clip_stamp,
+                Some(fade_clip) if let Some(stamp) = stamps.get(&fade_clip) => *stamp,
+                Some(fade_clip) => {
+                    let stamp = Self::clip_stamp(clips.get(fade_clip.0)?);
+                    stamps.insert(fade_clip, stamp);
+                    stamp
+                }
+                None => 0,
+            };
             keys.push(RootKey {
                 root,
                 joints: skeleton.joint_count() as u32,
                 rest: std::sync::Arc::as_ptr(&skeleton.rest).cast::<()>() as usize,
                 clip: player.clip,
-                clip_stamp: Self::clip_stamp(clips.get(player.clip.0)?),
+                clip_stamp,
                 fade_clip: fade.map(|fade| fade.from.clip),
-                fade_stamp: fade
-                    .and_then(|fade| clips.get(fade.from.clip.0))
-                    .map(Self::clip_stamp)
-                    .unwrap_or(0),
+                fade_stamp,
                 fade_duration: fade.map(|fade| fade.duration.get().to_bits()).unwrap_or(0),
             });
         }
@@ -189,15 +204,19 @@ impl CachedScene {
         record[ROOT_FADE_PROGRESS] = fade_progress(fade.duration, fade.elapsed).to_bits();
     }
 
-    // qual:allow(iosp) reason: "the stamp hashes the clip duration and every track's key counts"
+    // qual:allow(iosp) reason: "the stamp hashes the clip duration, every track's key counts, key values and tangents"
     fn clip_stamp(clip: &SkelClip) -> u64 {
-        let mut hash = Self::hash_word(FNV_OFFSET, clip.duration.to_bits());
-        hash = Self::hash_word(hash, clip.tracks.len() as u32);
-        for track in &clip.tracks {
-            hash = Self::hash_word(hash, track.joint.index() as u32);
-            hash = Self::hash_word(hash, track.translation.keys.len() as u32);
-            hash = Self::hash_word(hash, track.rotation.keys.len() as u32);
-            hash = Self::hash_word(hash, track.scale.keys.len() as u32);
+        let mut library = SampleClipLibrary::default();
+        pack_sample_clip(clip, &mut library);
+        let mut hash = Self::hash_word(FNV_OFFSET, library.clips.len() as u32);
+        for &word in library
+            .clips
+            .iter()
+            .chain(&library.tracks)
+            .chain(&library.vec3_keys)
+            .chain(&library.quat_keys)
+        {
+            hash = Self::hash_word(hash, word);
         }
         hash
     }

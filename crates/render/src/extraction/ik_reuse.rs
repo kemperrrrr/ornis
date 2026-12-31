@@ -4,10 +4,13 @@
 //! skeleton words. The next frame refreshes the local pose and the root
 //! matrix only when they changed, and hands out the same shared entry.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use ornis_animation::{IkLocalPose, IkStack, Skeleton, pack_ik_joint_locals, root_model_matrix};
+use ornis_animation::{
+    IK_JOINT_NONE, IK_SKELETON_JOINT_WORDS, IkLocalPose, IkStack, Skeleton, pack_ik_joint_locals,
+    root_model_matrix,
+};
 use ornis_assets::scene::TransformDesc;
 use ornis_core::{Entity, GlobalTransform, SmartStore};
 
@@ -15,7 +18,11 @@ thread_local! {
     static CACHE: RefCell<HashMap<Entity, crate::ik::Shared<crate::ik::IkEntry>>> =
         RefCell::new(HashMap::new());
     static SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static PRUNE_TICK: Cell<u32> = const { Cell::new(0) };
 }
+
+/// Frames between sweeps that drop cache entries of deleted entities.
+const PRUNE_EVERY: u32 = 64;
 
 /// Lane guards reused while sampled crowd roots are restaged.
 pub(super) struct SampledLanes<'a> {
@@ -48,6 +55,29 @@ impl<'a> SampledLanes<'a> {
             globals: store.read_lane::<GlobalTransform>(),
             transforms: store.read_lane::<TransformDesc>(),
         }
+    }
+
+    /// Drops cached entries whose skeleton root no longer exists.
+    pub(super) fn retain_live(&self) {
+        let live = self
+            .skeletons
+            .as_ref()
+            .map_or(0, |lane| lane.entities.len());
+        let due = PRUNE_TICK.with(|tick| {
+            let next = tick.get().wrapping_add(1);
+            tick.set(next);
+            next % PRUNE_EVERY == 0
+        });
+        if !due && CACHE.with(|cache| cache.borrow().len()) <= live {
+            return;
+        }
+        CACHE.with(|cache| {
+            cache.borrow_mut().retain(|root, _| {
+                self.skeletons
+                    .as_ref()
+                    .is_some_and(|lane| lane.get(*root).is_some())
+            });
+        });
     }
 }
 
@@ -98,8 +128,7 @@ pub(super) fn reuse_sampled(
         let shared = cache.get_mut(&root)?;
         {
             let entry = crate::ik::Shared::make_mut(shared);
-            if entry.skeleton.len()
-                != skeleton.joint_count() * ornis_animation::IK_SKELETON_JOINT_WORDS as usize
+            if !skeleton_matches(entry, skeleton)
                 || !entry.effectors.is_empty()
                 || !entry.nodes.is_empty()
                 || !entry.ragdoll.is_empty()
@@ -154,8 +183,7 @@ pub(super) fn reuse_static(
         let shared = cache.get_mut(&root)?;
         {
             let entry = crate::ik::Shared::make_mut(shared);
-            if entry.skeleton.len()
-                != skeleton.joint_count() * ornis_animation::IK_SKELETON_JOINT_WORDS as usize
+            if !skeleton_matches(entry, skeleton)
                 || !entry.effectors.is_empty()
                 || !entry.nodes.is_empty()
                 || !entry.ragdoll.is_empty()
@@ -163,6 +191,8 @@ pub(super) fn reuse_static(
                 return None;
             }
             refresh_locals(entry, pose);
+            entry.sample_from_gpu = false;
+            entry.sample_joint_offset = 0;
             let globals = store.read_lane::<GlobalTransform>();
             let transforms = store.read_lane::<TransformDesc>();
             let model = root_model_matrix(globals.as_deref(), transforms.as_deref(), root);
@@ -185,6 +215,34 @@ pub(super) fn remember(root: Entity, entry: &crate::ik::Shared<crate::ik::IkEntr
             .borrow_mut()
             .insert(root, crate::ik::Shared::clone(entry));
     });
+}
+
+fn skeleton_matches(entry: &crate::ik::IkEntry, skeleton: &Skeleton) -> bool {
+    let joints = skeleton.joint_count();
+    let stride = IK_SKELETON_JOINT_WORDS as usize;
+    if entry.skeleton.len() != joints.saturating_mul(stride)
+        || skeleton.parents.len() != joints
+        || skeleton.inverse_bind.len() != joints
+    {
+        return false;
+    }
+    skeleton
+        .parents
+        .iter()
+        .zip(skeleton.inverse_bind.iter())
+        .enumerate()
+        .all(|(joint, (parent, inverse))| {
+            let record = &entry.skeleton[joint * stride..(joint + 1) * stride];
+            let parent_word = parent.map_or(IK_JOINT_NONE, |id| id.as_u32());
+            if record[0] != parent_word {
+                return false;
+            }
+            let columns = inverse.to_cols_array();
+            record[4..]
+                .iter()
+                .zip(columns)
+                .all(|(word, value)| *word == value.to_bits())
+        })
 }
 
 fn refresh_locals(entry: &mut crate::ik::IkEntry, pose: &IkLocalPose) {

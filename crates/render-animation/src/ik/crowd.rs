@@ -31,7 +31,6 @@ pub(super) struct CrowdState {
     prev_effectors: Vec<u32>,
     prev_side: Vec<u32>,
     prev_scratch: Vec<u32>,
-    prev_skeleton_keys: Vec<(usize, usize)>,
 }
 
 /// Uploaded crowd of one frame: shared buffers and the dispatches that read them.
@@ -127,9 +126,6 @@ impl IkBufferCache {
         self.crowd
             .pack
             .reuse_scratch(std::mem::take(&mut self.crowd.prev_scratch));
-        self.crowd
-            .pack
-            .reuse_skeleton_keys(std::mem::take(&mut self.crowd.prev_skeleton_keys));
         self.crowd.live = None;
     }
 
@@ -143,7 +139,6 @@ impl IkBufferCache {
         let packed = std::mem::take(&mut self.crowd.pack);
         self.crowd.pack_capacity = packed.capacity();
         let packed = packed.finish();
-        self.crowd.prev_skeleton_keys = packed.skeleton_keys().to_vec();
         let crowd = self.crowd.buffers.upload(device, queue, &packed);
         self.crowd.prev_skeleton = packed.skeleton;
         self.crowd.prev_effectors = packed.effectors;
