@@ -21,9 +21,10 @@
   изменённых крейтов (и прямых зависимых, если изменился публичный API;
   полный `clippy --workspace` оставьте CI), тесты тронутых крейтов с теми
   же фичами, что CI-шарды (`--features gpu` для физики — шейдерные гейты
-  живут только там), `cargo xtask quality --only rustqual` и
-  `cargo outdated --workspace --exit-code 1` (hard gate: зависимости
-  обязаны быть latest — иначе `cargo update`). Компилируемость изменённых
+  живут только там), `cargo xtask quality --only rustqual`. Актуальность зависимостей проверяет
+  CI (`fast`, `cargo outdated`); локально `cargo outdated --workspace`
+  не запускайте — если `fast` упал на outdated, сделайте `cargo update`
+  для указанных пакетов. Компилируемость изменённых
   крейтов проверяет pre-push hook (установка: `cargo xtask install-hooks`). Тяжёлые крейты (wasm/physics)
   проверять через CI, но компилируемость их таргетов
   (`--all-targets`, wasm32) обязательна до пуша.
