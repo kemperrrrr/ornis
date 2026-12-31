@@ -951,7 +951,7 @@ impl Renderer3D {
         // A/B arm records the culling and skips only the per-meshlet
         // draws, so the entries fall through to the whole draw below and
         // both arms rasterize the same geometry (#385).
-        let kept_drawn = !self.meshlet_state().entry.draws_off;
+        let kept_drawn = self.entry_meshlet_draws_on();
         for (index, custom) in customs.iter().enumerate() {
             match custom.draw {
                 SkinnedDraw::Cpu => {

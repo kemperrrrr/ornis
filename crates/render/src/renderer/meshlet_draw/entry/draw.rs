@@ -94,7 +94,10 @@ impl Renderer3D {
         self.meshlet_state().entry.listed
     }
 
-    /// Whether the g-buffer pass draws the entries' recorded meshlets.
+    /// Whether the g-buffer pass draws the entries' recorded meshlets
+    /// (the switch of [`Renderer3D::set_entry_meshlet_draws`]): the
+    /// g-buffer asks it before taking the meshlet path, and a frame with
+    /// the draws off draws each entry whole instead (#385).
     /// [`false`] still stages and records the culling (its compute
     /// passes, the per-object copies, the list groups) and draws each
     /// entry **whole** instead of through its meshlets, so a frame's cost
@@ -106,5 +109,12 @@ impl Renderer3D {
     #[doc(hidden)]
     pub fn set_entry_meshlet_draws(&self, enabled: bool) {
         self.meshlet_state().entry.draws_off = !enabled;
+    }
+
+    /// [`Renderer3D::set_entry_meshlet_draws`] read back for the g-buffer
+    /// pass of the same frame: whether it draws the entries' recorded
+    /// meshlets or each entry whole.
+    pub(crate) fn entry_meshlet_draws_on(&self) -> bool {
+        !self.meshlet_state().entry.draws_off
     }
 }
