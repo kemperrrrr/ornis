@@ -8,7 +8,9 @@ use super::{
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// Why automatic calibration was postponed instead of measuring now.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +184,7 @@ pub(crate) fn begin_pass() -> Result<Option<PassGuard>, ()> {
 }
 
 /// Check that the calibration window is still open and was not replaced.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn checkpoint() -> Result<(), ()> {
     let context = PASS_CONTEXT
         .lock()
@@ -443,6 +446,20 @@ impl CalibrationManager {
         (sample, source.source().to_owned(), threshold)
     }
 
+    /// Number of calibration jobs waiting for explicit
+    /// [`Self::step_calibration`] calls.
+    pub fn pending_steps(&self) -> usize {
+        stepped::pending(self)
+    }
+
+    /// Advance the oldest explicitly stepped calibration by one short unit of
+    /// work. Hosts without background threads (WebAssembly) call this during
+    /// loading and yield to the event loop between calls; native builds use
+    /// background workers unless a subsystem requests stepped calibration.
+    pub fn step_calibration(&self) -> stepped::CalibrationStep {
+        stepped::step(self)
+    }
+
     /// Write queued online corrections and recalibration marks to disk.
     /// Called when a calibration window opens, at shutdown, and by tools.
     pub fn flush_pending(&self) {
@@ -498,6 +515,7 @@ impl std::fmt::Debug for CalibratedSubsystem {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Job {
     manager: CalibrationManager,
     benchmark: Arc<dyn CalibrationBenchmark>,
@@ -509,6 +527,7 @@ struct Job {
     generation: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum JobError {
     Cancelled,
     Deferred(DeferredReason),
@@ -617,6 +636,27 @@ impl CalibratedSubsystem {
         handle
     }
 
+    /// Start or reuse a calibration advanced only by explicit
+    /// [`CalibrationManager::step_calibration`] calls, without a background
+    /// thread. Used by hosts without threads (WebAssembly); returns a handle
+    /// that stays pending until the host drives it. Outside a calibration
+    /// window the request is deferred.
+    pub fn request_stepped(&self, threads: usize) -> CalibrationHandle {
+        let threads = threads.max(1);
+        let handle = if self.manager.inner.schedule.is_allowed() {
+            self.start_with(threads, false, false, true)
+        } else {
+            let handle = CalibrationHandle::new(self.manager.inner.schedule.window());
+            handle.finish(CalibrationStatus::Deferred(DeferredReason::OutsideWindow));
+            handle
+        };
+        self.local
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(threads, handle.clone());
+        handle
+    }
+
     /// Changes whenever this subsystem starts a recalibration.
     pub fn generation(&self) -> u32 {
         self.generation.load(Ordering::Acquire)
@@ -633,6 +673,20 @@ impl CalibratedSubsystem {
     }
 
     fn start(&self, threads: usize, recalibrate: bool, forced: bool) -> CalibrationHandle {
+        #[cfg(target_arch = "wasm32")]
+        let stepped = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let stepped = false;
+        self.start_with(threads, recalibrate, forced, stepped)
+    }
+
+    fn start_with(
+        &self,
+        threads: usize,
+        recalibrate: bool,
+        forced: bool,
+        stepped_mode: bool,
+    ) -> CalibrationHandle {
         let request = Request {
             path: self.manager.inner.cache.path().to_path_buf(),
             subsystem: self.benchmark.subsystem(),
@@ -666,19 +720,34 @@ impl CalibratedSubsystem {
         let generation = schedule.generation();
         let handle = CalibrationHandle::new(window);
         jobs.insert(request, handle.clone());
-        let job = Job {
-            manager: self.manager.clone(),
-            benchmark: self.benchmark.clone(),
-            adapter: self.adapter.clone(),
-            threads,
-            recalibrate,
-            forced,
-            schedule,
-            generation,
-        };
-        let worker = handle.clone();
+        if stepped_mode {
+            let job = stepped::SteppedJob::new(
+                self.manager.clone(),
+                self.benchmark.clone(),
+                self.adapter.clone(),
+                threads,
+                recalibrate,
+                forced,
+                schedule,
+                generation,
+                handle.clone(),
+            );
+            stepped::enqueue(job);
+            return handle;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let job = Job {
+                manager: self.manager.clone(),
+                benchmark: self.benchmark.clone(),
+                adapter: self.adapter.clone(),
+                threads,
+                recalibrate,
+                forced,
+                schedule,
+                generation,
+            };
+            let worker = handle.clone();
             let spawned = std::thread::Builder::new()
                 .name("ornis-calibration".to_owned())
                 .spawn(move || {
@@ -702,15 +771,16 @@ impl CalibratedSubsystem {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = job;
-            worker.finish(CalibrationStatus::Failed(
-                "background calibration is unavailable on this platform".to_owned(),
+            let _ = (schedule, generation, forced, recalibrate, threads);
+            handle.finish(CalibrationStatus::Failed(
+                "stepped calibration must be used on this platform".to_owned(),
             ));
         }
         handle
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Job {
     fn execute(self) -> Result<Calibration, JobError> {
         // Serialize measurements so concurrent calibrations do not distort
@@ -854,8 +924,15 @@ fn report_cache(result: Result<(), String>) {
 }
 
 #[path = "calibration_measure.rs"]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod measure;
+#[path = "calibration_stepped.rs"]
+mod stepped;
+#[cfg(not(target_arch = "wasm32"))]
 use measure::measure_kernel;
+pub use stepped::CalibrationStep;
+#[cfg(target_arch = "wasm32")]
+pub use stepped::drive_stepped_calibration;
 
 #[path = "calibration_fallback.rs"]
 mod fallback;

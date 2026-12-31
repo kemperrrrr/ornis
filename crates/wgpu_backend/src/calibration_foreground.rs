@@ -4,7 +4,9 @@ use std::cell::Cell;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static WAITING: AtomicUsize = AtomicUsize::new(0);
@@ -13,8 +15,10 @@ static CHANGED: Condvar = Condvar::new();
 
 /// Longest time calibration waits for a foreground frame before running a
 /// short chunk of work. Prevents starvation when frames run continuously.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_WAIT: Duration = Duration::from_millis(20);
 /// Work allowed after a timeout before calibration yields again.
+#[cfg(not(target_arch = "wasm32"))]
 const TIMEOUT_ALLOWANCE: Duration = Duration::from_millis(5);
 
 thread_local! {
@@ -51,31 +55,37 @@ pub(super) fn record_pass(duration: Duration) {
 
 /// Wait before a background measurement until foreground frames are idle.
 pub(super) fn wait_until_idle() {
-    if ACTIVE.load(Ordering::SeqCst) == 0 {
-        ALLOWANCE.with(|a| a.set(Duration::ZERO));
-        return;
-    }
-    if ALLOWANCE.with(Cell::get) > Duration::ZERO {
-        return;
-    }
-    let deadline = Instant::now() + MAX_WAIT;
-    WAITING.fetch_add(1, Ordering::SeqCst);
-    let mut guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        let now = Instant::now();
+    // On WebAssembly the browser is single-threaded: a foreground guard
+    // cannot be released while a stepped pass runs, and blocking the event
+    // loop is not allowed, so the short step runs immediately.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
         if ACTIVE.load(Ordering::SeqCst) == 0 {
-            break;
+            ALLOWANCE.with(|a| a.set(Duration::ZERO));
+            return;
         }
-        if now >= deadline {
-            ALLOWANCE.with(|a| a.set(TIMEOUT_ALLOWANCE));
-            break;
+        if ALLOWANCE.with(Cell::get) > Duration::ZERO {
+            return;
         }
-        guard = CHANGED
-            .wait_timeout(guard, deadline - now)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
+        let deadline = Instant::now() + MAX_WAIT;
+        WAITING.fetch_add(1, Ordering::SeqCst);
+        let mut guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = Instant::now();
+            if ACTIVE.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            if now >= deadline {
+                ALLOWANCE.with(|a| a.set(TIMEOUT_ALLOWANCE));
+                break;
+            }
+            guard = CHANGED
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        WAITING.fetch_sub(1, Ordering::SeqCst);
     }
-    WAITING.fetch_sub(1, Ordering::SeqCst);
 }
 
 #[cfg(test)]

@@ -5,8 +5,11 @@
 //! not mistaken for foreign load. Platforms without a probe (including WASM)
 //! return `None`; calibration then runs unless a user-forced run is requested.
 
+use super::clock::Stamp;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 
 /// Source of system load measurements.
 pub trait SystemLoadSource: Send + Sync {
@@ -20,7 +23,7 @@ pub trait SystemLoadSource: Send + Sync {
 
 #[derive(Debug)]
 struct Baseline {
-    at: Instant,
+    at: Stamp,
     own: Duration,
 }
 
@@ -42,7 +45,7 @@ impl PlatformLoad {
     pub fn new() -> Self {
         Self {
             baseline: Mutex::new(Baseline {
-                at: Instant::now(),
+                at: Stamp::now(),
                 own: own_cpu_time(),
             }),
             cpus: f64::from(std::thread::available_parallelism().map_or(1, |n| n.get() as u32)),
@@ -59,24 +62,22 @@ impl Default for PlatformLoad {
 impl SystemLoadSource for PlatformLoad {
     fn sample(&self) -> Option<f64> {
         let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if now.saturating_duration_since(baseline.at) > platform::WINDOW {
+        let now = Stamp::now();
+        if now.since_ns(baseline.at) > platform::WINDOW.as_secs_f64() * NANOS_PER_SECOND {
             *baseline = Baseline {
                 at: now,
                 own: own_cpu_time(),
             };
         }
         let before = own_cpu_time();
-        let started = Instant::now();
+        let started = Stamp::now();
         let system = platform::system_busy_fraction()?;
         let after = own_cpu_time();
-        let elapsed = started.elapsed().as_secs_f64().max(f64::MIN_POSITIVE);
+        let elapsed = (started.elapsed_ns() / NANOS_PER_SECOND).max(f64::MIN_POSITIVE);
         let (own, window) = if platform::AVERAGED {
             (
                 after.saturating_sub(baseline.own).as_secs_f64(),
-                now.saturating_duration_since(baseline.at)
-                    .as_secs_f64()
-                    .max(f64::MIN_POSITIVE),
+                (now.since_ns(baseline.at) / NANOS_PER_SECOND).max(f64::MIN_POSITIVE),
             )
         } else {
             (after.saturating_sub(before).as_secs_f64(), elapsed)

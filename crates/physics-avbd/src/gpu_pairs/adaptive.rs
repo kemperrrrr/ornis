@@ -435,9 +435,6 @@ impl AdaptiveState {
         if self.injected.is_some() {
             return choice;
         }
-        if cfg!(target_arch = "wasm32") {
-            return choice;
-        }
         self.monitor.track(CLASS_NAMES[self.class], pairs);
         choice
     }

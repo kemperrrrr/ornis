@@ -32,8 +32,24 @@
 //! compared with natural observations of the other path and with the
 //! calibrated expectation, and cache writes are deferred to the next allowed
 //! window or shutdown. If the cache cannot be written, the result is kept in
-//! memory for the lifetime of the process. On WebAssembly no background
-//! thread is started, so this mechanism also stays on CPU.
+//! memory for the lifetime of the process.
+//!
+//! ## WebAssembly
+//!
+//! There is no background thread in the browser: [`CalibratedSubsystem::request`]
+//! and [`CalibratedSubsystem::request_stepped`] queue a job advanced only by
+//! explicit [`CalibrationManager::step_calibration`] calls (one kernel pass or
+//! one cache/finalize action per call). The host drives it from a loading
+//! screen and yields to the event loop between steps; on WebAssembly
+//! [`drive_stepped_calibration`] does this asynchronously with a zero-delay
+//! timer. Timing uses the monotonic browser `performance.now()` clock
+//! (`std::time::Instant` is not implemented on `wasm32-unknown-unknown`);
+//! coarse browser timers are handled by repeating a timed series and
+//! dividing by its repeat count. The cache lives in `localStorage` under
+//! `ornis.profiler_config:<path>` with the same JSON format and key; corrupt
+//! content is backed up to a `.corrupt` key, and unavailable or full storage
+//! falls back to process memory until the page is reloaded. System load is
+//! reported as unknown, so there is no load gate in the browser.
 //!
 //! ## Time model
 //!
@@ -72,6 +88,8 @@
 
 #[path = "calibration_cache.rs"]
 pub mod cache;
+#[path = "calibration_clock.rs"]
+mod clock;
 #[path = "calibration_load.rs"]
 pub mod load;
 #[path = "calibration_runtime.rs"]
@@ -99,16 +117,21 @@ mod load_tests;
 #[path = "calibration_model_tests.rs"]
 mod model_tests;
 #[cfg(test)]
+#[path = "calibration_stepped_tests.rs"]
+mod stepped_tests;
+#[cfg(test)]
 #[path = "calibration_tests.rs"]
 mod tests;
 #[cfg(test)]
 #[path = "calibration_window_tests.rs"]
 mod window_tests;
 
+#[cfg(target_arch = "wasm32")]
+pub use runtime::drive_stepped_calibration;
 #[cfg(test)]
 pub(crate) use runtime::test_manager;
 pub use runtime::{
-    CalibratedSubsystem, CalibrationHandle, CalibrationManager, CalibrationStatus,
+    CalibratedSubsystem, CalibrationHandle, CalibrationManager, CalibrationStatus, CalibrationStep,
     DEFAULT_LOAD_THRESHOLD, DeferredReason, global_calibration_manager,
 };
 

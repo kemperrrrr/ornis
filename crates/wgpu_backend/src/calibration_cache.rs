@@ -4,16 +4,23 @@
 //! profiler_config.json. Legacy top-level fields and unknown fields are preserved.
 //! Writes are serialized across processes by a lock file and committed by an
 //! atomic rename. Corrupt files are backed up before they are replaced.
+//! On WebAssembly the same JSON object is stored in `localStorage` under
+//! `ornis.profiler_config:<path>`; one `setItem` replaces it atomically,
+//! corrupt content is copied to `<key>.corrupt`, and storage failures leave
+//! the result in process memory.
 
 use super::{Calibration, CalibrationKey};
 use serde_json::{Map, Value};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 const FIELD: &str = "calibrations";
 static FILE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(not(target_arch = "wasm32"))]
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct CacheGuard {
@@ -22,24 +29,20 @@ pub(crate) struct CacheGuard {
     _local: MutexGuard<'static, ()>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn unique(path: &Path, kind: &str) -> PathBuf {
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    #[cfg(not(target_arch = "wasm32"))]
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    #[cfg(target_arch = "wasm32")]
-    let stamp = 0;
-    #[cfg(not(target_arch = "wasm32"))]
     let pid = std::process::id();
-    #[cfg(target_arch = "wasm32")]
-    let pid = 0;
     suffixed(path, &format!(".{pid}.{stamp}.{seq}.{kind}"))
 }
 
@@ -91,12 +94,9 @@ enum ReadState {
 }
 
 fn parse(path: &Path) -> Result<ReadState, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ReadState::Object(Map::new()));
-        }
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    let bytes = match read_raw(path)? {
+        Some(bytes) => bytes,
+        None => return Ok(ReadState::Object(Map::new())),
     };
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(ReadState::Object(map)),
@@ -105,28 +105,112 @@ fn parse(path: &Path) -> Result<ReadState, String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn read_raw(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_raw(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    web::read(path)
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use super::Path;
+
+    fn storage() -> Result<web_sys::Storage, String> {
+        web_sys::window()
+            .ok_or_else(|| "browser window is unavailable".to_owned())?
+            .local_storage()
+            .map_err(|e| format!("local storage is unavailable: {e:?}"))?
+            .ok_or_else(|| "local storage is unavailable".to_owned())
+    }
+
+    fn key(path: &Path) -> String {
+        format!("ornis.profiler_config:{}", path.to_string_lossy())
+    }
+
+    pub(super) fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+        let storage = storage()?;
+        let value = storage
+            .get_item(&key(path))
+            .map_err(|e| format!("cannot read local storage: {e:?}"))?;
+        Ok(value.map(String::into_bytes))
+    }
+
+    pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        storage()?
+            .set_item(&key(path), text)
+            .map_err(|e| format!("cannot write local storage: {e:?}"))
+    }
+
+    pub(super) fn backup(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        storage()?
+            .set_item(&format!("{}.corrupt", key(path)), text)
+            .map_err(|e| format!("local storage backup failed: {e:?}"))
+    }
+}
+
 fn warn(message: std::fmt::Arguments<'_>) {
     eprintln!("ornis: {message}");
 }
 
 fn backup(path: &Path, reason: &str) -> Result<(), String> {
-    let target = unique(path, "corrupt");
-    match std::fs::copy(path, &target) {
-        Ok(_) => {
-            warn(format_args!(
-                "invalid profiler configuration {} ({reason}); backed up to {}",
-                path.display(),
-                target.display()
-            ));
-            Ok(())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let target = unique(path, "corrupt");
+        match std::fs::copy(path, &target) {
+            Ok(_) => {
+                warn(format_args!(
+                    "invalid profiler configuration {} ({reason}); backed up to {}",
+                    path.display(),
+                    target.display()
+                ));
+                Ok(())
+            }
+            Err(e) => {
+                let message = format!(
+                    "invalid profiler configuration {} ({reason}); backup failed, refusing to write: {e}",
+                    path.display()
+                );
+                warn(format_args!("{message}"));
+                Err(message)
+            }
         }
-        Err(e) => {
-            let message = format!(
-                "invalid profiler configuration {} ({reason}); backup failed, refusing to write: {e}",
-                path.display()
-            );
-            warn(format_args!("{message}"));
-            Err(message)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let message = format!(
+            "invalid profiler configuration {} ({reason}); backup failed, refusing to write",
+            path.display()
+        );
+        let bytes = match read_raw(path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                warn(format_args!("{message}: {e}"));
+                return Err(message);
+            }
+        };
+        match web::backup(path, &bytes) {
+            Ok(()) => {
+                warn(format_args!(
+                    "invalid profiler configuration {} ({reason}); backed up in local storage",
+                    path.display()
+                ));
+                Ok(())
+            }
+            Err(e) => {
+                warn(format_args!("{message}: {e}"));
+                Err(message)
+            }
         }
     }
 }
@@ -143,25 +227,33 @@ pub(crate) fn read_for_write(path: &Path) -> Result<Map<String, Value>, String> 
 }
 
 pub(crate) fn write_object(path: &Path, object: &Map<String, Value>) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let json = serde_json::to_vec_pretty(object).map_err(|e| e.to_string())?;
-    let tmp = unique(path, "tmp");
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
-        file.write_all(&json).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = unique(path, "tmp");
+        let result = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| e.to_string())?;
+            file.write_all(&json).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
-    result
+    #[cfg(target_arch = "wasm32")]
+    {
+        // A single localStorage setItem replaces the value atomically.
+        web::write(path, &json)
+    }
 }
 
 fn raw_entries(object: &Map<String, Value>) -> Result<Vec<Value>, String> {
@@ -220,8 +312,16 @@ impl CalibrationCache {
     }
 
     /// Use the same user configuration file as [crate::AutoProfiler].
+    /// On WebAssembly the path is only a stable `localStorage` key.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn user() -> Self {
         Self::new(crate::AutoProfiler::user_config_path())
+    }
+
+    /// Browser storage entry used for the user calibration cache.
+    #[cfg(target_arch = "wasm32")]
+    pub fn user() -> Self {
+        Self::new("profiler_config.json")
     }
 
     /// Path of this cache.

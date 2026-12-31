@@ -7,15 +7,15 @@ use crate::calibration::stats;
 use std::time::Instant;
 
 /// Timed consecutive passes of one path in a block.
-const BLOCK_PASSES: usize = 3;
+pub(crate) const BLOCK_PASSES: usize = 3;
 /// Discarded passes before each block. The first pass after switching paths
 /// is discarded, and the path is warmed up before timing.
-const BLOCK_WARMUP: usize = 1;
-const TIMED_ITERATIONS: usize = 3;
-const CONFIRMATION_ITERATIONS: usize = 5;
-const MAX_TIMED_ITERATIONS: usize = 17;
-const ITERATION_STEP: usize = 4;
-const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+pub(crate) const BLOCK_WARMUP: usize = 1;
+pub(crate) const TIMED_ITERATIONS: usize = 3;
+pub(crate) const CONFIRMATION_ITERATIONS: usize = 5;
+pub(crate) const MAX_TIMED_ITERATIONS: usize = 17;
+pub(crate) const ITERATION_STEP: usize = 4;
+pub(crate) const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 
 /// Failure of one measurement.
 #[derive(Debug)]
