@@ -3259,9 +3259,12 @@ dependencies = [
 
 [[package]]
 name = "meshopt-rs"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3e1e0ce77ff0b408e7d8a822cc5181997309a3825b4e9bfe0b6a04fd9c92f05"
+checksum = "371841b516a06ccc982b5c4ed2d07dfbc78ebeef8f6e52a504f5dce8900e8d7d"
+dependencies = [
+ "bitflags 2.13.4",
+]
 
 [[package]]
 name = "mime"
