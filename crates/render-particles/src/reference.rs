@@ -1,5 +1,5 @@
 // qual:allow(srp, file_length=745) reason: "one reference: the record mirror, the spawn hash, the field math, the bitonic network and the collision response of the GPU kernels"
-// qual:allow(srp, max_independent_clusters=4) reason: "the field math, the bounce, the facing normal and the trail ring are independent helpers of one reference"
+// qual:allow(srp, max_independent_clusters=3) reason: "the field math, the bounce, the facing normal and the trail ring are independent helpers of one reference"
 //! Deterministic CPU reference of the particle simulation.
 //!
 //! A plain Rust mirror of the shader arithmetic with the same shared constants
@@ -594,6 +594,10 @@ pub struct StepEnv {
     pub drag: f32,
     /// Force field evaluated at the particle position.
     pub field: ParticleField,
+    /// Simulation time at the start of the step, in seconds, rounded to
+    /// `f32`. The reference loop accumulates the same time in `f64` and
+    /// splits the turbulence shift from that sum, mirroring the kernel.
+    pub time: f32,
     /// Camera eye.
     pub camera: Vec3,
     /// Camera forward axis.
@@ -609,18 +613,27 @@ impl StepEnv {
             wind: settings.wind,
             drag: settings.drag,
             field: settings.field,
+            time: 0.0,
             camera,
             forward,
         }
     }
 }
 
-/// Acceleration of `field` at `position`: the simulate kernel's field math.
+/// Acceleration of `field` at `position` for `time = 0`: the shape the
+/// kernel evaluates at simulation time zero.
+// qual:test_helper
+pub fn field_acceleration(position: Vec3, field: ParticleField) -> Vec3 {
+    field_acceleration_at(position, field, 0.0)
+}
+
+/// Acceleration of `field` at `position` and simulation `time` (seconds
+/// since the first step): the simulate kernel's field math.
 ///
 /// [`ParticleField::None`] adds nothing; an attractor pulls toward its centre
-/// with `strength / (1 + d²/radius²)` and turbulence swirls with three
-/// phase-shifted sines damped by `1 / (1 + d²·frequency²)`.
-pub fn field_acceleration(position: Vec3, field: ParticleField) -> Vec3 {
+/// with `strength / (1 + d²/radius²)` and turbulence curls a gradient-noise
+/// potential damped by `1 / (1 + d²·frequency²)`.
+pub fn field_acceleration_at(position: Vec3, field: ParticleField, time: f32) -> Vec3 {
     match field.sanitized() {
         ParticleField::None => Vec3::ZERO,
         ParticleField::Attractor {
@@ -632,8 +645,16 @@ pub fn field_acceleration(position: Vec3, field: ParticleField) -> Vec3 {
             center,
             strength,
             frequency,
-            phase,
-        } => turbulence(position, center, strength, frequency, phase),
+            octaves,
+            evolution,
+        } => turbulence(
+            position,
+            center,
+            strength,
+            frequency,
+            octaves,
+            crate::params::EvolutionShift::new(evolution, f64::from(time)),
+        ),
     }
 }
 
@@ -651,17 +672,25 @@ fn attractor(position: Vec3, center: Vec3, strength: f32, radius: f32) -> Vec3 {
     offset * (strength * falloff * inverse)
 }
 
-/// Turbulence swirl, mirroring the kernel's `turbulence` helper.
-fn turbulence(position: Vec3, center: Vec3, strength: f32, frequency: f32, phase: f32) -> Vec3 {
-    let offset = position - center;
-    let distance2 = dot(offset, offset);
-    let falloff = 1.0 / (1.0 + distance2 * frequency * frequency);
-    let swirl = Vec3::new(
-        (offset.y * frequency + phase).sin(),
-        (offset.z * frequency + phase).sin(),
-        (offset.x * frequency + phase).sin(),
-    );
-    swirl * (strength * falloff)
+/// Curl-noise turbulence, mirroring the kernel's `turbulence` helper.
+// qual:allow(srp, max_parameters=6) reason: "the field parameters plus the split evolution shift"
+#[allow(clippy::too_many_arguments)]
+fn turbulence(
+    position: Vec3,
+    center: Vec3,
+    strength: f32,
+    frequency: f32,
+    octaves: u32,
+    shift: crate::params::EvolutionShift,
+) -> Vec3 {
+    super::reference_curl::turbulence(
+        position - center,
+        strength,
+        frequency,
+        octaves,
+        shift.fraction,
+        shift.cell,
+    )
 }
 
 /// One semi-implicit Euler step, mirroring the simulate kernel.
@@ -670,7 +699,29 @@ fn turbulence(position: Vec3, center: Vec3, strength: f32, frequency: f32, phase
 /// the step (and after [`collide`], when one runs), exactly like the kernel
 /// does after its collision response.
 pub fn integrate(particle: &mut SimParticle, env: &StepEnv) {
-    let accel = env.gravity + env.wind + field_acceleration(particle.position, env.field);
+    integrate_at(particle, env, f64::from(env.time));
+}
+
+/// [`integrate`] at an `f64` simulation time, as the reference loop runs it.
+fn integrate_at(particle: &mut SimParticle, env: &StepEnv, time: f64) {
+    let force = match env.field.sanitized() {
+        ParticleField::Turbulence {
+            center,
+            strength,
+            frequency,
+            octaves,
+            evolution,
+        } => turbulence(
+            particle.position,
+            center,
+            strength,
+            frequency,
+            octaves,
+            crate::params::EvolutionShift::new(evolution, time),
+        ),
+        _ => field_acceleration_at(particle.position, env.field, env.time),
+    };
+    let accel = env.gravity + env.wind + force;
     let vx = particle.velocity.x + (accel.x - particle.velocity.x * env.drag) * env.dt;
     let vy = particle.velocity.y + (accel.y - particle.velocity.y * env.drag) * env.dt;
     let vz = particle.velocity.z + (accel.z - particle.velocity.z * env.drag) * env.dt;
@@ -901,16 +952,22 @@ pub(super) fn simulate_core(
     let emitter = emitter.sanitized();
     let settings = settings.sanitized();
     let spawn_input = SpawnInput::new(&emitter, origin, direction, camera, forward);
-    let env = StepEnv::new(settings, camera, forward);
+    let mut env = StepEnv::new(settings, camera, forward);
     let mut runtime = EmitterRuntime::default();
     let mut list: Vec<SimParticle> = Vec::new();
     let mut events = EventRing::new(event_capacity);
+    // `f64` like the renderer's clock: the shift is split from this sum, so
+    // long runs do not lose the precision of a frame step.
+    let mut time = 0.0_f64;
     for _ in 0..frames {
+        let step_time = time;
+        env.time = time as f32;
+        time += f64::from(env.dt);
         events = EventRing::new(event_capacity);
         let mut next: Vec<SimParticle> = Vec::with_capacity(list.len());
         for particle in &list {
             let mut stepped = *particle;
-            integrate(&mut stepped, &env);
+            integrate_at(&mut stepped, &env, step_time);
             collide_bodies(&mut stepped, colliders, settings.collision);
             push_trail(&mut stepped);
             if stepped.age < stepped.lifetime {
@@ -937,6 +994,13 @@ pub(super) fn simulate_core(
         list = next;
     }
     (list, events)
+}
+
+/// One reference integration step at an `f64` simulation time, for the
+/// late-time GPU parity test.
+#[cfg(test)]
+pub(crate) fn integrate_at_time(particle: &mut SimParticle, env: &StepEnv, time: f64) {
+    integrate_at(particle, env, time);
 }
 
 /// Bitonic reference: sorts `list` far-to-near (ascending key) with the

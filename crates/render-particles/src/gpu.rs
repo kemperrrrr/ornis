@@ -847,6 +847,21 @@ pub struct ParticleState {
     trail: bool,
     /// Next parameter ring slot.
     next_slot: usize,
+    /// Simulation time of the current generation, in seconds: the sum of the
+    /// frame deltas of the generations recorded before it. Accumulated in
+    /// `f64` so small frame deltas are not lost after hours of simulation;
+    /// [`crate::params::EvolutionShift`] packs it into the frame block for the
+    /// turbulence evolution.
+    simulation_time: f64,
+    /// Frame delta of the latest generation, sanitized like the reference.
+    simulation_dt: f32,
+    /// Frame delta of the generation that last took its simulation time,
+    /// added to [`Self::simulation_time`] when the next generation is
+    /// recorded for the first time.
+    timed_dt: f32,
+    /// Generation whose simulation time was already taken, so recording the
+    /// same generation again reuses its time instead of advancing the clock.
+    timed: Option<u64>,
     /// Packed sprite atlas of the frame; `None` uses the single
     /// `Self::texture` view (or its white fallback).
     pub atlas: Option<ParticleSpriteAtlas>,
@@ -924,6 +939,7 @@ impl ParticleState {
             return;
         }
         self.settings = settings;
+        self.simulation_dt = settings.dt;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -1120,6 +1136,9 @@ impl ParticleState {
             != Some((capacity, slot_blocks))
         {
             self.rebuild_gpu(device, queue, encoder, parity);
+        }
+        if self.gpu.is_some() {
+            advance_simulation_clock(self);
         }
         let Some(gpu) = self.gpu.as_ref() else {
             return;
@@ -1350,6 +1369,17 @@ fn frame_params(
         params.set_column(abi::COL_TILE_TABLE + slot, *tile);
     }
     pack_field(&mut params, settings.field);
+    let shift = crate::params::EvolutionShift::for_field(settings.field, state.simulation_time);
+    params.set_lane(
+        abi::COL_ANGULAR,
+        abi::LANE_EVOLUTION_FRACTION,
+        shift.fraction,
+    );
+    params.set_lane(
+        abi::COL_ANGULAR,
+        abi::LANE_EVOLUTION_CELL,
+        f32::from_bits(shift.cell),
+    );
     // Draw mode of the frame block: `-1` draws every particle (the draw
     // blocks narrow it per style and blend mode); lane 1 is the index count
     // of the frame's shared mesh as a bitcast `u32`, `0` without one.
@@ -1377,11 +1407,10 @@ fn pack_field(params: &mut ParticleParams, field: ParticleField) {
     let (kind, center) = field.kind_and_center();
     params.set_lane(abi::COL_FIELD, 0, kind as f32);
     params.set_vec3(abi::COL_FIELD, 1, center);
-    let (strength, radius, frequency, phase) = field.params();
+    let (strength, radius_or_octaves, frequency) = field.params();
     params.set_lane(abi::COL_FIELD_PARAMS, 0, strength);
-    params.set_lane(abi::COL_FIELD_PARAMS, 1, radius);
+    params.set_lane(abi::COL_FIELD_PARAMS, 1, radius_or_octaves);
     params.set_lane(abi::COL_FIELD_PARAMS, 2, frequency);
-    params.set_lane(abi::COL_FIELD_PARAMS, abi::LANE_W, phase);
 }
 
 /// The emitter-specific columns of one spawn block.
@@ -1894,6 +1923,75 @@ impl ParticleGpu {
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 impl ParticleState {
+    /// Records `steps` isolated simulation steps of the last recorded
+    /// generation into `encoder`: each step is the counter clear followed by
+    /// the simulate dispatch, reading the list half that generation read and
+    /// writing the other half, so every step does the same work on the same
+    /// input. Spawn, args, sort and draw are not recorded. With `timestamps`
+    /// (`(query set, begin index, end index)`) the encoder writes a timestamp
+    /// before the first and after the last step.
+    ///
+    /// Returns `false` when no generation was recorded yet.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn record_simulate_steps(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        steps: u32,
+        timestamps: Option<(&wgpu::QuerySet, u32, u32)>,
+    ) -> bool {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return false;
+        };
+        if self.recorded != Some(self.generation) {
+            return false;
+        }
+        let slot = (self.next_slot + UPLOAD_SLOTS - 1) % UPLOAD_SLOTS;
+        let compute = gpu.pipelines.compute_for(1);
+        let group = compute.group(
+            device,
+            &gpu.params,
+            &gpu.lists[self.parity],
+            &gpu.lists[1 - self.parity],
+            &gpu.counters,
+            &gpu.args,
+            &gpu.events,
+            ColliderSlice {
+                buffer: &gpu.colliders,
+                offset: slot as u64 * COLLIDER_BYTES,
+            },
+            depth,
+        );
+        let groups = capacity_groups(gpu.capacity);
+        let frame_offset = gpu.ring_offset(slot, FRAME_BLOCK) as u32;
+        if let Some((queries, begin, _)) = timestamps {
+            encoder.write_timestamp(queries, begin);
+        }
+        for _ in 0..steps {
+            dispatch_once(
+                encoder,
+                "particle bench clear",
+                &compute.clear,
+                &group,
+                frame_offset,
+                1,
+            );
+            dispatch_once(
+                encoder,
+                "particle bench simulate",
+                &compute.simulate,
+                &group,
+                frame_offset,
+                groups,
+            );
+        }
+        if let Some((queries, _, end)) = timestamps {
+            encoder.write_timestamp(queries, end);
+        }
+        true
+    }
+
     /// GPU resources of the last generation, if any.
     pub fn gpu(&self) -> Option<&ParticleGpu> {
         self.gpu.as_ref()
@@ -1911,3 +2009,27 @@ impl ParticleState {
         self.trail
     }
 }
+
+/// Takes the simulation time of the current generation on its first
+/// recording; later recordings of the same generation reuse it.
+fn advance_simulation_clock(state: &mut ParticleState) {
+    if state.timed != Some(state.generation) {
+        if state.timed.is_some() {
+            state.simulation_time += f64::from(state.timed_dt);
+        }
+        state.timed = Some(state.generation);
+        state.timed_dt = state.simulation_dt;
+    }
+}
+
+/// Sets the clock so the next recording starts at `time` seconds.
+#[cfg(test)]
+pub(crate) fn start_clock_at(state: &mut ParticleState, time: f64) {
+    state.simulation_time = time;
+    state.timed = Some(u64::MAX);
+    state.timed_dt = 0.0;
+}
+
+#[cfg(test)]
+#[path = "gpu/simulation_clock_tests.rs"]
+mod simulation_clock_tests;

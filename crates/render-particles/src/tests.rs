@@ -13,6 +13,9 @@ mod gpu;
 #[path = "tests/burst.rs"]
 mod burst;
 
+#[path = "tests/curl.rs"]
+mod curl;
+
 #[test]
 fn params_are_one_vec4_per_abi_column() {
     let columns = ornis_gpu_abi::particles::PARAM_COLUMNS;
@@ -1570,19 +1573,26 @@ fn attractor_pulls_toward_its_centre() {
 
 /// Turbulence with every authored value set, so a test varies one value per
 /// case without repeating the literal.
-fn turbulence_at(center: Vec3, strength: f32, frequency: f32, phase: f32) -> ParticleField {
+fn turbulence_at(
+    center: Vec3,
+    strength: f32,
+    frequency: f32,
+    octaves: u32,
+    evolution: f32,
+) -> ParticleField {
     ParticleField::Turbulence {
         center,
         strength,
         frequency,
-        phase,
+        octaves,
+        evolution,
     }
 }
 
 #[test]
 fn turbulence_is_bounded_by_strength_and_local() {
     let strength = 2.0;
-    let field = turbulence_at(Vec3::ZERO, strength, 1.5, 0.3);
+    let field = turbulence_at(Vec3::ZERO, strength, 1.5, 3, 0.3);
     for point in [
         Vec3::new(0.5, 0.0, 0.0),
         Vec3::new(1.0, -2.0, 3.0),
@@ -1597,7 +1607,7 @@ fn turbulence_is_bounded_by_strength_and_local() {
     let far = reference::field_acceleration(Vec3::new(50.0, 0.0, 0.0), field);
     assert!(
         far.length() < near.length(),
-        "the swirl is local: {} vs {}",
+        "the field is local: {} vs {}",
         far.length(),
         near.length()
     );
@@ -1635,12 +1645,13 @@ fn field_sanitize_clamps_radius_and_frequency() {
     assert_eq!(strength, 0.0);
     assert_eq!(radius, ornis_gpu_abi::particles::MIN_FIELD_RADIUS);
 
-    let base = turbulence_at(Vec3::ZERO, f32::INFINITY, f32::NAN, f32::NAN);
+    let base = turbulence_at(Vec3::ZERO, f32::INFINITY, f32::NAN, 99, f32::NAN);
     let turbulence = base.sanitized();
     let ParticleField::Turbulence {
         strength,
         frequency,
-        phase,
+        octaves,
+        evolution,
         ..
     } = turbulence
     else {
@@ -1648,13 +1659,22 @@ fn field_sanitize_clamps_radius_and_frequency() {
     };
     assert_eq!(strength, 0.0);
     assert_eq!(frequency, ornis_gpu_abi::particles::MIN_FIELD_FREQUENCY);
-    assert_eq!(phase, 0.0);
+    assert_eq!(octaves, ornis_gpu_abi::particles::MAX_TURBULENCE_OCTAVES);
+    assert_eq!(evolution, 0.0);
 
-    let huge = turbulence_at(Vec3::ZERO, 1.0, f32::MAX, 0.0).sanitized();
-    let ParticleField::Turbulence { frequency, .. } = huge else {
+    let huge = turbulence_at(Vec3::ZERO, 1.0, f32::MAX, 0, 1.0e9).sanitized();
+    let ParticleField::Turbulence {
+        frequency,
+        octaves,
+        evolution,
+        ..
+    } = huge
+    else {
         panic!("the kind is kept");
     };
     assert_eq!(frequency, ornis_gpu_abi::particles::MAX_FIELD_FREQUENCY);
+    assert_eq!(octaves, ornis_gpu_abi::particles::MIN_TURBULENCE_OCTAVES);
+    assert_eq!(evolution, ornis_gpu_abi::particles::MAX_FIELD_EVOLUTION);
 }
 
 #[test]
@@ -1667,24 +1687,25 @@ fn field_kind_and_lanes_round_trip() {
     let (kind, center) = attractor.kind_and_center();
     assert_eq!(kind, ornis_gpu_abi::particles::FIELD_ATTRACTOR);
     assert_eq!(center, Vec3::new(1.0, 2.0, 3.0));
-    assert_eq!(attractor.params(), (4.0, 5.0, 0.0, 0.0));
+    assert_eq!(attractor.params(), (4.0, 5.0, 0.0));
 
     let turbulence = ParticleField::Turbulence {
         center: Vec3::new(-1.0, 0.0, 2.0),
         strength: 6.0,
         frequency: 7.0,
-        phase: 8.0,
+        octaves: 3,
+        evolution: 8.0,
     };
     let (kind, center) = turbulence.kind_and_center();
     assert_eq!(kind, ornis_gpu_abi::particles::FIELD_TURBULENCE);
     assert_eq!(center, Vec3::new(-1.0, 0.0, 2.0));
-    assert_eq!(turbulence.params(), (6.0, 0.0, 7.0, 8.0));
+    assert_eq!(turbulence.params(), (6.0, 3.0, 7.0));
 
     assert_eq!(
         ParticleField::None.kind_and_center(),
         (ornis_gpu_abi::particles::FIELD_NONE, Vec3::ZERO)
     );
-    assert_eq!(ParticleField::None.params(), (0.0, 0.0, 0.0, 0.0));
+    assert_eq!(ParticleField::None.params(), (0.0, 0.0, 0.0));
 }
 
 #[test]
@@ -1777,6 +1798,7 @@ fn runtimes_of_two_slots_on_one_entity_are_independent() {
 fn particle_effect_round_trips_through_ron() {
     // The asset file form: every emitter field, the shared forces and the
     // force field survive a write/read cycle.
+    assert_eq!(default_turbulence_octaves(), 3);
     let effect = ParticleEffect {
         emitters: vec![
             ParticleEffectEmitter {
@@ -1829,7 +1851,8 @@ fn particle_effect_round_trips_through_ron() {
                 center: Vec3::new(1.0, 2.0, 3.0),
                 strength: 4.0,
                 frequency: 2.0,
-                phase: 0.5,
+                octaves: 3,
+                evolution: 0.5,
             },
         },
     };
