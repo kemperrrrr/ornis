@@ -20,6 +20,9 @@ pub mod cluster_dag;
 pub mod collider;
 /// Format-neutral asset loading error.
 pub mod error;
+/// HDRP-style fog volumes and per-camera blending (#165).
+pub mod fog_volume;
+mod fog_volume_blend;
 /// Typed handles ([`Handle`]) and the [`Asset`] trait.
 pub mod handle;
 /// IESNA LM-63 photometric profiles (IES type C).
@@ -55,6 +58,12 @@ pub use bake::{
 };
 pub use collider::{ColliderDesc, collider_for};
 pub use error::AssetError;
+pub use fog_volume::{
+    FogEntityFilter, FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode, FogVolumeShape,
+    PlacedFogVolume, blend_fog_volumes, blend_fog_volumes_in_order, collect_scene_fog_volumes,
+    collect_scene_fog_volumes_into, collect_store_fog_volumes,
+    collect_store_fog_volumes_filtered_into, collect_store_fog_volumes_into, sort_fog_volume_order,
+};
 pub use handle::{Asset, Handle};
 #[cfg(feature = "gltf")]
 pub use import::scene_from_model;

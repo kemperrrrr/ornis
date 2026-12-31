@@ -218,6 +218,12 @@ pub(crate) struct TexturedMaterials {
     frame_motion: Vec<MotionValidity>,
     /// Layer index of every entity drawn this frame.
     entity_layers: HashMap<ornis_core::Entity, u8>,
+    /// Placed fog volumes of the frame, evaluated per texture camera position.
+    fog_volumes: Vec<ornis_assets::PlacedFogVolume>,
+    /// Frame order of `fog_volumes` by `(priority, stable_id)`, sorted once per frame.
+    fog_order: Vec<usize>,
+    /// Scene lights of the frame for directional sun inscattering.
+    fog_lights: Vec<ornis_assets::scene::LightDesc>,
 }
 
 impl Default for TexturedMaterials {
@@ -239,6 +245,9 @@ impl Default for TexturedMaterials {
             frame_entities: Vec::new(),
             frame_motion: Vec::new(),
             entity_layers: HashMap::new(),
+            fog_volumes: Vec::new(),
+            fog_order: Vec::new(),
+            fog_lights: Vec::new(),
         }
     }
 }
@@ -833,6 +842,13 @@ fn record_camera_pass(
             f64::from(pass.eye.z),
         ],
     );
+    apply_scene_fog_at(
+        renderer,
+        &state.fog_volumes,
+        &state.fog_order,
+        &state.fog_lights,
+        pass.eye,
+    );
     renderer.upload_instances(device, queue, &instances);
     renderer.set_output_format(Some(pass.gpu_format()));
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -909,6 +925,13 @@ fn render_camera_passes(
             &gpu_vp.to_cols_array_2d(),
             [f64::from(eye.x), f64::from(eye.y), f64::from(eye.z)],
         );
+        apply_scene_fog_at(
+            renderer,
+            &state.fog_volumes,
+            &state.fog_order,
+            &state.fog_lights,
+            eye,
+        );
     }
     renderer.upload_instances_with_motion_flags(
         device,
@@ -974,6 +997,7 @@ pub fn install_gpu_resources(
     let _ = engine.world_mut().insert(GpuCustomMeshes::default());
     let _ = engine.world_mut().insert(FramePresentTarget::default());
     let _ = engine.world_mut().insert(WindowFrame::default());
+    let _ = engine.world_mut().insert(FogFrameCache::default());
     install_render_mesh(engine, mesh);
     engine.schedule_mut().add_system(RenderSubmit);
     engine.schedule_mut().add_system(RenderPresent);
@@ -1423,6 +1447,9 @@ impl System for RenderSubmit {
             .reads_lane::<crate::decal::Decal>()
             .reads_lane::<ornis_assets::scene::CameraDesc>()
             .reads_lane::<ornis_assets::scene::SkyDesc>()
+            .reads_lane::<ornis_assets::scene::FogDesc>()
+            .reads_lane::<ornis_assets::scene::FogVolumeDesc>()
+            .reads_lane::<ornis_core::SceneEntityId>()
             .reads_lane::<crate::extraction::RenderLayer>()
             .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<crate::particles::ParticleEmitter>()
@@ -1633,6 +1660,19 @@ impl System for RenderSubmit {
                 .set_explicit_environment_weight(&queue.0, weight.get());
         }
         apply_scene_sky(&mut fs.renderer, &device.0, &queue.0, resources);
+        let fog_cache = resources.get::<FogFrameCache>();
+        let mut fog_scratch =
+            fog_cache.map(|cache| cache.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut fog_local = FogFrameScratch::default();
+        let fog = fog_scratch.as_deref_mut().unwrap_or(&mut fog_local);
+        collect_fog_volumes_into(store, fog);
+        apply_scene_fog_at(
+            &fs.renderer,
+            &fog.volumes,
+            &fog.order,
+            &lights.lights,
+            cam_pos,
+        );
         fs.renderer
             .upload_materials(&device.0, &queue.0, &extracted.materials);
         // Custom geometry (loaded `.glb` / sculpted soups, incl. skinned):
@@ -1700,6 +1740,12 @@ impl System for RenderSubmit {
             instances,
             instance_entities,
             motion_valid,
+        );
+        publish_fog_context(
+            textured,
+            resources.get::<WindowFrame>(),
+            fog,
+            &lights.lights,
         );
     }
 }
@@ -2496,6 +2542,138 @@ fn apply_scene_sky(
     renderer.remember_sky_desc(desc);
 }
 
+/// Reusable per-frame fog buffers of the native renderer (N8).
+///
+/// Kept in a world resource so collecting the volumes, their ids and the
+/// `(priority, stable_id)` order reuses allocations across frames.
+#[derive(Default)]
+pub(crate) struct FogFrameScratch {
+    /// Volumes of the frame in collection order.
+    pub(crate) volumes: Vec<ornis_assets::PlacedFogVolume>,
+    /// Indices into `volumes` sorted by `(priority, stable_id)`.
+    pub(crate) order: Vec<usize>,
+}
+
+/// World resource holding the [`FogFrameScratch`] of `RenderSubmit`.
+#[derive(Default)]
+pub(crate) struct FogFrameCache(pub(crate) Mutex<FogFrameScratch>);
+
+/// Collects the store's fog volumes into `scratch` and sorts them once.
+fn collect_fog_volumes_into(store: &SmartStore, scratch: &mut FogFrameScratch) {
+    ornis_assets::collect_store_fog_volumes_into(store, None, None, &mut scratch.volumes);
+    ornis_assets::sort_fog_volume_order(&scratch.volumes, &mut scratch.order);
+}
+
+/// Applies the blended fog volumes at `camera_pos`. Missing or disabled leaves
+/// the renderer on the master path (zero GPU commands and no lock write when
+/// already disabled).
+pub(crate) fn apply_scene_fog_at(
+    renderer: &crate::renderer::Renderer3D,
+    volumes: &[ornis_assets::PlacedFogVolume],
+    order: &[usize],
+    lights: &[ornis_assets::scene::LightDesc],
+    camera_pos: Vec3,
+) {
+    if volumes.is_empty() {
+        if renderer.is_fog_enabled() {
+            renderer.set_fog(crate::frame_passes::FogState::Disabled);
+        }
+        return;
+    }
+    let desc = ornis_assets::blend_fog_volumes_in_order(volumes, order, camera_pos);
+    if !desc.enabled {
+        if renderer.is_fog_enabled() {
+            renderer.set_fog(crate::frame_passes::FogState::Disabled);
+        }
+        return;
+    }
+    renderer.set_fog(crate::fog::fog_state_from_desc(&desc, lights));
+}
+
+/// Applies the scene fog volumes at `camera_pos` directly from `resources`.
+#[cfg(test)]
+pub(crate) fn apply_scene_fog(
+    renderer: &crate::renderer::Renderer3D,
+    resources: &Resources,
+    camera_pos: Vec3,
+) {
+    let Some(store) = resources.get::<SmartStore>() else {
+        apply_scene_fog_at(renderer, &[], &[], &[], camera_pos);
+        return;
+    };
+    let mut scratch = FogFrameScratch::default();
+    collect_fog_volumes_into(store, &mut scratch);
+    let lights = resources
+        .get::<RenderLights>()
+        .map(|l| l.lights.as_slice())
+        .unwrap_or(&[]);
+    apply_scene_fog_at(
+        renderer,
+        &scratch.volumes,
+        &scratch.order,
+        lights,
+        camera_pos,
+    );
+}
+
+/// Copies placed volumes into `dst`, reusing the allocations of `dst`.
+fn copy_fog_volumes(
+    dst: &mut Vec<ornis_assets::PlacedFogVolume>,
+    src: &[ornis_assets::PlacedFogVolume],
+) {
+    for (index, volume) in src.iter().enumerate() {
+        if let Some(slot) = dst.get_mut(index) {
+            slot.stable_id.clone_from(&volume.stable_id);
+            slot.world_pose = volume.world_pose;
+            slot.volume = volume.volume.clone();
+        } else {
+            dst.push(volume.clone());
+        }
+    }
+    dst.truncate(src.len());
+}
+
+/// Replaces the published lights with `lights`, keeping the capacity of
+/// `dst`. Unlike `clone_from_slice`, this resizes `dst` to any length.
+fn copy_fog_lights(
+    dst: &mut Vec<ornis_assets::scene::LightDesc>,
+    lights: &[ornis_assets::scene::LightDesc],
+) {
+    dst.clear();
+    dst.extend_from_slice(lights);
+}
+
+fn publish_fog_context(
+    textured: Option<&GpuTexturedMaterials>,
+    window_frame: Option<&WindowFrame>,
+    fog: &FogFrameScratch,
+    lights: &[ornis_assets::scene::LightDesc],
+) {
+    let lights = if fog.volumes.is_empty() { &[] } else { lights };
+    if let Some(window_frame) = window_frame {
+        let mut data = window_frame.0.lock().unwrap_or_else(|e| e.into_inner());
+        copy_fog_volumes(&mut data.fog_volumes, &fog.volumes);
+        data.fog_order.clone_from(&fog.order);
+        copy_fog_lights(&mut data.fog_lights, lights);
+    }
+    if let Some(textured) = textured {
+        let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
+        copy_fog_volumes(&mut state.fog_volumes, &fog.volumes);
+        state.fog_order.clone_from(&fog.order);
+        copy_fog_lights(&mut state.fog_lights, lights);
+    }
+}
+
+/// Effective fog that the native renderer evaluates from `store` at
+/// `camera_pos`, exposed so session tests can verify parity with scene/session.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+#[must_use]
+pub fn scene_fog_at_for_test(store: &SmartStore, camera_pos: Vec3) -> ornis_assets::scene::FogDesc {
+    let volumes = ornis_assets::collect_store_fog_volumes(store, None, None);
+    ornis_assets::blend_fog_volumes(&volumes, camera_pos)
+}
+
 fn first_sky_desc(store: &SmartStore) -> ornis_assets::scene::SkyDesc {
     store
         .read_lane::<ornis_assets::scene::SkyDesc>()
@@ -2523,9 +2701,96 @@ pub(crate) mod textured_tests;
 mod camera_tests;
 
 #[cfg(test)]
+#[path = "gpu_resources_fog_publish_tests.rs"]
+mod fog_publish_tests;
+
+#[cfg(test)]
 #[path = "gpu_resources_dynamic_tests.rs"]
 mod dynamic_tests;
 
 #[cfg(test)]
 #[path = "gpu_resources_window_camera_tests.rs"]
 mod window_camera_tests;
+
+#[cfg(test)]
+mod fog_wiring_tests {
+    use super::*;
+    use ornis_assets::scene::{FogDesc, FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode};
+
+    #[test]
+    fn native_fog_tie_break_follows_stable_id_across_recycled_slots() {
+        let mut store = SmartStore::new();
+        let a = store.create_entity();
+        let b = store.create_entity();
+        let vol_alpha = FogVolumeDesc {
+            mode: FogVolumeMode::Global,
+            priority: 1.0,
+            weight: 1.0,
+            overrides: FogOverrides {
+                enabled: FogParameter::overridden(true),
+                density: FogParameter::overridden(0.11),
+                ..FogOverrides::default()
+            },
+        };
+        let vol_beta = FogVolumeDesc {
+            mode: FogVolumeMode::Global,
+            priority: 1.0,
+            weight: 1.0,
+            overrides: FogOverrides {
+                enabled: FogParameter::overridden(true),
+                density: FogParameter::overridden(0.44),
+                ..FogOverrides::default()
+            },
+        };
+        store.insert(a, ornis_core::SceneEntityId("temp".to_owned()));
+        store.insert(b, ornis_core::SceneEntityId("alpha".to_owned()));
+        store.insert(b, vol_alpha);
+        store.destroy_entity(a);
+        let recycled = store.create_entity();
+        assert_eq!(recycled.id(), a.id());
+        assert_ne!(recycled.generation(), a.generation());
+        // Recycled slot has smaller EntityId than b, but stable id "beta" > "alpha".
+        store.insert(recycled, ornis_core::SceneEntityId("beta".to_owned()));
+        store.insert(recycled, vol_beta);
+        let out = scene_fog_at_for_test(&store, Vec3::ZERO);
+        assert!(out.enabled);
+        assert!((out.density - 0.44).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_scene_fog_disabled_desc_leaves_renderer_off() {
+        let Ok((device, _queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
+            return;
+        };
+        let cfg = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            width: 32,
+            height: 32,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let renderer = crate::renderer::Renderer3D::new(&device, &cfg, 1);
+        let mut store = SmartStore::new();
+        store.insert(
+            ornis_core::Entity::new(0),
+            FogDesc {
+                enabled: false,
+                density: 0.3,
+                height_falloff: 0.5,
+                ..FogDesc::default()
+            },
+        );
+        let mut resources = Resources::new();
+        resources.insert(store);
+        apply_scene_fog(&renderer, &resources, Vec3::ZERO);
+        assert!(!renderer.is_fog_enabled());
+        assert_eq!(
+            renderer.fog_state(),
+            crate::frame_passes::FogState::Disabled
+        );
+    }
+}

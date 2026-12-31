@@ -1227,6 +1227,12 @@ struct FrameState<'a> {
     last_outline_flags: Vec<u32>,
     /// Browser sky binding: authored desc, sun, and the HDRI fetch.
     sky: WasmSky,
+    /// Placed fog volumes of the active scene, blended per camera position.
+    fog_volumes: Vec<ornis_assets::PlacedFogVolume>,
+    /// `(priority, stable_id)` order of `fog_volumes`, sorted once per scene change.
+    fog_order: Vec<usize>,
+    /// Scene lights of the active scene for fog sun inscattering.
+    fog_lights: Vec<ornis_assets::scene::LightDesc>,
     /// Gizmo tool state, drag and one-step undo.
     gizmo: GizmoRuntime,
     /// Authoritative mode observed on the previous frame; the gizmo undo is
@@ -1312,12 +1318,22 @@ impl<'a> FrameState<'a> {
             .upload_instances(&self.device, &self.queue, &gpu.extracted.instances);
         self.renderer
             .set_lights(&self.queue, live.scene.ambient, &gpu.lights);
+        ornis_assets::collect_scene_fog_volumes_into(&live.scene, &mut self.fog_volumes);
+        ornis_assets::sort_fog_volume_order(&self.fog_volumes, &mut self.fog_order);
+        self.fog_lights.clone_from(&gpu.lights);
         sync_scene_sky(
             &mut self.renderer,
             &self.device,
             &self.queue,
             &mut self.sky,
             &live.scene,
+        );
+        sync_scene_fog_at(
+            &self.renderer,
+            &self.fog_volumes,
+            &self.fog_order,
+            &self.fog_lights,
+            live.scene.view_camera().position,
         );
         self.instance_count = gpu.extracted.instances.len() as u32;
         self.instance_entities = gpu.extracted.instance_entities.clone();
@@ -1391,6 +1407,13 @@ impl<'a> FrameState<'a> {
                 &view_proj.to_cols_array_2d(),
                 cam_pos.to_array(),
             );
+            sync_scene_fog_at(
+                &self.renderer,
+                &self.fog_volumes,
+                &self.fog_order,
+                &self.fog_lights,
+                cam_pos,
+            );
             return;
         }
         let Some(orbit) = read_orbit_camera(self.render_world.engine()) else {
@@ -1401,6 +1424,13 @@ impl<'a> FrameState<'a> {
             &self.queue,
             &view_proj.to_cols_array_2d(),
             cam_pos.to_array(),
+        );
+        sync_scene_fog_at(
+            &self.renderer,
+            &self.fog_volumes,
+            &self.fog_order,
+            &self.fog_lights,
+            cam_pos,
         );
     }
 
@@ -1806,6 +1836,9 @@ struct LoopHandles {
     input: Rc<RefCell<InputState>>,
     socket: InputSocket,
     sky: WasmSky,
+    fog_volumes: Vec<ornis_assets::PlacedFogVolume>,
+    fog_order: Vec<usize>,
+    fog_lights: Vec<ornis_assets::scene::LightDesc>,
 }
 
 /// One finished HDRI fetch, kept with the path that was requested.
@@ -1918,7 +1951,12 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
     // authoritative world: the serialized scene crosses the boundary once,
     // then the same `GameWorld` frame contract as native is used locally
     // through the `Replica` role.
-    let initial_sky = WasmSky::new(scene.environment().sky, sky_sun(&scene));
+    let initial_env = scene.environment();
+    let initial_sky = WasmSky::new(initial_env.sky, sky_sun(&scene));
+    let initial_fog_volumes = scene.fog_volumes();
+    let mut initial_fog_order = Vec::new();
+    ornis_assets::sort_fog_volume_order(&initial_fog_volumes, &mut initial_fog_order);
+    let initial_fog_lights = initial_env.lights;
     let mut render_world = ReplicaGameWorld::from_scene_replica(&scene);
     // The active `Camera` component wins over the legacy root camera.
     render_world.spawn(OrbitCamera::from_desc(&scene.view_camera()));
@@ -1926,6 +1964,13 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
     let gpu_scene = build_gpu_scene(&ctx.device, &render_world, &scene);
     let renderer = Renderer3D::new(&ctx.device, &ctx.config, 1);
     renderer.set_anti_alias(AntiAliasMode::Fxaa); // WASM has no hardware MSAA.
+    sync_scene_fog_at(
+        &renderer,
+        &initial_fog_volumes,
+        &initial_fog_order,
+        &initial_fog_lights,
+        scene.view_camera().position,
+    );
     let location = web_sys::window().map(|window| window.location());
     let search = location.and_then(|location| location.search().ok());
     let search = search.unwrap_or_default();
@@ -1957,6 +2002,9 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
         input,
         socket: InputSocket::connect(),
         sky: initial_sky,
+        fog_volumes: initial_fog_volumes,
+        fog_order: initial_fog_order,
+        fog_lights: initial_fog_lights,
     };
 
     spawn_render_loop(
@@ -1998,6 +2046,9 @@ fn spawn_render_loop(
         input,
         socket,
         sky,
+        fog_volumes,
+        fog_order,
+        fog_lights,
     } = handles;
 
     let mut frame = FrameState {
@@ -2014,6 +2065,9 @@ fn spawn_render_loop(
         instance_entities: gpu_scene.extracted.instance_entities.clone(),
         last_outline_flags: Vec::new(),
         sky,
+        fog_volumes,
+        fog_order,
+        fog_lights,
         gizmo: GizmoRuntime::default(),
         last_mode: EditorMode::Edit,
         press: PressEdge::default(),
@@ -2153,6 +2207,25 @@ fn sync_scene_sky(
     sky.desc = next;
     sky.sun = sky_sun(scene);
     bind_current_sky(renderer, device, queue, sky);
+}
+
+/// Blends the scene's fog volumes at `camera_pos` and pushes the resulting
+/// [`ornis_render::frame_passes::FogState`] to the renderer (#165).
+fn sync_scene_fog_at(
+    renderer: &Renderer3D,
+    volumes: &[ornis_assets::PlacedFogVolume],
+    order: &[usize],
+    lights: &[ornis_assets::scene::LightDesc],
+    camera_pos: glam::Vec3,
+) {
+    if volumes.is_empty() {
+        if renderer.is_fog_enabled() {
+            renderer.set_fog(ornis_render::frame_passes::FogState::Disabled);
+        }
+        return;
+    }
+    let desc = ornis_assets::blend_fog_volumes_in_order(volumes, order, camera_pos);
+    renderer.set_fog(ornis_render::fog::fog_state_from_desc(&desc, lights));
 }
 
 /// Applies the current sky. Missing HDRI bytes leave the previous sky until
@@ -3510,7 +3583,7 @@ mod integration_tests {
         assert!(sky.requested.borrow().is_none());
     }
 
-    fn wasm_sky_renderer() -> Option<(wgpu::Device, wgpu::Queue, Renderer3D)> {
+    pub(super) fn wasm_sky_renderer() -> Option<(wgpu::Device, wgpu::Queue, Renderer3D)> {
         let (device, queue) = ornis_render::try_headless_device()?;
         let edge = 8;
         let config = wgpu::SurfaceConfiguration {
@@ -3538,5 +3611,146 @@ mod integration_tests {
                 return value;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fog_sync_tests {
+    use super::*;
+    use ornis_assets::scene::{
+        FogDesc, FogOverrides, FogParameter, FogVolumeDesc, FogVolumeMode, FogVolumeShape,
+    };
+
+    fn overrides(density: f32, enabled: Option<bool>) -> FogOverrides {
+        FogOverrides {
+            enabled: enabled
+                .map_or_else(|| FogOverrides::default().enabled, FogParameter::overridden),
+            density: FogParameter::overridden(density),
+            ..FogOverrides::default()
+        }
+    }
+
+    fn entity(
+        id: &str,
+        translation: glam::Vec3,
+        component: &str,
+        value: serde_json::Value,
+    ) -> ornis_assets::scene::EntityDesc {
+        let mut entity = ornis_assets::scene::EntityDesc {
+            id: Some(id.to_owned()),
+            name: id.to_owned(),
+            transform: TransformDesc {
+                translation,
+                ..TransformDesc::IDENTITY
+            },
+            ..ornis_assets::scene::EntityDesc::default()
+        };
+        entity.components.insert(component.to_owned(), value);
+        entity
+    }
+
+    /// Global legacy `Fog`, a global `FogVolume` with the same priority and a
+    /// later id, and a local box around x = 10.
+    fn fog_scene() -> Scene {
+        let legacy = FogDesc {
+            enabled: true,
+            density: 0.1,
+            ..FogDesc::default()
+        };
+        let global = FogVolumeDesc {
+            priority: 0.0,
+            overrides: overrides(0.2, None),
+            ..FogVolumeDesc::default()
+        };
+        let cave = FogVolumeDesc {
+            mode: FogVolumeMode::Local {
+                shape: FogVolumeShape::Box {
+                    half_extents: [2.0, 2.0, 2.0],
+                },
+                blend_distance: 4.0,
+            },
+            priority: 5.0,
+            overrides: overrides(0.6, None),
+            ..FogVolumeDesc::default()
+        };
+        Scene {
+            name: "wasm-fog".to_owned(),
+            format: ornis_assets::SCENE_FORMAT_CURRENT,
+            entities: vec![
+                entity(
+                    "legacy",
+                    glam::Vec3::ZERO,
+                    "Fog",
+                    serde_json::to_value(&legacy).expect("json"),
+                ),
+                entity(
+                    "global",
+                    glam::Vec3::ZERO,
+                    "FogVolume",
+                    serde_json::to_value(&global).expect("json"),
+                ),
+                entity(
+                    "cave",
+                    glam::Vec3::new(10.0, 0.0, 0.0),
+                    "FogVolume",
+                    serde_json::to_value(&cave).expect("json"),
+                ),
+            ],
+            ..Scene::default()
+        }
+    }
+
+    /// The wasm fog path applies the same blend as the shared scene path,
+    /// through the real `sync_scene_fog_at` and a real `Renderer3D`.
+    #[test]
+    fn wasm_sync_scene_fog_matches_scene_blend_per_camera() {
+        let Some((_device, _queue, renderer)) = integration_tests::wasm_sky_renderer() else {
+            assert!(
+                !ornis_render::gpu_required(),
+                "ORNIS_REQUIRE_GPU is set but no wgpu adapter is available"
+            );
+            return;
+        };
+        let scene = fog_scene();
+        let mut volumes = Vec::new();
+        let mut order = Vec::new();
+        ornis_assets::collect_scene_fog_volumes_into(&scene, &mut volumes);
+        ornis_assets::sort_fog_volume_order(&volumes, &mut order);
+        assert_eq!(volumes.len(), 3);
+        let lights = scene.environment().lights;
+
+        for camera in [
+            glam::Vec3::ZERO,
+            glam::Vec3::new(10.0, 0.0, 0.0),
+            glam::Vec3::new(14.0, 0.0, 0.0),
+            glam::Vec3::new(30.0, 0.0, 0.0),
+        ] {
+            sync_scene_fog_at(&renderer, &volumes, &order, &lights, camera);
+            let expected = ornis_assets::blend_fog_volumes(&scene.fog_volumes(), camera);
+            assert!(expected.enabled);
+            assert_eq!(
+                renderer.fog_state(),
+                ornis_render::fog::fog_state_from_desc(&expected, &lights),
+                "camera {camera:?}"
+            );
+        }
+        // Inside the cave the local volume wins, outside it does not.
+        sync_scene_fog_at(
+            &renderer,
+            &volumes,
+            &order,
+            &lights,
+            glam::Vec3::new(10.0, 0.0, 0.0),
+        );
+        let inside = renderer.fog_state();
+        sync_scene_fog_at(&renderer, &volumes, &order, &lights, glam::Vec3::ZERO);
+        assert_ne!(inside, renderer.fog_state());
+
+        // No volumes: the renderer is switched off.
+        sync_scene_fog_at(&renderer, &[], &[], &lights, glam::Vec3::ZERO);
+        assert_eq!(
+            renderer.fog_state(),
+            ornis_render::frame_passes::FogState::Disabled
+        );
     }
 }

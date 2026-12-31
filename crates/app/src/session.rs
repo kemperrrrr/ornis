@@ -293,6 +293,8 @@ pub struct SceneEnvironment {
     pub ambient: [f32; 3],
     /// Sky / environment map. Default is off.
     pub sky: ornis_assets::scene::SkyDesc,
+    /// Atmospheric fog. Default is off.
+    pub fog: ornis_assets::scene::FogDesc,
 }
 
 impl Default for SceneEnvironment {
@@ -302,6 +304,7 @@ impl Default for SceneEnvironment {
             camera: CameraDesc::default(),
             ambient: DEFAULT_AMBIENT,
             sky: ornis_assets::scene::SkyDesc::default(),
+            fog: ornis_assets::scene::FogDesc::default(),
         }
     }
 }
@@ -314,6 +317,7 @@ impl SceneEnvironment {
             camera: environment.camera.unwrap_or_default(),
             ambient: environment.ambient.color,
             sky: environment.sky,
+            fog: environment.fog,
         }
     }
 }
@@ -437,6 +441,15 @@ pub struct EditorSession {
     play_snapshot: Option<PlaySnapshot>,
     /// Bounded Undo / Redo stacks of recorded scene mutations (Edit only).
     history: history::SceneHistory,
+    /// Reusable lookup table for collecting fog volumes of live entities.
+    fog_scratch: std::sync::Mutex<SessionFogScratch>,
+}
+
+/// Buffers kept by the editor session between environment projections.
+#[derive(Default)]
+struct SessionFogScratch {
+    filter: ornis_assets::FogEntityFilter,
+    volumes: Vec<ornis_assets::PlacedFogVolume>,
 }
 
 /// Earth-surface gravity magnitude along −Y (m/s²).
@@ -517,6 +530,7 @@ impl Default for EditorSession {
             reference_paths: Vec::new(),
             play_snapshot: None,
             history: history::SceneHistory::new(),
+            fog_scratch: std::sync::Mutex::new(SessionFogScratch::default()),
         }
     }
 }
@@ -889,6 +903,9 @@ impl EditorSession {
         let id = self.id_allocator.claim(&base);
         self.id_entities.insert(id.clone(), entity);
         self.scene_ids.insert(entity, id.clone());
+        if let Some(store) = self.store_mut() {
+            store.insert(entity, ornis_core::SceneEntityId(id.clone()));
+        }
         id
     }
 
@@ -1217,8 +1234,12 @@ fn apply_scene_into(
     // materialized the legacy roots before spawning, ADR 0002): reference
     // members with a light count too.
     if let Some(store) = fresh.store() {
-        let environment =
-            SceneEnvironment::from_components(environment_from_store(store, &fresh.alive));
+        let environment = SceneEnvironment::from_components(environment_from_store(
+            store,
+            &fresh.alive,
+            &fresh.scene_ids,
+            &fresh.fog_scratch,
+        ));
         if let Some(env) = fresh.environment_mut() {
             *env = environment;
         }
@@ -1414,7 +1435,9 @@ impl EditorSession {
             ornis_core::hierarchy::propagate_transforms(store);
         }
         let (mut scene, warnings) = match self.play_snapshot.as_ref() {
-            Some(snapshot) if !self.mode().is_edit() => snapshot_to_scene(snapshot),
+            Some(snapshot) if !self.mode().is_edit() => {
+                snapshot_to_scene(snapshot, &self.fog_scratch)
+            }
             _ => to_scene_report(self),
         };
         // The command handler publishes these as `warning` events.
@@ -1736,7 +1759,9 @@ fn project_scene(world: &EditorSession, projection: Projection) -> (Scene, Vec<S
     // despawned light is gone from the file too.
     let environment = world
         .store()
-        .map(|store| environment_from_store(store, &world.alive))
+        .map(|store| {
+            environment_from_store(store, &world.alive, &world.scene_ids, &world.fog_scratch)
+        })
         .unwrap_or_default();
     let scene = Scene {
         name: world.scene_name.clone(),
@@ -2254,7 +2279,10 @@ fn entity_desc_from(
 /// the live world simulates (Play/Paused) persists this pre-Play scene, not
 /// the fallen simulation state — the same invariant [`restore_play_snapshot`]
 /// restores on Stop.
-fn snapshot_to_scene(snapshot: &PlaySnapshot) -> (Scene, Vec<String>) {
+fn snapshot_to_scene(
+    snapshot: &PlaySnapshot,
+    fog_scratch: &std::sync::Mutex<SessionFogScratch>,
+) -> (Scene, Vec<String>) {
     let mut warnings = Vec::new();
     let store = &snapshot.store;
     let ids = scene_id_table(&snapshot.scene_ids, &snapshot.alive, |entity| {
@@ -2303,7 +2331,12 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> (Scene, Vec<String>) {
             desc
         })
         .collect();
-    let environment = environment_from_store(&snapshot.store, &snapshot.alive);
+    let environment = environment_from_store(
+        &snapshot.store,
+        &snapshot.alive,
+        &snapshot.scene_ids,
+        fog_scratch,
+    );
     (
         Scene {
             name: snapshot.scene_name.clone(),
@@ -2426,7 +2459,14 @@ fn scene_json(world: &EditorSession) -> String {
     // the transport always promised.
     let environment = world
         .store()
-        .map(|store| SceneEnvironment::from_components(environment_from_store(store, &world.alive)))
+        .map(|store| {
+            SceneEnvironment::from_components(environment_from_store(
+                store,
+                &world.alive,
+                &world.scene_ids,
+                &world.fog_scratch,
+            ))
+        })
         .unwrap_or_default();
     let lights = serde_json::to_value(&environment.lights).unwrap_or(Value::Null);
     let camera = serde_json::to_value(&environment.camera).unwrap_or(Value::Null);
@@ -3089,7 +3129,12 @@ fn reload_particle_effect(world: &mut EditorSession, entity: Entity) {
 /// resurrect. Lights and cameras keep entity order; the marked camera wins
 /// over the first one (several active cameras are legitimate since #490: all
 /// of them render, the first marked one drives the interactive view).
-fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDesc {
+fn environment_from_store(
+    store: &SmartStore,
+    alive: &[Entity],
+    scene_ids: &HashMap<Entity, String>,
+    fog_scratch: &std::sync::Mutex<SessionFogScratch>,
+) -> EnvironmentDesc {
     let lights_lane = store.read_lane::<LightDesc>();
     let camera_lane = store.read_lane::<CameraDesc>();
     let ambient_lane = store.read_lane::<AmbientDesc>();
@@ -3121,12 +3166,35 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
     drop(ambient_lane);
     drop(sky_lane);
     let ambients: Vec<AmbientDesc> = ambient.into_iter().collect();
+    let camera = select_active_camera(&cameras);
+    let camera_pos = camera
+        .as_ref()
+        .map_or(CameraDesc::default().position, |c| c.position);
+    // `EnvironmentDesc::fog` is blended at the active scene `Camera` (the
+    // same rule as `Scene::environment`). The editor viewport orbit camera
+    // lives in the client render world and is not part of the session, so
+    // the snapshot cannot follow it; consumers that know the view position
+    // call `Scene::fog_at`. The rendered frame is unaffected: native and
+    // wasm blend per real camera position.
+    let fog = {
+        let mut scratch = fog_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let SessionFogScratch { filter, volumes } = &mut *scratch;
+        ornis_assets::collect_store_fog_volumes_filtered_into(
+            store,
+            alive,
+            Some(scene_ids),
+            filter,
+            volumes,
+        );
+        ornis_assets::blend_fog_volumes(volumes, camera_pos)
+    };
     EnvironmentDesc {
         ambient: select_ambient(&ambients).unwrap_or_default(),
         lights,
         // The one camera rule, shared with `Scene::environment_checked`.
-        camera: select_active_camera(&cameras),
+        camera,
         sky: sky.unwrap_or_default(),
+        fog,
     }
 }
 
@@ -3136,7 +3204,8 @@ fn refresh_environment_from_components(world: &mut EditorSession) {
     let Some(store) = world.store() else {
         return;
     };
-    let environment = environment_from_store(store, &world.alive);
+    let environment =
+        environment_from_store(store, &world.alive, &world.scene_ids, &world.fog_scratch);
     if let Some(env) = world.environment_mut() {
         *env = SceneEnvironment::from_components(environment);
     }
@@ -4251,6 +4320,10 @@ fn editor_world_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<GameEvent>) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "session/fog_selection_tests.rs"]
+mod fog_selection_tests;
 
 #[cfg(test)]
 mod tests {

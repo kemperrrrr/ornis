@@ -16,9 +16,9 @@ use crate::frame_passes::{
     Albedo, Ao, AoBlurPass, AoRaw, AoRawPass, Bloom0, Bloom1, Bloom2, BloomBright, BloomDown1Pass,
     BloomDown2Pass, BloomUp0Pass, BloomUp1Pass, Composite, CompositeDeferred,
     CompositeDeferredBloom, CompositeForward, CompositeForwardBloom, CompositeHybrid,
-    CompositeHybridBloom, DecalPass, Depth, EdgeFilterPass, FogPass, FogPlacement, FogWiring,
-    Forward, FromDeferred, FromForward, GbufferMixedPass, GbufferMotionPass, GbufferPass, Hdr,
-    HdrFwd, LdrLayer, LightingAoPass, LightingPass, LightingTexturedAoPass, LightingTexturedPass,
+    CompositeHybridBloom, DecalPass, Depth, EdgeFilterPass, FogPlacement, FogWiring, Forward,
+    FromDeferred, FromForward, GbufferMixedPass, GbufferMotionPass, GbufferPass, Hdr, HdrFwd,
+    LdrLayer, LightingAoPass, LightingPass, LightingTexturedAoPass, LightingTexturedPass,
     MaterialAo, MaterialId, MaterialParams, Motion, Normal, OutlineState, OwnsDepth,
     ParticlesForwardPass, ParticlesPass, PreviousDepth, SharedDepth, TaaPass, Target,
     WorldPosition,
@@ -1164,7 +1164,7 @@ impl RenderFrame3D {
         )
     }
 
-    /// Like [`new_with`](Self::new_with), plus an opt-in [`FogPass`] node
+    /// Like [`new_with`](Self::new_with), plus an opt-in [`FogPass`](crate::frame_passes::FogPass) node
     /// from `fog` ([`FogWiring`]: placement relative to `composite` plus
     /// fog state). A [`FogState::Disabled`](crate::frame_passes::FogState::Disabled)
     /// node records no commands, so the frame stays pixel-identical to
@@ -1613,12 +1613,10 @@ impl RenderFrame3D {
             systems.add_system(BloomUp0Pass);
         }
         // Before-composite fog is a plan-shape node; composite clears target.
-        if let Some(FogWiring {
-            placement: FogPlacement::BeforeComposite,
-            state,
-        }) = fog
+        if let Some(wiring) = fog
+            && wiring.placement == FogPlacement::BeforeComposite
         {
-            systems.add_system(FogPass::new(state));
+            systems.add_system(wiring.pass());
         }
         let outline_wiring = outline
             .clone()
@@ -1628,12 +1626,10 @@ impl RenderFrame3D {
         // The AA pass filters the composite and presents the result.
         Self::register_anti_alias(&mut systems, aa);
         // After-composite fog writes the presented frame.
-        if let Some(FogWiring {
-            placement: FogPlacement::AfterComposite,
-            state,
-        }) = fog
+        if let Some(wiring) = fog
+            && wiring.placement == FogPlacement::AfterComposite
         {
-            systems.add_system(FogPass::new(state));
+            systems.add_system(wiring.pass());
         }
         Self {
             executor: FrameExecutor::new(),

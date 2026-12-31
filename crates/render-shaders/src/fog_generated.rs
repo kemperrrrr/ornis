@@ -13,13 +13,16 @@
 //! step with the kernel.
 
 use super::{Resource, ResourceKind};
-use ornis_render_core::{CameraUniform, FogUniform};
+use ornis_render_core::{BloomUniform, CameraUniform, FogUniform};
 
 /// Vertex entry point of the translated module.
 pub const VS_ENTRY: &str = "vs_main";
 
-/// Fragment entry point of the translated module.
+/// Standalone LDR+ACES fragment entry point (`FogPass`).
 pub const FS_ENTRY: &str = "fs_main";
+
+/// Linear HDR-to-HDR pre-composite fragment entry point (deferred + forward + bloom + fog).
+pub const FS_HDR_ENTRY: &str = "fs_main_hdr";
 
 /// Resource layout of the fog pass (what `Renderer3D::create_fog_pass`
 /// builds its layout from). The uniform carries the explicit minimum size.
@@ -63,6 +66,74 @@ pub const FOG_RESOURCES: [Resource; 5] = [
         name: "fog_params",
         kind: ResourceKind::Uniform(FogUniform::WGSL_NAME),
         min_size: Some(std::mem::size_of::<FogUniform>() as u64),
+    },
+];
+
+/// Resource layout of the linear HDR fog pre-pass (`fs_main_hdr`).
+pub const FOG_HDR_RESOURCES: [Resource; 8] = [
+    Resource {
+        group: 0,
+        binding: 0,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "deferred_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 1,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "fog_sampler",
+        kind: ResourceKind::Sampler,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 2,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "depth_tex",
+        kind: ResourceKind::TextureDepth,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 3,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "camera",
+        kind: ResourceKind::Uniform(CameraUniform::WGSL_NAME),
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 4,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "fog_params",
+        kind: ResourceKind::Uniform(FogUniform::WGSL_NAME),
+        min_size: Some(std::mem::size_of::<FogUniform>() as u64),
+    },
+    Resource {
+        group: 0,
+        binding: 5,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "forward_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 6,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "bloom_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 7,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "bloom_params",
+        kind: ResourceKind::Uniform(BloomUniform::WGSL_NAME),
+        min_size: Some(std::mem::size_of::<BloomUniform>() as u64),
     },
 ];
 
@@ -122,7 +193,11 @@ mod tests {
             super::super::entry_stage(&module, FS_ENTRY),
             Some(naga::ShaderStage::Fragment)
         );
-        assert_eq!(module.entry_points.len(), 2);
+        assert_eq!(
+            super::super::entry_stage(&module, FS_HDR_ENTRY),
+            Some(naga::ShaderStage::Fragment)
+        );
+        assert_eq!(module.entry_points.len(), 3);
     }
 
     /// The 4x build changes exactly one declaration: the depth image.

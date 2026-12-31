@@ -58,7 +58,7 @@ pub use entity::{DenseIndex, Entity, EntityAllocator, EntityId, Generation};
 pub use gpu_types::GpuBool;
 pub use hierarchy::{
     ChildOf, Children, GlobalTransform, HIERARCHY_WALK_LIMIT, HierarchyError, Name,
-    PropagateTransforms, Transform, clear_parent, despawn_recursive,
+    PropagateTransforms, SceneEntityId, Transform, clear_parent, despawn_recursive,
     install_fixed_transform_propagation, install_transform_propagation, propagate_registered,
     propagate_transforms, reconcile_children, set_parent,
 };

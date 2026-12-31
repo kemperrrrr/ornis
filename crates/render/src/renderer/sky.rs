@@ -40,6 +40,9 @@ pub(super) struct SkyState {
     face_size: u32,
     cache: SkyCache,
     uploaded: u64,
+    /// Cached linear horizon colour for height fog (#165), recomputed only when
+    /// the sky cube or sun direction changes.
+    horizon_color: Option<[f32; 3]>,
     desc: Option<ornis_assets::scene::SkyDesc>,
     scene_dir: Option<PathBuf>,
     hdri_path: String,
@@ -54,6 +57,7 @@ impl Default for SkyState {
             face_size: crate::sky::DEFAULT_SKY_FACE,
             cache: SkyCache::new(),
             uploaded: 0,
+            horizon_color: None,
             desc: None,
             scene_dir: None,
             hdri_path: String::new(),
@@ -145,6 +149,12 @@ impl Renderer3D {
         self.sky_state.cache.current()
     }
 
+    /// Cached linear horizon colour of the active sky, or `None` when the sky
+    /// is off. Recomputed only when the sky or sun changes.
+    pub(super) fn cached_sky_horizon_color(&self) -> Option<[f32; 3]> {
+        self.sky_state.horizon_color
+    }
+
     /// Cube edge used by the next bake.
     pub fn set_sky_face_size(&mut self, face_size: u32) {
         self.sky_state.face_size = face_size.max(1);
@@ -217,12 +227,14 @@ impl Renderer3D {
         let Some(sky) = self.sky_state.cache.current() else {
             self.set_image_based_light(device, queue, None);
             self.sky_state.uploaded = 0;
+            self.sky_state.horizon_color = None;
             return;
         };
         let generation = sky.generation;
         if generation == self.sky_state.uploaded {
             return;
         }
+        let horizon = crate::fog::sky_horizon_color(sky).as_array();
         let baked = gpu_or_cpu_bake(device, queue, sky);
         self.replace_sky_cube(device, queue, &baked.radiance);
         self.ibl = crate::ibl::upload_baked(device, queue, &baked.irradiance, &baked.prefilter);
@@ -230,6 +242,7 @@ impl Renderer3D {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.store_ibl_params(queue);
         self.rebind_ibl_groups(device);
+        self.sky_state.horizon_color = Some(horizon);
         self.sky_state.uploaded = generation;
     }
 
@@ -321,5 +334,71 @@ fn cpu_bake(radiance: &crate::ibl::EnvironmentCube) -> crate::sky_gpu::GpuSkyBak
         prefilter: crate::ibl::SpecularChain::from_environment(radiance)
             .mips()
             .to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod sky_horizon_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_sky_horizon_color_tracks_sky_and_sun_updates() {
+        let Ok((device, queue)) = crate::gpu_test::device(wgpu::Features::empty(), false) else {
+            return;
+        };
+        let cfg = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            width: 32,
+            height: 32,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let mut renderer = Renderer3D::new(&device, &cfg, 1);
+        assert!(renderer.cached_sky_horizon_color().is_none());
+
+        let high_sun = UnitVec3::normalize(glam::Vec3::new(0.0, 0.9, -0.4)).expect("unit");
+        renderer
+            .set_sky(
+                &device,
+                &queue,
+                SkySource::Procedural {
+                    turbidity: 2.0,
+                    intensity: 1.0,
+                },
+                high_sun,
+            )
+            .expect("bake sky");
+        let c1 = renderer
+            .cached_sky_horizon_color()
+            .expect("horizon color cached after set_sky");
+        let expected1 =
+            crate::fog::sky_horizon_color(renderer.sky_environment().expect("sky")).as_array();
+        assert_eq!(c1, expected1);
+
+        let low_sun = UnitVec3::normalize(glam::Vec3::new(0.0, 0.08, -0.996)).expect("unit");
+        renderer
+            .set_sky(
+                &device,
+                &queue,
+                SkySource::Procedural {
+                    turbidity: 6.0,
+                    intensity: 1.0,
+                },
+                low_sun,
+            )
+            .expect("rebake sky for low sun");
+        let c2 = renderer
+            .cached_sky_horizon_color()
+            .expect("horizon color updated after sync_sky_sun");
+        assert_ne!(c1, c2, "cached horizon colour must update when sun moves");
+
+        renderer
+            .set_sky(&device, &queue, SkySource::Off, low_sun)
+            .expect("disable sky");
+        assert!(renderer.cached_sky_horizon_color().is_none());
     }
 }

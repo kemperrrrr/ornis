@@ -113,6 +113,7 @@ impl CompositePass {
 /// contribution (view + blend intensity). Grouped so the pass signature
 /// stays small as the mix gains terms. `mode` selects the blend in the
 /// shader: 0 = deferred-only, 1 = forward-only, 2 = hybrid.
+#[derive(Clone, Copy)]
 pub struct CompositeInputs<'a> {
     /// Output view written by the pass (usually the surface).
     pub target: &'a wgpu::TextureView,
@@ -164,10 +165,78 @@ pub struct FogInputs<'a> {
     pub depth: &'a wgpu::TextureView,
     /// Output view written by the pass (usually the swapchain target).
     pub target: &'a wgpu::TextureView,
-    /// Linear-space fog color.
+    /// Linear-space base fog color (fallback when `use_sky_color` is on and
+    /// no sky is active).
     pub color: [f32; 3],
-    /// Exponential density in 1/m.
+    /// Base exponential density at `base_height` in 1/m.
     pub density: f32,
+    /// Exponential vertical falloff in 1/m (`0.0` = uniform distance fog).
+    pub height_falloff: f32,
+    /// Reference elevation in meters where density equals `density`.
+    pub base_height: f32,
+    /// Unit direction toward the directional sun.
+    pub sun_direction: [f32; 3],
+    /// Linear-space directional sun colour for Henyey–Greenstein inscattering.
+    pub sun_color: [f32; 3],
+    /// Directional sun inscattering multiplier (`0.0` disables sun scattering).
+    pub inscatter_intensity: f32,
+    /// Henyey–Greenstein phase asymmetry `g` in `(-1, 1)`.
+    pub inscatter_anisotropy: f32,
+    /// When `true` and an active sky (#157) is bound, derive base fog colour
+    /// from the sky horizon.
+    pub use_sky_color: bool,
+}
+
+impl<'a> FogInputs<'a> {
+    /// Builds [`FogInputs`] from typed [`FogSettings`](crate::frame_passes::FogSettings).
+    pub fn from_settings(
+        hdr: &'a wgpu::TextureView,
+        depth: &'a wgpu::TextureView,
+        target: &'a wgpu::TextureView,
+        settings: crate::frame_passes::FogSettings,
+    ) -> Self {
+        Self {
+            hdr,
+            depth,
+            target,
+            color: settings.color.as_array(),
+            density: settings.density.get(),
+            height_falloff: settings.height_falloff,
+            base_height: settings.base_height,
+            sun_direction: settings.sun_direction,
+            sun_color: settings.sun_color.as_array(),
+            inscatter_intensity: settings.inscatter_intensity,
+            inscatter_anisotropy: settings.inscatter_anisotropy,
+            use_sky_color: settings.use_sky_color,
+        }
+    }
+}
+
+/// Finite, non-negative height and inscattering parameters for the fog uniform.
+fn sanitized_height_params(inputs: &FogInputs<'_>) -> [f32; 4] {
+    let falloff = if inputs.height_falloff.is_finite() {
+        inputs.height_falloff.max(0.0)
+    } else {
+        0.0
+    };
+    let base = if inputs.base_height.is_finite() {
+        inputs.base_height
+    } else {
+        0.0
+    };
+    let intensity = if inputs.inscatter_intensity.is_finite() {
+        inputs.inscatter_intensity.max(0.0)
+    } else {
+        0.0
+    };
+    let anisotropy = if inputs.inscatter_anisotropy.is_finite() {
+        inputs
+            .inscatter_anisotropy
+            .clamp(-crate::fog::MAX_ANISOTROPY, crate::fog::MAX_ANISOTROPY)
+    } else {
+        0.0
+    };
+    [falloff, base, intensity, anisotropy]
 }
 
 pub(crate) use ornis_render_core::{BloomUniform, FogUniform};
@@ -319,6 +388,102 @@ fn lut_rgba16f(lut: &crate::color_grading::Lut3d) -> Vec<u8> {
     bytes
 }
 
+/// Description of one fog fragment stage: its debug label, shader resource
+/// bindings, fragment entry point, output format and render-target sample count.
+struct FogStageSpec<'a> {
+    label: &'static str,
+    resources: &'a [shaders::Resource],
+    entry: &'static str,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+}
+
+fn build_fog_stage_pipeline(
+    device: &wgpu::Device,
+    vertex_module: &wgpu::ShaderModule,
+    fog_module: &wgpu::ShaderModule,
+    spec: FogStageSpec<'_>,
+) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+    let entries: Vec<wgpu::BindGroupLayoutEntry> = spec
+        .resources
+        .iter()
+        .map(|r| shaders::bgl_entry_for_samples(r, spec.sample_count))
+        .collect();
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(spec.label),
+        entries: &entries,
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(spec.label),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(spec.label),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: vertex_module,
+            entry_point: Some(shaders::fog_generated::VS_ENTRY),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: fog_module,
+            entry_point: Some(spec.entry),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: spec.format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
+    });
+    (layout, pipeline)
+}
+
+fn effective_composite_inputs<'a>(
+    inputs: &CompositeInputs<'a>,
+    fogged_hdr: Option<&'a wgpu::TextureView>,
+) -> CompositeInputs<'a> {
+    match fogged_hdr {
+        Some(view) => CompositeInputs {
+            hdr: view,
+            hdr_fwd: view,
+            bloom: view,
+            bloom_intensity: 0.0,
+            mode: crate::flags::CompositeTechnique::Deferred.shader_mode(),
+            depth: inputs.depth,
+            target: inputs.target,
+        },
+        None => *inputs,
+    }
+}
+
+/// Lazily-allocated linear HDR scratch target for the pre-composite fog pass.
+struct FogHdrScratch {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 /// Opt-in distance-fog fullscreen pass (see [`crate::shaders::fog_generated`]).
 ///
 /// Reads the deferred HDR layer plus the g-buffer depth buffer, mixes toward
@@ -329,6 +494,10 @@ fn lut_rgba16f(lut: &crate::color_grading::Lut3d) -> Vec<u8> {
 pub(crate) struct FogPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
+    hdr_pipeline: wgpu::RenderPipeline,
+    hdr_bind_group_layout: wgpu::BindGroupLayout,
+    hdr_scratch: std::sync::Mutex<Option<FogHdrScratch>>,
+    hdr_mix_buffer: wgpu::Buffer,
     params_buffer: wgpu::Buffer,
 }
 
@@ -529,79 +698,64 @@ impl Renderer3D {
         surface_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> FogPipeline {
-        let fog_source = shaders::fog_generated::wgsl_source_for_samples(sample_count);
         let fog_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fog shader (generated)"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(fog_source)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(
+                shaders::fog_generated::wgsl_source_for_samples(sample_count),
+            )),
         });
-        let vertex_source = shaders::fog_generated::wgsl_vertex_source();
         let vertex_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fog vertex (generated)"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(vertex_source)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(
+                shaders::fog_generated::wgsl_vertex_source(),
+            )),
         });
-
-        let bgl_entries: Vec<wgpu::BindGroupLayoutEntry> = shaders::fog_generated::FOG_RESOURCES
-            .iter()
-            .map(|r| shaders::bgl_entry_for_samples(r, sample_count))
-            .collect();
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("fog bind group layout"),
-            entries: &bgl_entries,
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("fog pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
+        let (bind_group_layout, pipeline) = build_fog_stage_pipeline(
+            device,
+            &vertex_module,
+            &fog_module,
+            FogStageSpec {
+                label: "fog",
+                resources: &shaders::fog_generated::FOG_RESOURCES,
+                entry: shaders::fog_generated::FS_ENTRY,
+                format: surface_format,
+                sample_count,
+            },
+        );
+        let (hdr_bind_group_layout, hdr_pipeline) = build_fog_stage_pipeline(
+            device,
+            &vertex_module,
+            &fog_module,
+            FogStageSpec {
+                label: "fog hdr",
+                resources: &shaders::fog_generated::FOG_HDR_RESOURCES,
+                entry: shaders::fog_generated::FS_HDR_ENTRY,
+                format: wgpu::TextureFormat::Rgba16Float,
+                sample_count,
+            },
+        );
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fog params buffer"),
             contents: bytemuck::bytes_of(&FogUniform::pack([0.0; VEC3_COMPONENTS], 1.0)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("fog pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &vertex_module,
-                entry_point: Some(shaders::fog_generated::VS_ENTRY),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &fog_module,
-                entry_point: Some(shaders::fog_generated::FS_ENTRY),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        let hdr_mix_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fog hdr mix params buffer"),
+            contents: bytemuck::bytes_of(&BloomUniform {
+                threshold: 0.0,
+                intensity: 0.0,
+                mode: 0,
+                _pad: 0.0,
             }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: 1,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-
         FogPipeline {
             pipeline,
             bind_group_layout,
+            hdr_pipeline,
+            hdr_bind_group_layout,
+            hdr_scratch: std::sync::Mutex::new(None),
+            hdr_mix_buffer,
             params_buffer,
         }
     }
@@ -722,6 +876,137 @@ impl Renderer3D {
         self.record_debug_draw(device, encoder, &inputs);
     }
 
+    /// Runs the linear HDR-to-HDR fog pre-pass when scene fog is enabled and
+    /// depth is available, returning the fogged scratch view to feed into
+    /// exposure, colour grading, ACES, and outlines. Returns `None` when fog is
+    /// disabled so the disabled path stays untouched and bit-identical to master.
+    fn active_fog_for_composite<'a>(
+        &self,
+        inputs: &CompositeInputs<'a>,
+    ) -> Option<(crate::frame_passes::FogSettings, f32, &'a wgpu::TextureView)> {
+        if !self.is_fog_enabled() {
+            return None;
+        }
+        let crate::frame_passes::FogState::Enabled(settings) = self.fog_state() else {
+            return None;
+        };
+        let depth = inputs.depth?;
+        let density = settings.density.get();
+        (density.is_finite() && density > 0.0).then_some((settings, density, depth))
+    }
+
+    fn record_hdr_fog_prepass(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: &CompositeInputs<'_>,
+    ) -> Option<wgpu::TextureView> {
+        let (settings, density, depth) = self.active_fog_for_composite(inputs)?;
+        let fog_inputs = FogInputs::from_settings(inputs.hdr, depth, inputs.target, settings);
+        let uniform = self.fog_uniform(&fog_inputs, density);
+        queue.write_buffer(&self.fog.params_buffer, 0, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(
+            &self.fog.hdr_mix_buffer,
+            0,
+            bytemuck::bytes_of(&BloomUniform {
+                threshold: 0.0,
+                intensity: inputs.bloom_intensity,
+                mode: inputs.mode,
+                _pad: 0.0,
+            }),
+        );
+        let size = inputs.hdr.texture().size();
+        let scratch_view = self.ensure_fog_hdr_scratch(device, size.width, size.height);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fog hdr bind group"),
+            layout: &self.fog.hdr_bind_group_layout,
+            entries: &shaders::bind_group_entries(
+                &shaders::fog_generated::FOG_HDR_RESOURCES,
+                |r| match r.name {
+                    "deferred_tex" => Some(wgpu::BindingResource::TextureView(inputs.hdr)),
+                    "fog_sampler" => Some(wgpu::BindingResource::Sampler(&self.composite_sampler)),
+                    "depth_tex" => Some(wgpu::BindingResource::TextureView(depth)),
+                    "camera" => Some(self.camera_buffer.as_entire_binding()),
+                    "fog_params" => Some(wgpu::BindingResource::Buffer(
+                        self.fog.params_buffer.as_entire_buffer_binding(),
+                    )),
+                    "forward_tex" => Some(wgpu::BindingResource::TextureView(inputs.hdr_fwd)),
+                    "bloom_tex" => Some(wgpu::BindingResource::TextureView(inputs.bloom)),
+                    "bloom_params" => Some(wgpu::BindingResource::Buffer(
+                        self.fog.hdr_mix_buffer.as_entire_buffer_binding(),
+                    )),
+                    _ => None,
+                },
+            )
+            .unwrap_or_default(),
+        });
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("fog hdr pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &scratch_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&self.fog.hdr_pipeline);
+        rpass.set_bind_group(0, &bind_group, &[]);
+        rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
+        Some(scratch_view)
+    }
+
+    /// Returns a linear `Rgba16Float` scratch view matching `(width, height)`,
+    /// creating or resizing it lazily on demand.
+    fn ensure_fog_hdr_scratch(
+        &self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> wgpu::TextureView {
+        let mut guard = self
+            .fog
+            .hdr_scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(scratch) = guard.as_ref()
+            && scratch.width == width
+            && scratch.height == height
+        {
+            return scratch.view.clone();
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fog hdr scratch"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        *guard = Some(FogHdrScratch {
+            width,
+            height,
+            _texture: texture,
+            view: view.clone(),
+        });
+        view
+    }
+
     /// Exposure + bloom params + composite bind group (shared by both
     /// composite entry points).
     fn prepare_composite(
@@ -732,11 +1017,13 @@ impl Renderer3D {
         inputs: &CompositeInputs<'_>,
         dt_seconds: f32,
     ) -> wgpu::BindGroup {
+        let fogged_hdr = self.record_hdr_fog_prepass(device, queue, encoder, inputs);
+        let effective = effective_composite_inputs(inputs, fogged_hdr.as_ref());
         // Auto-exposure runs before the composite samples: manual mode writes
         // the constant multiplier, auto mode builds the histogram of the lit
         // HDR target and adapts the exposure — both into the same uniform the
         // fragment stage reads at binding 5.
-        self.apply_exposure(device, queue, encoder, inputs, dt_seconds);
+        self.apply_exposure(device, queue, encoder, &effective, dt_seconds);
         // The color-grade uniform is refreshed here too; the LUT volume only
         // when the attached settings changed.
         let grade_settings = read_lock(&self.color_grading_settings);
@@ -750,8 +1037,8 @@ impl Renderer3D {
             0,
             bytemuck::bytes_of(&BloomUniform {
                 threshold: 0.0,
-                intensity: inputs.bloom_intensity,
-                mode: inputs.mode,
+                intensity: effective.bloom_intensity,
+                mode: effective.mode,
                 _pad: 0.0,
             }),
         );
@@ -763,12 +1050,12 @@ impl Renderer3D {
             entries: &shaders::bind_group_entries(
                 &shaders::hdr_composite_generated::HDR_RESOURCES,
                 |r| match r.name {
-                    "deferred_tex" => Some(wgpu::BindingResource::TextureView(inputs.hdr)),
-                    "forward_tex" => Some(wgpu::BindingResource::TextureView(inputs.hdr_fwd)),
+                    "deferred_tex" => Some(wgpu::BindingResource::TextureView(effective.hdr)),
+                    "forward_tex" => Some(wgpu::BindingResource::TextureView(effective.hdr_fwd)),
                     "composite_sampler" => {
                         Some(wgpu::BindingResource::Sampler(&self.composite_sampler))
                     }
-                    "bloom_tex" => Some(wgpu::BindingResource::TextureView(inputs.bloom)),
+                    "bloom_tex" => Some(wgpu::BindingResource::TextureView(effective.bloom)),
                     "bloom_params" => Some(wgpu::BindingResource::Buffer(
                         self.bloom_pass.params_buffer.as_entire_buffer_binding(),
                     )),
@@ -831,15 +1118,54 @@ impl Renderer3D {
         read_lock(&self.output_format).is_some()
     }
 
-    /// Record the opt-in distance-fog mix: `hdr` through the fog blend into
-    /// `target`, with depth from the g-buffer `depth` buffer.
+    /// Updates the renderer's active atmospheric fog state (#165).
     ///
-    /// Depth is the hardware (non-linear) depth: it is linearized through
-    /// `Camera::inv_view_proj` and the Euclidean distance to the eye feeds
-    /// `color + (fog.color - color) * (1 - exp(-density * depth))` — the
-    /// same math as [`crate::frame_passes::apply_fog`]. Non-positive or
-    /// non-finite `density` records no commands (exact no-op, so the
-    /// disabled pass leaves the frame pixel-identical).
+    /// Default is [`FogState::Disabled`](crate::frame_passes::FogState::Disabled),
+    /// which records zero GPU commands.
+    pub fn set_fog(&self, state: crate::frame_passes::FogState) {
+        let enabled = matches!(state, crate::frame_passes::FogState::Enabled(_));
+        *write_lock(&self.fog_state) = state;
+        self.fog_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Lock-free check for whether scene fog is enabled.
+    /// Whether atmospheric fog is currently enabled on this renderer.
+    pub fn is_fog_enabled(&self) -> bool {
+        self.fog_enabled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the renderer's active atmospheric fog state.
+    pub fn fog_state(&self) -> crate::frame_passes::FogState {
+        *read_lock(&self.fog_state)
+    }
+
+    /// Packs the fog uniform, substituting the cached sky horizon colour
+    /// when the settings ask for it and a sky is bound.
+    fn fog_uniform(&self, inputs: &FogInputs<'_>, density: f32) -> FogUniform {
+        let color = if inputs.use_sky_color {
+            self.cached_sky_horizon_color().unwrap_or(inputs.color)
+        } else {
+            inputs.color
+        };
+        FogUniform::pack_height(
+            color,
+            density,
+            sanitized_height_params(inputs),
+            inputs.sun_direction,
+            inputs.sun_color,
+        )
+    }
+
+    /// Record the opt-in atmospheric fog pass (#165): mixes `hdr` with
+    /// exponential distance/height fog and optional Henyey–Greenstein
+    /// directional sun inscattering into `target`, linearizing hardware
+    /// `depth` through `Camera::inv_view_proj`.
+    ///
+    /// Matches [`crate::fog::apply_height_fog`] (and classic
+    /// [`crate::frame_passes::apply_fog`] when `height_falloff <= 0` and
+    /// `inscatter_intensity <= 0`). Non-positive or non-finite `density`
+    /// records no commands (exact no-op).
     pub fn render_fog(
         &self,
         device: &wgpu::Device,
@@ -851,11 +1177,8 @@ impl Renderer3D {
         if !density.is_finite() || density <= 0.0 {
             return;
         }
-        queue.write_buffer(
-            &self.fog.params_buffer,
-            0,
-            bytemuck::bytes_of(&FogUniform::pack(inputs.color, density)),
-        );
+        let uniform = self.fog_uniform(&inputs, density);
+        queue.write_buffer(&self.fog.params_buffer, 0, bytemuck::bytes_of(&uniform));
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fog bind group"),
             layout: &self.fog.bind_group_layout,
@@ -1012,11 +1335,18 @@ mod tests {
     #[test]
     fn fog_uniform_layout_matches_wgsl() {
         // Layout gates (precedent: Camera/Lighting via `WgslStruct`):
-        // `color: vec3<f32>` at 0, `density: f32` at 12, 16 bytes total.
-        assert_eq!(std::mem::size_of::<FogUniform>(), 16);
+        // `color: vec3<f32>` at 0, `density: f32` at 12, `height_params` at 16,
+        // `sun_dir` at 32, `sun_color` at 48, 64 bytes total.
+        assert_eq!(std::mem::size_of::<FogUniform>(), 64);
         assert_eq!(std::mem::offset_of!(FogUniform, color), 0);
         assert_eq!(std::mem::offset_of!(FogUniform, density), 12);
-        assert_eq!(FogUniform::FIELD_NAMES, &["color", "density"]);
+        assert_eq!(std::mem::offset_of!(FogUniform, height_params), 16);
+        assert_eq!(std::mem::offset_of!(FogUniform, sun_dir), 32);
+        assert_eq!(std::mem::offset_of!(FogUniform, sun_color), 48);
+        assert_eq!(
+            FogUniform::FIELD_NAMES,
+            &["color", "density", "height_params", "sun_dir", "sun_color"]
+        );
         assert!(
             FogUniform::WGSL_SOURCE.contains("color: vec3<f32>"),
             "{}",
@@ -1029,7 +1359,7 @@ mod tests {
         );
         let packed = FogUniform::pack([HALF, 0.6, 0.7], 0.1);
         let bytes = bytemuck::bytes_of(&packed);
-        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes.len(), 64);
         assert_eq!(
             &bytes[0..12],
             bytemuck::cast_slice::<f32, u8>(&[HALF, 0.6, 0.7])
@@ -1176,13 +1506,12 @@ mod tests {
                 &device,
                 &queue,
                 &mut encoder,
-                FogInputs {
-                    hdr: &hdr,
-                    depth: &depth_view,
-                    target: &target,
-                    color: FOG_COLOR,
-                    density,
-                },
+                FogInputs::from_settings(
+                    &hdr,
+                    &depth_view,
+                    &target,
+                    crate::frame_passes::FogSettings::try_from_raw(FOG_COLOR, density).unwrap(),
+                ),
             );
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("fog parity readback"),

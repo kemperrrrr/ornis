@@ -103,7 +103,7 @@ fn create_params(
     camera[8 * 16 + 4..8 * 16 + 8].copy_from_slice(&0.0f32.to_le_bytes());
     camera[8 * 16 + 8..8 * 16 + 12].copy_from_slice(&5.0f32.to_le_bytes());
     camera[8 * 16 + 12..8 * 16 + 16].copy_from_slice(&1.0f32.to_le_bytes());
-    let mut fog = [0u8; 16];
+    let mut fog = [0u8; 64];
     fog[0..4].copy_from_slice(&color[0].to_le_bytes());
     fog[4..8].copy_from_slice(&color[1].to_le_bytes());
     fog[8..12].copy_from_slice(&color[2].to_le_bytes());

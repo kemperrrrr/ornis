@@ -21,8 +21,8 @@
 //! is the sole source of truth).
 
 use ornis_assets::scene::{
-    AmbientDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene, SkyDesc,
-    TransformDesc,
+    AmbientDesc, CameraDesc, EntityDesc, FogDesc, FogVolumeDesc, LightDesc, MaterialDesc, MeshDesc,
+    Scene, SkyDesc, TransformDesc,
 };
 use ornis_editor::{EditorMarks, GizmoHandle};
 use serde::Deserialize;
@@ -159,6 +159,12 @@ struct RenderComponents {
     /// Sky / environment map. Absent means off.
     #[serde(rename = "Sky", default)]
     pub sky: Option<SkyDesc>,
+    /// Legacy atmospheric fog. Absent means off.
+    #[serde(rename = "Fog", default)]
+    pub fog: Option<FogDesc>,
+    /// HDRP-style atmospheric fog volume. Absent means none on this entity.
+    #[serde(rename = "FogVolume", default)]
+    pub fog_volume: Option<FogVolumeDesc>,
     /// Gizmo handle identity, present only on editor chrome.
     #[serde(rename = "GizmoHandle", default)]
     pub gizmo: Option<GizmoHandle>,
@@ -230,6 +236,18 @@ impl RenderComponents {
         put(
             "Sky",
             self.sky
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "Fog",
+            self.fog
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "FogVolume",
+            self.fog_volume
                 .as_ref()
                 .and_then(|value| serde_json::to_value(value).ok()),
         );

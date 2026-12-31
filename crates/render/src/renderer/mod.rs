@@ -666,9 +666,13 @@ pub struct Renderer3D {
     /// [`crate::auto_exposure::DEFAULT_FRAME_DT_SECONDS`] fallback until a
     /// host supplies the measured frame time.
     frame_dt_seconds: std::sync::RwLock<f32>,
-    /// Opt-in distance-fog pass (disabled by default: never runs unless a
-    /// [`crate::frame_passes::FogPass`] with an enabled state records it).
+    /// Opt-in atmospheric fog pass (disabled by default).
     fog: FogPipeline,
+    /// Dynamic per-frame fog state driven by scene `Fog` component or host API.
+    fog_state: std::sync::RwLock<crate::frame_passes::FogState>,
+    /// Lock-free fast-path flag mirroring `fog_state` so disabled frames avoid
+    /// taking the `RwLock`.
+    fog_enabled: std::sync::atomic::AtomicBool,
     /// Opt-in skybox pipeline. Idle until [`set_sky`](Self::set_sky).
     sky: sky::SkyPipeline,
     /// Authored sky source and bake cache. Default is off.
