@@ -21,12 +21,13 @@ use super::common;
 use ornis_gpu_volume_probe::{
     LANE_CLAMPED, LANE_DEPTH, LANE_HEIGHT, LANE_SAMPLED, LANE_TEXEL, LANE_WIDTH, OUT_WORDS,
 };
-use ornis_render::shaders::bgl_entry;
 use ornis_render::shaders::bind_group_entries;
 use ornis_render::shaders::texture_3d_generated::{CS_ENTRY, TEXTURE_3D, TEXTURE_3D_RESOURCES};
 use ornis_render::textures::TextureUploadError;
 use ornis_render::textures::VolumeSize;
 use ornis_render::textures::upload_texture_3d;
+
+use super::common::probe::{Probe, read_buffer};
 
 /// Invocations per workgroup the probe declares (`threads(8)`).
 const THREADS: u32 = 8;
@@ -111,125 +112,54 @@ fn sample_cpu(size: VolumeSize, u: f32, v: f32, w: f32) -> f32 {
     lerp(plane(z0), plane(z1), fz)
 }
 
-/// Copies `bytes` of `src` into a mapping buffer and reads them back.
-fn read_buffer(scene: &common::HeadlessScene, src: &wgpu::Buffer, bytes: u64) -> Vec<u8> {
-    let readback = scene.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("volume readback"),
-        size: bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+/// Uploads `data`, dispatches one invocation per texel and reads the written
+/// words back.
+fn run_probe(
+    probe: &Probe,
+    scene: &common::HeadlessScene,
+    size: VolumeSize,
+    data: &[u8],
+) -> Vec<f32> {
+    let volume =
+        upload_texture_3d(&scene.device, &scene.queue, size, data).expect("the volume uploads");
+    let invocations = size.width * size.height * size.depth;
+    let output_bytes = u64::from(invocations * OUT_WORDS * 4);
+    let output = scene.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("volume probe output"),
+        size: output_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
+    });
+    let bind_group = scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("volume probe bind group"),
+        layout: &probe.layout,
+        entries: &bind_group_entries(&TEXTURE_3D_RESOURCES, |resource| match resource.name {
+            "volume" => Some(wgpu::BindingResource::TextureView(&volume.view)),
+            "volume_sampler" => Some(wgpu::BindingResource::Sampler(&volume.sampler)),
+            "output" => Some(output.as_entire_binding()),
+            _ => None,
+        })
+        .expect("the resource table is complete"),
     });
     let mut encoder = scene
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("volume readback encoder"),
+            label: Some("volume probe encoder"),
         });
-    encoder.copy_buffer_to_buffer(src, 0, &readback, 0, bytes);
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("volume probe pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&probe.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(invocations.div_ceil(THREADS), 1, 1);
+    }
     scene.queue.submit([encoder.finish()]);
-    let slice = readback.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    scene
-        .device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("the readback maps");
-    slice
-        .get_mapped_range()
-        .expect("the readback is mapped")
-        .to_vec()
-}
-
-/// The probe's pipeline, built once and reused for every volume.
-struct Probe {
-    /// Layout of the probe's three resources.
-    layout: wgpu::BindGroupLayout,
-    /// Compute pipeline of [`CS_ENTRY`].
-    pipeline: wgpu::ComputePipeline,
-}
-
-impl Probe {
-    /// Builds the module, the resource layout and the pipeline.
-    fn new(scene: &common::HeadlessScene) -> Self {
-        let module = scene
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("volume probe"),
-                source: wgpu::ShaderSource::Wgsl(TEXTURE_3D.into()),
-            });
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = TEXTURE_3D_RESOURCES
-            .iter()
-            .map(|resource| bgl_entry(resource, false))
-            .collect();
-        let layout = scene
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("volume probe layout"),
-                entries: &entries,
-            });
-        let pipeline_layout =
-            scene
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("volume probe pipeline layout"),
-                    bind_group_layouts: &[Some(&layout)],
-                    immediate_size: 0,
-                });
-        let pipeline = scene
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("volume probe pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(CS_ENTRY),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
-        Self { layout, pipeline }
-    }
-
-    /// Uploads `data`, dispatches one invocation per texel and reads the
-    /// written words back.
-    fn run(&self, scene: &common::HeadlessScene, size: VolumeSize, data: &[u8]) -> Vec<f32> {
-        let volume =
-            upload_texture_3d(&scene.device, &scene.queue, size, data).expect("the volume uploads");
-        let invocations = size.width * size.height * size.depth;
-        let output_bytes = u64::from(invocations * OUT_WORDS * 4);
-        let output = scene.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("volume probe output"),
-            size: output_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let bind_group = scene.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("volume probe bind group"),
-            layout: &self.layout,
-            entries: &bind_group_entries(&TEXTURE_3D_RESOURCES, |resource| match resource.name {
-                "volume" => Some(wgpu::BindingResource::TextureView(&volume.view)),
-                "volume_sampler" => Some(wgpu::BindingResource::Sampler(&volume.sampler)),
-                "output" => Some(output.as_entire_binding()),
-                _ => None,
-            })
-            .expect("the resource table is complete"),
-        });
-        let mut encoder = scene
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("volume probe encoder"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("volume probe pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.dispatch_workgroups(invocations.div_ceil(THREADS), 1, 1);
-        }
-        scene.queue.submit([encoder.finish()]);
-        read_buffer(scene, &output, output_bytes)
-            .chunks_exact(4)
-            .map(|word| f32::from_le_bytes(word.try_into().expect("four bytes")))
-            .collect()
-    }
+    read_buffer(scene, &output, output_bytes)
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().expect("four bytes")))
+        .collect()
 }
 
 #[test]
@@ -274,9 +204,15 @@ fn a_3d_texture_samples_trilinearly_and_reports_its_axes() {
     let Some(scene) = common::HeadlessScene::new() else {
         return;
     };
-    let probe = Probe::new(&scene);
+    let probe = Probe::new(
+        &scene,
+        "volume probe",
+        TEXTURE_3D,
+        CS_ENTRY,
+        &TEXTURE_3D_RESOURCES,
+    );
     for size in VOLUMES {
-        let words = probe.run(&scene, size, &payload(size));
+        let words = run_probe(&probe, &scene, size, &payload(size));
         let invocations = size.width * size.height * size.depth;
         let centre = sample_cpu(size, 0.5, 0.5, 0.5);
         let clamped = sample_cpu(size, 1.5, 1.5, 1.5);

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=301) reason: "one module of GPU resource builders (storage, textures, samplers, uniforms, struct layouts); the private zero for non-finite constants is the same concern"
+// qual:allow(srp, file_length=330) reason: "one module of GPU resource builders (storage, textures, samplers, uniforms, struct layouts); the private zero for non-finite constants is the same concern"
 //! Module resources: storage, textures, samplers and workgroup buffers.
 
 use super::SCALAR_WIDTH;
@@ -12,6 +12,15 @@ use crate::error::TranslateError;
 use crate::parse::Ty;
 use std::collections::{HashMap, HashSet};
 
+/// Resource classes that cannot share one bind-group slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResourceClass {
+    Storage,
+    Uniform,
+    Texture,
+    Sampler,
+}
+
 #[derive(Clone)]
 pub(crate) struct Builders {
     pub(crate) module: naga::Module,
@@ -19,13 +28,15 @@ pub(crate) struct Builders {
     /// rejected: two variables at one binding would alias, and a writable
     /// binding must not alias anything.
     pub(crate) storage_binding: HashMap<(u32, u32), (Elem, naga::Handle<naga::GlobalVariable>)>,
+    /// Every bound resource class at `(group, binding)`, shared by all creation paths.
+    pub(crate) resource_classes: HashMap<(u32, u32), ResourceClass>,
     pub(crate) uniform_cache: HashMap<(u32, u32), naga::Handle<naga::GlobalVariable>>,
     pub(crate) uniform_struct_cache: HashMap<(u32, u32, u32), naga::Handle<naga::GlobalVariable>>,
     /// Built uniform struct types, keyed by struct id: type, byte size, align.
     pub(crate) struct_types: HashMap<u32, (naga::Handle<naga::Type>, u32, u32)>,
     /// Struct ids currently being laid out, to reject a recursive field.
     pub(crate) struct_stack: Vec<u32>,
-    /// `texture_2d` / `texture_depth_2d` globals, one per binding.
+    /// Sampled and storage-texture globals, one per binding.
     pub(crate) textures: HashMap<(u32, u32), TextureBinding>,
     /// Samplers, one per binding and comparison mode.
     ///
@@ -77,6 +88,7 @@ impl Builders {
         Self {
             module: naga::Module::default(),
             storage_binding: HashMap::new(),
+            resource_classes: HashMap::new(),
             uniform_cache: HashMap::new(),
             uniform_struct_cache: HashMap::new(),
             struct_types: HashMap::new(),
@@ -194,6 +206,30 @@ impl Builders {
         )
     }
 
+    /// Claim a bind-group slot before creating any kind of global.
+    ///
+    /// All resource creation paths use this check, in either order, so two
+    /// entries cannot emit different resource classes at one `(group, binding)`.
+    /// Same-class layout checks remain in the individual caches; alternative
+    /// entries may intentionally use different uniform structs at one binding.
+    pub(crate) fn claim_binding(
+        &mut self,
+        group: u32,
+        binding: u32,
+        class: ResourceClass,
+    ) -> Result<(), TranslateError> {
+        if let Some(existing) = self.resource_classes.get(&(group, binding)) {
+            if *existing != class {
+                return Err(TranslateError::UnsupportedType(format!(
+                    "binding {group}:{binding} is used as both {existing:?} and {class:?}"
+                )));
+            }
+            return Ok(());
+        }
+        self.resource_classes.insert((group, binding), class);
+        Ok(())
+    }
+
     pub(crate) fn storage_global(
         &mut self,
         group: u32,
@@ -201,6 +237,7 @@ impl Builders {
         elem: Elem,
         write: bool,
     ) -> Result<naga::Handle<naga::GlobalVariable>, TranslateError> {
+        self.claim_binding(group, binding, ResourceClass::Storage)?;
         if let Some(handle) = self.existing_storage(group, binding, elem, write)? {
             return Ok(handle);
         }
@@ -295,11 +332,7 @@ impl Builders {
         dim: naga::ImageDimension,
         arrayed: bool,
     ) -> Result<naga::Handle<naga::GlobalVariable>, TranslateError> {
-        if self.storage_binding.contains_key(&(group, binding)) {
-            return Err(TranslateError::UnsupportedType(format!(
-                "binding {group}:{binding} is both storage and a texture"
-            )));
-        }
+        self.claim_binding(group, binding, ResourceClass::Texture)?;
         if let Some(existing) = self.textures.get(&(group, binding)) {
             if existing.kind != want || existing.dim != dim || existing.arrayed != arrayed {
                 return Err(TranslateError::UnsupportedType(format!(
@@ -352,9 +385,10 @@ impl Builders {
         group: u32,
         binding: u32,
         comparison: bool,
-    ) -> naga::Handle<naga::GlobalVariable> {
+    ) -> Result<naga::Handle<naga::GlobalVariable>, TranslateError> {
+        self.claim_binding(group, binding, ResourceClass::Sampler)?;
         if let Some(handle) = self.samplers.get(&(group, binding, comparison)) {
-            return *handle;
+            return Ok(*handle);
         }
         let ty = self.module.types.insert(
             naga::Type {
@@ -375,6 +409,6 @@ impl Builders {
             naga::Span::default(),
         );
         self.samplers.insert((group, binding, comparison), handle);
-        handle
+        Ok(handle)
     }
 }

@@ -19,6 +19,8 @@ pub mod cull_scene;
 pub mod gtao_cpu;
 /// Setup shared by the translated-shader pixel-parity gates.
 pub mod parity;
+/// Pipeline and read-back shared by the compute-probe gates.
+pub mod probe;
 /// Sized (non-square) render/readback helpers for the 320×180 gates.
 pub mod sized;
 /// Shared world-space reconstruction for AO CPU and parity tests.

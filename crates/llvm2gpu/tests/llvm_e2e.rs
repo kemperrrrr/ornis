@@ -1343,6 +1343,313 @@ start:
 }
 
 #[test]
+fn a_volume_storage_store_lowers_to_texture_store() {
+    let ir = r#"
+declare void @texture_store_3d_f32x4(i32, i32, i32, i32, i32, float, float, float, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  call void @texture_store_3d_f32x4(i32 0, i32 1, i32 4, i32 2, i32 3, float 1.000000e+00, float 5.000000e-01, float 2.500000e-01, float 7.500000e-01)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("a storage volume store lowers");
+    assert!(
+        translated
+            .wgsl
+            .contains("texture_storage_3d<rgba16float,write>"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("textureStore("),
+        "{}",
+        translated.wgsl
+    );
+    assert!(translated.wgsl.contains("vec3<i32>"), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains("vec4<f32>"), "{}", translated.wgsl);
+}
+
+#[test]
+fn a_volume_storage_store_rejects_bad_operands() {
+    let prefix = "declare float @texture_load_3d_f32x4(i32, i32, i32, i32, i32, i32)\n\
+                  declare void @texture_store_3d_f32x4(i32, i32, i32, i32, i32, float, float, float, float)\n\
+                  define dso_local void @cs_main(i32 %id) {\nstart:\n";
+    let suffix = "\n  ret void\n}\n";
+    let cases = [
+        // Wrong operand count.
+        "  call void @texture_store_3d_f32x4(i32 0, i32 1, i32 %id, i32 0, i32 0, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00)",
+        // Runtime binding index (the second operand, not the group).
+        "  call void @texture_store_3d_f32x4(i32 0, i32 %id, i32 0, i32 0, i32 0, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00)",
+        // One binding cannot be both sampled and storage in one module.
+        "  %v = call float @texture_load_3d_f32x4(i32 0, i32 1, i32 0, i32 0, i32 0, i32 0)\n  call void @texture_store_3d_f32x4(i32 0, i32 1, i32 0, i32 0, i32 0, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00, float 1.000000e+00)",
+    ];
+    for body in cases {
+        let ir = format!("{prefix}{body}{suffix}");
+        assert!(translate(&ir).is_err(), "must reject: {body}");
+    }
+}
+
+fn resource_conflict_message(ir: &str) -> String {
+    match translate(ir) {
+        Ok(translated) => translated
+            .failures
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Declarations of the texture-and-sampler alias case.
+const TEXTURE_SAMPLER_ALIAS_DECLARATIONS: &str = r#"
+declare float @texture_load_3d_f32x4(i32, i32, i32, i32, i32, i32)
+declare float @texture_sample_level_3d_f32x4(i32, i32, i32, i32, float, float, float, i32)
+declare void @storage_write_f32(i32, i32, i32, float)
+"#;
+
+/// The sampled-texture entry of the texture-and-sampler alias case.
+const TEXTURE_SAMPLER_ALIAS_TEXTURE: &str = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @texture_load_3d_f32x4(i32 0, i32 1, i32 0, i32 0, i32 0, i32 0)
+  call void @storage_write_f32(i32 0, i32 2, i32 %id, float %v)
+  ret void
+}
+"#;
+
+/// The sampler entry of the texture-and-sampler alias case.
+const TEXTURE_SAMPLER_ALIAS_SAMPLER: &str = r#"
+define dso_local void @cs_main_other(i32 %id) {
+start:
+  %v = call float @texture_sample_level_3d_f32x4(i32 0, i32 0, i32 0, i32 1, float 0.000000e+00, float 0.000000e+00, float 0.000000e+00, i32 0)
+  call void @storage_write_f32(i32 0, i32 3, i32 %id, float %v)
+  ret void
+}
+"#;
+
+/// Declarations of the storage-texture-and-buffer alias case.
+const STORAGE_BUFFER_ALIAS_DECLARATIONS: &str = r#"
+declare void @texture_store_3d_f32x4(i32, i32, i32, i32, i32, float, float, float, float)
+declare void @storage_write_f32(i32, i32, i32, float)
+"#;
+
+/// The storage-texture entry of the storage-texture-and-buffer alias case.
+const STORAGE_BUFFER_ALIAS_STORE: &str = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  call void @texture_store_3d_f32x4(i32 0, i32 1, i32 0, i32 0, i32 0, float 1.000000e+00, float 0.500000e+00, float 0.250000e+00, float 1.000000e+00)
+  ret void
+}
+"#;
+
+/// The storage-buffer entry of the storage-texture-and-buffer alias case.
+const STORAGE_BUFFER_ALIAS_BUFFER: &str = r#"
+define dso_local void @cs_main_other(i32 %id) {
+start:
+  call void @storage_write_f32(i32 0, i32 1, i32 %id, float 1.000000e+00)
+  ret void
+}
+"#;
+
+/// Asserts that two entries cannot share one bind-group slot, in either order.
+///
+/// The order matters: the translator caches resources per `(group, binding)`,
+/// so whichever entry is lowered first must not let the second one alias it.
+fn assert_binding_conflict(declarations: &str, first: &str, second: &str) {
+    for ir in [
+        format!("{declarations}\n{first}\n{second}"),
+        format!("{declarations}\n{second}\n{first}"),
+    ] {
+        let message = resource_conflict_message(&ir);
+        assert!(
+            message.contains("used as both"),
+            "expected a binding-class conflict, got: {message}\n{ir}"
+        );
+    }
+}
+
+#[test]
+fn multi_entry_texture_and_sampler_bindings_cannot_alias() {
+    assert_binding_conflict(
+        TEXTURE_SAMPLER_ALIAS_DECLARATIONS,
+        TEXTURE_SAMPLER_ALIAS_TEXTURE,
+        TEXTURE_SAMPLER_ALIAS_SAMPLER,
+    );
+}
+
+#[test]
+fn multi_entry_storage_texture_and_buffer_bindings_cannot_alias() {
+    assert_binding_conflict(
+        STORAGE_BUFFER_ALIAS_DECLARATIONS,
+        STORAGE_BUFFER_ALIAS_STORE,
+        STORAGE_BUFFER_ALIAS_BUFFER,
+    );
+}
+
+// qual:allow(complexity, max_function_lines=170) reason: "one end-to-end store→load GPU scenario; shader setup and readback stay together"
+#[test]
+fn storage_volume_store_is_visible_to_a_sampled_load_on_gpu() {
+    let store_ir = r#"
+declare void @texture_store_3d_f32x4(i32, i32, i32, i32, i32, float, float, float, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  call void @texture_store_3d_f32x4(i32 0, i32 0, i32 1, i32 2, i32 3, float 1.000000e+00, float 5.000000e-01, float 2.500000e-01, float 7.500000e-01)
+  ret void
+}
+"#;
+    let load_ir = r#"
+declare float @texture_load_3d_f32x4(i32, i32, i32, i32, i32, i32)
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %r = call float @texture_load_3d_f32x4(i32 0, i32 0, i32 1, i32 2, i32 3, i32 0)
+  %g = call float @texture_load_3d_f32x4(i32 0, i32 0, i32 1, i32 2, i32 3, i32 1)
+  %b = call float @texture_load_3d_f32x4(i32 0, i32 0, i32 1, i32 2, i32 3, i32 2)
+  %a = call float @texture_load_3d_f32x4(i32 0, i32 0, i32 1, i32 2, i32 3, i32 3)
+  call void @storage_write_f32(i32 0, i32 1, i32 0, float %r)
+  call void @storage_write_f32(i32 0, i32 1, i32 1, float %g)
+  call void @storage_write_f32(i32 0, i32 1, i32 2, float %b)
+  call void @storage_write_f32(i32 0, i32 1, i32 3, float %a)
+  ret void
+}
+"#;
+    let store = ornis_llvm2gpu::translate_with_types_and_workgroup(store_ir, &[], [1, 1, 1])
+        .expect("store kernel translates");
+    let load = ornis_llvm2gpu::translate_with_types_and_workgroup(load_ir, &[], [1, 1, 1])
+        .expect("load kernel translates");
+    let Some((device, queue)) = device() else {
+        assert!(
+            !gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu device"
+        );
+        eprintln!("SKIPPED (no wgpu device)");
+        return;
+    };
+
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("storage volume"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 4,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("storage volume view"),
+        dimension: Some(wgpu::TextureViewDimension::D3),
+        ..Default::default()
+    });
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("storage volume readback source"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("storage volume readback"),
+        size: 16,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let store_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("storage volume store"),
+        source: wgpu::ShaderSource::Wgsl(store.wgsl.into()),
+    });
+    let store_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("storage volume store pipeline"),
+        layout: None,
+        module: &store_shader,
+        entry_point: Some("cs_main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let store_bind_group_layout = store_pipeline.get_bind_group_layout(0);
+    let store_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("storage volume store bindings"),
+        layout: &store_bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
+    });
+
+    let load_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("storage volume load"),
+        source: wgpu::ShaderSource::Wgsl(load.wgsl.into()),
+    });
+    let load_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("storage volume load pipeline"),
+        layout: None,
+        module: &load_shader,
+        entry_point: Some("cs_main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let load_bind_group_layout = load_pipeline.get_bind_group_layout(0);
+    let load_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("storage volume load bindings"),
+        layout: &load_bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: output.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("storage volume encoder"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("storage volume store pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&store_pipeline);
+        pass.set_bind_group(0, &store_bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("storage volume load pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&load_pipeline);
+        pass.set_bind_group(0, &load_bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 16);
+    queue.submit([encoder.finish()]);
+
+    let bytes = map_bytes(&device, &readback);
+    let actual: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().expect("four bytes")))
+        .collect();
+    let expected = [1.0, 0.5, 0.25, 0.75];
+    assert_eq!(actual.len(), expected.len());
+    for (index, (got, want)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (*got - want).abs() < 1.0e-6,
+            "RGBA lane {index}: got {got}, expected {want}"
+        );
+    }
+}
+
+#[test]
 fn a_volume_with_a_bad_operand_or_binding_is_rejected() {
     let prefix = "declare float @texture_load_3d_f32x4(i32, i32, i32, i32, i32, i32)\n\
                   declare i32 @texture_width_2d_f32x4(i32, i32)\n\

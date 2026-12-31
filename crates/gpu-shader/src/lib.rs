@@ -91,6 +91,7 @@ mod math;
 /// Entry metadata format shared with `ornis-llvm2gpu`.
 pub mod meta;
 mod resource;
+mod storage_texture;
 mod texture;
 mod uniform;
 mod vec3;
@@ -112,6 +113,7 @@ pub use math::{
 };
 pub use ornis_gpu_shader_macros::gpu_entry;
 pub use resource::Storage;
+pub use storage_texture::StorageTexture3d;
 pub use texture::{
     ComparisonSampler, DepthCubeArray, DepthTexture2d, DepthTexture2dArray, Sampler, Texture2d,
     Texture2dU32, Texture3d, TextureCube,

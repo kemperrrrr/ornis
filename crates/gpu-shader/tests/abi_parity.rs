@@ -12,6 +12,10 @@
 use std::path::Path;
 use std::process::Command;
 
+#[path = "support/abi_imports.rs"]
+mod abi_imports;
+use abi_imports::{import_signatures, imports};
+
 const RAW: &str = r#"
 #![no_std]
 #![no_main]
@@ -19,6 +23,7 @@ use core::panic::PanicInfo;
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! { core::arch::wasm32::unreachable() }
 
+#[link(wasm_import_module = "ornis_gpu")]
 unsafe extern "C" {
     fn storage_len_f32(group: i32, binding: i32) -> i32;
     fn storage_read_f32(group: i32, binding: i32, index: i32) -> f32;
@@ -60,83 +65,44 @@ pub fn cs_main(
 }
 "#;
 
-/// Imports the entry body calls, by their `wasm-import-name`.
-///
-/// A typed kernel declares its imports in the SDK with `#[link_name]`, so the
-/// IR keeps a mangled Rust name plus a `"wasm-import-name"` attribute on the
-/// declaration's attribute group; a raw kernel declares the name directly.
-/// Both resolve to the same list, which is the point of the comparison.
-fn imports(ir: &str) -> Vec<String> {
-    // Attribute groups carry the import name; declarations point at a group.
-    let mut groups: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for line in ir.lines() {
-        if !line.starts_with("attributes #") {
-            continue;
-        }
-        let Some(id) = line
-            .strip_prefix("attributes #")
-            .and_then(|rest| rest.split_whitespace().next())
-        else {
-            continue;
-        };
-        let Some(start) = line.find("\"wasm-import-name\"") else {
-            continue;
-        };
-        let rest = &line[start + "\"wasm-import-name\"".len()..];
-        let Some(open) = rest.find('"').map(|open| open + 1) else {
-            continue;
-        };
-        let Some(close) = rest[open..].find('"').map(|close| close + open) else {
-            continue;
-        };
-        groups.insert(id.to_string(), rest[open..close].to_string());
-    }
-    let mut linked: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for line in ir.lines() {
-        let Some(body) = line.strip_prefix("declare ") else {
-            continue;
-        };
-        let Some(at) = body.find('@').map(|at| at + 1) else {
-            continue;
-        };
-        let Some(end) = body[at..].find('(').map(|end| end + at) else {
-            continue;
-        };
-        let Some(group) = body.rsplit('#').next().map(str::trim) else {
-            continue;
-        };
-        if let Some(name) = groups.get(group) {
-            linked.insert(body[at..end].to_string(), name.clone());
-        }
-    }
-    let Some(body) = ir
-        .split("define dso_local void @cs_main")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}").next())
-    else {
-        return Vec::new();
-    };
-    let mut called: Vec<String> = Vec::new();
-    for line in body.lines() {
-        let Some(at) = line.find("call").and_then(|_| line.find('@')) else {
-            continue;
-        };
-        let start = at + 1;
-        let Some(end) = line[start..].find('(').map(|end| end + start) else {
-            continue;
-        };
-        let callee = &line[start..end];
-        let resolved = linked
-            .get(callee)
-            .cloned()
-            .unwrap_or_else(|| callee.to_string());
-        if resolved.contains("llvm") {
-            continue;
-        }
-        called.push(resolved);
-    }
-    called
+const RAW_STORAGE_TEXTURE: &str = r#"
+#![no_std]
+#![no_main]
+use core::panic::PanicInfo;
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! { core::arch::wasm32::unreachable() }
+
+#[link(wasm_import_module = "ornis_gpu")]
+unsafe extern "C" {
+    fn texture_store_3d_f32x4(
+        group: u32, binding: u32, x: u32, y: u32, z: u32,
+        r: f32, g: f32, b: f32, a: f32,
+    );
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cs_main(id: u32) {
+    unsafe { texture_store_3d_f32x4(0, 1, id, 0, 0, 1.0, 0.5, 0.25, 1.0) };
+}
+"#;
+
+const TYPED_STORAGE_TEXTURE: &str = r#"
+#![no_std]
+#![no_main]
+use core::panic::PanicInfo;
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! { core::arch::wasm32::unreachable() }
+
+use ornis_gpu_shader::{gpu_entry, StorageTexture3d};
+
+#[gpu_entry(compute(threads(64)))]
+pub fn cs_main(
+    id: u32,
+    #[gpu(storage_texture_3d, group = 0, binding = 1)] volume: StorageTexture3d,
+) {
+    volume.store(id, 0, 0, 1.0, 0.5, 0.25, 1.0);
+}
+"#;
 
 /// The cargo invocation that builds one kernel for `wasm32`.
 ///
@@ -255,18 +221,33 @@ fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) 
     Some(newest_ir(name, &deps))
 }
 
+/// Builds the raw and the typed kernel of one parity case and returns their
+/// LLVM IR, or `None` when the wasm32 target is not installed.
+///
+/// Both spellings live in the same temporary tree, under a label of their own,
+/// so two cases cannot see each other's artifacts.
+fn parity_kernels(label: &str, raw_source: &str, typed_source: &str) -> Option<(String, String)> {
+    let root =
+        std::env::temp_dir().join(format!("gpu-shader-{label}-parity-{}", std::process::id()));
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let raw_name = format!("raw-{label}-kernel");
+    let typed_name = format!("typed-{label}-kernel");
+    let Some(raw) = build(&root.join("raw"), &raw_name, raw_source, None) else {
+        eprintln!("SKIPPED (wasm32 target not installed)");
+        return None;
+    };
+    let Some(typed) = build(&root.join("typed"), &typed_name, typed_source, Some(sdk)) else {
+        eprintln!("SKIPPED (wasm32 target not installed)");
+        return None;
+    };
+    Some((raw, typed))
+}
+
 #[test]
 fn typed_kernel_calls_the_same_imports_as_the_raw_one() {
-    let root = std::env::temp_dir().join(format!("gpu-shader-parity-{}", std::process::id()));
-    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // `build` returns `None` only when the wasm32 target is absent and nothing
-    // requires it; a build that fails panics there instead.
-    let Some(raw) = build(&root.join("raw"), "raw-kernel", RAW, None) else {
-        eprintln!("SKIPPED (wasm32 target not installed)");
-        return;
-    };
-    let Some(typed) = build(&root.join("typed"), "typed-kernel", TYPED, Some(sdk)) else {
-        eprintln!("SKIPPED (wasm32 target not installed)");
+    // `parity_kernels` returns `None` only when the wasm32 target is absent and
+    // nothing requires it; a build that fails panics there instead.
+    let Some((raw, typed)) = parity_kernels("kernel", RAW, TYPED) else {
         return;
     };
     assert_eq!(
@@ -282,6 +263,33 @@ fn typed_kernel_calls_the_same_imports_as_the_raw_one() {
     // The record is what the builder reads instead of CLI flags.
     let meta = ornis_gpu_shader::meta::GLOBAL;
     assert!(typed.contains(meta), "typed kernel lost `{meta}`: {typed}");
+}
+
+#[test]
+fn typed_storage_texture_calls_the_same_import_as_the_raw_one() {
+    let Some((raw, typed)) = parity_kernels(
+        "storage-texture",
+        RAW_STORAGE_TEXTURE,
+        TYPED_STORAGE_TEXTURE,
+    ) else {
+        return;
+    };
+    let raw_imports = import_signatures(&raw);
+    let typed_imports = import_signatures(&typed);
+    assert_eq!(
+        typed_imports, raw_imports,
+        "typed storage texture must lower to the same wasm import and signature"
+    );
+    let import = typed_imports
+        .iter()
+        .find(|import| import.name == "texture_store_3d_f32x4")
+        .expect("the storage-texture import is present");
+    assert_eq!(import.module.as_str(), "ornis_gpu");
+    assert_eq!(
+        import.params.as_str(),
+        "i32,i32,i32,i32,i32,float,float,float,float"
+    );
+    assert_eq!(import.result.as_str(), "void");
 }
 
 /// The kernel build writes under its own `target/`, whatever the caller set.

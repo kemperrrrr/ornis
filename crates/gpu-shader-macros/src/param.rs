@@ -30,7 +30,10 @@ pub(super) enum Kind {
     Texture2dU32,
     /// Sampled `texture_cube<f32>` — the IBL environment maps.
     TextureCube,
+    /// Sampled `texture_3d<f32>`.
     Texture3d,
+    /// Write-only `texture_storage_3d<rgba16float, write>`.
+    StorageTexture3d,
     /// `texture_depth_2d`.
     DepthTexture2d,
     /// `texture_depth_2d_array` — the shadow-map pool.
@@ -53,6 +56,7 @@ impl Kind {
             Self::Texture2dU32 => "Texture2dU32",
             Self::TextureCube => "TextureCube",
             Self::Texture3d => "Texture3d",
+            Self::StorageTexture3d => "StorageTexture3d",
             Self::DepthTexture2d => "DepthTexture2d",
             Self::DepthTexture2dArray => "DepthTexture2dArray",
             Self::DepthCubeArray => "DepthCubeArray",
@@ -70,6 +74,7 @@ impl Kind {
             Self::Texture2dU32 => "texture_2d_u32",
             Self::TextureCube => "texture_cube",
             Self::Texture3d => "texture_3d",
+            Self::StorageTexture3d => "storage_texture_3d",
             Self::DepthTexture2d => "depth_texture_2d",
             Self::DepthTexture2dArray => "depth_texture_2d_array",
             Self::DepthCubeArray => "depth_texture_cube_array",
@@ -86,6 +91,7 @@ impl Kind {
                 | Self::Texture2dU32
                 | Self::TextureCube
                 | Self::Texture3d
+                | Self::StorageTexture3d
                 | Self::DepthTexture2d
                 | Self::DepthTexture2dArray
                 | Self::DepthCubeArray
@@ -145,6 +151,9 @@ pub(super) fn parse(attr: &Attribute, ty: &Type) -> syn::Result<Option<Param>> {
         if meta.path.is_ident("texture_3d") {
             return set_kind(&mut kind, Kind::Texture3d, &meta);
         }
+        if meta.path.is_ident("storage_texture_3d") {
+            return set_kind(&mut kind, Kind::StorageTexture3d, &meta);
+        }
         if meta.path.is_ident("depth_texture_2d") {
             return set_kind(&mut kind, Kind::DepthTexture2d, &meta);
         }
@@ -174,7 +183,7 @@ pub(super) fn parse(attr: &Attribute, ty: &Type) -> syn::Result<Option<Param>> {
         }
         Err(meta.error(
             "expected `uniform`, `storage_buffer`, `texture_2d`, `texture_2d_u32`, \
-             `texture_cube`, `texture_3d`, `depth_texture_2d`, `depth_texture_2d_array`, \
+             `texture_cube`, `texture_3d`, `storage_texture_3d`, `depth_texture_2d`, `depth_texture_2d_array`, \
              `depth_texture_cube_array`, `comparison_sampler`, `sampler`, `read_only`, \
              `group = N`, or `binding = N`",
         ))
@@ -183,7 +192,7 @@ pub(super) fn parse(attr: &Attribute, ty: &Type) -> syn::Result<Option<Param>> {
         syn::Error::new_spanned(
             attr,
             "expected `uniform`, `storage_buffer`, `texture_2d`, `texture_2d_u32`, \
-             `texture_cube`, `texture_3d`, `depth_texture_2d`, `depth_texture_2d_array`, \
+             `texture_cube`, `texture_3d`, `storage_texture_3d`, `depth_texture_2d`, `depth_texture_2d_array`, \
              `depth_texture_cube_array`, `comparison_sampler`, or `sampler` in the gpu \
              attribute",
         )
@@ -191,7 +200,7 @@ pub(super) fn parse(attr: &Attribute, ty: &Type) -> syn::Result<Option<Param>> {
     if read_only && kind != Kind::StorageBuffer {
         return Err(syn::Error::new_spanned(
             attr,
-            "`read_only` applies to `storage_buffer`; a uniform, a texture, or a sampler is already read-only",
+            "`read_only` applies to `storage_buffer`; sampled textures and samplers are already read-only, and `storage_texture_3d` is write-only",
         ));
     }
     let group = group
@@ -288,6 +297,7 @@ fn resolve(
         | Kind::Texture2dU32
         | Kind::TextureCube
         | Kind::Texture3d
+        | Kind::StorageTexture3d
         | Kind::DepthTexture2d
         | Kind::DepthTexture2dArray
         | Kind::DepthCubeArray

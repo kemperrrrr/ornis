@@ -30,6 +30,8 @@ pub enum ResourceKind {
     TextureCube,
     /// `var name: texture_3d<f32>` (the volumetric density grid).
     Texture3d,
+    /// `var name: texture_storage_3d<rgba16float, write>` (compute injection).
+    StorageTexture3d,
     /// `var name: sampler`.
     Sampler,
     /// `var name: sampler_comparison` (shadow PCF).
@@ -52,6 +54,7 @@ impl ResourceKind {
             Self::TextureDepthCubeArray => "texture_depth_cube_array".to_string(),
             Self::TextureCube => "texture_cube<f32>".to_string(),
             Self::Texture3d => "texture_3d<f32>".to_string(),
+            Self::StorageTexture3d => "texture_storage_3d<rgba16float, write>".to_string(),
             Self::Sampler => "sampler".to_string(),
             Self::SamplerComparison => "sampler_comparison".to_string(),
         }
@@ -147,6 +150,11 @@ impl ResourceKind {
                 view_dimension: wgpu::TextureViewDimension::D3,
                 // A 3D texture has no multisampled form.
                 multisampled: false,
+            },
+            Self::StorageTexture3d => wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rgba16Float,
+                view_dimension: wgpu::TextureViewDimension::D3,
             },
             Self::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             Self::SamplerComparison => {
@@ -277,4 +285,32 @@ pub fn compute_pipeline(
         compilation_options: Default::default(),
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResourceKind;
+
+    #[test]
+    fn storage_texture_3d_has_a_matching_host_and_shader_contract() {
+        let kind = ResourceKind::StorageTexture3d;
+        assert_eq!(
+            kind.wgsl_ty_full(),
+            "texture_storage_3d<rgba16float, write>"
+        );
+        assert_eq!(kind.wgsl_ty_for_samples(4), kind.wgsl_ty_full());
+        assert!(matches!(
+            kind.bgl_ty(false),
+            wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rgba16Float,
+                view_dimension: wgpu::TextureViewDimension::D3,
+            }
+        ));
+        // A 3D storage texture has no multisampled form.
+        assert!(matches!(
+            kind.bgl_ty(true),
+            wgpu::BindingType::StorageTexture { .. }
+        ));
+    }
 }

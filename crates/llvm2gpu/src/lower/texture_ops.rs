@@ -92,7 +92,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         );
         let sampler = self
             .builders
-            .sampler_of(sampler_group, sampler_binding, comparison);
+            .sampler_of(sampler_group, sampler_binding, comparison)?;
         let sampler = self.image_expr(
             out,
             ImageRequest::Global(sampler),
@@ -233,7 +233,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         );
         let sampler = self
             .builders
-            .sampler_of(sampler_group, sampler_binding, true);
+            .sampler_of(sampler_group, sampler_binding, true)?;
         let sampler = self.image_expr(
             out,
             ImageRequest::Global(sampler),

@@ -428,32 +428,19 @@ mod tests {
     #[test]
     fn lighting_artifact_bindings_match_the_table() {
         use super::LIGHTING_RESOURCES;
-        let module = naga::front::wgsl::parse_str(&wgsl_source()).expect("artifact parses");
-        let mut declared = Vec::new();
-        for (_, global) in module.global_variables.iter() {
-            if let Some(binding) = &global.binding {
-                declared.push((binding.group, binding.binding, global.ty));
-            }
-        }
-        assert_eq!(declared.len(), LIGHTING_RESOURCES.len());
-        for resource in &LIGHTING_RESOURCES {
-            let found = declared
-                .iter()
-                .find(|(group, binding, _)| {
-                    *group == resource.group && *binding == resource.binding
-                })
-                .unwrap_or_else(|| panic!("binding {} is not declared", resource.binding));
-            let ty = &module.types[found.2];
-            let ok = match resource.kind {
-                ResourceKind::Uniform(_) => matches!(ty.inner, naga::TypeInner::Struct { .. }),
+        crate::binding_table::assert_bindings_match_table(
+            &wgsl_source(),
+            &LIGHTING_RESOURCES,
+            |kind, inner| match kind {
+                ResourceKind::Uniform(_) => matches!(inner, naga::TypeInner::Struct { .. }),
                 ResourceKind::StorageReadArray(_) => {
-                    matches!(ty.inner, naga::TypeInner::Array { .. })
+                    matches!(inner, naga::TypeInner::Array { .. })
                 }
                 ResourceKind::TextureFloat | ResourceKind::TextureFloatUnfilterable => {
-                    matches!(ty.inner, naga::TypeInner::Image { .. })
+                    matches!(inner, naga::TypeInner::Image { .. })
                 }
                 ResourceKind::TextureUint => matches!(
-                    ty.inner,
+                    inner,
                     naga::TypeInner::Image {
                         class: naga::ImageClass::Sampled {
                             kind: naga::ScalarKind::Uint,
@@ -465,14 +452,14 @@ mod tests {
                 ResourceKind::TextureDepth
                 | ResourceKind::TextureDepthArray
                 | ResourceKind::TextureDepthCubeArray => matches!(
-                    ty.inner,
+                    inner,
                     naga::TypeInner::Image {
                         class: naga::ImageClass::Depth { .. },
                         ..
                     }
                 ),
                 ResourceKind::TextureCube => matches!(
-                    ty.inner,
+                    inner,
                     naga::TypeInner::Image {
                         class: naga::ImageClass::Sampled { .. },
                         dim: naga::ImageDimension::Cube,
@@ -480,24 +467,27 @@ mod tests {
                     }
                 ),
                 ResourceKind::Texture3d => matches!(
-                    ty.inner,
+                    inner,
                     naga::TypeInner::Image {
                         class: naga::ImageClass::Sampled { .. },
                         dim: naga::ImageDimension::D3,
                         ..
                     }
                 ),
+                ResourceKind::StorageTexture3d => matches!(
+                    inner,
+                    naga::TypeInner::Image {
+                        class: naga::ImageClass::Storage { .. },
+                        dim: naga::ImageDimension::D3,
+                        ..
+                    }
+                ),
                 ResourceKind::Sampler | ResourceKind::SamplerComparison => {
-                    matches!(ty.inner, naga::TypeInner::Sampler { .. })
+                    matches!(inner, naga::TypeInner::Sampler { .. })
                 }
                 ResourceKind::StorageRead(_) | ResourceKind::StorageRw(_) => false,
-            };
-            assert!(
-                ok,
-                "binding {} is declared with the wrong type for {:?}",
-                resource.binding, resource.kind
-            );
-        }
+            },
+        );
     }
 
     /// The 1x path is the translated artifact: the deferred pass's own module,
