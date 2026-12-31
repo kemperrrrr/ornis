@@ -8,8 +8,10 @@
 //! editor).
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use editor_backend::remote::{ScenePath, SceneRoots};
 use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{
@@ -19,7 +21,7 @@ use ornis_assets::scene::{
 use ornis_core::{ComponentRegistry, Entity, GlobalTransform, Name, SmartStore};
 use ornis_editor::GizmoHandle;
 use ornis_gameplay::{Position, Velocity};
-use ornis_render::particles::ParticleEffectRef;
+use ornis_render::particles::ParticleEffect;
 use serde_json::Value;
 
 /// Components editable through the generic protocol (F0; audit §10 D2).
@@ -167,7 +169,11 @@ pub(crate) enum ReferencePolicy {
 ///
 /// `policy` decides the fate of `instance`/`Model` references: expanded by
 /// the editor, rejected by the runtime, which has no sandbox and cannot read
-/// prefab or model files.
+/// prefab or model files. `ParticleEffectRef` references pass either way —
+/// both loaders resolve them through [`load_particle_effect`] against the
+/// same scene sandbox, the editor session after the entity exists, the
+/// runtime (see `game_world::resolve_particle_effect_refs`) before anything
+/// is created.
 pub(crate) fn prepare_scene_components(
     scene: &ornis_assets::Scene,
     policy: ReferencePolicy,
@@ -183,20 +189,6 @@ pub(crate) fn prepare_scene_components(
         let id = entity.id.as_deref().unwrap_or(&entity.name);
         return Err(SceneLoadError::new(format!(
             "entity '{id}': references an instance or Model; the runtime loader cannot instantiate it"
-        )));
-    }
-    if policy == ReferencePolicy::Reject
-        && let Some(entity) = scene
-            .entities
-            .iter()
-            .find(|entity| entity.components.contains_key(ParticleEffectRef::NAME))
-    {
-        // The runtime loader has no workspace root to read the effect file
-        // from (the editor session resolves it). Reject instead of spawning
-        // a silent no-op reference.
-        let id = entity.id.as_deref().unwrap_or(&entity.name);
-        return Err(SceneLoadError::new(format!(
-            "entity '{id}': references a ParticleEffectRef; the runtime loader cannot read the effect file"
         )));
     }
     let ids = validated_scene_ids(scene)?;
@@ -247,6 +239,95 @@ pub(crate) fn parse_scene_components(
         parsed.push((name.clone(), boxed));
     }
     Ok(parsed)
+}
+
+/// Reads one [`ParticleEffectRef`] asset through the scene sandbox.
+///
+/// The path is workspace-relative (like a scene) and re-checked on the
+/// canonical path before the read. Returns the parsed (sanitized) effect
+/// and the resolved file so the caller can add it to the hot-reload watch
+/// list. Shared by the editor session and the runtime scene loader, so a
+/// reference means the same thing on every load path.
+///
+/// # Errors
+///
+/// [`SceneLoadError`] when the path escapes the sandbox, the file cannot be
+/// read, or the text is not a valid effect.
+pub(crate) fn load_particle_effect(
+    roots: &SceneRoots,
+    path: &str,
+) -> Result<(ParticleEffect, PathBuf), SceneLoadError> {
+    let describe = |error: &dyn std::fmt::Display| {
+        SceneLoadError::new(format!("particle effect '{path}': {error}"))
+    };
+    let resolved = ScenePath::resolve(roots, path).map_err(|error| describe(&error))?;
+    ensure_inside_sandbox(roots, resolved.as_path())?;
+    let text = std::fs::read_to_string(resolved.as_path()).map_err(|error| describe(&error))?;
+    let effect = ParticleEffect::from_ron(&text).map_err(|error| describe(&error))?;
+    Ok((effect, resolved.as_path().to_path_buf()))
+}
+
+/// Re-checks containment on the canonical path before it is read.
+///
+/// [`ScenePath::resolve`] is the lexical verdict and canonicalizes the
+/// nearest existing ancestor; a symlink may still appear between this
+/// check and the read (the window is narrowed, **not closed**). The threat
+/// model is a local editor, and the sandbox allows symlinks inside the
+/// workspace. A missing file keeps the lexical verdict (the read then fails
+/// with its own error).
+pub(crate) fn ensure_inside_sandbox(roots: &SceneRoots, path: &Path) -> Result<(), SceneLoadError> {
+    // A root that cannot be canonicalized means the check cannot run: that is
+    // an error, not a pass (fail closed).
+    let root = roots
+        .root()
+        .canonicalize()
+        .map_err(|error| SceneLoadError::new(format!("workspace sandbox root: {error}")))?;
+    let canonical = match path.canonicalize() {
+        Ok(canonical) => canonical,
+        // Missing file: `ScenePath::resolve` was the lexical verdict and the
+        // read reports its own error.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(SceneLoadError::new(format!(
+                "path '{}': {error}",
+                path.display()
+            )));
+        }
+    };
+    if canonical.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(SceneLoadError::new(format!(
+            "path '{}' escapes the workspace sandbox",
+            path.display()
+        )))
+    }
+}
+
+/// Boxes one parsed [`ParticleEffect`] as a registry payload for
+/// [`insert_parsed_components`]: the same parse seam a scene file uses, so
+/// the runtime loader inserts the resolved effect exactly like an authored
+/// component.
+///
+/// # Errors
+///
+/// [`SceneLoadError`] when the effect component is not registered (a
+/// startup-order bug, never a scene fault), the effect cannot be serialized
+/// or the registry schema rejects it (a bug in the writer, never in a
+/// scene).
+pub(crate) fn parse_effect_payload(
+    effect: &ParticleEffect,
+) -> Result<Box<dyn std::any::Any>, SceneLoadError> {
+    let meta = REGISTRY.by_name(ParticleEffect::NAME).ok_or_else(|| {
+        SceneLoadError::new(format!(
+            "particle effect: component '{}' is not registered",
+            ParticleEffect::NAME
+        ))
+    })?;
+    let value = serde_json::to_value(effect)
+        .map_err(|error| SceneLoadError::new(format!("particle effect: {error}")))?;
+    meta.parse_json(&value)
+        .map_err(|error| SceneLoadError::new(format!("particle effect: {error}")))
 }
 
 /// Inserts the render view of one entity only for lanes the component map
@@ -313,7 +394,7 @@ pub(crate) fn insert_parsed_components(
 mod tests {
     use super::*;
     use ornis_render::decal::Decal;
-    use ornis_render::particles::ParticleEmitter;
+    use ornis_render::particles::{ParticleEffectRef, ParticleEmitter};
 
     /// Writes `component` through the registry by `name`, reads it back and
     /// compares: what a text scene and the inspector do, in one place.

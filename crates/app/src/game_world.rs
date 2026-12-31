@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
+use editor_backend::remote::SceneRoots;
 use ornis_animation::{
     AnimEvent, ClipId, ControlRig, JointId, JointMask, MaskId, SkelLayerStack, SkelTree, Skeleton,
     SyncMark,
@@ -23,6 +24,7 @@ use ornis_core::{
     SceneRole, SceneVersion, Seconds, SmartStore, Surface, UnitQuat,
 };
 use ornis_render::extraction::{RenderLights, extract_render_data};
+use ornis_render::particles::{ParticleEffect, ParticleEffectRef};
 use ornis_render::{
     DirectionalLight, FrameUpload, OrbitCamera, StudioLights, install_orbit_camera,
 };
@@ -927,7 +929,10 @@ fn insert_scene_entities(
 /// native showcase and the WASM replica read the same scene files as the
 /// editor. It validates exactly like the editor (ids, hierarchy, registry
 /// names, runtime-only components, payload schema) *before* creating any
-/// entity, so a rejected file leaves the world untouched.
+/// entity, so a rejected file leaves the world untouched — a
+/// `ParticleEffectRef` is resolved the same way (see
+/// [`resolve_particle_effect_refs`]), so an unresolvable effect fails the
+/// load instead of spawning a silent no-op reference.
 ///
 /// # Errors
 ///
@@ -936,14 +941,54 @@ fn insert_scene_entities_in(
     store: &mut SmartStore,
     scene: &Scene,
 ) -> Result<Vec<Entity>, ornis_assets::SceneLoadError> {
-    let (ids, prepared) = crate::components::prepare_scene_components(
+    let (ids, mut prepared) = crate::components::prepare_scene_components(
         scene,
         crate::components::ReferencePolicy::Reject,
     )?;
+    resolve_particle_effect_refs(scene, &ids, &mut prepared)?;
     let handles = create_scene_entities(store, scene, &ids, prepared)?;
     ornis_core::hierarchy::propagate_transforms(store);
     build_authored_bodies(store, &handles);
     Ok(handles)
+}
+
+/// Resolves every `ParticleEffectRef` of `scene` into a parsed
+/// [`ParticleEffect`] payload appended to the same entity's components,
+/// before anything is created: a broken reference fails the whole load with
+/// the world untouched, like every other scene error.
+///
+/// The runtime counterpart of the editor session's reference expansion: the
+/// same workspace sandbox and the same parser
+/// ([`load_particle_effect`](crate::components::load_particle_effect)), so
+/// an effect file means the same thing on every load path. Workspace
+/// defaults anchor the sandbox, matching the editor's production roots.
+/// `wasm32` has no filesystem: a hand-built replica scene with a bare
+/// reference reports the read error instead of drawing a stale effect.
+fn resolve_particle_effect_refs(
+    scene: &Scene,
+    ids: &[String],
+    prepared: &mut [crate::components::ParsedComponents],
+) -> Result<(), ornis_assets::SceneLoadError> {
+    if !scene
+        .entities
+        .iter()
+        .any(|desc| desc.components.contains_key(ParticleEffectRef::NAME))
+    {
+        return Ok(());
+    }
+    let roots = SceneRoots::workspace_defaults();
+    for ((desc, _id), parsed) in scene.entities.iter().zip(ids).zip(prepared.iter_mut()) {
+        let Some(reference) = crate::components::component_from_json::<ParticleEffectRef>(
+            &desc.components,
+            ParticleEffectRef::NAME,
+        ) else {
+            continue;
+        };
+        let (effect, _source) = crate::components::load_particle_effect(&roots, &reference.path)?;
+        let payload = crate::components::parse_effect_payload(&effect)?;
+        parsed.push((ParticleEffect::NAME.to_owned(), payload));
+    }
+    Ok(())
 }
 
 /// Creates the entities, inserts their components and links parents, with a
@@ -2487,6 +2532,119 @@ mod tests {
             Err(ornis_assets::AssetError::UnknownHandle { .. })
         ));
         assert_eq!(mesh_entities(&world).len(), before);
+    }
+
+    /// Builds a component-format scene whose one entity references a
+    /// particle effect asset by `path` (the file form the editor saves).
+    fn effect_reference_scene(path: &str) -> Scene {
+        let mut components = std::collections::BTreeMap::new();
+        components.insert(
+            ParticleEffectRef::NAME.to_owned(),
+            serde_json::json!({ "path": path }),
+        );
+        Scene {
+            name: "particles".into(),
+            format: ornis_assets::scene::SCENE_FORMAT_CURRENT,
+            entities: vec![EntityDesc {
+                id: Some("fire".into()),
+                name: "Fire".into(),
+                components,
+                ..EntityDesc::default()
+            }],
+            ..Scene::default()
+        }
+    }
+
+    /// The runtime loader resolves a `ParticleEffectRef` through the same
+    /// workspace sandbox and parser as the editor session: the parsed lane
+    /// equals the editor's sanitized parse of the same file, the reference
+    /// stays beside it, and extraction draws the asset's emitters.
+    #[test]
+    fn runtime_scene_resolves_particle_effect_refs() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join("assets/particles/fire.particle.ron"))
+            .expect("fire asset");
+        let expected = ParticleEffect::from_ron(&text).expect("fire asset parses");
+
+        let world = GameWorld::from_scene(&effect_reference_scene(
+            "assets/particles/fire.particle.ron",
+        ));
+        let store = world.engine().world().store().expect("store");
+        let entity = world.entities()[0];
+        let loaded = store
+            .read_lane::<ParticleEffect>()
+            .expect("effect lane")
+            .get(entity)
+            .expect("effect resolved from the reference")
+            .clone();
+        assert_eq!(loaded, expected, "the runtime parse equals the asset");
+        assert!(
+            store
+                .read_lane::<ParticleEffectRef>()
+                .expect("reference lane")
+                .get(entity)
+                .is_some(),
+            "the reference stays beside the parsed effect"
+        );
+
+        let upload = extract_render_data(store);
+        assert_eq!(upload.emitters.len(), 1, "the effect's emitters extract");
+        assert_eq!(upload.emitters[0].emitter, expected.emitters[0].emitter);
+        assert_eq!(
+            upload.particle_forces,
+            Some(expected.forces),
+            "the effect's forces become the frame's"
+        );
+    }
+
+    /// A `ParticleEffectRef` that escapes the sandbox or points at a missing
+    /// file fails the load before any entity exists: no silent no-op
+    /// reference, the world stays untouched.
+    #[test]
+    fn runtime_scene_rejects_broken_effect_refs() {
+        for path in ["Cargo.toml", "assets/particles/missing.particle.ron"] {
+            let mut world = GameWorld::new();
+            let error = world
+                .try_replace_scene(&effect_reference_scene(path))
+                .expect_err("the broken reference rejects the scene");
+            assert!(error.to_string().contains(path), "{error}");
+            assert_eq!(world.entity_count(), 0, "the world stays untouched");
+        }
+    }
+
+    /// The checked-in demo scene (the unified runtime's startup scene) loads
+    /// through the pure runtime path: every one of its `ParticleEffectRef`
+    /// entities resolves to the sanitized parse of the referenced asset,
+    /// proving the demo effects are not editor-only.
+    #[test]
+    fn editor_demo_scene_loads_through_the_runtime_loader() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scene_path = root.join("editor/scene.ron");
+        let mut world = GameWorld::new();
+        let handle: ornis_assets::Handle<Scene> =
+            world.assets_mut().load(&scene_path).expect("demo loads");
+        world.spawn_scene(&handle).expect("demo spawns");
+        assert_eq!(
+            mesh_entities(&world).len(),
+            5,
+            "the five spheres stay meshes"
+        );
+
+        let store = world.engine().world().store().expect("store");
+        let effects = store
+            .read_lane::<ParticleEffect>()
+            .expect("effect lane")
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(effects.len(), 4, "one parsed effect per reference");
+        for (name, effect) in ["fire", "smoke", "sparks", "rain"].iter().zip(&effects) {
+            let text =
+                std::fs::read_to_string(root.join(format!("assets/particles/{name}.particle.ron")))
+                    .expect("asset file");
+            let expected = ParticleEffect::from_ron(&text).expect("asset parses");
+            assert_eq!(effect, &expected, "{name} resolves to its asset");
+        }
     }
 
     /// `Walk_Loop` is chosen by name (not the baked TPose, not the first

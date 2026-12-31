@@ -1480,6 +1480,9 @@ impl ornis_core::RegisterComponent for ParticleEffect {
 }
 
 impl ParticleEffect {
+    /// Registry name of the component (matches the derive attribute).
+    pub const NAME: &str = "ParticleEffect";
+
     /// A copy with every emitter sanitized and every force value finite.
     #[must_use]
     pub fn sanitized(&self) -> Self {

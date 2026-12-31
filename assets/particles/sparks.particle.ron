@@ -1,0 +1,39 @@
+// Sparks: fast, short-lived instances of the frame's shared mesh.
+//
+// Mesh-style particles draw one instance of the frame mesh per particle,
+// transformed by the particle record; earth gravity pulls them back down
+// after the pop.
+(
+    emitters: [
+        (
+            emitter: (
+                shape: Point,
+                shape_extent: (1.0, 1.0, 1.0),
+                spawn_rate: 250.0,
+                burst: 0,
+                lifetime: (0.15, 0.5),
+                speed: (3.0, 7.0),
+                angular_speed: (0.0, 0.0),
+                direction: (0.0, 1.0, 0.0),
+                spread_degrees: 70.0,
+                size: (0.08, 0.02),
+                color_start: (1.0, 0.9, 0.5, 1.0),
+                color_end: (1.0, 0.3, 0.0, 0.0),
+                blend: Additive,
+                style: Mesh,
+                seed: 51,
+                max_particles: 384,
+                enabled: true,
+            ),
+            offset: (0.0, 0.0, 0.0),
+        ),
+    ],
+    forces: (
+        gravity: (0.0, -6.0, 0.0),
+        wind: (0.0, 0.0, 0.0),
+        drag: 0.3,
+        soft_distance: 0.1,
+        collision: None,
+        field: None,
+    ),
+)
