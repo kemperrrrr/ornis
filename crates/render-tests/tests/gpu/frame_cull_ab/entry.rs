@@ -17,15 +17,15 @@
 //! per-meshlet draws the `meshlet` arm issues, so `(meshlet − cull) /
 //! meshlets` is one draw's cost on the runner.
 //!
-//! Measured on the CI runners with the three arms (medians; the runs and
-//! their spread are in `docs/quality/cluster-dag-entry-metal.md`): on
-//! macos-latest (Apple Paravirtual Metal) the culling costs several times
-//! the per-meshlet draws (`cull − whole` 137–335 ms against `meshlet −
-//! cull` 55–76 ms over 54 016 draws, order 1 µs per draw), so 256
-//! per-entry culls — not the draw count — are that path's bill; on
-//! ubuntu/lavapipe the same arm's draws cost more per meshlet than on
-//! Metal. The scene only reports; the custom-entry meshlet draw stays
-//! opt-in and off by default.
+//! Measured on the CI runners with the three arms (the table is
+//! `docs/quality/cluster-dag-entry-metal.md`): on macos-latest (Apple
+//! Paravirtual Metal) the culling costs 143.3 ms of the arm's 183.5 ms
+//! extra (`cull − whole`, 0.56 ms per entry) against 40.2 ms for the
+//! 54 016 per-meshlet draws (0.74 µs each), so 256 per-entry culls — not
+//! the draw count — are that path's bill; on llvmpipe the culling is
+//! 25.9 ms and the meshlet arm is 44.6 ms *faster* than `whole`. The
+//! scene only reports; the custom-entry meshlet draw stays opt-in and off
+//! by default.
 
 use std::sync::Arc;
 use std::time::Instant;

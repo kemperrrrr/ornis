@@ -16,77 +16,87 @@ protocol at the end).
 
 Frame A/B `entry` scene, three arms interleaved over three rounds, 60 frames
 each, medians; `gbuffer` is submit → device idle, `cpu` is the recording
-part, `shadows` is the shadow pass (`whole`/`cull`/`meshlet` differ only in
-whether the entry culling runs and whether the per-meshlet draws run):
+part, `shadows` is the shadow pass. The arms differ only in whether the
+entry culling runs and whether the entries are drawn through their meshlets:
+all three rasterize the same geometry and stage the same 1 540 096 camera
+triangles, 256 entries, and the meshlet arms list the same 54 016 meshlets
+on macOS (211 per entry) and 54 528 on lavapipe.
 
-| arm | macos-latest g-buffer | macos-latest cpu | macos-latest shadows | ubuntu-latest (lavapipe) g-buffer |
+| arm | macos-latest g-buffer | macos-latest cpu | macos-latest shadows | ubuntu-latest (llvmpipe) g-buffer |
 |---|---|---|---|---|
-| `whole` — entries drawn whole, no meshlet culling | 11.510 ms | 26.891 ms | 7.002 ms | 172.155 ms |
-| `cull` — per-entry culling recorded, the entries then drawn whole | 274.362 ms | 54.644 ms | 13.676 ms | 53.672 ms |
-| `meshlet` — culling and per-meshlet draws | 350.067 ms | 59.968 ms | 10.697 ms | 147.378 ms |
+| `whole` — entries drawn whole, no meshlet culling | 7.408 ms | 18.724 ms | 4.435 ms | 182.299 ms |
+| `cull` — per-entry culling recorded, the entries then drawn whole | 150.677 ms | 35.069 ms | 4.776 ms | 208.169 ms |
+| `meshlet` — culling and per-meshlet draws | 190.916 ms | 37.575 ms | 4.871 ms | 137.685 ms |
 
-All three arms stage the same scene: 1 540 096 camera triangles, 256 entries
-recorded, and the two meshlet arms cull the same meshlets — 54 016 per frame
-on macOS (211 clusters per entry), 54 528 on lavapipe. The arms' assertion is
-in `assert_entry` (`crates/render-tests/tests/gpu/frame_cull_ab/entry.rs`).
+Run `53034726980` (frame-ab jobs 164219468165 and 164219467753), commit
+`43603bad`, both jobs green. The arms' invariants are asserted in
+`assert_entry` (`crates/render-tests/tests/gpu/frame_cull_ab/entry.rs`).
 
-Two runs of this code give the same shape at a runner-dependent magnitude
-(run A is the table; run B is the next `frame-ab (macos-latest)` job,
-164158776714, green): A `whole` 11.510 / `cull` 274.362 / `meshlet` 350.067 ms
-→ draws 75.7 ms (1.40 µs each), culling 262.9 ms (1.03 ms/entry); B 13.226 /
-348.136 / 402.769 ms → draws 54.6 ms (1.01 µs each), culling 334.9 ms
-(1.31 ms/entry). The draw : culling ratio is 1 : 5 in both, so what follows
-does not depend on which run is quoted, only the absolute magnitude does.
+Derived, macOS:
 
-Derived, macOS (run A):
+* **the per-entry culling** — `cull − whole` = **143.3 ms**, 0.56 ms per
+  entry per frame. A `cull` frame records the culling (one compute pass per
+  entry with its `set_bind_group`s and dispatch args, the per-object copy,
+  the staging `write_buffer`s) and draws the entries whole, exactly as
+  `whole` does, so the difference is the culling and nothing else. The
+  shadow pass pays 0.3 ms of it (4.776 vs 4.435 ms);
+* **the per-meshlet draws** — `meshlet − cull` = **40.2 ms** for 54 016
+  (list rebind + `draw_indexed_indirect`) pairs ≈ **0.74 µs per meshlet**,
+  and that includes the 256 per-entry bind groups and the replacement of the
+  whole-entry rasterization by the meshlet one;
+* **the CPU part** — 18.7 → 35.1 ms for the culling (`+16.3 ms`,
+  0.064 ms/entry), +2.5 ms more for the draws.
 
-* **the per-meshlet draws** — `meshlet − cull` = 75.7 ms for 54 016
-  (list rebind + `draw_indexed_indirect`) pairs ≈ **1.40 µs per meshlet**,
-  including the 256 per-entry bind groups (they are created in
-  `draw_entry_meshlets`, which `cull` skips);
-* **the per-entry culling** — `cull − whole` = 262.9 ms ≈ **1.03 ms per
-  entry** per frame, plus 6.7 ms in the shadow pass; `cull` creates no bind
-  group and issues no draw, so this is 256 × (one compute pass with its
-  `set_bind_group`s and dispatch args + the per-object copy + the staging
-  `write_buffer`s) and nothing else;
-* **the CPU part** — 26.9 → 54.6 ms (`+27.8 ms`, 0.11 ms/entry) for the
-  culling, +5.3 ms more for the draws.
+And on lavapipe (llvmpipe, a CPU rasterizer) in the same run:
 
-And on lavapipe in the same run:
+* the per-entry culling is **25.9 ms** (`cull − whole`), 0.10 ms per entry —
+  **5.5× cheaper** than on the paravirtual runner, which is where that
+  runner's per-command marshalling shows;
+* the meshlet arm is **44.6 ms faster** than `whole` (137.7 vs 182.3 ms):
+  there the per-meshlet draws plus their culling cost less than rasterizing
+  every sphere whole, so `meshlet − cull` is negative and per-draw cost
+  cannot be read off it — the draws carry the meshlet store's win, not a
+  cost.
 
-* the draws cost 93.7 ms for 54 528 pairs ≈ **1.72 µs per meshlet** — *more*
-  than on Metal, so per-meshlet draws carry no Metal-specific penalty at all;
-* the culling (`cull`'s GPU time 42.8 ms over 256 entries) ≈ **0.167 ms per
-  entry**, 6× cheaper than on the paravirtual runner — that is where the
-  virtualization shows, and it is a multiplier on a cost that is too large
-  on *both* backends.
+The ordering is therefore backend-dependent in a way worth stating plainly:
+on the paravirtual Metal runner the culling is 78 % of the path's 183.5 ms
+extra and the draws 22 %; on a CPU rasterizer the same structure *wins*.
+
+An earlier version of this note quoted three runs of the arm **before** it
+was fixed: the switch then skipped the entries' whole draw as well, so the
+`cull` frame rasterized no entry geometry and `cull − whole` was not the
+culling's cost (`cull` came out *cheaper* than `whole` on lavapipe for that
+reason alone, and the shadow column differed by 6.7 ms for the same one).
+Those runs (macOS 11.510/274.362/350.067, 13.226/348.136/402.769; the head
+run 7.158/143.817/208.525) are only kept here as the reason the arm was
+fixed; their per-arm differences do not decompose anything.
 
 ## What that refutes and what it confirms
 
 The note this one replaces ranked five hypotheses. The measured split
-settles three of them:
+settles three of them (percentages of the 183.5 ms extra on macOS):
 
 | # | hypothesis | verdict |
 |---|---|---|
-| H1 | per-meshlet indirect draws dominate | **refuted**: the draws are 1.40 µs each, *below* lavapipe's 1.72 µs, and 22 % of the arm's extra time |
-| H2 | the per-meshlet `set_bind_group` dominates | **refuted with H1**: it is inside the same 1.40 µs pair, and the cull arm rebinds nothing while still paying 262.9 ms |
-| H3 | 256 per-entry compute passes dominate | **confirmed**: 262.9 ms of the 338.6 ms extra, in the arm that does nothing but cull |
-| H4 | `create_bind_group` per entry per frame | **bounded**: 256 creations live inside the 75.7 ms draws delta, so at most ~0.3 µs each — not the story |
+| H1 | per-meshlet indirect draws dominate | **refuted**: 40.2 ms, 0.74 µs per draw, 22 % of the extra |
+| H2 | the per-meshlet `set_bind_group` dominates | **refuted with H1**: it is inside the same 0.74 µs pair, and the `cull` arm rebinds nothing while still paying 143.3 ms |
+| H3 | 256 per-entry compute passes dominate | **confirmed**: 143.3 ms, 78 % of the extra, in the arm that only adds the culling |
+| H4 | `create_bind_group` per entry per frame | **bounded**: 256 creations live inside the 40.2 ms, at most ~0.16 µs each — not the story |
 | H5 | the pose refresh | **excluded by design**: static palettes, one posed upload per entry; `posed_meshlet_uploads()` would have shown otherwise |
 
 So the arm is not slow because it draws per meshlet; it is slow because it
 **culls per entry**. The earlier reading of the same numbers ("one indirect
 draw and bind group per meshlet/entry costs far more there than the whole
 draw's multi-draw") was a guess the decomposition does not support: the
-multi-draw form would win back ~75 ms of 350, the culling batch ~263 ms.
+multi-draw form would win back ~40 ms of the 184, the culling batch ~143 ms.
 
 That also reshapes the fix order:
 
 1. **one cull over all entries**, not 256 culls (the batch's own
    `MeshletCull` over a culler that holds every entry's instances) — the
-   262.9 ms;
+   143.3 ms;
 2. **one multi-draw over the combined lists** instead of a draw per meshlet
-   — the 75.7 ms.
+   — the 40.2 ms.
 
 Both land on the same requirement: the skinned vertex stage must read its
 per-object record from the *list*, exactly as `vs_main_indirect` does for
@@ -107,14 +117,14 @@ Read off the code, per entry (256 entries):
    with the cull dispatch, the args dispatch and (walk on) one dispatch per
    hierarchy depth below the seeds
    (`crates/render/src/meshlet_cull/gpu/walk.rs`). **256 separate compute
-   passes per frame**, each with its own `set_bind_group`es: the 262.9 ms.
+   passes per frame**, each with its own `set_bind_group`es: the 143.3 ms.
 3. `draw_entry_meshlets`: a new bind group per entry per frame
    (`device.create_bind_group`, the skinned layout with the palette slot and
    the per-object copy), then `MeshletDraws::draw` → with
    `force_each_draws` the `draw_each` branch
    (`crates/render/src/meshlet_cull/gpu/draw.rs`): per drawn meshlet, one
    `set_bind_group(1, …)` and one `draw_indexed_indirect`. 54 016 pairs:
-   the 75.7 ms.
+   the 40.2 ms.
 
 The `whole` arm pays one multi-draw per level over a compact instance list;
 the shared (non-entry) path pays one cull and one multi-draw for the whole
@@ -159,22 +169,23 @@ just more instances of one shared DAG geometry.
 
 Partly, and measurably:
 
-* the per-entry culling is 6× more expensive on the paravirtual runner than
-  on lavapipe (0.167 vs 1.03 ms), which is what per-command virtualization
-  looks like: every dispatch, bind and encoder boundary is marshalled into
-  the host;
-* the per-meshlet draws are *not* inflated (1.40 vs 1.72 µs), so the runner
-  does not charge more per draw than a CPU rasterizer's driver — the
-  "one indirect draw per meshlet is expensive on Metal" reading is wrong on
-  this runner too.
+* the per-entry culling is 5.5× more expensive on the paravirtual runner
+  than on llvmpipe (0.56 vs 0.10 ms per entry), which is what per-command
+  virtualization looks like: every dispatch, bind and encoder boundary is
+  marshalled into the host;
+* the per-meshlet draws cost 0.74 µs each against a CPU rasterizer that
+  cannot isolate them at all (there the same draws *save* 44.6 ms by
+  replacing the whole-entry rasterization), so nothing suggests the runner
+  charges a premium per draw — the "one indirect draw per meshlet is
+  expensive on Metal" reading is wrong here too.
 
 The conclusion that survives both facts is about structure, not about the
 API: 256 compute passes plus 54 016 draws per frame is too much per-command
-work for any backend; the virtualized runner only makes the culling half
-6× worse. A real M1 run is still needed to say what the absolute numbers
-are on hardware — and, in particular, whether the 262.9 ms becomes ~40 ms
-there (in which case the batch may be a smaller win than it looks here, but
-still the right shape).
+work for any backend; the virtualized runner multiplies the culling half by
+5.5. A real M1 run is still needed to say what the absolute numbers are on
+hardware — in particular, whether the 143.3 ms becomes ~25 ms there, which
+would make the batch a smaller win than it looks here but still the right
+shape.
 
 ## Protocol for a real M1 run
 
