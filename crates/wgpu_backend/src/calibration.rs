@@ -16,8 +16,11 @@
 //! ## Adapters and missing measurements
 //!
 //! Hardware adapters, software adapters such as lavapipe, and adapters with
-//! an unknown device type are calibrated identically. Each adapter and driver
-//! gets its own cache entry.
+//! an unknown device type are calibrated identically, without device-specific
+//! thresholds. The adapter device type is part of the cache key, so results
+//! measured on an integrated adapter are never reused for a discrete one.
+//! [`CalibrationAdapter::memory_kind`] derives a best-effort shared/dedicated
+//! memory classification from the device type for policy decisions.
 //!
 //! Calibration measurements run only inside an explicit host window
 //! ([`CalibrationManager::allow_calibration`], for example a loading screen,
@@ -68,8 +71,72 @@ pub use runtime::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Hardware type of the graphics adapter, stored as a stable snake_case string.
+///
+/// Older cache entries without this field decode as [`Self::Unknown`] and are
+/// never treated as a known adapter type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterDeviceType {
+    /// The adapter did not report a type, or the cache entry predates the field.
+    #[default]
+    Unknown,
+    /// Discrete graphics adapter with its own video memory.
+    DiscreteGpu,
+    /// Integrated graphics adapter that shares system memory.
+    IntegratedGpu,
+    /// Virtualized GPU.
+    VirtualGpu,
+    /// Software or CPU adapter, for example lavapipe.
+    Cpu,
+    /// Any other adapter type.
+    Other,
+}
+
+impl AdapterDeviceType {
+    /// Map the type reported by wgpu.
+    pub fn from_wgpu(kind: wgpu::DeviceType) -> Self {
+        match kind {
+            wgpu::DeviceType::DiscreteGpu => Self::DiscreteGpu,
+            wgpu::DeviceType::IntegratedGpu => Self::IntegratedGpu,
+            wgpu::DeviceType::VirtualGpu => Self::VirtualGpu,
+            wgpu::DeviceType::Cpu => Self::Cpu,
+            wgpu::DeviceType::Other => Self::Other,
+        }
+    }
+
+    /// Stable string value stored in the cache key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::DiscreteGpu => "discrete_gpu",
+            Self::IntegratedGpu => "integrated_gpu",
+            Self::VirtualGpu => "virtual_gpu",
+            Self::Cpu => "cpu",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// How the adapter's memory relates to system RAM.
+///
+/// The device type is only an indicator, not proof: discrete adapters are
+/// assumed to have dedicated memory, integrated and CPU adapters share system
+/// memory, virtual and unknown adapters stay unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterMemory {
+    /// Shared system memory (integrated GPU, CPU adapter).
+    Shared,
+    /// Dedicated video memory (discrete GPU).
+    Dedicated,
+    /// The memory relation is unknown.
+    #[default]
+    Unknown,
+}
+
 /// Adapter identity used by the calibration cache.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CalibrationAdapter {
     /// PCI vendor identifier.
     pub vendor: u32,
@@ -83,6 +150,23 @@ pub struct CalibrationAdapter {
     pub name: String,
     /// Graphics backend.
     pub backend: String,
+    /// Hardware type reported by wgpu; missing in older cache entries.
+    #[serde(default)]
+    pub device_type: AdapterDeviceType,
+}
+
+impl Default for CalibrationAdapter {
+    fn default() -> Self {
+        Self {
+            vendor: 0,
+            device: 0,
+            driver: String::new(),
+            driver_info: String::new(),
+            name: String::new(),
+            backend: String::new(),
+            device_type: AdapterDeviceType::Unknown,
+        }
+    }
 }
 
 impl CalibrationAdapter {
@@ -96,6 +180,18 @@ impl CalibrationAdapter {
             driver_info: info.driver_info,
             name: info.name,
             backend: format!("{:?}", info.backend),
+            device_type: AdapterDeviceType::from_wgpu(info.device_type),
+        }
+    }
+
+    /// Best-effort memory relation derived from the adapter type.
+    pub fn memory_kind(&self) -> AdapterMemory {
+        match self.device_type {
+            AdapterDeviceType::IntegratedGpu | AdapterDeviceType::Cpu => AdapterMemory::Shared,
+            AdapterDeviceType::DiscreteGpu => AdapterMemory::Dedicated,
+            AdapterDeviceType::VirtualGpu
+            | AdapterDeviceType::Other
+            | AdapterDeviceType::Unknown => AdapterMemory::Unknown,
         }
     }
 }

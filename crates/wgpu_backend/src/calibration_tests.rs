@@ -257,6 +257,9 @@ fn cache_requires_every_key_component_to_match() {
     k.adapter.driver_info = "new version".into();
     changed.push(k);
     let mut k = cal.key.clone();
+    k.adapter.device_type = AdapterDeviceType::IntegratedGpu;
+    changed.push(k);
+    let mut k = cal.key.clone();
     k.cpu = "other cpu".into();
     changed.push(k);
     for threads in [2, 5, 6] {
@@ -285,6 +288,113 @@ fn cache_requires_every_key_component_to_match() {
 
     std::fs::write(&temp.0, "corrupt").unwrap();
     assert_eq!(cache.load(&cal.key), None);
+}
+
+#[test]
+fn adapter_device_type_is_in_key_and_old_entries_are_preserved() {
+    let kinds = [
+        (
+            wgpu::DeviceType::DiscreteGpu,
+            AdapterDeviceType::DiscreteGpu,
+            "discrete_gpu",
+            AdapterMemory::Dedicated,
+        ),
+        (
+            wgpu::DeviceType::IntegratedGpu,
+            AdapterDeviceType::IntegratedGpu,
+            "integrated_gpu",
+            AdapterMemory::Shared,
+        ),
+        (
+            wgpu::DeviceType::VirtualGpu,
+            AdapterDeviceType::VirtualGpu,
+            "virtual_gpu",
+            AdapterMemory::Unknown,
+        ),
+        (
+            wgpu::DeviceType::Cpu,
+            AdapterDeviceType::Cpu,
+            "cpu",
+            AdapterMemory::Shared,
+        ),
+        (
+            wgpu::DeviceType::Other,
+            AdapterDeviceType::Other,
+            "other",
+            AdapterMemory::Unknown,
+        ),
+    ];
+    for (wgpu_kind, expected, name, memory) in kinds {
+        let kind = AdapterDeviceType::from_wgpu(wgpu_kind);
+        assert_eq!(kind, expected);
+        assert_eq!(kind.as_str(), name);
+        let json = serde_json::to_string(&kind).unwrap();
+        assert_eq!(json, format!("\"{name}\""));
+        assert_eq!(
+            serde_json::from_str::<AdapterDeviceType>(&json).unwrap(),
+            kind
+        );
+        let adapter = CalibrationAdapter {
+            device_type: kind,
+            ..CalibrationAdapter::default()
+        };
+        assert_eq!(adapter.memory_kind(), memory);
+    }
+    assert_eq!(AdapterDeviceType::default(), AdapterDeviceType::Unknown);
+    assert_eq!(
+        CalibrationAdapter::default().memory_kind(),
+        AdapterMemory::Unknown
+    );
+
+    let temp = TempCache::new();
+    let cache = temp.cache();
+    let mut legacy = calibration();
+    legacy.key.adapter.device_type = AdapterDeviceType::Unknown;
+    let mut value = serde_json::to_value(&legacy).unwrap();
+    value["key"]["adapter"]
+        .as_object_mut()
+        .unwrap()
+        .remove("device_type");
+    std::fs::write(
+        &temp.0,
+        serde_json::to_vec(&serde_json::json!({
+            "gpu_threshold": 321,
+            "calibrations": [value],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let decoded: Calibration = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.key.adapter.device_type, AdapterDeviceType::Unknown);
+    assert_eq!(
+        cache.load(&legacy.key),
+        Some(decoded),
+        "legacy entry stays readable"
+    );
+
+    let mut integrated = calibration();
+    integrated.key.adapter.device_type = AdapterDeviceType::IntegratedGpu;
+    assert_eq!(cache.load(&integrated.key), None);
+    cache.store(&integrated).unwrap();
+    assert_eq!(cache.load(&integrated.key), Some(integrated.clone()));
+
+    let mut discrete = integrated.clone();
+    discrete.key.adapter.device_type = AdapterDeviceType::DiscreteGpu;
+    assert_eq!(cache.load(&discrete.key), None);
+    cache.store(&discrete).unwrap();
+    assert_eq!(cache.load(&integrated.key), Some(integrated.clone()));
+    assert_eq!(cache.load(&discrete.key), Some(discrete.clone()));
+
+    // Storing the same key replaces its entry instead of adding another.
+    cache.store(&integrated).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&temp.0).unwrap()).unwrap();
+    assert_eq!(json["gpu_threshold"], 321);
+    let entries = json["calibrations"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        3,
+        "legacy, integrated and discrete entries stay"
+    );
 }
 
 struct FakeBenchmark {
