@@ -20,6 +20,7 @@ fn adaptive_engine_calibrates_on_device_and_persists_result() {
     let mut cpu = build_dense_lattice(16, false);
     cpu.ensure_scratch();
     let mut auto = cpu.clone();
+    crate::gpu_pairs::allow_test_calibration();
     auto.set_adaptive_gpu_pair_discovery(solver);
 
     cpu.generate_pairs();
@@ -84,6 +85,19 @@ fn adaptive_engine_calibrates_on_device_and_persists_result() {
         (contacts(&auto), 0)
     );
 
+    // Once the window closes the cached result stays active and no new
+    // calibration passes run during gameplay.
+    crate::gpu_pairs::disallow_test_calibration();
+    let prepared = crate::gpu_pairs::calibration_prepare_count();
+    for _ in 0..50 {
+        auto.generate_pairs_gpu_or_cpu();
+    }
+    assert_eq!(crate::gpu_pairs::calibration_prepare_count(), prepared);
+    assert!(!matches!(
+        auto.gpu_pair_stats().last_choice,
+        PairDiscoveryChoice::UncalibratedCpu | PairDiscoveryChoice::DeferredCpu
+    ));
+
     assert!(auto.set_gpu_pair_discovery_mode(GpuPairDiscoveryMode::Cpu));
     auto.generate_pairs_gpu_or_cpu();
     assert_eq!(
@@ -98,6 +112,39 @@ fn adaptive_engine_calibrates_on_device_and_persists_result() {
     );
 }
 
+/// 3000 adaptive game passes without a calibration window perform no
+/// calibration passes at all and match the CPU reference.
+#[test]
+fn adaptive_game_steps_without_window_do_not_calibrate() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let solver = Arc::new(GpuPairDiscovery::new(device, queue, 2_049, 20_480).expect("solver"));
+    let mut cpu = build_dense_lattice(11, false);
+    cpu.ensure_scratch();
+    let mut auto = cpu.clone();
+    crate::gpu_pairs::disallow_test_calibration();
+    crate::gpu_pairs::reset_calibration_prepare_count();
+    auto.set_adaptive_gpu_pair_discovery(solver);
+    cpu.generate_pairs();
+    for _ in 0..3_000 {
+        auto.generate_pairs_gpu_or_cpu();
+    }
+    assert_eq!(crate::gpu_pairs::calibration_prepare_count(), 0);
+    let stats = auto.gpu_pair_stats();
+    assert_eq!(stats.device_steps, 0);
+    assert_eq!(stats.fallback_steps, 0);
+    assert_eq!(stats.adaptive_cpu_steps, 3_000);
+    assert_eq!(
+        auto.gpu_pair_calibration_handle().unwrap().status(),
+        CalibrationStatus::Deferred(ornis_wgpu_backend::calibration::DeferredReason::OutsideWindow)
+    );
+    let contacts = |e: &crate::AvbdEngine| -> Vec<(usize, usize)> {
+        e.pairs.iter().map(|p| (p.a, p.b)).collect()
+    };
+    assert_eq!(contacts(&cpu), contacts(&auto));
+}
+
 /// Enables adaptive calibration, prints the measured thresholds and then runs
 /// the standard A/B benchmark with the resulting calibration.
 #[test]
@@ -109,6 +156,7 @@ fn gpu_pair_discovery_calibrated_ab() {
     let solver = Arc::new(GpuPairDiscovery::new(device, queue, 64, 640).expect("solver"));
     let mut engine = build_dense_lattice(2, false);
     engine.ensure_scratch();
+    crate::gpu_pairs::allow_test_calibration();
     engine.set_adaptive_gpu_pair_discovery(solver);
     if std::env::var_os("ORNIS_RECALIBRATE").is_some() {
         crate::gpu_pairs::recalibrate_for_benchmark(&engine);

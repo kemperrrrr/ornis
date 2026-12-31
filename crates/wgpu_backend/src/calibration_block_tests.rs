@@ -192,6 +192,7 @@ fn repeated_uncertain_calibration_stops_after_retry_limit() {
     let count = Arc::new(AtomicUsize::new(0));
     let load = || {
         let manager = CalibrationManager::new(temp.cache());
+        manager.allow_calibration();
         let sub = manager.register(
             Arc::new(UncertainBenchmark {
                 calibrations: count.clone(),
@@ -269,6 +270,7 @@ fn recalibration_limit_survives_cache_write_failure() {
     let count = Arc::new(AtomicUsize::new(0));
     let load = |threads| {
         let manager = CalibrationManager::new(temp.cache());
+        manager.allow_calibration();
         let sub = manager.register(
             Arc::new(UncertainBenchmark {
                 calibrations: count.clone(),
@@ -305,6 +307,7 @@ fn recalibration_limit_survives_cache_write_failure() {
     // Once writing works again, a manual calibration replaces the fallback.
     std::fs::remove_dir(&temp.0).unwrap();
     let manager = CalibrationManager::new(temp.cache());
+    manager.allow_calibration();
     let sub = manager.register(
         Arc::new(UncertainBenchmark {
             calibrations: count.clone(),

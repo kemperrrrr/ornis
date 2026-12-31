@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::calibration::{MIXED, SPARSE, SPARSE_MIXED, SPHERES};
 use ornis_wgpu_backend::calibration::{
     CalibratedSelector, CalibratedSubsystem, Calibration, CalibrationBand, CalibrationHandle,
-    CalibrationMonitor, GpuCapabilities, GpuRequirements, GpuUnavailable, MonitorAction,
+    CalibrationMonitor, GpuCapabilities, GpuRequirements, GpuUnavailable, MonitorEvent,
 };
 
 use crate::gpu_pairs::GpuPairFallbackReason;
@@ -115,8 +115,6 @@ pub(super) struct AdaptiveState {
     mixed_hint: Option<usize>,
     class: usize,
     monitor: CalibrationMonitor,
-    pub(super) action: MonitorAction,
-    probe_selector: Option<CalibratedSelector>,
     pub(super) unavailable: Option<GpuUnavailable>,
     #[cfg(test)]
     pub(super) injected: Option<Arc<Calibration>>,
@@ -202,14 +200,6 @@ impl Prepared {
     }
 }
 
-fn path_choice(on_gpu: bool) -> PairDiscoveryChoice {
-    if on_gpu {
-        PairDiscoveryChoice::DenseDevice
-    } else {
-        PairDiscoveryChoice::CalibratedCpu
-    }
-}
-
 fn map_choice(
     choice: ornis_wgpu_backend::calibration::CalibratedChoice,
     sparse: bool,
@@ -275,7 +265,11 @@ impl AdaptiveState {
             self.pending = None;
             self.monitor.reset();
         }
-        if self.prepared.is_none() || self.pending.is_some() {
+        let recalibration_needed = self
+            .prepared
+            .as_ref()
+            .is_some_and(|p| p.calibration.metadata.needs_recalibration);
+        if self.prepared.is_none() || self.pending.is_some() || recalibration_needed {
             self.update_calibration(threads);
         }
         if let Some(prepared) = &mut self.prepared {
@@ -293,12 +287,18 @@ impl AdaptiveState {
             && pending.handle.is_finished()
         {
             if let Some(cal) = pending.handle.completed() {
-                let mut prepared = Prepared::new(cal.clone(), threads);
-                prepared.source = Some((pending.handle.clone(), 0));
-                prepared.refresh();
-                self.prepared = Some(prepared);
-                self.selector.reset();
-                self.monitor.reset();
+                let same = self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&p.calibration, cal));
+                if !same {
+                    let mut prepared = Prepared::new(cal.clone(), threads);
+                    prepared.source = Some((pending.handle.clone(), 0));
+                    prepared.refresh();
+                    self.prepared = Some(prepared);
+                    self.selector.reset();
+                    self.monitor.reset();
+                }
             }
             self.pending = None;
         }
@@ -315,7 +315,9 @@ impl AdaptiveState {
             .status()
         {
             CalibrationStatus::Ready(calibration) => Some(calibration),
-            CalibrationStatus::Pending | CalibrationStatus::Failed(_) => None,
+            CalibrationStatus::Pending
+            | CalibrationStatus::Failed(_)
+            | CalibrationStatus::Deferred(_) => None,
         }
     }
 
@@ -369,7 +371,6 @@ impl AdaptiveState {
     ) -> PairDiscoveryChoice {
         use ornis_wgpu_backend::calibration::{AdaptiveExecution, Selection};
 
-        self.action = MonitorAction::None;
         self.unavailable = None;
         if self.mode == GpuPairDiscoveryMode::Cpu {
             self.selector.reset();
@@ -418,7 +419,7 @@ impl AdaptiveState {
 
     fn correct_and_monitor(
         &mut self,
-        mut choice: PairDiscoveryChoice,
+        choice: PairDiscoveryChoice,
         pairs: u64,
     ) -> PairDiscoveryChoice {
         if matches!(
@@ -437,17 +438,7 @@ impl AdaptiveState {
         if cfg!(target_arch = "wasm32") {
             return choice;
         }
-        self.monitor.track(
-            CLASS_NAMES[self.class],
-            pairs,
-            choice.is_device(),
-            self.prepared.as_ref().map(|p| p.calibration.as_ref()),
-        );
-        self.action = self.monitor.tick();
-        if self.action == MonitorAction::Probe {
-            self.probe_selector = Some(self.selector);
-            choice = path_choice(!choice.is_device());
-        }
+        self.monitor.track(CLASS_NAMES[self.class], pairs);
         choice
     }
 
@@ -458,59 +449,55 @@ impl AdaptiveState {
         let result = requirements.check(self.capabilities);
         if let Err(reason) = result {
             self.unavailable = Some(reason);
-            let probe = self.probe_selector.is_some();
-            self.action = MonitorAction::None;
-            if probe {
-                // A failed probe does not change the selected CPU path.
-                self.restore_probe();
-            } else {
-                // Same hysteresis reset as a capability failure in the
-                // shared selector; only the diagnostic counter differs.
-                self.selector.record_fallback();
-            }
+            // Same hysteresis reset as a capability failure in the shared
+            // selector; only the diagnostic counter differs.
+            self.selector.record_fallback();
         }
         result
     }
 
-    pub(super) fn restore_probe(&mut self) {
-        if let Some(selector) = self.probe_selector.take() {
-            self.selector = selector;
-        }
-    }
-
     pub(super) fn finish_monitoring(&mut self, on_gpu: bool, ns: f64, success: bool) {
-        let action = self.action;
-        self.action = MonitorAction::None;
-        if action == MonitorAction::Probe {
-            if success {
-                self.restore_probe();
-            } else {
-                self.probe_selector = None;
-            }
+        #[cfg(test)]
+        if self.injected.is_some() {
+            return;
         }
         if !success {
             self.monitor.reset();
             return;
         }
+        let Some(prepared) = &self.prepared else {
+            return;
+        };
         let workload = self.previous.map_or(0, |p| p.0);
-        let correct = self.monitor.record(
-            action,
+        let event = self.monitor.record(
             ornis_wgpu_backend::calibration::MonitorPass {
                 workload,
                 class: CLASS_NAMES[self.class],
                 on_gpu,
                 ns,
             },
+            Some(prepared.calibration.as_ref()),
         );
-        if correct && action == MonitorAction::Probe {
-            self.apply_correction(workload, on_gpu);
+        match event {
+            Some(MonitorEvent::Correction {
+                on_gpu,
+                cpu_ns,
+                gpu_ns,
+                evidence,
+            }) => self.apply_correction(workload, on_gpu, cpu_ns, gpu_ns, evidence),
+            Some(MonitorEvent::NeedsRecalibration) => self.mark_needs_recalibration(),
+            None => {}
         }
     }
 
-    fn apply_correction(&mut self, workload: u64, on_gpu: bool) {
-        let Some((cpu_ns, gpu_ns)) = self.monitor.last_times() else {
-            return;
-        };
+    fn apply_correction(
+        &mut self,
+        workload: u64,
+        on_gpu: bool,
+        cpu_ns: f64,
+        gpu_ns: f64,
+        evidence: Vec<(f64, f64)>,
+    ) {
         let Some(prepared) = &self.prepared else {
             return;
         };
@@ -520,7 +507,7 @@ impl AdaptiveState {
             on_gpu,
             cpu_ns,
             gpu_ns,
-            evidence: self.monitor.correction_evidence(),
+            evidence,
         };
         let updated = match (&self.calibration, &prepared.source) {
             (Some(subsystem), Some((handle, _))) => {
@@ -548,6 +535,38 @@ impl AdaptiveState {
         }
     }
 
+    fn mark_needs_recalibration(&mut self) {
+        let Some(prepared) = &self.prepared else {
+            return;
+        };
+        let updated = match (&self.calibration, &prepared.source) {
+            (Some(subsystem), Some((handle, _))) => {
+                subsystem.mark_needs_recalibration(handle, &prepared.calibration)
+            }
+            _ => {
+                let mut calibration = (*prepared.calibration).clone();
+                if calibration.metadata.needs_recalibration {
+                    None
+                } else {
+                    calibration.metadata.needs_recalibration = true;
+                    Some(Arc::new(calibration))
+                }
+            }
+        };
+        if let Some(updated) = updated {
+            let mut next = Prepared::new(updated, prepared.threads);
+            next.source = prepared
+                .source
+                .as_ref()
+                .map(|(handle, _)| (handle.clone(), handle.revision()));
+            #[cfg(test)]
+            if self.injected.is_some() {
+                self.injected = Some(next.calibration.clone());
+            }
+            self.prepared = Some(next);
+        }
+    }
+
     /// The device declined the pass: reset hysteresis and defer the device
     /// for at least the next adaptive pass.
     pub(super) fn reset_after_fallback(&mut self) {
@@ -562,7 +581,6 @@ impl AdaptiveState {
         self.previous = None;
         self.selector.reset();
         self.monitor.reset();
-        self.probe_selector = None;
     }
 }
 

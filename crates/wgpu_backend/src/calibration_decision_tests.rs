@@ -116,26 +116,30 @@ fn online_correction_persistently_shifts_and_saves_threshold() {
     let mut selector = CalibratedSelector::default();
     let workload = 48_523;
     let mut corrections = 0;
-    for _ in 0..5_000 {
-        let on_gpu = select(&mut selector, Some(&cal), workload, 1).is_gpu();
-        let action = monitor.tick();
-        let probe = action == MonitorAction::Probe;
-        let executed = if probe { !on_gpu } else { on_gpu };
+    for i in 0..5_000 {
+        // Natural path switches: the scene alternates paths and both passes
+        // are observed at the same workload. No probe is forced.
+        let executed = i % 2 == 1;
         let pass = MonitorPass {
             workload,
             class: "work",
             on_gpu: executed,
             ns: if executed { 28.0e6 } else { 34.0e6 },
         };
-        if monitor.record(action, pass) {
-            let (cpu_ns, gpu_ns) = monitor.last_times().unwrap();
+        if let Some(MonitorEvent::Correction {
+            on_gpu,
+            cpu_ns,
+            gpu_ns,
+            evidence,
+        }) = monitor.record(pass, Some(&cal))
+        {
             let correction = OnlineCorrection {
                 class: "work".into(),
                 workload,
-                on_gpu: executed,
+                on_gpu,
                 cpu_ns,
                 gpu_ns,
-                evidence: monitor.correction_evidence(),
+                evidence,
             };
             assert!(correction.apply(&mut cal));
             corrections += 1;

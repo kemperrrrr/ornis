@@ -23,6 +23,19 @@ const SIZES: &[usize] = &[1_000, 4_096, 10_648];
 const SIDES: [(usize, usize); 3] = [(1_000, 10), (4_096, 16), (10_648, 22)];
 const PAIRS_PER_BODY_CAPACITY: usize = 10;
 
+#[cfg(test)]
+static PREPARE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn prepare_count() -> usize {
+    PREPARE_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(super) fn reset_prepare_count() {
+    PREPARE_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub(super) struct PairBenchmark {
     pub(super) solver: Arc<GpuPairDiscovery>,
     reusable: std::sync::Mutex<Vec<(usize, Arc<GpuPairDiscovery>)>>,
@@ -77,6 +90,8 @@ impl CalibrationBenchmark for PairBenchmark {
     }
 
     fn prepare(&self, class: &str, size: usize) -> Result<Box<dyn CalibrationKernel>, String> {
+        #[cfg(test)]
+        PREPARE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let side = SIDES
             .iter()
             .find(|(n, _)| *n == size)

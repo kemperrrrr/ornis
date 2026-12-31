@@ -212,6 +212,26 @@ pub(crate) fn calibration_cache_path() -> std::path::PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) fn allow_test_calibration() {
+    calibration_manager().allow_calibration();
+}
+
+#[cfg(test)]
+pub(crate) fn disallow_test_calibration() {
+    calibration_manager().disallow_calibration();
+}
+
+#[cfg(test)]
+pub(crate) fn calibration_prepare_count() -> usize {
+    calibration::prepare_count()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_calibration_prepare_count() {
+    calibration::reset_prepare_count();
+}
+
+#[cfg(test)]
 pub(crate) fn recalibrate_for_benchmark(engine: &AvbdEngine) {
     if let Some(subsystem) = &engine.gpu_pair_state.adaptive.calibration {
         subsystem.recalibrate(rayon::current_num_threads());
@@ -424,12 +444,7 @@ impl AvbdEngine {
                     return self.run_unavailable_cpu(unavailable);
                 }
             }
-            if self.gpu_pair_state.adaptive.action
-                != ornis_wgpu_backend::calibration::MonitorAction::None
-            {
-                return self.run_monitored_pass(choice);
-            }
-            return self.run_adaptive_choice(choice);
+            return self.run_monitored_pass(choice);
         }
         let solver = solver.clone();
         self.run_device_pair_discovery(&solver, PairDiscoveryChoice::Device)
@@ -461,18 +476,11 @@ impl AvbdEngine {
     }
 
     fn run_monitored_pass(&mut self, choice: PairDiscoveryChoice) -> BTreeSet<(usize, usize)> {
-        let before = self.gpu_pair_state.stats;
-        let probe = self.gpu_pair_state.adaptive.action
-            == ornis_wgpu_backend::calibration::MonitorAction::Probe;
         let start = std::time::Instant::now();
         let result = self.run_adaptive_choice(choice);
         const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
         let ns = start.elapsed().as_secs_f64() * NANOS_PER_SECOND;
         let success = self.gpu_pair_state.stats.last_choice != PairDiscoveryChoice::FallbackCpu;
-        if probe && success {
-            self.gpu_pair_state.stats.adaptive_switches = before.adaptive_switches;
-            self.gpu_pair_state.stats.last_choice = before.last_choice;
-        }
         self.gpu_pair_state
             .adaptive
             .finish_monitoring(choice.is_device(), ns, success);

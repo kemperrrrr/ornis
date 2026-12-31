@@ -17,6 +17,25 @@ const MAX_TIMED_ITERATIONS: usize = 17;
 const ITERATION_STEP: usize = 4;
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 
+/// Failure of one measurement.
+#[derive(Debug)]
+pub(crate) enum MeasureError {
+    /// The calibration window closed; the partial result must be discarded.
+    Cancelled,
+    /// The benchmark or the kernel returned an error.
+    Failed(String),
+}
+
+impl MeasureError {
+    /// Flatten the error for the string-based benchmark closure.
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => super::CANCELLED.to_owned(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Timings {
     /// Median time of each CPU block.
@@ -30,7 +49,7 @@ struct Timings {
 pub(crate) fn measure_kernel(
     kernel: &mut dyn CalibrationKernel,
     size: usize,
-) -> Result<CalibrationSample, String> {
+) -> Result<CalibrationSample, MeasureError> {
     let mut t = Timings {
         cpu: Vec::with_capacity(MAX_TIMED_ITERATIONS),
         gpu: Vec::with_capacity(MAX_TIMED_ITERATIONS),
@@ -61,7 +80,7 @@ fn collect(
     kernel: &mut dyn CalibrationKernel,
     t: &mut Timings,
     target: usize,
-) -> Result<(), String> {
+) -> Result<(), MeasureError> {
     while t.cpu.len() < target {
         if t.cpu.len().is_multiple_of(2) {
             let (cpu, work) = block(kernel, &mut t.last_gpu, false)?;
@@ -80,9 +99,10 @@ fn collect(
     Ok(())
 }
 
-fn execute(kernel: &mut dyn CalibrationKernel, gpu: bool) -> Result<CalibrationWork, String> {
+fn execute(kernel: &mut dyn CalibrationKernel, gpu: bool) -> Result<CalibrationWork, MeasureError> {
     yield_to_foreground(kernel);
-    run_recorded(kernel, gpu)
+    let _pass = super::begin_pass().map_err(|()| MeasureError::Cancelled)?;
+    run_recorded(kernel, gpu).map_err(MeasureError::Failed)
 }
 
 fn run_recorded(kernel: &mut dyn CalibrationKernel, gpu: bool) -> Result<CalibrationWork, String> {
@@ -108,7 +128,7 @@ fn block(
     kernel: &mut dyn CalibrationKernel,
     last_gpu: &mut Option<bool>,
     gpu: bool,
-) -> Result<(f64, CalibrationWork), String> {
+) -> Result<(f64, CalibrationWork), MeasureError> {
     // A block that continues the same path is already warm; any switch
     // requires discarding the transition and warming up.
     if *last_gpu != Some(gpu) {
@@ -122,8 +142,9 @@ fn block(
     for time in &mut times {
         // Waiting for a foreground frame is not part of the measured pass.
         yield_to_foreground(kernel);
+        let _pass = super::begin_pass().map_err(|()| MeasureError::Cancelled)?;
         let start = Instant::now();
-        work = run_recorded(kernel, gpu)?;
+        work = run_recorded(kernel, gpu).map_err(MeasureError::Failed)?;
         *time = start.elapsed().as_secs_f64() * NANOS_PER_SECOND;
         #[cfg(test)]
         if let Some(ns) = kernel.synthetic_ns() {

@@ -19,11 +19,18 @@
 //! an unknown device type are calibrated identically. Each adapter and driver
 //! gets its own cache entry.
 //!
-//! Cache loading and measurement run on a background thread. While a
-//! configuration has no ready calibration, or if calibration failed, automatic
-//! selection uses CPU. On WebAssembly no background thread is started, so this
-//! mechanism also stays on CPU. If the cache cannot be written, the result is
-//! kept in memory for the lifetime of the process.
+//! Calibration measurements run only inside an explicit host window
+//! ([`CalibrationManager::allow_calibration`], for example a loading screen,
+//! menu, pause or idle state). The window is closed by default; while it is
+//! closed automatic selection uses CPU or a previously ready result, and
+//! never reads the cache or measures inside a game frame. Closing the window
+//! waits for the pass in progress, discards the incomplete calibration and
+//! prevents new passes. Online corrections are passive: real passes are
+//! compared with natural observations of the other path and with the
+//! calibrated expectation, and cache writes are deferred to the next allowed
+//! window or shutdown. If the cache cannot be written, the result is kept in
+//! memory for the lifetime of the process. On WebAssembly no background
+//! thread is started, so this mechanism also stays on CPU.
 //!
 //! See docs/adr/0003-calibrated-cpu-gpu-selection.md.
 
@@ -44,14 +51,17 @@ mod foreground;
 pub use foreground::{CalibrationForegroundGuard, calibration_foreground};
 #[path = "calibration_online.rs"]
 mod online;
-pub use online::{CalibrationMonitor, MonitorAction, MonitorPass};
+pub use online::{CalibrationMonitor, MonitorEvent, MonitorPass};
 pub use select::*;
 #[cfg(test)]
 #[path = "calibration_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "calibration_window_tests.rs"]
+mod window_tests;
 
 pub use runtime::{
-    CalibratedSubsystem, CalibrationHandle, CalibrationManager, CalibrationStatus,
+    CalibratedSubsystem, CalibrationHandle, CalibrationManager, CalibrationStatus, DeferredReason,
     global_calibration_manager,
 };
 
@@ -91,7 +101,7 @@ impl CalibrationAdapter {
 }
 
 /// Complete calibration cache key. Any difference requires a separate calibration.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CalibrationKey {
     /// Subsystem name, for example physics.pair_discovery.
     pub subsystem: String,
@@ -396,6 +406,46 @@ impl ClassCalibration {
             .collect();
         values.sort_by(f64::total_cmp);
         values.get(values.len() / 2).copied()
+    }
+
+    /// Expected time of one path at a workload, in nanoseconds.
+    ///
+    /// Uses the fitted time model when present, otherwise linearly
+    /// interpolates between measured samples and scales outside their range.
+    pub fn expected_ns(&self, workload: u64, on_gpu: bool) -> Option<f64> {
+        let time = |sample: &CalibrationSample| {
+            if on_gpu { sample.gpu_ns } else { sample.cpu_ns }
+        };
+        let w = workload.max(1) as f64;
+        let mut samples: Vec<&CalibrationSample> = self
+            .samples
+            .iter()
+            .filter(|s| {
+                let t = time(s);
+                t.is_finite() && t > 0.0 && s.workload > 0
+            })
+            .collect();
+        if samples.is_empty() {
+            return None;
+        }
+        samples.sort_by_key(|s| s.workload);
+        let first = samples[0];
+        let last = samples[samples.len() - 1];
+        if w <= first.workload as f64 {
+            return Some(time(first) * w / first.workload as f64);
+        }
+        if w >= last.workload as f64 {
+            return Some(time(last) * w / last.workload as f64);
+        }
+        for pair in samples.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let (wa, wb) = (a.workload as f64, b.workload as f64);
+            if w <= wb {
+                let fraction = (w - wa) / (wb - wa).max(1.0);
+                return Some(time(a) + (time(b) - time(a)) * fraction);
+            }
+        }
+        None
     }
 }
 

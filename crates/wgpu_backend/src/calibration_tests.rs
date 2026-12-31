@@ -356,6 +356,7 @@ fn background_calibration_reuses_cache_and_recalculates_changed_keys() {
         })
     };
     let manager = CalibrationManager::new(temp.cache());
+    manager.allow_calibration();
     let sub = manager.register(make(1), CalibrationAdapter::default());
     let handle = sub.request(1).unwrap();
     // The worker cannot finish while the gate is closed; starting still returns.
@@ -367,6 +368,7 @@ fn background_calibration_reuses_cache_and_recalculates_changed_keys() {
 
     // A new process-like manager reads the persisted result.
     let manager = CalibrationManager::new(temp.cache());
+    manager.allow_calibration();
     let cached = ready(
         &manager
             .register(make(1), CalibrationAdapter::default())
@@ -398,6 +400,7 @@ fn background_calibration_reuses_cache_and_recalculates_changed_keys() {
 
     let sub = manager.register(make(2), CalibrationAdapter::default());
     let before = runs.load(Ordering::Relaxed);
+    manager.allow_calibration();
     ready(&sub.recalibrate(1));
     assert_eq!(runs.load(Ordering::Relaxed), before + 2);
 }

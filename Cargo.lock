@@ -4068,6 +4068,7 @@ dependencies = [
  "ornis-gltf",
  "ornis-physics",
  "ornis-render",
+ "ornis-wgpu-backend",
  "serde",
  "serde_json",
  "thiserror 2.0.28",
