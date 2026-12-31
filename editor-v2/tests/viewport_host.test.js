@@ -33,6 +33,7 @@ const record = (name) => (...args) => {
   (globalThis.__ornisCalls || (globalThis.__ornisCalls = [])).push([name, ...args]);
 };
 export default async () => record('init')();
+export const calibrate_loading = async () => record('calibrate_loading')();
 export const start_renderer = async (id) => record('start_renderer')(id);
 export const set_viewport_mode = record('set_viewport_mode');
 export const set_gizmo_mode = record('set_gizmo_mode');
@@ -385,17 +386,51 @@ test('chrome path still boots the WASM renderer with no shell marker', async () 
   try {
     const names = page.calls.map(([name]) => name);
     assert.deepStrictEqual(
-      names.slice(0, 2),
-      ['init', 'start_renderer'],
-      'Chrome must still init and start the WASM renderer',
+      names.slice(0, 3),
+      ['init', 'calibrate_loading', 'start_renderer'],
+      'Chrome must init, calibrate on the loading screen and start the WASM renderer',
     );
-    assert.deepStrictEqual(page.calls[1], ['start_renderer', 'canvas']);
+    assert.deepStrictEqual(page.calls[2], ['start_renderer', 'canvas']);
     for (const call of ['set_gizmo_mode', 'set_gizmo_space', 'set_snap', 'set_editor_mode']) {
       assert.ok(names.includes(call), `the toolbar mirror is applied once ready (${call})`);
     }
     assert.strictEqual(page.dom['viewport-notice'].hidden, true, 'no notice in Chrome');
     assert.ok(!page.bodyClasses.has('ornis-native-viewport'), 'Chrome keeps the opaque canvas');
     assert.strictEqual(page.posted.length, 0, 'Chrome talks HTTP, not the shell IPC');
+  } finally {
+    page.restore();
+  }
+});
+
+test('a calibration failure does not block the renderer', async () => {
+  // Calibration runs on the loading screen before the renderer starts. If it
+  // throws (for example a broken storage), the page must still start the
+  // renderer: automatic selection stays on CPU and the canvas is not marked
+  // as a renderer defect.
+  const stub = `
+const record = (name) => (...args) => {
+  (globalThis.__ornisCalls || (globalThis.__ornisCalls = [])).push([name, ...args]);
+};
+export default async () => {};
+export const calibrate_loading = async () => {
+  throw new Error('calibration storage exploded');
+};
+export const start_renderer = async (id) => record('start_renderer')(id);
+export const set_viewport_mode = record('set_viewport_mode');
+export const set_gizmo_mode = record('set_gizmo_mode');
+export const set_gizmo_space = record('set_gizmo_space');
+export const set_snap = record('set_snap');
+export const set_editor_mode = record('set_editor_mode');
+export const snap_effective_rotate_deg = () => 15;
+export const viewport_state_json = () =>
+  JSON.stringify({ mode: 'perspective3d', dpr: 1, grid: null });
+`;
+  const page = await bootPage({ shell: null, stub });
+  try {
+    const names = page.calls.map(([name]) => name);
+    assert.ok(names.includes('start_renderer'), 'renderer starts after a calibration failure');
+    assert.ok(names.includes('set_editor_mode'), 'boot reaches the ready mirrors');
+    assert.ok(!page.dom.canvas.classes.has('failed'), 'calibration failure is not a renderer defect');
   } finally {
     page.restore();
   }

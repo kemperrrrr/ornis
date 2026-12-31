@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=372) reason: "one profiler_config cache: atomic JSON read-modify-write, locking, legacy AutoProfiler interop and typed entries share one file format"
+// qual:allow(srp, file_length=384) reason: "one profiler_config cache: atomic JSON read-modify-write, locking, legacy AutoProfiler interop and typed entries share one file format"
 //! Persistent calibration entries in the user's profiler configuration.
 //!
 //! Additional entries live under the calibrations field of
@@ -339,22 +339,39 @@ impl CalibrationCache {
 
     /// Read an exact key match, including results awaiting recalibration.
     pub(super) fn read(&self, key: &CalibrationKey) -> Option<Calibration> {
+        let object = self.read_object()?;
+        entries(&object).into_iter().find(|entry| &entry.key == key)
+    }
+
+    /// All reusable entries stored in the cache, read in one transaction.
+    /// Entries awaiting recalibration are skipped; missing, unreadable or
+    /// corrupt data yield an empty list.
+    pub fn load_reusable(&self) -> Vec<Calibration> {
+        let Some(object) = self.read_object() else {
+            return Vec::new();
+        };
+        entries(&object)
+            .into_iter()
+            .filter(|entry| entry.metadata.reusable())
+            .collect()
+    }
+
+    fn read_object(&self) -> Option<Map<String, Value>> {
         let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let object = match parse(&self.path) {
-            Ok(ReadState::Object(map)) => map,
+        match parse(&self.path) {
+            Ok(ReadState::Object(map)) => Some(map),
             Ok(ReadState::Corrupt(reason)) => {
                 warn(format_args!(
                     "invalid profiler configuration {}: {reason}",
                     self.path.display()
                 ));
-                return None;
+                None
             }
             Err(e) => {
                 warn(format_args!("{e}"));
-                return None;
+                None
             }
-        };
-        entries(&object).into_iter().find(|entry| &entry.key == key)
+        }
     }
 
     fn update(

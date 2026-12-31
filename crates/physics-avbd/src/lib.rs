@@ -146,7 +146,8 @@ mod sleep;
 #[cfg(feature = "gpu")]
 pub use gpu_pairs::{
     GpuPairDiscoveryMode, GpuPairDiscoveryStats, GpuPairFallbackReason,
-    PAIR_DISCOVERY_CALIBRATION_VERSION, PairDiscoveryChoice,
+    PAIR_DISCOVERY_CALIBRATION_VERSION, PairDiscoveryChoice, measure_pair_discovery,
+    pair_discovery_calibration_key,
 };
 
 pub use deform::{ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc};

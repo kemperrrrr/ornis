@@ -174,7 +174,144 @@ fn showcase_engine() -> GameWorld {
 
 #[cfg(not(feature = "editor-only"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    dispatch(&args)
+}
+
+/// Routes the command line: `calibrate` runs the explicit clean measurement,
+/// `--help`/`-h` reaches the runner without starting a measurement, anything
+/// else is the game.
+#[cfg(not(feature = "editor-only"))]
+fn dispatch(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    match command(args) {
+        Invocation::Calibrate => run_calibrate(&args[1..]),
+        Invocation::Help => run_runner_only(),
+        Invocation::Game => run_game(),
+    }
+}
+
+/// Native command line of the binary.
+#[cfg(not(feature = "editor-only"))]
+enum Invocation {
+    /// `ornis calibrate [--force]`.
+    Calibrate,
+    /// `ornis --help` or `ornis -h`.
+    Help,
+    /// Default showcase run.
+    Game,
+}
+
+/// Pure command-line classification; the arguments themselves are passed to
+/// [`run_calibrate`] unchanged.
+#[cfg(not(feature = "editor-only"))]
+fn command(args: &[String]) -> Invocation {
+    if args.first().map(String::as_str) == Some("calibrate") {
+        Invocation::Calibrate
+    } else if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        Invocation::Help
+    } else {
+        Invocation::Game
+    }
+}
+
+/// `--help`/`-h`: the runner answers it without opening a window, so the
+/// first-launch measurement is skipped.
+#[cfg(not(feature = "editor-only"))]
+fn run_runner_only() -> Result<(), Box<dyn std::error::Error>> {
     ornis::run(showcase_engine())
+}
+
+/// Default mode: separate clean measurement on first launch, then the game.
+#[cfg(not(feature = "editor-only"))]
+fn run_game() -> Result<(), Box<dyn std::error::Error>> {
+    first_launch_calibration();
+    ornis::run(showcase_engine())
+}
+
+/// Runs the separate clean calibration measurement before the game starts
+/// when the cache has no reusable result for this machine yet. Prints the
+/// outcome; a missing adapter is only a warning because the loading screen
+/// remains the fallback.
+#[cfg(all(not(feature = "editor-only"), feature = "gpu"))]
+fn first_launch_calibration() {
+    match ornis_app::calibration_boot::ensure_clean_measurement() {
+        None => {}
+        Some(Ok(status)) => println!(
+            "calibration: {}",
+            ornis_app::calibration_boot::describe_status(&status)
+        ),
+        Some(Err(error)) => eprintln!("calibration skipped: {error}"),
+    }
+}
+
+/// Without the `gpu` feature there is no headless device to measure on.
+#[cfg(all(not(feature = "editor-only"), not(feature = "gpu")))]
+fn first_launch_calibration() {}
+
+/// Parsed `ornis calibrate` arguments.
+#[cfg(all(not(feature = "editor-only"), feature = "gpu"))]
+enum CalibrateArgs {
+    /// Run the measurement; `--force` ignores a cached result and CPU load.
+    Run { force: bool },
+    /// Print usage and exit successfully.
+    Help,
+}
+
+/// Parses `--force` and `--help`/`-h`; any other option is an error.
+#[cfg(all(not(feature = "editor-only"), feature = "gpu"))]
+fn parse_calibrate_args(args: &[String]) -> Result<CalibrateArgs, String> {
+    let mut force = false;
+    for arg in args {
+        match arg.as_str() {
+            "--force" => force = true,
+            "--help" | "-h" => return Ok(CalibrateArgs::Help),
+            other => {
+                return Err(format!(
+                    "unknown calibrate option `{other}` (usage: ornis calibrate [--force])"
+                ));
+            }
+        }
+    }
+    Ok(CalibrateArgs::Run { force })
+}
+
+/// `ornis calibrate [--force]`: explicit separate clean measurement on a
+/// fresh headless device, outside any game frame.
+#[cfg(all(not(feature = "editor-only"), feature = "gpu"))]
+fn run_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    match parse_calibrate_args(args)? {
+        CalibrateArgs::Help => print_calibrate_usage(),
+        CalibrateArgs::Run { force } => run_calibrate_force(force)?,
+    }
+    Ok(())
+}
+
+#[cfg(all(not(feature = "editor-only"), feature = "gpu"))]
+fn print_calibrate_usage() {
+    println!("Usage: ornis calibrate [--force]");
+}
+
+#[cfg(all(not(feature = "editor-only"), feature = "gpu"))]
+fn run_calibrate_force(force: bool) -> Result<(), String> {
+    let status = ornis_app::calibration_boot::clean_measurement(force)?;
+    println!(
+        "calibration: {}",
+        ornis_app::calibration_boot::describe_status(&status)
+    );
+    if matches!(
+        status,
+        ornis_app::calibration_boot::CalibrationStatus::Ready(_)
+    ) {
+        Ok(())
+    } else {
+        Err("calibration did not produce a saved result".to_owned())
+    }
+}
+
+/// `ornis calibrate` needs the headless GPU device from the `gpu` feature.
+#[cfg(all(not(feature = "editor-only"), not(feature = "gpu")))]
+fn run_calibrate(_args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    Err("`ornis calibrate` requires the `gpu` feature".into())
 }
 
 #[cfg(all(test, feature = "editor-only"))]

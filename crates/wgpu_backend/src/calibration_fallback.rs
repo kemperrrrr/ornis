@@ -17,8 +17,12 @@ fn id(cache: &CalibrationCache, key: &CalibrationKey) -> (PathBuf, CalibrationKe
 }
 
 pub(super) fn read(cache: &CalibrationCache, key: &CalibrationKey) -> Option<Calibration> {
-    let fallback = map().as_ref().and_then(|m| m.get(&id(cache, key)).cloned());
-    fallback.or_else(|| cache.read(key))
+    peek(cache, key).or_else(|| cache.read(key))
+}
+
+/// Process-local fallback entry for `key`, without touching the cache file.
+pub(super) fn peek(cache: &CalibrationCache, key: &CalibrationKey) -> Option<Calibration> {
+    map().as_ref().and_then(|m| m.get(&id(cache, key)).cloned())
 }
 
 pub(super) fn store(cache: &CalibrationCache, calibration: &Calibration) {

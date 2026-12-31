@@ -4069,9 +4069,12 @@ dependencies = [
  "ornis-physics",
  "ornis-render",
  "ornis-wgpu-backend",
+ "pollster",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.28",
+ "wgpu",
 ]
 
 [[package]]
@@ -5070,6 +5073,8 @@ dependencies = [
  "ornis-editor",
  "ornis-render",
  "ornis-texture",
+ "ornis-wgpu-backend",
+ "pollster",
  "raw-window-handle",
  "serde",
  "serde_json",

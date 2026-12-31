@@ -14,6 +14,9 @@ use crate::AvbdEngine;
 /// This version is incremented manually, not derived automatically.
 pub const PAIR_DISCOVERY_CALIBRATION_VERSION: u32 = 6;
 
+/// Subsystem name of the pair-discovery calibration in the cache.
+pub const PAIR_DISCOVERY_SUBSYSTEM: &str = "physics.pair_discovery";
+
 pub(super) const SPHERES: &str = "spheres";
 pub(super) const MIXED: &str = "mixed";
 pub(super) const SPARSE: &str = "sparse";
@@ -87,7 +90,7 @@ struct PairKernel {
 
 impl CalibrationBenchmark for PairBenchmark {
     fn subsystem(&self) -> &'static str {
-        "physics.pair_discovery"
+        PAIR_DISCOVERY_SUBSYSTEM
     }
 
     fn version(&self) -> u32 {

@@ -671,7 +671,18 @@ async function boot() {
         return;
     }
     await wasm.default();
-    console.log('[ornis-editor] WASM loaded, starting renderer…');
+    console.log('[ornis-editor] WASM loaded, calibrating on the loading screen…');
+    // Loading-screen calibration: the host drives the stepped job before the
+    // renderer starts, so a measured result is saved before the first game
+    // frame and reused after a reload. A failure must not block rendering —
+    // automatic selection stays on CPU.
+    try {
+        const calibration = await wasm.calibrate_loading();
+        console.log('[ornis-editor] calibration:', calibration);
+    } catch (err) {
+        console.warn('[ornis-editor] calibration skipped:', err);
+    }
+    console.log('[ornis-editor] starting renderer…');
     await wasm.start_renderer('canvas');
     booted = true;
     console.log('[ornis-editor] renderer started');

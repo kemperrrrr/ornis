@@ -151,8 +151,11 @@ crossbeam-channel = "0.5"
 glam = "0.34"
 
 [features]
-default = []
+default = ["gpu"]
 editor-only = []
+# The native binary runs the separate clean calibration measurement
+# (`ornis calibrate` and the first-launch check) through `ornis-app`.
+gpu = ["ornis-app/gpu"]
 
 [lints]
 workspace = true

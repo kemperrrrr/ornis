@@ -8,6 +8,7 @@
 //! repeating short timed passes.
 
 /// Nanoseconds in one second.
+#[cfg(not(target_arch = "wasm32"))]
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 /// Nanoseconds in one millisecond, for the browser clock.
 #[cfg(target_arch = "wasm32")]

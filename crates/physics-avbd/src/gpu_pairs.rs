@@ -25,10 +25,13 @@ use crate::Discovered;
 
 #[path = "gpu_pairs/adaptive.rs"]
 mod adaptive;
+#[path = "gpu_pairs/calibrate.rs"]
+mod calibrate;
 #[path = "gpu_pairs/calibration.rs"]
 mod calibration;
 #[cfg(test)]
 pub(crate) use adaptive::test_thresholds;
+pub use calibrate::{measure_pair_discovery, pair_discovery_calibration_key};
 pub use calibration::PAIR_DISCOVERY_CALIBRATION_VERSION;
 
 pub use adaptive::{GpuPairDiscoveryMode, GpuPairDiscoveryStats, PairDiscoveryChoice};
@@ -292,7 +295,6 @@ impl AvbdEngine {
     /// unavailable or declines a pass, CPU runs that pass, hysteresis is
     /// reset, and the next adaptive pass also runs on CPU.
     #[cfg(feature = "gpu")]
-    // qual:api
     pub fn set_adaptive_gpu_pair_discovery(&mut self, solver: Arc<GpuPairDiscovery>) {
         self.gpu_pair_state
             .attach(Some(solver), Some(GpuPairDiscoveryMode::Auto));

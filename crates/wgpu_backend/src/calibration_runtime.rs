@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=409) reason: "one calibration runtime: manager facade, background job execution, stepped job state machine and cache fallback share the generation and window invariants"
+// qual:allow(srp, file_length=529) reason: "one calibration runtime: manager facade, background job execution, stepped job state machine and cache fallback share the generation and window invariants"
 use super::BTreeMap;
 use super::cache::CalibrationCache;
 use super::load::{PlatformLoad, SharedLoadSource, SystemLoadSource};
@@ -8,7 +8,7 @@ use super::{
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -325,6 +325,29 @@ enum PendingWrite {
     },
 }
 
+/// Registered subsystem with weak references, so the manager never keeps a
+/// benchmark or the GPU resources it owns alive after its engine is dropped.
+struct RegisteredSubsystem {
+    benchmark: Weak<dyn CalibrationBenchmark>,
+    adapter: CalibrationAdapter,
+    local: Weak<Mutex<BTreeMap<usize, CalibrationHandle>>>,
+    generation: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl RegisteredSubsystem {
+    fn is_alive(&self) -> bool {
+        self.benchmark.strong_count() > 0 && self.local.strong_count() > 0
+    }
+}
+
+impl std::fmt::Debug for RegisteredSubsystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredSubsystem")
+            .field("adapter", &self.adapter)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct ManagerInner {
     cache: CalibrationCache,
@@ -332,6 +355,14 @@ struct ManagerInner {
     schedule: Arc<Schedule>,
     pending: Mutex<Vec<PendingWrite>>,
     load: Mutex<LoadConfig>,
+    registry: Mutex<Vec<RegisteredSubsystem>>,
+    preloaded: Mutex<std::collections::HashMap<CalibrationKey, Calibration>>,
+}
+
+impl Drop for ManagerInner {
+    fn drop(&mut self) {
+        flush_pending_writes(self);
+    }
 }
 
 /// Process-wide or isolated registry of background calibrations.
@@ -356,6 +387,8 @@ impl CalibrationManager {
                     threshold: DEFAULT_LOAD_THRESHOLD,
                     source: Arc::new(PlatformLoad::new()),
                 }),
+                registry: Mutex::new(Vec::new()),
+                preloaded: Mutex::new(std::collections::HashMap::new()),
             }),
         }
     }
@@ -368,18 +401,135 @@ impl CalibrationManager {
         benchmark: Arc<dyn CalibrationBenchmark>,
         adapter: CalibrationAdapter,
     ) -> CalibratedSubsystem {
+        let local = Arc::new(Mutex::new(BTreeMap::new()));
+        let generation = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        {
+            let mut registry = self
+                .inner
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            registry.retain(RegisteredSubsystem::is_alive);
+            registry.push(RegisteredSubsystem {
+                benchmark: Arc::downgrade(&benchmark),
+                adapter: adapter.clone(),
+                local: Arc::downgrade(&local),
+                generation: generation.clone(),
+            });
+        }
         CalibratedSubsystem {
             manager: self.clone(),
             benchmark,
             adapter,
-            local: Arc::new(Mutex::new(BTreeMap::new())),
-            generation: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            local,
+            generation,
         }
     }
 
     /// Cache used by this manager.
     pub fn cache(&self) -> &CalibrationCache {
         &self.inner.cache
+    }
+
+    /// Loads reusable calibration results from the cache into memory once and
+    /// publishes them to registered subsystems for `threads`, without
+    /// measuring and without opening the calibration window.
+    ///
+    /// A later [`CalibratedSubsystem::request`] in a closed window consults
+    /// this in-memory snapshot instead of reading the disk, so a game step
+    /// uses the saved result even for a subsystem registered after startup.
+    /// Returns the number of reusable cache entries loaded.
+    pub fn preload_cache(&self, threads: usize) -> usize {
+        let entries = self.inner.cache.load_reusable();
+        let loaded = entries.len();
+        {
+            let mut preloaded = self
+                .inner
+                .preloaded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            preloaded.clear();
+            for entry in entries {
+                preloaded.insert(entry.key.clone(), entry);
+            }
+        }
+        for subsystem in self.live_registered() {
+            subsystem.publish_cached(threads);
+        }
+        loaded
+    }
+
+    /// Reusable calibration known in memory for `key`: a process-local
+    /// fallback result or an entry loaded by [`Self::preload_cache`]. Never
+    /// reads the disk and never measures.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
+    pub fn cached(&self, key: &CalibrationKey) -> Option<Arc<Calibration>> {
+        if let Some(entry) = fallback::peek(&self.inner.cache, key)
+            && entry.metadata.reusable()
+        {
+            return Some(Arc::new(entry));
+        }
+        let preloaded = self
+            .inner
+            .preloaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        preloaded
+            .get(key)
+            .filter(|entry| entry.metadata.reusable())
+            .cloned()
+            .map(Arc::new)
+    }
+
+    /// Requests calibration for every registered subsystem for `threads` in
+    /// the current window. A ready or cached result is reused without
+    /// measuring; otherwise the job measures in the background (natively) or
+    /// in the stepped queue (WebAssembly). Returns the number of live
+    /// registered subsystems.
+    pub fn request_registered(&self, threads: usize) -> usize {
+        let registered = self.live_registered();
+        let count = registered.len();
+        for subsystem in registered {
+            let _ = subsystem.request(threads);
+        }
+        count
+    }
+
+    /// Like [`Self::request_registered`], but queues explicitly stepped jobs
+    /// on every platform. Hosts without background threads (WebAssembly)
+    /// drive the queue with [`Self::step_calibration`]. Returns the number of
+    /// live registered subsystems.
+    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
+    pub fn request_registered_stepped(&self, threads: usize) -> usize {
+        let registered = self.live_registered();
+        let count = registered.len();
+        for subsystem in registered {
+            subsystem.request_stepped(threads);
+        }
+        count
+    }
+
+    fn live_registered(&self) -> Vec<CalibratedSubsystem> {
+        let mut registry = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.retain(RegisteredSubsystem::is_alive);
+        registry
+            .iter()
+            .filter_map(|entry| {
+                let benchmark = entry.benchmark.upgrade()?;
+                let local = entry.local.upgrade()?;
+                Some(CalibratedSubsystem {
+                    manager: self.clone(),
+                    benchmark,
+                    adapter: entry.adapter.clone(),
+                    local,
+                    generation: entry.generation.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Allow calibration measurements, for example while a loading screen,
@@ -474,20 +624,7 @@ impl CalibrationManager {
     /// Write queued online corrections and recalibration marks to disk.
     /// Called when a calibration window opens, at shutdown, and by tools.
     pub fn flush_pending(&self) {
-        let ops = {
-            let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *pending)
-        };
-        for op in ops {
-            match op {
-                PendingWrite::Correction { base, correction } => {
-                    report_cache(fallback::correct(&self.inner.cache, &base, &correction));
-                }
-                PendingWrite::MarkRecalibration { key } => {
-                    report_cache(self.inner.cache.mark_for_recalibration(&key));
-                }
-            }
-        }
+        flush_pending_writes(&self.inner);
     }
 
     fn queue_correction(&self, base: Calibration, correction: super::OnlineCorrection) {
@@ -504,6 +641,23 @@ impl CalibrationManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(PendingWrite::MarkRecalibration { key });
+    }
+}
+
+fn flush_pending_writes(inner: &ManagerInner) {
+    let ops = {
+        let mut pending = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pending)
+    };
+    for op in ops {
+        match op {
+            PendingWrite::Correction { base, correction } => {
+                report_cache(fallback::correct(&inner.cache, &base, &correction));
+            }
+            PendingWrite::MarkRecalibration { key } => {
+                report_cache(inner.cache.mark_for_recalibration(&key));
+            }
+        }
     }
 }
 
@@ -564,11 +718,13 @@ pub fn global_calibration_manager() -> CalibrationManager {
 impl CalibratedSubsystem {
     /// Start calibration for an exact thread count if needed, without waiting.
     ///
-    /// Outside a calibration window this never reads the cache or starts a
-    /// measurement: it returns a handle deferred until the next allowed
-    /// window, so automatic mode stays on CPU (or keeps a previous result).
-    /// Returns None only if another thread currently holds the registry lock;
-    /// the caller should use CPU and try again on the next pass.
+    /// Outside a calibration window this never reads the cache file or starts
+    /// a measurement: it returns a ready result preloaded into memory by
+    /// [`CalibrationManager::preload_cache`], or a handle deferred until the
+    /// next allowed window, so automatic mode stays on CPU (or keeps a
+    /// previous result). Returns None only if another thread currently holds
+    /// the registry lock; the caller should use CPU and try again on the next
+    /// pass.
     pub fn request(&self, threads: usize) -> Option<CalibrationHandle> {
         let threads = threads.max(1);
         let mut local = self.local.try_lock().ok()?;
@@ -597,13 +753,45 @@ impl CalibratedSubsystem {
             }
         } else if !allowed {
             let handle = CalibrationHandle::new(window);
-            handle.finish(CalibrationStatus::Deferred(DeferredReason::OutsideWindow));
+            if let Some(calibration) = self.cached_result(threads) {
+                handle.finish(CalibrationStatus::Ready(calibration));
+            } else {
+                handle.finish(CalibrationStatus::Deferred(DeferredReason::OutsideWindow));
+            }
             local.insert(threads, handle.clone());
             return Some(handle);
         }
         let handle = self.start(threads, false, false);
         local.insert(threads, handle.clone());
         Some(handle)
+    }
+
+    /// Reusable calibration known in memory for `threads`, without reading
+    /// the cache file or measuring.
+    fn cached_result(&self, threads: usize) -> Option<Arc<Calibration>> {
+        let key = CalibrationKey::current(self.benchmark.as_ref(), self.adapter.clone(), threads);
+        self.manager.cached(&key)
+    }
+
+    /// Publishes a reusable in-memory result for `threads` unless a job is
+    /// already pending or a result is already ready.
+    fn publish_cached(&self, threads: usize) -> bool {
+        let Some(calibration) = self.cached_result(threads) else {
+            return false;
+        };
+        let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = local.get(&threads)
+            && matches!(
+                handle.status(),
+                CalibrationStatus::Ready(_) | CalibrationStatus::Pending
+            )
+        {
+            return false;
+        }
+        let handle = CalibrationHandle::new(self.manager.inner.schedule.window());
+        handle.finish(CalibrationStatus::Ready(calibration));
+        local.insert(threads, handle);
+        true
     }
 
     /// Discard the in-memory result for this thread count and measure again
@@ -615,7 +803,6 @@ impl CalibratedSubsystem {
 
     /// Measure again even if the machine is busy; the result is marked as
     /// forced in its metadata. Still requires an open calibration window.
-    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
     pub fn recalibrate_forced(&self, threads: usize) -> CalibrationHandle {
         self.force_recalibration(threads, true)
     }
@@ -643,15 +830,20 @@ impl CalibratedSubsystem {
     /// [`CalibrationManager::step_calibration`] calls, without a background
     /// thread. Used by hosts without threads (WebAssembly); returns a handle
     /// that stays pending until the host drives it. Outside a calibration
-    /// window the request is deferred.
-    // qual:api - public calibration API: hosts drive the window, load gate and stepped jobs
+    /// window this never measures or reads the cache file: it returns a ready
+    /// result preloaded into memory by [`CalibrationManager::preload_cache`],
+    /// or a handle deferred until the next allowed window.
     pub fn request_stepped(&self, threads: usize) -> CalibrationHandle {
         let threads = threads.max(1);
         let handle = if self.manager.inner.schedule.is_allowed() {
             self.start_with(threads, false, false, true)
         } else {
             let handle = CalibrationHandle::new(self.manager.inner.schedule.window());
-            handle.finish(CalibrationStatus::Deferred(DeferredReason::OutsideWindow));
+            if let Some(calibration) = self.cached_result(threads) {
+                handle.finish(CalibrationStatus::Ready(calibration));
+            } else {
+                handle.finish(CalibrationStatus::Deferred(DeferredReason::OutsideWindow));
+            }
             handle
         };
         self.local

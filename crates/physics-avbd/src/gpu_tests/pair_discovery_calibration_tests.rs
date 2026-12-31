@@ -158,6 +158,40 @@ fn adaptive_game_steps_without_window_do_not_calibrate() {
     assert_eq!(contacts(&cpu), contacts(&auto));
 }
 
+/// Separate clean measurement (`ornis calibrate` / first launch): measures
+/// on a fresh device, stores the result for the pair-discovery key, and a
+/// second non-forced call returns the cached result without rewriting the
+/// cache file.
+#[test]
+fn separate_clean_measurement_uses_and_reuses_the_cached_result() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let threads = rayon::current_num_threads();
+    let key = crate::pair_discovery_calibration_key(
+        ornis_wgpu_backend::calibration::CalibrationAdapter::from_device(&device),
+        threads,
+    );
+    let calibration = match crate::measure_pair_discovery(&device, &queue, threads, false, TIMEOUT)
+    {
+        CalibrationStatus::Ready(calibration) => calibration,
+        other => panic!("separate measurement failed: {other:?}"),
+    };
+    assert_eq!(calibration.key, key);
+    assert_eq!(calibration.key.subsystem, "physics.pair_discovery");
+    let path = crate::gpu_pairs::calibration_cache_path();
+    if calibration.metadata.reusable() {
+        let before = std::fs::read(&path).expect("cache file");
+        let again = crate::measure_pair_discovery(&device, &queue, threads, false, TIMEOUT);
+        assert!(matches!(again, CalibrationStatus::Ready(_)));
+        assert_eq!(
+            std::fs::read(&path).expect("cache file"),
+            before,
+            "a cached run must not measure or rewrite the cache"
+        );
+    }
+}
+
 /// Enables adaptive calibration, prints the measured thresholds and then runs
 /// the standard A/B benchmark with the resulting calibration.
 #[test]

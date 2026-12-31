@@ -25,14 +25,19 @@
 //! Calibration measurements run only inside an explicit host window
 //! ([`CalibrationManager::allow_calibration`](crate::calibration::CalibrationManager::allow_calibration), for example a loading screen,
 //! menu, pause or idle state). The window is closed by default; while it is
-//! closed automatic selection uses CPU or a previously ready result, and
-//! never reads the cache or measures inside a game frame. Closing the window
+//! closed automatic selection uses CPU or a result previously preloaded into
+//! memory by [`CalibrationManager::preload_cache`](crate::calibration::CalibrationManager::preload_cache) (the cache is
+//! always read first at startup, before the first game frame), and never
+//! reads the cache file or measures inside a game frame. Closing the window
 //! waits for the pass in progress, discards the incomplete calibration and
 //! prevents new passes. Online corrections are passive: real passes are
 //! compared with natural observations of the other path and with the
 //! calibrated expectation, and cache writes are deferred to the next allowed
 //! window or shutdown. If the cache cannot be written, the result is kept in
-//! memory for the lifetime of the process.
+//! memory for the lifetime of the process. Hosts can request calibration for
+//! every registered subsystem while the window is open
+//! ([`CalibrationManager::request_registered`](crate::calibration::CalibrationManager::request_registered)) and flush queued
+//! writes at exit ([`CalibrationManager::flush_pending`](crate::calibration::CalibrationManager::flush_pending)).
 //!
 //! ## WebAssembly
 //!
@@ -250,7 +255,12 @@ impl Default for CalibrationAdapter {
 impl CalibrationAdapter {
     /// Capture the identity of the adapter behind a device.
     pub fn from_device(device: &wgpu::Device) -> Self {
-        let info = device.adapter_info();
+        Self::from_info(device.adapter_info())
+    }
+
+    /// Build the identity from adapter information reported by wgpu, without
+    /// a device. Hosts use it to check the cache before creating a device.
+    pub fn from_info(info: wgpu::AdapterInfo) -> Self {
         Self {
             vendor: info.vendor,
             device: info.device,
@@ -307,9 +317,25 @@ impl CalibrationKey {
         adapter: CalibrationAdapter,
         rayon_threads: usize,
     ) -> Self {
+        Self::for_subsystem(
+            benchmark.subsystem(),
+            benchmark.version(),
+            adapter,
+            rayon_threads,
+        )
+    }
+
+    /// Build a key from an explicit subsystem identity. Hosts use it to check
+    /// the cache before creating the benchmark or a device.
+    pub fn for_subsystem(
+        subsystem: &str,
+        version: u32,
+        adapter: CalibrationAdapter,
+        rayon_threads: usize,
+    ) -> Self {
         Self {
-            subsystem: benchmark.subsystem().to_owned(),
-            version: benchmark.version(),
+            subsystem: subsystem.to_owned(),
+            version,
             adapter,
             cpu: cpu_identity(),
             logical_cpus: std::thread::available_parallelism().map_or(1, usize::from),
