@@ -166,7 +166,21 @@ fn simplify(
     error: f32,
 ) -> usize {
     let target = target.min(input.len());
-    meshopt_rs::simplify::simplify(destination, input, positions, target, error)
+    // meshopt-rs 0.2.0 added `options` and `result_error`. The 0.1.2
+    // simplifier had no options: it kept borders as its topology rules do
+    // and measured `error` relative to the mesh extents. Empty options keep
+    // that behaviour (no border lock, no sparse/absolute/prune modes), and
+    // the resulting error is not needed because each level is accepted by
+    // its index reduction.
+    meshopt_rs::simplify::simplify(
+        destination,
+        input,
+        positions,
+        target,
+        error,
+        meshopt_rs::simplify::SimplificationOptions::empty(),
+        None,
+    )
 }
 
 /// Whether a level of `count` indices drops at least [`MIN_REDUCTION`] of

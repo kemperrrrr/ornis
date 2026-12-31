@@ -25,9 +25,10 @@ serde_json = "1"
 ron = "0.12"
 # Mesh LOD generation (`mesh_lod`, #126): pure-Rust meshoptimizer port, no
 # C toolchain, builds for wasm32. `simplify` sits behind its `experimental`
-# feature in this release, so the version is pinned: an update can change
-# the generated levels.
-meshopt-rs = { version = "=0.1.2", features = ["experimental"] }
+# feature, so the version is pinned exactly: an update can change the
+# generated levels (0.1.2 -> 0.2.0 did). Moving `cluster_dag` off the
+# vendored copy onto this release is tracked in #423.
+meshopt-rs = { version = "=0.2.0", features = ["experimental"] }
 # Cluster DAG (`cluster_dag`, #385): upstream meshopt-rs master, vendored
 # (see its FORK.md) for `simplify_with_attributes` with locked vertices and
 # the absolute-error option, which 0.1.2 lacks. The LOD levels
