@@ -138,9 +138,15 @@ pub(crate) struct EntryState {
     /// its `cull` arm too, which draws none of them).
     #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
     pub(super) listed: u32,
+    /// Entry meshlet draws the last g-buffer pass issued, over all
+    /// entries: what the per-meshlet draw actually recorded, `0` for a
+    /// frame that lists the meshlets and draws the entries whole (test
+    /// readback, the frame A/B's proof its `cull` arm skipped the draws).
+    #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
+    pub(super) issued: u32,
     /// Whether the g-buffer pass skips the recorded entry meshlets'
     /// draws (`Renderer3D::set_entry_meshlet_draws`): the culling still
-    /// stages and records, so a frame measures the draws' cost alone.
+    /// stages and records, and the entries are drawn whole instead.
     /// Off by default.
     pub(super) draws_off: bool,
     /// Posed meshlet uploads so far (test readback: the refresh
@@ -391,6 +397,7 @@ impl Renderer3D {
             let mut state = self.meshlet_state();
             state.entry.recorded = 0;
             state.entry.listed = 0;
+            state.entry.issued = 0;
             for (index, custom) in customs.iter().enumerate() {
                 if !matches!(custom.draw, SkinnedDraw::Gpu(_)) {
                     continue;

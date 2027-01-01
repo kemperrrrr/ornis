@@ -102,18 +102,42 @@ Two new bindings for the culling kernel:
 
 The pair test (`crates/gpu-meshlet-cull/src/lib.rs`, the LOD-cut part, and
 `walk.rs`) then treats a cluster whose bit is clear as *not drawable*: it
-does not list it, appends its index to the feedback ring, and — the honest
-part — the parent substitution has to be spelled out. A non-resident cluster
-must fall back to the coarser representation that *contains* it, which is
-its parent group's clusters (`ClusterDag::parent_group`, `producer`,
-`reduce::merge`'s members on the host side). The kernel needs that membership
-uploaded per cluster (one `u32` count + a range into a member table — the
-same shape as the BVH's leaf ranges, `GpuBvh`). With it, the selection rule
-becomes "a cluster is drawn when its own error is under the threshold, its
-parent's is over it, **and** it is resident; otherwise descend to the parent
-group's members".
+does not list it and appends its index to the feedback ring. The substitution
+that keeps the frame whole has to be **per group, not per cluster**, and it
+overrides the error test rather than following it:
 
-Step 2 also needs the ring consumed: `queue.map_async` or a readback copy,
+* a *group* is one parent cluster and the children a `reduce::merge` produced
+  from it (`ClusterDag::parent_group`, `producer`); the kernel needs its
+  membership uploaded (one `u32` count + a range into a member table — the
+  same shape as the BVH's leaf ranges, `GpuBvh`);
+* the cut **descends** into a group (finer) only if *every* member is
+  resident; a group with any non-resident member is not entered at all;
+* the cluster standing for a withheld group is that group's parent, and it is
+  listed **even though its own error is above the threshold** — that is the
+  point of a fallback. Residency wins over error: the error test says the
+  parent is too coarse, residency says a coarse cluster is the only drawable
+  thing there. Read as "the finest **fully resident** cut the error test
+  would accept, else the coarser one", the rule is total — whereas "descend
+  unless the cluster is non-resident, and let the parent fail the same error
+  test too" leaves a hole, because the parent's error is by construction the
+  one above the threshold;
+* because the switch is per group, a group never contributes half of its
+  members: no overlaps (a cluster and its parent both listed) and no cracks
+  (a subset of a group's children) — the cut is a partition of the mesh
+  either way, just a coarser one where pages are missing.
+
+The guarantee this rests on is that **the root is always resident**: a cluster
+is only withheld when its group is broken, and the recursion up the tree ends
+at the DAG's root clusters, so the loader must pin them (root pages are not
+evictable; an evicted root shows up as a hole, not as a coarser frame).
+Everything else may be evicted — the worst case is a frame at a coarser cut
+that climbs back once the page lands.
+
+The ring is also what closes the loop: with the group rule above, a withheld
+group re-lists itself frame after frame until its page arrives, so quality
+recovers without the host tracking which request it drained.
+
+Step 2 needs the ring consumed: `queue.map_async` or a readback copy,
 one frame of latency (the request the GPU makes in frame *n* is resident for
 frame *n+1*), and the ring's room is clamped like the deferred pairs' room
 (`occlusion.rs`'s `PAIR_WORDS` pattern: past the room, err toward drawing —

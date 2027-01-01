@@ -8,24 +8,29 @@
 //! and recorded through its clusters, then drawn whole — the culling's
 //! cost without the per-meshlet draws) and `meshlet` (the culling on and
 //! drawn: the back-facing and off-screen clusters dropped and the DAG cut
-//! drawn). The three rasterize the same geometry, so the differences are
-//! the culling's and the per-meshlet draws'. The palettes are static identities,
-//! so the staging refresh poses each shared DAG once and the arms
-//! measure the draw, not the deformation. The `triangles` lines give the
-//! drawn level-0 triangles and the entry culls recorded by the block's
-//! last frame; the `meshlets` lines give the entry meshlets listed — the
-//! per-meshlet draws the `meshlet` arm issues, so `(meshlet − cull) /
-//! meshlets` is one draw's cost on the runner.
+//! drawn). All three stage the same scene and rasterize the entries'
+//! full level-0 geometry, so `cull − whole` is the culling's cost; the
+//! `meshlet` arm, however, rasterizes only the DAG cut, so `meshlet −
+//! cull` is the per-meshlet draws **net** of the rasterization they save
+//! (negative where the cut is much cheaper than the whole draw, as on a
+//! CPU rasterizer), not the draws' gross cost. The palettes are static
+//! identities, so the staging refresh poses each shared DAG once and the
+//! arms measure the draw, not the deformation. The `triangles` lines give
+//! the drawn level-0 triangles and the entry culls recorded by the block's
+//! last frame; the `meshlets` lines give the meshlets listed (the draws a
+//! per-meshlet pass would issue) and the draws the pass **issued** — `0`
+//! in the `whole` and `cull` arms, which is what says the switch took
+//! effect.
 //!
-//! Measured on the CI runners with the three arms (the table is
-//! `docs/quality/cluster-dag-entry-metal.md`): on macos-latest (Apple
-//! Paravirtual Metal) the culling costs 143.3 ms of the arm's 183.5 ms
-//! extra (`cull − whole`, 0.56 ms per entry) against 40.2 ms for the
-//! 54 016 per-meshlet draws (0.74 µs each), so 256 per-entry culls — not
-//! the draw count — are that path's bill; on llvmpipe the culling is
-//! 25.9 ms and the meshlet arm is 44.6 ms *faster* than `whole`. The
-//! scene only reports; the custom-entry meshlet draw stays opt-in and off
-//! by default.
+//! Measured on the CI runners with the three arms (the table and its
+//! caveats are `docs/quality/cluster-dag-entry-metal.md`): on macos-latest
+//! (Apple Paravirtual Metal) the culling costs 143.3 ms of the arm's
+//! 183.5 ms extra (`cull − whole`, 0.56 ms per entry) against a net
+//! 40.2 ms for 54 016 per-meshlet draws (`meshlet − cull`, 0.74 µs each
+//! at most — the draws' gross cost is the net plus the rasterization they
+//! save); on llvmpipe the culling is 25.9 ms and the meshlet arm is
+//! 44.6 ms *faster* than `whole`. The scene only reports; the
+//! custom-entry meshlet draw stays opt-in and off by default.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -54,9 +59,9 @@ const ENTRY_TESSELLATION: (u32, u32) = (64, 48);
 const ENTRY_FAR: f32 = 400.0;
 /// The arms: name, whether the meshlet culling is on, and whether the
 /// g-buffer draws the kept meshlets. The `cull` arm stages and records the
-/// culling, then draws each entry whole — the same geometry the other arms
-/// rasterize — so `meshlet − cull` is the per-meshlet draws' cost alone and
-/// `cull − whole` the culling's.
+/// culling, then draws each entry whole, so `cull − whole` is the culling's
+/// cost; `meshlet` draws only the DAG cut, so `meshlet − cull` is the
+/// per-meshlet draws net of the rasterization they save.
 const ENTRY_ARMS: [(&str, bool, bool); 3] = [
     ("whole", false, true),
     ("cull", true, false),
@@ -71,11 +76,12 @@ struct EntryBench {
     entries: Vec<CustomMeshEntry>,
     view_proj: glam::Mat4,
     stamps: Option<Stamps>,
-    /// Triangles, recorded entry culls and listed entry meshlets of the
-    /// latest frame.
+    /// Triangles, recorded entry culls, listed entry meshlets and the
+    /// per-meshlet draws actually issued in the latest frame.
     triangles: usize,
     recorded: u32,
     listed: u32,
+    drawn: u32,
 }
 
 /// The scene's entries and their shared cluster DAG: one GPU-skinned
@@ -167,6 +173,7 @@ impl EntryBench {
             triangles: 0,
             recorded: 0,
             listed: 0,
+            drawn: 0,
         }
     }
 
@@ -205,6 +212,7 @@ impl EntryBench {
             .sum();
         self.recorded = renderer.entry_meshlet_draws_recorded();
         self.listed = renderer.entry_meshlets_listed();
+        self.drawn = renderer.entry_meshlets_drawn();
         sample
     }
 
@@ -226,35 +234,45 @@ impl EntryBench {
 pub(super) fn run_entry(device: wgpu::Device, queue: wgpu::Queue) {
     let mut bench = EntryBench::new(device, queue);
     let mut series: [Series; ENTRY_ARMS.len()] = std::array::from_fn(|_| Series::default());
-    let mut last = [(0, 0, 0); ENTRY_ARMS.len()];
+    let mut last = [(0, 0, 0, 0); ENTRY_ARMS.len()];
     for round in 0..ROUNDS {
         for slot in 0..ENTRY_ARMS.len() {
-            // Alternate the order per round: neither end always runs first.
+            // Rotate the arms per round, mirroring the odd rounds: no arm
+            // keeps one position across rounds, and neither end always runs
+            // first.
+            let rotated = (slot + round) % ENTRY_ARMS.len();
             let index = match round.is_multiple_of(2) {
-                true => slot,
-                false => ENTRY_ARMS.len() - 1 - slot,
+                true => rotated,
+                false => ENTRY_ARMS.len() - 1 - rotated,
             };
             bench.block(ENTRY_ARMS[index], &mut series[index]);
-            last[index] = (bench.triangles, bench.recorded, bench.listed);
+            last[index] = (
+                bench.triangles,
+                bench.recorded,
+                bench.listed,
+                bench.drawn,
+            );
         }
     }
     for (&(name, ..), series) in ENTRY_ARMS.iter().zip(&series) {
         assert!(series.occlusion.is_none());
         println!("{}", report("entry", name, series));
     }
-    for (&(name, ..), (triangles, recorded, listed)) in ENTRY_ARMS.iter().zip(last) {
+    for (&(name, ..), (triangles, recorded, listed, drawn)) in ENTRY_ARMS.iter().zip(last) {
         println!("frame ab entry {name} triangles: camera {triangles} recorded {recorded}");
-        println!("frame ab entry {name} meshlets: listed {listed}");
+        println!("frame ab entry {name} meshlets: listed {listed} drawn {drawn}");
     }
     assert_entry(last);
 }
 
 /// Panics unless only the meshlet arms record an entry per entry, both
-/// list the same entry meshlets, the whole arm lists none, and every arm
-/// stages the same level-0 triangles (the `cull` arm's are drawn whole).
-fn assert_entry([whole, cull, meshlet]: [(usize, u32, u32); ENTRY_ARMS.len()]) {
+/// list the same entry meshlets, only the `meshlet` arm draws them (the
+/// switch's own gate: `listed` alone cannot tell `cull` from `meshlet`),
+/// and every arm stages the same level-0 triangles.
+fn assert_entry([whole, cull, meshlet]: [(usize, u32, u32, u32); ENTRY_ARMS.len()]) {
     assert_eq!(whole.1, 0, "the whole draw records no entry meshlets");
     assert_eq!(whole.2, 0, "the whole arm lists no entry meshlets");
+    assert_eq!(whole.3, 0, "the whole arm draws no entry meshlets");
     assert_eq!(
         cull.1, ENTRY_COUNT as u32,
         "the cull arm recorded every entry"
@@ -264,10 +282,9 @@ fn assert_entry([whole, cull, meshlet]: [(usize, u32, u32); ENTRY_ARMS.len()]) {
         "the meshlet arm recorded every entry"
     );
     assert!(cull.2 > 0, "the cull arm lists entry meshlets");
-    assert_eq!(
-        cull.2, meshlet.2,
-        "both meshlet arms list the same meshlets"
-    );
+    assert_eq!(cull.2, meshlet.2, "the arms list the same meshlets");
+    assert_eq!(cull.3, 0, "the cull arm draws the entries whole");
+    assert_eq!(meshlet.3, meshlet.2, "the meshlet arm draws what it lists");
     assert!(
         whole.0 == cull.0 && whole.0 == meshlet.0,
         "the arms stage one scene"

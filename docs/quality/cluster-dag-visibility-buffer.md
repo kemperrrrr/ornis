@@ -61,8 +61,13 @@ buffers, written by two passes:
 Packing: the depth the pass compares is the clip `z/w` under the frame's
 convention (reverse-Z is the renderer's default for the large-world depth —
 `large_world.depth.is_reverse()`). Either way it is packed into a `u32`
-whose order matches the frame's: `(depth * 4294967295.0) as u32` for
-reverse-Z, the complement (or `atomicMin`) otherwise. The float → `u32`
+whose order matches the frame's: `(clamp(depth, 0.0, 1.0) * 4294967040.0)
+as u32` for reverse-Z, the complement (or `atomicMin`) otherwise. The
+multiplier is the largest `f32` below 2^32, not `2^32 - 1`: `4294967295.0` is
+not representable and rounds *up* to 2^32, so `depth == 1.0` would leave the
+`u32` range — where Rust's `as` saturates but the `fptoui` this lowers to is
+poison (undefined behaviour), and clamping the input does not help because
+the product, not the input, is what overflows. The float → `u32`
 conversion lowers today (`fptoui`, `crates/llvm2gpu/src/lower/casts.rs`);
 an exact `f32` → `u32` *bit* cast does not — `bitcast_float` is the
 `u32` → `f32` direction and `bitcast_sint`/`bitcast_uint` stay inside the
