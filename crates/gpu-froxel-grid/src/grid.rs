@@ -43,7 +43,7 @@ const HALF: f32 = 0.5;
 
 /// The far view depth of slice `index`.
 ///
-/// Slice `index` covers the view depths from [`slice_near`](slice_near) to
+/// Slice `index` covers the view depths from [`slice_near`] to
 /// this value, so the last slice ends exactly at [`FROXEL_DEPTH_FAR`].
 #[inline(always)]
 pub fn slice_far(index: u32) -> f32 {
