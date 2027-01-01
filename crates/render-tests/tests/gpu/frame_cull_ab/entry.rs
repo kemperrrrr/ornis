@@ -24,13 +24,15 @@
 //!
 //! Measured on the CI runners with the three arms (the table and its
 //! caveats are `docs/quality/cluster-dag-entry-metal.md`): on macos-latest
-//! (Apple Paravirtual Metal) the culling costs 143.3 ms of the arm's
-//! 183.5 ms extra (`cull − whole`, 0.56 ms per entry) against a net
-//! 40.2 ms for 54 016 per-meshlet draws (`meshlet − cull`, 0.74 µs each
+//! (Apple Paravirtual Metal) the culling costs 257.0 ms of the arm's
+//! 311.4 ms extra (`cull − whole`, 1.00 ms per entry) against a net
+//! 54.4 ms for 54 016 per-meshlet draws (`meshlet − cull`, 1.01 µs each
 //! at most — the draws' gross cost is the net plus the rasterization they
-//! save); on llvmpipe the culling is 25.9 ms and the meshlet arm is
-//! 44.6 ms *faster* than `whole`. The scene only reports; the
-//! custom-entry meshlet draw stays opt-in and off by default.
+//! save); on llvmpipe the culling is 39.5 ms and the meshlet arm is
+//! 30.6 ms *faster* than `whole`. Three runs put the culling's share at
+//! 76–82 %, so it is the proportion, not the milliseconds, that holds.
+//! The scene only reports; the custom-entry meshlet draw stays opt-in and
+//! off by default.
 
 use std::sync::Arc;
 use std::time::Instant;
