@@ -6,6 +6,10 @@
 //! the Euclidean distance to the eye, and blends the fog colour in by
 //! `1 - exp(-density * distance)` before the composite's ACES curve.
 //!
+//! The module also carries `fs_main_froxel_integrate`, the froxel volume
+//! integration entry; its own artifact and resource table live in
+//! [`crate::froxel_integrate_generated`].
+//!
 //! Two artifacts come out of that crate: `fog_generated.wgsl` for the
 //! single-sample pass and `fog_msaa_generated.wgsl` for the 4x one, whose
 //! g-buffer depth is a multisampled image with no resolve target
@@ -183,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn fog_generated_contains_both_entries() {
+    fn fog_generated_contains_all_entries() {
         let module = naga::front::wgsl::parse_str(&wgsl_source()).expect("parse");
         assert_eq!(
             super::super::entry_stage(&module, VS_ENTRY),
@@ -197,7 +201,11 @@ mod tests {
             super::super::entry_stage(&module, FS_HDR_ENTRY),
             Some(naga::ShaderStage::Fragment)
         );
-        assert_eq!(module.entry_points.len(), 3);
+        assert_eq!(
+            super::super::entry_stage(&module, super::super::froxel_integrate_generated::FS_ENTRY),
+            Some(naga::ShaderStage::Fragment)
+        );
+        assert_eq!(module.entry_points.len(), 4);
     }
 
     /// The 4x build changes exactly one declaration: the depth image.
