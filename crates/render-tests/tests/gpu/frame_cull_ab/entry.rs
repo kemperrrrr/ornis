@@ -246,12 +246,7 @@ pub(super) fn run_entry(device: wgpu::Device, queue: wgpu::Queue) {
                 false => ENTRY_ARMS.len() - 1 - rotated,
             };
             bench.block(ENTRY_ARMS[index], &mut series[index]);
-            last[index] = (
-                bench.triangles,
-                bench.recorded,
-                bench.listed,
-                bench.drawn,
-            );
+            last[index] = (bench.triangles, bench.recorded, bench.listed, bench.drawn);
         }
     }
     for (&(name, ..), series) in ENTRY_ARMS.iter().zip(&series) {

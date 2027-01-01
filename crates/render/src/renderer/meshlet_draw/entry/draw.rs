@@ -126,9 +126,11 @@ impl Renderer3D {
     }
 
     /// Whether the g-buffer pass draws the entries' recorded meshlets, i.e.
-    /// [`Renderer3D::set_entry_meshlet_draws`] read back for the pass of the
-    /// same frame: the g-buffer asks it before taking the meshlet path, and
-    /// a frame with the draws off draws each entry whole instead (#385).
+    /// `Renderer3D::set_entry_meshlet_draws` read back for the pass of the
+    /// same frame (not linked: the setter is a `test-util` surface, and the
+    /// pass asks this in every build): the g-buffer asks it before taking
+    /// the meshlet path, and a frame with the draws off draws each entry
+    /// whole instead (#385).
     pub(crate) fn entry_meshlet_draws_on(&self) -> bool {
         !self.meshlet_state().entry.draws_off
     }
