@@ -189,6 +189,7 @@ impl Renderer3D {
         let composite_pass = Self::create_composite_pass(device, format);
         let bloom_pass = Self::create_bloom_pass(device);
         let fog = Self::create_fog_pass(device, format, sample_count);
+        let froxel = super::froxel_grid::FroxelGrid::new(device);
         let sky = Self::create_sky_pass(device, sample_count, width, height);
         let ao_passes = Self::create_ao_passes(device, sample_count);
         let aa_passes = Self::create_aa_passes(device, format, sample_count);
@@ -304,6 +305,7 @@ impl Renderer3D {
                 crate::auto_exposure::DEFAULT_FRAME_DT_SECONDS,
             ),
             fog,
+            froxel,
             fog_state: std::sync::RwLock::new(crate::frame_passes::FogState::Disabled),
             fog_enabled: std::sync::atomic::AtomicBool::new(false),
             sky,

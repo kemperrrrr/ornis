@@ -15,6 +15,8 @@ pub mod bloom_generated;
 pub use ornis_render_postfx::composite_generated;
 pub mod decal_generated;
 pub mod fog_generated;
+pub mod froxel_inject_generated;
+pub mod froxel_integrate_generated;
 pub mod gbuffer_generated;
 pub mod hdr_composite_generated;
 pub mod helpers;

@@ -99,6 +99,9 @@ ornis-gpu-meshlet-cull = { path = "../gpu-meshlet-cull", version = "0.1.0" }
 ornis-gpu-cluster-lod = { path = "../gpu-cluster-lod", version = "0.1.0" }
 ornis-gpu-volume-probe = { path = "../gpu-volume-probe", version = "0.1.0" }
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
+# The froxel grid the host mirror is checked against: the shader crate owns
+# the constants the kernels compile with.
+ornis-gpu-froxel-grid = { path = "../gpu-froxel-grid", version = "0.1.0" }
 ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0" }
 # The shared GPU context is reachable from `cfg(test)` builds even when the
 # `test-util` feature has not been unified in; the two paths resolve to one

@@ -1,0 +1,19 @@
+[package]
+name = "ornis-gpu-froxel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Froxel volumetric-fog grid (injection and ray integration) on the llvm2gpu SDK"
+
+[dependencies]
+ornis-gpu-froxel-grid = { path = "../gpu-froxel-grid", version = "0.1.0" }
+ornis-gpu-pbr = { path = "../gpu-pbr", version = "0.1.0" }
+ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
+
+[lib]
+crate-type = ["rlib"]
+
+[lints]
+workspace = true

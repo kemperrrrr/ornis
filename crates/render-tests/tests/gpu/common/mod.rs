@@ -283,7 +283,18 @@ where
 
 /// Reads a `COPY_SRC` texture back to CPU bytes (blocking).
 pub fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
-    let padded = SIZE * BPP;
+    read_back_with_bpp(device, queue, texture, BPP)
+}
+
+/// Reads a `COPY_SRC` texture of `bytes_per_pixel` bytes per pixel back to
+/// CPU bytes (blocking).
+pub fn read_back_with_bpp(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    bytes_per_pixel: u32,
+) -> Vec<u8> {
+    let padded = SIZE * bytes_per_pixel;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pixel-parity readback buffer"),
         size: (padded * SIZE) as u64,

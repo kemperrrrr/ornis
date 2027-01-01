@@ -85,7 +85,7 @@ const FULL_IDS: [&str; 3] = ["coverage", "bench-compile", "hack-check"];
 /// Stages the `build-shaders` id reports: the id itself plus one per
 /// checked-in WGSL artifact. Kept next to [`CI_IDS`] because the denominator
 /// of the stage counter has to match the `check_shader_artifact` calls below.
-const SHADER_CHECKS: usize = 42;
+const SHADER_CHECKS: usize = 67;
 const BENCH_IDS: [&str; 1] = ["criterion"];
 const DEEP_IDS: [&str; 3] = ["mutants", "fuzz-scene", "fuzz-editor"];
 /// Depth flags for the quality gate.
@@ -2404,6 +2404,28 @@ fn ci_stages(stages: &mut StageList<'_>) {
         Some("cs_main_texture_3d_store"),
         "crates/render-shaders/src/texture_3d_store_generated.wgsl",
         "cargo xtask build-shaders --check (3D storage-texture probe WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-froxel"),
+        Some("cs_main_froxel_inject"),
+        "crates/render-shaders/src/froxel_inject_generated.wgsl",
+        "cargo xtask build-shaders --check (froxel injection WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-fog"),
+        Some("fs_main_froxel_integrate"),
+        "crates/render-shaders/src/froxel_integrate_generated.wgsl",
+        "cargo xtask build-shaders --check (froxel integration WGSL drift)",
+    );
+    check_shader_artifact_listed(
+        stages,
+        Some("ornis-gpu-fog"),
+        Some("fs_main_froxel_integrate"),
+        "crates/render-shaders/src/froxel_integrate_msaa_generated.wgsl",
+        "cargo xtask build-shaders --check (froxel integration 4x WGSL drift)",
+        "0:2",
     );
     check_shader_artifact(
         stages,

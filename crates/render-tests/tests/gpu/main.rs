@@ -21,6 +21,7 @@ mod fog_parity;
 mod fog_vs;
 mod frame_cull_ab;
 mod frame_cull_parity;
+mod froxel_grid;
 mod gbuffer_parity;
 mod hdr_composite_parity;
 mod height_fog;

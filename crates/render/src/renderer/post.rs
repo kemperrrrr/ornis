@@ -398,6 +398,36 @@ struct FogStageSpec<'a> {
     sample_count: u32,
 }
 
+/// Builds the froxel variant of the HDR pre-pass: the same three-layer mix,
+/// but the fog comes from the froxel volume.
+///
+/// Under MSAA the g-buffer depth has one sample per coverage, so the module
+/// is the one with the multisampled depth.
+fn build_froxel_fog_pipeline(
+    device: &wgpu::Device,
+    vertex_module: &wgpu::ShaderModule,
+    sample_count: u32,
+) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+    let froxel_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("froxel fog shader (generated)"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(
+            shaders::froxel_integrate_generated::wgsl_source_for_samples(sample_count),
+        )),
+    });
+    build_fog_stage_pipeline(
+        device,
+        vertex_module,
+        &froxel_module,
+        FogStageSpec {
+            label: "fog froxel",
+            resources: &shaders::froxel_integrate_generated::FROXEL_INTEGRATE_RESOURCES,
+            entry: shaders::froxel_integrate_generated::FS_ENTRY,
+            format: wgpu::TextureFormat::Rgba16Float,
+            sample_count,
+        },
+    )
+}
+
 fn build_fog_stage_pipeline(
     device: &wgpu::Device,
     vertex_module: &wgpu::ShaderModule,
@@ -484,6 +514,83 @@ struct FogHdrScratch {
     view: wgpu::TextureView,
 }
 
+/// Inputs of the froxel fog pass: the three HDR layers the pre-pass mixes,
+/// the g-buffer depth the view ray is reconstructed from, and the output.
+///
+/// The mix follows the composite: the deferred layer, the forward layer and
+/// the bloom, weighted by the bloom intensity and the composite mode.
+pub struct FroxelFogInputs<'a> {
+    /// The deferred HDR layer.
+    pub deferred: &'a wgpu::TextureView,
+    /// The forward HDR layer (the transparent pass).
+    pub forward: &'a wgpu::TextureView,
+    /// The bloom contribution layer.
+    pub bloom: &'a wgpu::TextureView,
+    /// The g-buffer hardware depth buffer.
+    pub depth: &'a wgpu::TextureView,
+    /// The view the fogged image is written into.
+    pub target: &'a wgpu::TextureView,
+    /// The fog settings. The volumetric flag is ignored: the caller asked for
+    /// the froxel fog.
+    pub settings: crate::frame_passes::FogSettings,
+    /// Multiplier on the bloom contribution in the layer mix.
+    pub bloom_intensity: f32,
+    /// Layer mix selector: 0 = deferred-only, 1 = forward-only, 2 = hybrid.
+    pub composite_mode: u32,
+}
+
+/// The inputs of the HDR fog pre-pass: the composite inputs of the frame,
+/// the view the fogged image is written into, the g-buffer depth and the fog
+/// settings.
+struct FogPrepass<'a> {
+    /// The composite inputs of the frame.
+    inputs: &'a CompositeInputs<'a>,
+    /// The view the fogged image is written into.
+    scratch: &'a wgpu::TextureView,
+    /// The g-buffer depth the view ray is reconstructed from.
+    depth: &'a wgpu::TextureView,
+    /// The fog settings of the frame.
+    settings: crate::frame_passes::FogSettings,
+}
+
+/// The fog pass the HDR pre-pass records.
+///
+/// The volumetric fog replaces the analytic integral where the froxel grid
+/// reaches; the analytic fog stays the default. A density that records no
+/// commands skips the pass altogether.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FogPass {
+    /// Nothing: the density records no commands.
+    Skip,
+    /// The analytic height fog.
+    Analytic,
+    /// The froxel volume.
+    Volumetric,
+}
+
+impl FogPass {
+    /// The pass the fog settings ask for.
+    fn of(settings: &crate::frame_passes::FogSettings) -> Self {
+        if usable_density(settings).is_none() {
+            return Self::Skip;
+        }
+        if settings.volumetric {
+            Self::Volumetric
+        } else {
+            Self::Analytic
+        }
+    }
+}
+
+/// The density of the fog, or `None` when the fog records no commands.
+///
+/// A non-positive or non-finite density is an exact no-op: the pass records
+/// nothing and the frame stays bit-identical to the one without fog.
+fn usable_density(settings: &crate::frame_passes::FogSettings) -> Option<f32> {
+    let density = settings.density.get();
+    (density.is_finite() && density > 0.0).then_some(density)
+}
+
 /// Opt-in distance-fog fullscreen pass (see [`crate::shaders::fog_generated`]).
 ///
 /// Reads the deferred HDR layer plus the g-buffer depth buffer, mixes toward
@@ -496,6 +603,10 @@ pub(crate) struct FogPipeline {
     bind_group_layout: wgpu::BindGroupLayout,
     hdr_pipeline: wgpu::RenderPipeline,
     hdr_bind_group_layout: wgpu::BindGroupLayout,
+    /// The froxel variant of the HDR pre-pass: the same mix, but the fog
+    /// comes from the froxel volume instead of the analytic integral.
+    froxel_pipeline: wgpu::RenderPipeline,
+    froxel_bind_group_layout: wgpu::BindGroupLayout,
     hdr_scratch: std::sync::Mutex<Option<FogHdrScratch>>,
     hdr_mix_buffer: wgpu::Buffer,
     params_buffer: wgpu::Buffer,
@@ -734,6 +845,8 @@ impl Renderer3D {
                 sample_count,
             },
         );
+        let (froxel_bind_group_layout, froxel_pipeline) =
+            build_froxel_fog_pipeline(device, &vertex_module, sample_count);
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("fog params buffer"),
             contents: bytemuck::bytes_of(&FogUniform::pack([0.0; VEC3_COMPONENTS], 1.0)),
@@ -754,6 +867,8 @@ impl Renderer3D {
             bind_group_layout,
             hdr_pipeline,
             hdr_bind_group_layout,
+            froxel_pipeline,
+            froxel_bind_group_layout,
             hdr_scratch: std::sync::Mutex::new(None),
             hdr_mix_buffer,
             params_buffer,
@@ -902,8 +1017,50 @@ impl Renderer3D {
         encoder: &mut wgpu::CommandEncoder,
         inputs: &CompositeInputs<'_>,
     ) -> Option<wgpu::TextureView> {
-        let (settings, density, depth) = self.active_fog_for_composite(inputs)?;
-        let fog_inputs = FogInputs::from_settings(inputs.hdr, depth, inputs.target, settings);
+        let (settings, _density, depth) = self.active_fog_for_composite(inputs)?;
+        let size = inputs.hdr.texture().size();
+        let scratch_view = self.ensure_fog_hdr_scratch(device, size.width, size.height);
+        let pass = FogPrepass {
+            inputs,
+            scratch: &scratch_view,
+            depth,
+            settings,
+        };
+        match FogPass::of(&settings) {
+            FogPass::Skip => return None,
+            FogPass::Analytic => self.record_analytic_fog(device, queue, encoder, &pass),
+            FogPass::Volumetric => self.render_froxel_fog(
+                device,
+                queue,
+                encoder,
+                FroxelFogInputs {
+                    deferred: inputs.hdr,
+                    forward: inputs.hdr_fwd,
+                    bloom: inputs.bloom,
+                    depth,
+                    target: &scratch_view,
+                    settings,
+                    bloom_intensity: inputs.bloom_intensity,
+                    composite_mode: inputs.mode,
+                },
+            ),
+        }
+        Some(scratch_view)
+    }
+
+    /// Records the analytic fog into the scratch view: the three HDR layers
+    /// mixed, then the height fog applied in linear HDR.
+    fn record_analytic_fog(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pass: &FogPrepass<'_>,
+    ) {
+        let inputs = pass.inputs;
+        let density = pass.settings.density.get();
+        let fog_inputs =
+            FogInputs::from_settings(inputs.hdr, pass.depth, inputs.target, pass.settings);
         let uniform = self.fog_uniform(&fog_inputs, density);
         queue.write_buffer(&self.fog.params_buffer, 0, bytemuck::bytes_of(&uniform));
         queue.write_buffer(
@@ -916,8 +1073,6 @@ impl Renderer3D {
                 _pad: 0.0,
             }),
         );
-        let size = inputs.hdr.texture().size();
-        let scratch_view = self.ensure_fog_hdr_scratch(device, size.width, size.height);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fog hdr bind group"),
             layout: &self.fog.hdr_bind_group_layout,
@@ -926,7 +1081,7 @@ impl Renderer3D {
                 |r| match r.name {
                     "deferred_tex" => Some(wgpu::BindingResource::TextureView(inputs.hdr)),
                     "fog_sampler" => Some(wgpu::BindingResource::Sampler(&self.composite_sampler)),
-                    "depth_tex" => Some(wgpu::BindingResource::TextureView(depth)),
+                    "depth_tex" => Some(wgpu::BindingResource::TextureView(pass.depth)),
                     "camera" => Some(self.camera_buffer.as_entire_binding()),
                     "fog_params" => Some(wgpu::BindingResource::Buffer(
                         self.fog.params_buffer.as_entire_buffer_binding(),
@@ -944,7 +1099,7 @@ impl Renderer3D {
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fog hdr pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &scratch_view,
+                view: pass.scratch,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -960,7 +1115,121 @@ impl Renderer3D {
         rpass.set_pipeline(&self.fog.hdr_pipeline);
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
-        Some(scratch_view)
+    }
+
+    /// Record the volumetric fog pass (#165, phase 2): the injection fills the
+    /// froxel volume with the density and the sun visibility of every cell,
+    /// then the integration walks the volume along the view ray and mixes the
+    /// fog into the HDR layers.
+    ///
+    /// Inside the grid the froxel replaces the analytic fog; past the far edge
+    /// of the grid the analytic fog continues, and the last slices fade into
+    /// it, so the two meet without a seam. The CPU reference of the same walk
+    /// is [`crate::froxel::apply_froxel_fog`].
+    ///
+    /// Non-positive or non-finite `density` records no commands (exact no-op),
+    /// like [`render_fog`](Self::render_fog).
+    pub fn render_froxel_fog(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        inputs: FroxelFogInputs<'_>,
+    ) {
+        let Some(density) = usable_density(&inputs.settings) else {
+            return;
+        };
+        let fog_inputs = FogInputs::from_settings(
+            inputs.deferred,
+            inputs.depth,
+            inputs.target,
+            inputs.settings,
+        );
+        let uniform = self.fog_uniform(&fog_inputs, density);
+        queue.write_buffer(&self.fog.params_buffer, 0, bytemuck::bytes_of(&uniform));
+        queue.write_buffer(
+            &self.fog.hdr_mix_buffer,
+            0,
+            bytemuck::bytes_of(&BloomUniform {
+                threshold: 0.0,
+                intensity: inputs.bloom_intensity,
+                mode: inputs.composite_mode,
+                _pad: 0.0,
+            }),
+        );
+        let size = inputs.deferred.texture().size();
+        let (tiles_x, tiles_y) = crate::froxel::tile_counts(size.width, size.height);
+        let volume = self.froxel.inject(
+            device,
+            queue,
+            encoder,
+            &self.camera_buffer,
+            &self.lighting_buffer,
+            &self.csm_array_view,
+            &self.shadow_sampler,
+            &self.fog.params_buffer,
+            self.csm_enabled(),
+            tiles_x,
+            tiles_y,
+        );
+        let bind_group = self.froxel_bind_group(device, &inputs, &volume);
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("froxel fog pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: inputs.target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&self.fog.froxel_pipeline);
+        rpass.set_bind_group(0, &bind_group, &[]);
+        rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
+    }
+
+    /// The bind group of the froxel integration pass: the mixed HDR layers,
+    /// the depth, the camera and fog blocks, the injected volume and the grid
+    /// parameters.
+    fn froxel_bind_group(
+        &self,
+        device: &wgpu::Device,
+        inputs: &FroxelFogInputs<'_>,
+        volume: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("froxel fog bind group"),
+            layout: &self.fog.froxel_bind_group_layout,
+            entries: &shaders::bind_group_entries(
+                &shaders::froxel_integrate_generated::FROXEL_INTEGRATE_RESOURCES,
+                |r| match r.name {
+                    "deferred_tex" => Some(wgpu::BindingResource::TextureView(inputs.deferred)),
+                    "fog_sampler" => Some(wgpu::BindingResource::Sampler(&self.composite_sampler)),
+                    "depth_tex" => Some(wgpu::BindingResource::TextureView(inputs.depth)),
+                    "camera" => Some(self.camera_buffer.as_entire_binding()),
+                    "fog_params" => Some(wgpu::BindingResource::Buffer(
+                        self.fog.params_buffer.as_entire_buffer_binding(),
+                    )),
+                    "forward_tex" => Some(wgpu::BindingResource::TextureView(inputs.forward)),
+                    "bloom_tex" => Some(wgpu::BindingResource::TextureView(inputs.bloom)),
+                    "bloom_params" => Some(wgpu::BindingResource::Buffer(
+                        self.fog.hdr_mix_buffer.as_entire_buffer_binding(),
+                    )),
+                    "volume" => Some(wgpu::BindingResource::TextureView(volume)),
+                    "params" => Some(wgpu::BindingResource::Buffer(
+                        self.froxel.params_buffer().as_entire_buffer_binding(),
+                    )),
+                    _ => None,
+                },
+            )
+            .unwrap_or_default(),
+        })
     }
 
     /// Returns a linear `Rgba16Float` scratch view matching `(width, height)`,

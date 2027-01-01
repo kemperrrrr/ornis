@@ -41,6 +41,7 @@ mod deferred;
 mod fade;
 mod forward;
 mod frame_cull;
+mod froxel_grid;
 mod gbuffer;
 mod ibl_bind;
 mod ies;
@@ -121,7 +122,9 @@ pub use meshes::{
 };
 pub(crate) use post::ColorGradingPass;
 pub(crate) use post::FogPipeline;
-pub use post::{BloomPass, CompositeInputs, CompositePass, CompositeResources, FogInputs};
+pub use post::{
+    BloomPass, CompositeInputs, CompositePass, CompositeResources, FogInputs, FroxelFogInputs,
+};
 pub use shadows::{
     CSM_CASCADES, CSM_SPLIT_LAMBDA, POINT_SHADOW_CUBES, SHADOW_CUBE_NEAR, SHADOW_CUBE_SIZE,
     SHADOW_LAYERS, SHADOW_ORTHO_HALF, SHADOW_SIZE, shadow_fit_for_bounds,
@@ -679,6 +682,9 @@ pub struct Renderer3D {
     /// Lock-free fast-path flag mirroring `fog_state` so disabled frames avoid
     /// taking the `RwLock`.
     fog_enabled: std::sync::atomic::AtomicBool,
+    /// The froxel volume of the volumetric fog (#165, phase 2) and the
+    /// injection pass that fills it. Idle while the fog is analytic.
+    froxel: froxel_grid::FroxelGrid,
     /// Opt-in skybox pipeline. Idle until [`set_sky`](Self::set_sky).
     sky: sky::SkyPipeline,
     /// Authored sky source and bake cache. Default is off.
@@ -1420,6 +1426,15 @@ impl Renderer3D {
         glam::DVec3::from_array(*read_lock(&self.camera_eye))
     }
 
+    /// The camera uniform of the last [`set_camera`](Self::set_camera) call.
+    ///
+    /// The froxel reference needs the same matrices the GPU reads, so a host
+    /// can reproduce a frame on the CPU.
+    // qual:api — public renderer query; the froxel GPU gate reads the camera the GPU uses.
+    pub fn camera_uniform(&self) -> CameraUniform {
+        *read_lock(&self.camera_cpu)
+    }
+
     /// Eye of the preceding [`set_camera`](Self::set_camera).
     pub(crate) fn previous_world_camera_eye(&self) -> glam::DVec3 {
         glam::DVec3::from_array(*read_lock(&self.previous_camera_eye))
@@ -1513,6 +1528,12 @@ impl Renderer3D {
     /// `0` when CSM is off.
     pub fn csm_cascade_count(&self) -> u32 {
         self.csm_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the cascaded shadows are on: without them the sun is
+    /// unshadowed, so the froxels carry no shadow.
+    pub(crate) fn csm_enabled(&self) -> bool {
+        self.csm_count.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 
     /// Caster AABB for cascade depth: the explicit box when one was stored,
