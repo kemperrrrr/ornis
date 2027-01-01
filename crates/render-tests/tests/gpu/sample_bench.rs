@@ -3,6 +3,10 @@
 //! CPU frames run sample, skinning and extraction. GPU frames run sample,
 //! extraction, the sample dispatch, one locals copy and the IK crowd.
 //! Crowd roots have no `IkStack`, so CPU IK is a no-op and the GPU solve is FK.
+//!
+//! GPU frames are submitted without waiting, like the renderer: the frame
+//! work is the host staging plus one submit, and the GPU pass time comes from
+//! timestamp queries resolved and read back once after the timed loop.
 
 use super::common;
 use super::sample_chain::crowd;
@@ -61,27 +65,43 @@ fn bench_frames(
         let store = engine.world().store().expect("store");
         let upload = extract_render_data(store);
         if mode.is_gpu() {
-            let _ = time_gpu_pass(device, queue, &upload, &sample, &ik, &mut gpu, timer);
+            time_gpu_pass(device, queue, &upload, &sample, &ik, &mut gpu, None);
         }
+        // The frame's upload is consumed before the next frame extracts:
+        // keeping it alive would force the IK reuse cache to copy every entry.
+        drop(upload);
     }
     let mut walls = Vec::new();
-    let mut passes = Vec::new();
-    for _ in 0..TIMED {
+    for frame in 0..TIMED {
         let started = std::time::Instant::now();
         engine.run_frame(1.0 / 60.0);
         let store = engine.world().store().expect("store");
         let upload = extract_render_data(store);
-        if mode.is_gpu()
-            && let Some(pass) = time_gpu_pass(device, queue, &upload, &sample, &ik, &mut gpu, timer)
-        {
-            passes.push(pass);
+        if mode.is_gpu() {
+            time_gpu_pass(
+                device,
+                queue,
+                &upload,
+                &sample,
+                &ik,
+                &mut gpu,
+                timer.map(|timer| (timer, frame)),
+            );
         }
+        drop(upload);
         walls.push(started.elapsed().as_secs_f64() * 1e6);
     }
+    let passes = match (mode.is_gpu(), timer) {
+        (true, Some(timer)) => timer.read_frames(device, queue, TIMED),
+        _ => Vec::new(),
+    };
     let pass = if passes.is_empty() {
         "n/a".into()
     } else {
-        format!("{:.1}", median(&mut passes))
+        format!(
+            "{:.1}",
+            median(&mut passes.into_iter().flatten().collect::<Vec<_>>())
+        )
     };
     (median(&mut walls), pass)
 }
@@ -99,6 +119,8 @@ struct BenchGpu {
     per_object: Option<wgpu::Buffer>,
 }
 
+/// Stages and submits one GPU frame. `timer` names the timestamp slot of this
+/// frame when the pass time is being recorded.
 fn time_gpu_pass(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -106,11 +128,11 @@ fn time_gpu_pass(
     sample: &SampleCompute,
     compute: &IkCompute,
     gpu: &mut BenchGpu,
-    timer: Option<&PassTimer>,
-) -> Option<f64> {
+    timer: Option<(&PassTimer, u32)>,
+) {
     let scene = &upload.sample;
     if scene.slices.is_empty() {
-        return None;
+        return;
     }
     let buffers = sample.upload(device, queue, scene).expect("buffers");
     gpu.cache.begin_frame();
@@ -123,7 +145,7 @@ fn time_gpu_pass(
     }
     let crowd = gpu.cache.upload_crowd(device, queue).expect("crowd");
     let mut encoder = device.create_command_encoder(&Default::default());
-    if let Some(timer) = timer {
+    if let Some((timer, _)) = timer {
         ornis_render::gpu_test::timestamp_bracket(&mut encoder, &timer.pipeline, &timer.queries, 0);
     }
     sample.record(device, &mut encoder, &buffers);
@@ -155,9 +177,9 @@ fn time_gpu_pass(
     let palette = gpu.palette.as_ref().expect("palette").0.clone();
     let per_object = gpu.per_object.as_ref().expect("per-object").clone();
     compute.record_crowd(device, &mut encoder, &crowd, &palette, &per_object);
-    if let Some(timer) = timer {
+    if let Some((timer, frame)) = timer {
         ornis_render::gpu_test::timestamp_bracket(&mut encoder, &timer.pipeline, &timer.queries, 2);
-        encoder.resolve_query_set(&timer.queries, 0..4, &timer.resolve, 0);
+        timer.resolve(&mut encoder, frame);
     }
     let submitted = queue.submit(Some(encoder.finish()));
     assert!(
@@ -165,15 +187,6 @@ fn time_gpu_pass(
         "sample+IK submit was dropped for {} roots",
         scene.slices.len()
     );
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
-    if let Some(timer) = timer
-        && let Some(us) = timer.read_us(device, queue)
-    {
-        return Some(us);
-    }
-    None
 }
 
 /// Timestamp brackets around the sample and IK dispatches.
@@ -215,7 +228,7 @@ impl PassTimer {
             }),
             resolve: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sample bench timestamp resolve"),
-                size: 4 * std::mem::size_of::<u64>() as u64,
+                size: RESOLVE_STRIDE * u64::from(TIMED),
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),
@@ -223,19 +236,43 @@ impl PassTimer {
         }
     }
 
-    fn read_us(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<f64> {
-        let bytes = ornis_render::read_bytes_back(
-            device,
-            queue,
+    /// Resolves this frame's timestamps into its slot of the resolve buffer.
+    fn resolve(&self, encoder: &mut wgpu::CommandEncoder, frame: u32) {
+        encoder.resolve_query_set(
+            &self.queries,
+            0..4,
             &self.resolve,
-            4 * std::mem::size_of::<u64>() as u64,
-        )?;
-        let stamps: Vec<u64> = bytes
-            .chunks_exact(std::mem::size_of::<u64>())
-            .filter_map(|word| word.try_into().ok().map(u64::from_le_bytes))
-            .collect();
-        let start = *stamps.get(1)?;
-        let end = *stamps.get(2)?;
-        (start > 0 && end >= start).then(|| (end - start) as f64 * self.period_ns / 1e3)
+            u64::from(frame) * RESOLVE_STRIDE,
+        );
+    }
+
+    /// Waits once for the queued frames and reads every frame's pass time.
+    fn read_frames(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frames: u32,
+    ) -> Vec<Option<f64>> {
+        let bytes = u64::from(frames) * RESOLVE_STRIDE;
+        let Some(data) = ornis_render::read_bytes_back(device, queue, &self.resolve, bytes) else {
+            return Vec::new();
+        };
+        (0..frames)
+            .map(|frame| {
+                let at = frame as usize * RESOLVE_STRIDE as usize;
+                let slot = data.get(at..at + 4 * std::mem::size_of::<u64>())?;
+                let stamps: Vec<u64> = slot
+                    .chunks_exact(std::mem::size_of::<u64>())
+                    .filter_map(|word| word.try_into().ok().map(u64::from_le_bytes))
+                    .collect();
+                let start = *stamps.get(1)?;
+                let end = *stamps.get(2)?;
+                (start > 0 && end >= start).then(|| (end - start) as f64 * self.period_ns / 1e3)
+            })
+            .collect()
     }
 }
+
+/// Stride between per-frame timestamp slots: the query-resolve buffer
+/// alignment (256 bytes) holds one frame's four timestamps.
+const RESOLVE_STRIDE: u64 = 256;

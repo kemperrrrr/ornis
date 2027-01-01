@@ -106,7 +106,6 @@ mod ik_reuse;
 
 use self::ik::gpu_ik_entry;
 use self::skinning::gpu_joint_palette;
-use self::skinning::palette_ready;
 use self::skinning::skinned_entry;
 use self::skinning::skinned_morph_stage;
 use self::skinning::stage_morphs;
@@ -874,6 +873,112 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
     extract_with_stats(store, false, None)
 }
 
+/// Per-root GPU-IK records of one extraction walk, indexed by root slot.
+///
+/// Each skeleton root is admitted once and shared by every mesh of the root;
+/// `entry` is `None` until the first mesh asks for it and `Some(None)` when
+/// the root was asked and has no GPU entry. `members` pairs each admitted
+/// root with the custom mesh indices that reference it.
+#[derive(Default)]
+struct IkRootTable {
+    slots: Vec<u32>,
+    roots: Vec<IkRootState>,
+    members: Vec<(u32, u32)>,
+}
+
+struct IkRootState {
+    root: Entity,
+    entry: Option<Option<crate::ik::Shared<crate::ik::IkEntry>>>,
+}
+
+impl IkRootTable {
+    /// Admission slot of `root`: `None` until a mesh asks for it.
+    fn entry(
+        &mut self,
+        root: Entity,
+    ) -> &mut Option<Option<crate::ik::Shared<crate::ik::IkEntry>>> {
+        let id = root.entity_id().index();
+        if self.slots.len() <= id {
+            self.slots.resize(id + 1, u32::MAX);
+        }
+        let slot = &mut self.slots[id];
+        let index = if *slot == u32::MAX || self.roots[*slot as usize].root != root {
+            let index = self.roots.len() as u32;
+            self.roots.push(IkRootState { root, entry: None });
+            *slot = index;
+            index
+        } else {
+            *slot
+        };
+        &mut self.roots[index as usize].entry
+    }
+
+    /// Admitted entry of `root`, once a mesh has asked for it.
+    fn computed_mut(
+        &mut self,
+        root: Entity,
+    ) -> Option<&mut Option<crate::ik::Shared<crate::ik::IkEntry>>> {
+        let index = *self.slots.get(root.entity_id().index())?;
+        let state = self.roots.get_mut(index as usize)?;
+        (state.root == root).then_some(state.entry.as_mut())?
+    }
+
+    /// Records that custom mesh `member` references `root`'s entry.
+    fn add_member(&mut self, root: Entity, member: usize) {
+        let id = root.entity_id().index();
+        let Some(&index) = self.slots.get(id) else {
+            return;
+        };
+        if index != u32::MAX {
+            self.members.push((index, member as u32));
+        }
+    }
+}
+
+/// Joint offsets of the packed sample scene, indexed by entity slot.
+///
+/// A dense slot lookup keeps the per-mesh query hash- and allocation-free:
+/// the scene lists one slice per admitted root in dispatch order.
+struct SampleOffsets {
+    slots: Vec<Option<(u32, u32)>>,
+}
+
+impl SampleOffsets {
+    fn from_scene(scene: &ornis_animation::SampleScene) -> Self {
+        let max = scene
+            .slices
+            .iter()
+            .map(|slice| slice.root.entity_id().index())
+            .max()
+            .unwrap_or(0);
+        let mut slots = vec![None; max.saturating_add(1)];
+        for slice in scene.slices.iter() {
+            if let Some(slot) = slots.get_mut(slice.root.entity_id().index()) {
+                *slot = Some((slice.root.generation(), slice.joint_offset));
+            }
+        }
+        Self { slots }
+    }
+
+    fn get(&self, root: Entity) -> Option<u32> {
+        self.slots
+            .get(root.entity_id().index())
+            .and_then(|slot| *slot)
+            .filter(|(generation, _)| *generation == root.generation())
+            .map(|(_, offset)| offset)
+    }
+}
+
+/// Empty morph-target list shared by every mesh without morphs: one
+/// allocation for the whole process instead of one per mesh and frame.
+fn shared_morph_targets(targets: &[MorphTarget]) -> std::sync::Arc<[MorphTarget]> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<[MorphTarget]>> = std::sync::OnceLock::new();
+    if targets.is_empty() {
+        return std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::from([])));
+    }
+    targets.to_vec().into()
+}
+
 // qual:allow(iosp) reason: "one walk builds the upload and the skip counts; the textured flag only chooses the mesh view"
 // qual:allow(dry, boilerplate) reason: "the upload struct is filled field by field from the entity lanes"
 fn extract_with_stats(
@@ -929,20 +1034,14 @@ fn extract_with_stats(
     // `custom_meshes` amortizes its pushes the same way.
     /// Cap on per-frame Custom soup cache entries (amortized staging).
     const SOUP_CACHE_CAP: usize = 4096;
-    /// Reserved custom-mesh upload slots per frame.
-    const CUSTOM_MESH_RESERVE: usize = 256;
     let lane_len = order.len();
-    let mut soup_cache = SoupCache::with_capacity(lane_len.min(SOUP_CACHE_CAP));
+    let mut soup_cache = SoupCache::new();
+    let mut soup_reserved = false;
     // One GPU-IK record per skeleton root: every mesh of the root shares it
     // (the pass solves once and writes every mesh's palette slot). The entry
     // is finalized after the walk, when the attached objects' slots are
-    // known; `ik_members` remembers which custom entries reference it.
-    let mut ik_roots: std::collections::HashMap<
-        Entity,
-        Option<crate::ik::Shared<crate::ik::IkEntry>>,
-    > = std::collections::HashMap::new();
-    let mut ik_members: std::collections::HashMap<Entity, Vec<usize>> =
-        std::collections::HashMap::new();
+    // known; the table remembers which custom entries reference it.
+    let mut ik_roots = IkRootTable::default();
     // Attached objects under node-bound joints (#532): the node owner map is
     // built from the published GPU-IK poses, the plans are resolved after the
     // walk (custom slots follow every sphere instance).
@@ -964,18 +1063,13 @@ fn extract_with_stats(
         }
     }
     let mut pending_attaches: Vec<PendingAttach> = Vec::new();
-    extracted
-        .custom_meshes
-        .reserve(lane_len.min(CUSTOM_MESH_RESERVE));
+    // Every renderable entity pushes at most one custom entry: reserve the
+    // walk length once instead of growing through a handful of reallocs.
+    extracted.custom_meshes.reserve(lane_len);
     // Pack before the mesh walk so each IK entry is marked once, instead of
     // scanning every mesh again after the walk.
     extracted.sample = ornis_animation::pack_sample_scene_for_extract(store);
-    let sample_offsets: std::collections::HashMap<Entity, u32> = extracted
-        .sample
-        .slices
-        .iter()
-        .map(|slice| (slice.root, slice.joint_offset))
-        .collect();
+    let sample_offsets = SampleOffsets::from_scene(&extracted.sample);
     let sampled_lanes = ik_reuse::SampledLanes::read(store);
     sampled_lanes.retain_live();
     for entity in order {
@@ -1005,31 +1099,36 @@ fn extract_with_stats(
                 entity_layer(layers_guard.as_deref(), entity),
                 &mut stats,
             );
-            let palette_fits = palette_ready(store, skin).is_some();
+            let sample_offset = sample_offsets.get(skin.skeleton);
+            let ready_skeleton = sampled_lanes.palette_ready(skin);
+            let palette_fits = ready_skeleton.is_some();
             let ik_gpu = palette_fits
                 && ik_roots
                     .entry(skin.skeleton)
-                    .or_insert_with(|| {
-                        let sampled = sample_offsets.contains_key(&skin.skeleton);
-                        if sampled
-                            && let Some(offset) = sample_offsets.get(&skin.skeleton).copied()
-                            && let Some(entry) =
-                                ik_reuse::reuse_sampled(&sampled_lanes, skin.skeleton, offset)
+                    .get_or_insert_with(|| {
+                        if let Some(offset) = sample_offset
+                            && let Some(skeleton) = ready_skeleton
+                            && let Some(entry) = ik_reuse::reuse_sampled(
+                                &sampled_lanes,
+                                skeleton,
+                                skin.skeleton,
+                                offset,
+                            )
                         {
                             return Some(entry);
                         }
-                        gpu_ik_entry(store, skin, palette_fits, sampled)
+                        gpu_ik_entry(store, skin, palette_fits, sample_offset.is_some())
                     })
                     .is_some();
             if ik_gpu
-                && let Some(offset) = sample_offsets.get(&skin.skeleton)
-                && let Some(Some(entry)) = ik_roots.get_mut(&skin.skeleton)
-                && (!entry.sample_from_gpu || entry.sample_joint_offset != *offset)
+                && let Some(offset) = sample_offset
+                && let Some(Some(entry)) = ik_roots.computed_mut(skin.skeleton)
+                && (!entry.sample_from_gpu || entry.sample_joint_offset != offset)
             {
                 let entry = crate::ik::Shared::make_mut(entry);
                 entry.sample_from_gpu = true;
-                entry.sample_joint_offset = *offset;
-                ik_reuse::stamp_sample(skin.skeleton, *offset);
+                entry.sample_joint_offset = offset;
+                ik_reuse::stamp_sample(skin.skeleton, offset);
             }
             let (skinning, joint_palette) = if ik_gpu {
                 // The palette slot is produced by the IK compute pass, so
@@ -1067,7 +1166,7 @@ fn extract_with_stats(
             // CPU-blended skin path already had the morphs applied by
             // `skel_skin_cpu` (the skin system reads the same lane), and
             // morphing those world-space rows again would double the delta.
-            let morph_targets: std::sync::Arc<[MorphTarget]> = skin.morph_targets.clone().into();
+            let morph_targets = shared_morph_targets(&skin.morph_targets);
             let morph_stage =
                 skinned_morph_stage(store, entity, &morph_targets, skinning, vertices.len());
             // A GPU-IK entry has no host palette to reproject from: its
@@ -1112,7 +1211,7 @@ fn extract_with_stats(
                 lod: CustomLod::Off,
             });
             if ik_gpu {
-                ik_members.entry(skin.skeleton).or_default().push(member);
+                ik_roots.add_member(skin.skeleton, member);
             }
             continue;
         }
@@ -1131,6 +1230,10 @@ fn extract_with_stats(
         // Materials stay in lockstep with both instance lanes because
         // every push below goes through [`deduped_material_index`].
         if let Some((positions, indices)) = mesh.as_custom() {
+            if !soup_reserved {
+                soup_cache.reserve(lane_len.min(SOUP_CACHE_CAP));
+                soup_reserved = true;
+            }
             if positions.is_empty() || indices.is_empty() {
                 stats.skipped_bad_custom += 1;
                 continue;
@@ -1408,12 +1511,7 @@ fn extract_with_stats(
         });
         extracted.instance_entities.push(entity);
     }
-    finalize_ik_entries(
-        &mut extracted,
-        &mut ik_roots,
-        &ik_members,
-        &pending_attaches,
-    );
+    finalize_ik_entries(&mut extracted, &mut ik_roots, &pending_attaches);
     end_frame(extracted, stats, geometry)
 }
 
@@ -1426,22 +1524,19 @@ fn extract_with_stats(
 /// [`IkEntry::attach_targets`](crate::ik::IkEntry::attach_targets)).
 fn finalize_ik_entries(
     extracted: &mut FrameUpload,
-    ik_roots: &mut std::collections::HashMap<Entity, Option<crate::ik::Shared<crate::ik::IkEntry>>>,
-    ik_members: &std::collections::HashMap<Entity, Vec<usize>>,
+    ik_roots: &mut IkRootTable,
     attaches: &[PendingAttach],
 ) {
     use ornis_animation::{
         IK_ATTACH_WORDS, IK_NODE_ATTACH_COUNT, IK_NODE_ATTACH_OFFSET, IK_NODE_WORDS,
     };
     let custom_base = extracted.instances.len() as u32;
-    for (root, entry) in ik_roots.iter_mut() {
-        let Some(shared) = entry else {
+    for state in ik_roots.roots.iter_mut() {
+        let root = state.root;
+        let Some(Some(shared)) = state.entry.as_mut() else {
             continue;
         };
         if shared.nodes.is_empty() && shared.attach_targets.is_empty() {
-            for &member in ik_members.get(root).map(Vec::as_slice).unwrap_or(&[]) {
-                extracted.custom_meshes[member].ik = Some(crate::ik::Shared::clone(shared));
-            }
             continue;
         }
         let entry = crate::ik::Shared::make_mut(shared);
@@ -1453,7 +1548,7 @@ fn finalize_ik_entries(
             let node_entity = entry.node_entities.get(node).copied();
             for plan in attaches
                 .iter()
-                .filter(|plan| plan.root == *root && Some(plan.node) == node_entity)
+                .filter(|plan| plan.root == root && Some(plan.node) == node_entity)
             {
                 let slot = match plan.kind {
                     AttachKind::Instance(slot) => slot,
@@ -1482,8 +1577,10 @@ fn finalize_ik_entries(
         entry.roots[crate::ik::META_ATTACH_COUNT as usize] = entry.attach_targets.len() as u32;
         entry.scratch_words =
             entry.roots[crate::ik::META_NODE_OFFSET as usize] + entry.nodes.len() as u32;
-        for &member in ik_members.get(root).map(Vec::as_slice).unwrap_or(&[]) {
-            extracted.custom_meshes[member].ik = Some(crate::ik::Shared::clone(shared));
+    }
+    for &(root_index, member) in &ik_roots.members {
+        if let Some(Some(shared)) = ik_roots.roots[root_index as usize].entry.as_ref() {
+            extracted.custom_meshes[member as usize].ik = Some(crate::ik::Shared::clone(shared));
         }
     }
 }

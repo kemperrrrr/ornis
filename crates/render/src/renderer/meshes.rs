@@ -1121,8 +1121,8 @@ impl Renderer3D {
         }
         Ok(RefreshedPose {
             palette: palette.to_vec(),
-            joints: influences.joints.clone(),
-            weights: influences.weights.clone(),
+            joints: influences.joints.to_vec(),
+            weights: influences.weights.to_vec(),
             positions: entry
                 .vertices
                 .iter()

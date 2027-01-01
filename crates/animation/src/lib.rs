@@ -2483,11 +2483,12 @@ fn advance_base_players(store: &SmartStore, dt: f32) {
         );
         // The fade pass mixes this full incoming delta with the outgoing
         // one. The component stays opt-in: a root without a record is not
-        // given one (design §8.4).
-        let delta = src.delta(*entity, player.clip, Some(cursor), player.weight.get());
-        if let Some(slot) = motion.as_deref_mut().and_then(|lane| lane.get_mut(*entity)) {
-            *slot = delta;
-        }
+        // given one (design §8.4), and only a recorded root pays for the
+        // motion lookup.
+        let Some(slot) = motion.as_deref_mut().and_then(|lane| lane.get_mut(*entity)) else {
+            continue;
+        };
+        *slot = src.delta(*entity, player.clip, Some(cursor), player.weight.get());
     }
 }
 
@@ -2610,6 +2611,16 @@ fn advance_tree_players(store: &SmartStore, dt: f32, scratch: &mut AnimScratch) 
         );
         let mut folded = RootMotionDelta::IDENTITY;
         let mut total = 0.0;
+        // Only a recorded root folds motion; a bad-skin root publishes no
+        // pose and must not let a later layer overlay invent motion.
+        let slot = if posed {
+            motion.as_deref_mut().and_then(|lane| lane.get_mut(*entity))
+        } else {
+            None
+        };
+        if !posed {
+            scratch.motion_hold.push(*entity);
+        }
         for (index, leaf) in player.leaves.iter_mut().enumerate() {
             let share = weights.get(index).copied().unwrap_or(0.0);
             let cursor = step_player(leaf, &clips, dt);
@@ -2622,21 +2633,15 @@ fn advance_tree_players(store: &SmartStore, dt: f32, scratch: &mut AnimScratch) 
                     cursor.scaled(share),
                 );
             }
-            if posed {
+            if slot.is_some() {
                 let delta = cursor.map_or(RootMotionDelta::IDENTITY, |cursor| {
                     src.delta(*entity, leaf.clip, Some(cursor), leaf.weight.get())
                 });
                 folded.fold(delta, share, &mut total);
             }
         }
-        if posed {
-            if let Some(slot) = motion.as_deref_mut().and_then(|lane| lane.get_mut(*entity)) {
-                *slot = folded;
-            }
-        } else {
-            // Bad skin publishes no pose; keep the reset identity and don't
-            // let a later layer overlay invent motion for this root.
-            scratch.motion_hold.push(*entity);
+        if let Some(slot) = slot {
+            *slot = folded;
         }
         step_machines(
             player,
@@ -3032,10 +3037,35 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
     let lut = store.read_lane::<SpineLut>();
     let retarget = store.read_cold_lane::<RetargetMap>();
     // Blend lane: per-entity writes (drive targets of §4.2); a second lane guard never nests on the same lock.
-    let mut ragdolls = store.write_lane::<RagdollBlend>();
-    let mut inertias = store.write_lane::<SkelInertia>();
+    // An empty lane has no record for any root: treat it as absent so the
+    // per-root walk skips the lookup.
+    let mut ragdolls = store
+        .write_lane::<RagdollBlend>()
+        .filter(|lane| !lane.is_empty());
+    let mut inertias = store
+        .write_lane::<SkelInertia>()
+        .filter(|lane| !lane.is_empty());
     let mut poses = store.write_lane::<JointPose>();
     let mut ik_poses = store.write_lane::<IkLocalPose>();
+    // Skip-check inputs borrowed once for the whole walk: the packed roots
+    // of this pass, the live-ragdoll ready lane and the pose-cache lanes.
+    let packed = crate::sample_frame::frame_packed(store);
+    let ready = store.read_lane::<crate::SampleGpuReady>();
+    let pose_lanes = crate::sample_pose_cache::PoseCacheLanes {
+        skeletons: &skeletons,
+        players: (!players.is_empty()).then_some(&players),
+        fades: fades.as_deref().filter(|lane| !lane.is_empty()),
+        layers: layers.as_deref().filter(|lane| !lane.is_empty()),
+        tree_players: tree_players.as_deref().filter(|lane| !lane.is_empty()),
+        trees: trees.as_deref().filter(|lane| !lane.is_empty()),
+        clips: Some(&clips),
+    };
+    let skip = GpuSkip {
+        store,
+        packed: packed.as_deref(),
+        ready: ready.as_deref(),
+        pose_lanes: &pose_lanes,
+    };
     let lanes = SampleLanes {
         clips: &clips,
         skeletons: &skeletons,
@@ -3054,13 +3084,15 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         lut: lut.as_deref(),
         retarget: retarget.as_deref(),
     };
+    let has_tree_players = lanes.tree_players.is_some_and(|lane| !lane.is_empty());
     for (entity, player) in players.entities.iter().zip(players.data.iter()) {
         if !player.playing {
             continue;
         }
-        if lanes
-            .tree_players
-            .is_some_and(|lane| lane.contains(*entity))
+        if has_tree_players
+            && lanes
+                .tree_players
+                .is_some_and(|lane| lane.contains(*entity))
         {
             continue;
         }
@@ -3070,14 +3102,13 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         let inertia = inertias
             .as_deref_mut()
             .and_then(|lane| lane.get_mut(*entity));
-        if crate::sample_pack::sample_gpu_skips_cpu_held(
-            store,
-            *entity,
-            blend.as_deref(),
-            inertia.as_deref(),
-        ) {
+        if skip.skips(*entity, blend.as_deref(), inertia.as_deref()) {
             if let Some(poses) = ik_poses.as_deref_mut() {
-                crate::sample_pose_cache::fill_gpu_sample_pose(store, *entity, poses);
+                crate::sample_pose_cache::fill_gpu_sample_pose_with(
+                    skip.pose_lanes,
+                    *entity,
+                    poses,
+                );
             }
             stats.sampled += 1;
             continue;
@@ -3100,16 +3131,42 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
     // node-write tail as player-driven ones.
     if let Some(tree_players) = lanes.tree_players {
         let (sampled, skipped) = sample_tree_roots(
-            store,
             tree_players,
             &lanes,
             poses.as_deref_mut(),
             scratch,
             ragdolls.as_deref_mut(),
             ik_poses.as_deref_mut(),
+            &skip,
         );
         stats.sampled += sampled;
         stats.skipped_bad_skin += skipped;
+    }
+}
+
+/// Skip verdict and GPU pose publication shared by the whole sample pass.
+struct GpuSkip<'a> {
+    store: &'a SmartStore,
+    packed: Option<&'a crate::sample_frame::PackedRoots>,
+    ready: Option<&'a ComponentStore<SampleGpuReady>>,
+    pose_lanes: &'a crate::sample_pose_cache::PoseCacheLanes<'a>,
+}
+
+impl GpuSkip<'_> {
+    fn skips(
+        &self,
+        root: Entity,
+        blend: Option<&RagdollBlend>,
+        inertia: Option<&SkelInertia>,
+    ) -> bool {
+        crate::sample_pack::sample_gpu_skips_cpu_packed(
+            self.store,
+            root,
+            blend,
+            inertia,
+            self.packed,
+            self.ready,
+        )
     }
 }
 
@@ -3118,13 +3175,13 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
 /// `(sampled, skipped_bad_skin)` counts for the caller's stats — the
 /// tree roots take no [`SkelInertia`](crate::SkelInertia) (§8.5).
 fn sample_tree_roots(
-    store: &SmartStore,
     tree_players: &ComponentStore<SkelTreePlayer>,
     lanes: &SampleLanes<'_>,
     mut poses: Option<&mut ComponentStore<JointPose>>,
     scratch: &mut AnimScratch,
     mut ragdolls: Option<&mut ComponentStore<RagdollBlend>>,
     mut ik_poses: Option<&mut ComponentStore<IkLocalPose>>,
+    skip: &GpuSkip<'_>,
 ) -> (u32, u32) {
     let mut sampled = 0;
     let mut skipped = 0;
@@ -3132,9 +3189,13 @@ fn sample_tree_roots(
         let blend = ragdolls
             .as_deref_mut()
             .and_then(|lane| lane.get_mut(*entity));
-        if crate::sample_pack::sample_gpu_skips_cpu_held(store, *entity, blend.as_deref(), None) {
+        if skip.skips(*entity, blend.as_deref(), None) {
             if let Some(poses) = ik_poses.as_deref_mut() {
-                crate::sample_pose_cache::fill_gpu_sample_pose(store, *entity, poses);
+                crate::sample_pose_cache::fill_gpu_sample_pose_with(
+                    skip.pose_lanes,
+                    *entity,
+                    poses,
+                );
             }
             sampled += 1;
             continue;

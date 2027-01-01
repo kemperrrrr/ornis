@@ -37,9 +37,20 @@ fn library_growth_rewrites_clip_tables() {
 
     {
         let store = engine.world_mut().store_mut().expect("store");
-        for _ in 0..3 {
+        for index in 0..3 {
             let extra = spawn_root(store, playlist);
             store.insert(extra, SampleMode::Gpu);
+            if index == 0 {
+                // Identical rest poses share one block, so grow the library
+                // with a root whose rest differs from the first root's.
+                let skel = store
+                    .read_lane::<ornis_animation::Skeleton>()
+                    .and_then(|lane| lane.get(extra).cloned())
+                    .expect("skeleton");
+                let mut rest = skel.rest.to_vec();
+                rest[1].translation = Vec3::Y;
+                store.insert(extra, skel.with_rest(rest));
+            }
         }
     }
     engine.run_frame(1.0 / 60.0);

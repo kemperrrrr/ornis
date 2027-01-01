@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=405) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass, the ragdoll hand-off and the attach motion history are the whole contract"
+// qual:allow(srp, file_length=448) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass, the ragdoll hand-off and the attach motion history are the whole contract"
 //! GPU IK → FK → joint palette on the render path (issue #381).
 //!
 //! The CPU reference is [`ornis_animation`]'s `apply_ik_stack` →
@@ -47,8 +47,8 @@ pub use attach::{
     publish_attach_models, publish_attach_palettes,
 };
 pub use crowd::IkCrowd;
-pub use entry::IkEntry;
 use entry::stage_roots;
+pub use entry::{IkEntry, SkeletonKey};
 pub use history::HistoryAlignment;
 pub use history::{
     HISTORY_MODELS_BINDING, HISTORY_SLOT_NONE, HISTORY_SOURCE_BINDING, HISTORY_SOURCE_COUNT,
@@ -265,7 +265,7 @@ impl IkBufferCache {
             sample_from_gpu: entry.sample_from_gpu,
             sample_joint_offset: entry.sample_joint_offset,
             root_count: entry.root_count,
-            palette_slots: slots.to_vec(),
+            palette_slots: PaletteSlots::from_slice(slots),
             ragdoll_words: entry.ragdoll.len() as u64,
             ragdoll_pose: entry.ragdoll_pose.clone(),
             history,
@@ -353,7 +353,7 @@ pub struct IkDraw {
     /// Root records to dispatch.
     pub root_count: u32,
     /// Palette slots the solve writes, in slot order.
-    pub palette_slots: Vec<u32>,
+    pub palette_slots: PaletteSlots,
     /// Ragdoll pose words staged in the side-data buffer
     /// (`IkEntry::ragdoll.len()`): the region [`Self::record_ragdoll_pose`]
     /// can fill from the device.
@@ -386,6 +386,71 @@ impl IkDraw {
     /// ([`Self::record_ragdoll_pose`]) address the region here.
     pub fn ragdoll_offset(&self) -> u64 {
         self.palette_slots.len() as u64 * WORD_BYTES
+    }
+}
+
+/// Palette slots a solve writes, in slot order.
+///
+/// A root usually owns one or two palette slots; those live inline so
+/// staging a crowd does not allocate a vector per root. Larger groups spill
+/// to a heap slice. Derefs to the slot slice.
+#[derive(Clone, Debug, Default)]
+pub struct PaletteSlots {
+    inline: [u32; INLINE_PALETTE_SLOTS],
+    len: usize,
+    spilled: Vec<u32>,
+}
+
+/// Palette slots kept inline before spilling to the heap.
+const INLINE_PALETTE_SLOTS: usize = 2;
+
+impl PaletteSlots {
+    /// Slots of one staged group, in slot order.
+    pub fn from_slice(slots: &[u32]) -> Self {
+        if slots.len() <= INLINE_PALETTE_SLOTS {
+            let mut inline = [0u32; INLINE_PALETTE_SLOTS];
+            inline[..slots.len()].copy_from_slice(slots);
+            Self {
+                inline,
+                len: slots.len(),
+                spilled: Vec::new(),
+            }
+        } else {
+            Self {
+                inline: [0u32; INLINE_PALETTE_SLOTS],
+                len: slots.len(),
+                spilled: slots.to_vec(),
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for PaletteSlots {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        if self.spilled.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spilled
+        }
+    }
+}
+
+impl PartialEq for PaletteSlots {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for PaletteSlots {}
+
+impl<'a> IntoIterator for &'a PaletteSlots {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 

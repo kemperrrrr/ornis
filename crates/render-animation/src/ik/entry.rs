@@ -66,6 +66,37 @@ pub struct IkEntry {
     pub sample_from_gpu: bool,
     /// Joint offset of this root inside the sample locals buffer.
     pub sample_joint_offset: u32,
+    /// Allocation identity of the skeleton [`Self::skeleton`] was packed
+    /// from: a matching key skips re-comparing the packed skeleton words.
+    pub skeleton_key: SkeletonKey,
+}
+
+/// Allocation identity of the [`Skeleton`](ornis_animation::Skeleton) an
+/// [`IkEntry`] was packed from.
+///
+/// Two keys are equal when the skeleton's parent, inverse-bind and rest
+/// buffers are the same allocations with the same joint count; the packed
+/// skeleton words are then unchanged. A different allocation falls back to
+/// comparing the packed words, so a rebuilt skeleton with equal words still
+/// matches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SkeletonKey {
+    parents: usize,
+    inverse_bind: usize,
+    rest: usize,
+    joints: usize,
+}
+
+impl SkeletonKey {
+    /// Key of `skeleton`.
+    pub fn of(skeleton: &ornis_animation::Skeleton) -> Self {
+        Self {
+            parents: skeleton.parents.as_ptr() as usize,
+            inverse_bind: skeleton.inverse_bind.as_ptr() as usize,
+            rest: skeleton.rest.as_ptr() as usize,
+            joints: skeleton.parents.len(),
+        }
+    }
 }
 
 impl IkEntry {
@@ -155,6 +186,7 @@ impl Default for IkEntry {
             root: ornis_core::Entity::new(0),
             sample_from_gpu: false,
             sample_joint_offset: 0,
+            skeleton_key: SkeletonKey::default(),
         }
     }
 }

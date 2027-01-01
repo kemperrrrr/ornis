@@ -9,6 +9,15 @@ use ornis_animation::SampleGpuReady;
 use ornis_animation::SampleScene;
 #[cfg(not(target_arch = "wasm32"))]
 use ornis_core::{Entity, SmartStore};
+#[cfg(not(target_arch = "wasm32"))]
+use std::cell::RefCell;
+use std::sync::Arc;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    // Live sample slices by entity slot: `(generation, joint_offset, joints)`.
+    static LIVE_SLICES: RefCell<Vec<Option<(u32, u32, u32)>>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Device `anim_rotations` of one admitted root, published after the sample
 /// buffers are staged. The GPU ABA chain copies these quaternions into its
@@ -30,51 +39,78 @@ pub struct SampleAnimSource {
 /// [`crate::ik::RagdollPoseSource`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn publish_sample_anim(store: &SmartStore, buffers: Option<&SampleBuffers>) {
-    let live: Vec<Entity> = buffers
-        .map(|buffers| buffers.slices.iter().map(|slice| slice.root).collect())
-        .unwrap_or_default();
-    if let Some(mut sources) = store.write_lane::<SampleAnimSource>() {
-        let stale: Vec<Entity> = sources
-            .entities
+    let slices = buffers
+        .map(|buffers| buffers.slices.as_ref())
+        .unwrap_or(&[]);
+    LIVE_SLICES.with(|live| {
+        let mut live = live.borrow_mut();
+        live.clear();
+        let max = slices
             .iter()
-            .copied()
-            .filter(|root| !live.contains(root))
-            .collect();
-        for root in stale {
-            sources.remove(root);
+            .map(|slice| slice.root.entity_id().index())
+            .max();
+        if let Some(max) = max {
+            live.resize(max.saturating_add(1), None);
         }
-    }
-    if let Some(mut ready) = store.write_lane::<SampleGpuReady>() {
-        let stale: Vec<Entity> = ready
-            .entities
-            .iter()
-            .copied()
-            .filter(|root| !live.contains(root))
-            .collect();
-        for root in stale {
-            ready.remove(root);
+        for slice in slices {
+            if let Some(slot) = live.get_mut(slice.root.entity_id().index()) {
+                *slot = Some((slice.root.generation(), slice.joint_offset, slice.joints));
+            }
         }
-    }
-    let Some(buffers) = buffers else {
-        return;
-    };
-    let Some(mut sources) = store.write_lane::<SampleAnimSource>() else {
-        return;
-    };
-    let Some(mut ready) = store.write_lane::<SampleGpuReady>() else {
-        return;
-    };
-    for slice in &buffers.slices {
-        sources.insert(
-            slice.root,
-            SampleAnimSource {
-                source: buffers.anim.clone(),
-                joint_offset: slice.joint_offset,
-                joints: slice.joints,
-            },
-        );
-        ready.insert(slice.root, SampleGpuReady);
-    }
+        let is_live = |root: Entity| {
+            live.get(root.entity_id().index())
+                .and_then(|slot| *slot)
+                .is_some_and(|(generation, _, _)| generation == root.generation())
+        };
+        if let Some(mut sources) = store.write_lane::<SampleAnimSource>() {
+            let stale: Vec<Entity> = sources
+                .entities
+                .iter()
+                .copied()
+                .filter(|root| !is_live(*root))
+                .collect();
+            for root in stale {
+                sources.remove(root);
+            }
+            if let Some(buffers) = buffers {
+                for slice in buffers.slices.iter() {
+                    let unchanged = sources.get(slice.root).is_some_and(|source| {
+                        source.source == buffers.anim
+                            && source.joint_offset == slice.joint_offset
+                            && source.joints == slice.joints
+                    });
+                    if !unchanged {
+                        sources.insert(
+                            slice.root,
+                            SampleAnimSource {
+                                source: buffers.anim.clone(),
+                                joint_offset: slice.joint_offset,
+                                joints: slice.joints,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(mut ready) = store.write_lane::<SampleGpuReady>() {
+            let stale: Vec<Entity> = ready
+                .entities
+                .iter()
+                .copied()
+                .filter(|root| !is_live(*root))
+                .collect();
+            for root in stale {
+                ready.remove(root);
+            }
+            if let Some(buffers) = buffers {
+                for slice in buffers.slices.iter() {
+                    if !ready.contains(slice.root) {
+                        ready.insert(slice.root, SampleGpuReady);
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Entry point of the translated sample kernel (`ornis-gpu-sample`).
@@ -114,7 +150,7 @@ pub struct SampleBuffers {
     /// Root count (dispatch size).
     pub root_count: u32,
     /// Per-root output slices, in dispatch order.
-    pub slices: Vec<ornis_animation::SampleRootSlice>,
+    pub slices: Arc<[ornis_animation::SampleRootSlice]>,
 }
 
 /// The sample compute pass: pipeline plus bind-group layout.
@@ -204,32 +240,40 @@ impl SampleCompute {
         if buffers.root_count == 0 {
             return;
         }
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("clip sample pre-pass bind"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: BIND_ROOTS,
-                    resource: buffers.roots.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: BIND_LIBRARY,
-                    resource: buffers.library.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: BIND_SCRATCH,
-                    resource: buffers.scratch.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: BIND_LOCALS,
-                    resource: buffers.locals.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: BIND_ANIM,
-                    resource: buffers.anim.as_entire_binding(),
-                },
-            ],
-        });
+        let bind = {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::sample_upload::bind_group_cached(&mut cache, buffers, || {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("clip sample pre-pass bind"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: BIND_ROOTS,
+                            resource: buffers.roots.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: BIND_LIBRARY,
+                            resource: buffers.library.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: BIND_SCRATCH,
+                            resource: buffers.scratch.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: BIND_LOCALS,
+                            resource: buffers.locals.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: BIND_ANIM,
+                            resource: buffers.anim.as_entire_binding(),
+                        },
+                    ],
+                })
+            })
+        };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("clip sample pre-pass"),
             timestamp_writes: None,

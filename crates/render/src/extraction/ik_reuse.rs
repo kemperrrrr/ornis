@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=326) reason: "one crowd-root reuse seam: the sampled lanes, the per-root entry cache and the static refresh share one entry contract"
 //! Reuses a crowd root's static IK blocks across frames.
 //!
 //! A root with no effectors, no node records and no ragdoll keeps the same
@@ -5,18 +6,54 @@
 //! matrix only when they changed, and hands out the same shared entry.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 
 use ornis_animation::{
-    IK_JOINT_NONE, IK_SKELETON_JOINT_WORDS, IkLocalPose, IkStack, Skeleton, pack_ik_joint_locals,
-    root_model_matrix,
+    IK_JOINT_NONE, IK_SKELETON_JOINT_WORDS, IkLocalPose, IkStack, JointPose, Skeleton, SkinnedMesh,
+    pack_ik_joint_locals, root_model_matrix,
 };
 use ornis_assets::scene::TransformDesc;
 use ornis_core::{Entity, GlobalTransform, SmartStore};
 
+/// Dense per-root IK entry cache indexed by skeleton root slot.
+#[derive(Default)]
+struct ReuseCache {
+    slots: Vec<Option<(Entity, crate::ik::Shared<crate::ik::IkEntry>)>>,
+    live: usize,
+}
+
+impl ReuseCache {
+    fn get_mut(&mut self, root: Entity) -> Option<&mut crate::ik::Shared<crate::ik::IkEntry>> {
+        self.slots
+            .get_mut(root.entity_id().index())?
+            .as_mut()
+            .filter(|(owner, _)| *owner == root)
+            .map(|(_, shared)| shared)
+    }
+
+    fn insert(&mut self, root: Entity, entry: crate::ik::Shared<crate::ik::IkEntry>) {
+        let id = root.entity_id().index();
+        if self.slots.len() <= id {
+            self.slots.resize_with(id + 1, || None);
+        }
+        if self.slots[id].is_none() {
+            self.live += 1;
+        }
+        self.slots[id] = Some((root, entry));
+    }
+
+    fn remove(&mut self, root: Entity) {
+        let id = root.entity_id().index();
+        if let Some(slot) = self.slots.get_mut(id)
+            && slot.as_ref().is_some_and(|(owner, _)| *owner == root)
+        {
+            *slot = None;
+            self.live -= 1;
+        }
+    }
+}
+
 thread_local! {
-    static CACHE: RefCell<HashMap<Entity, crate::ik::Shared<crate::ik::IkEntry>>> =
-        RefCell::new(HashMap::new());
+    static CACHE: RefCell<ReuseCache> = RefCell::new(ReuseCache::default());
     static SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     static PRUNE_TICK: Cell<u32> = const { Cell::new(0) };
 }
@@ -27,6 +64,7 @@ const PRUNE_EVERY: u32 = 64;
 /// Lane guards reused while sampled crowd roots are restaged.
 pub(super) struct SampledLanes<'a> {
     skeletons: Option<std::sync::RwLockReadGuard<'a, ornis_core::ComponentStore<Skeleton>>>,
+    joint_poses: Option<std::sync::RwLockReadGuard<'a, ornis_core::ComponentStore<JointPose>>>,
     stacks: Option<std::sync::RwLockReadGuard<'a, ornis_core::ComponentStore<IkStack>>>,
     poses: Option<std::sync::RwLockReadGuard<'a, ornis_core::ComponentStore<IkLocalPose>>>,
     ragdolls: Option<
@@ -43,18 +81,62 @@ pub(super) struct SampledLanes<'a> {
 }
 
 impl<'a> SampledLanes<'a> {
-    /// Reads the lanes a sampled-root reuse checks.
+    /// Reads the lanes a sampled-root reuse checks. Empty lanes are dropped:
+    /// they hold no record for any root, so every lookup against them is a
+    /// guaranteed miss.
     pub(super) fn read(store: &'a SmartStore) -> Self {
         Self {
-            skeletons: store.read_lane::<Skeleton>(),
-            stacks: store.read_lane::<IkStack>(),
-            poses: store.read_lane::<IkLocalPose>(),
-            ragdolls: store.read_lane::<ornis_animation::RagdollBlend>(),
-            limits: store.read_lane::<ornis_animation::JointLimits>(),
-            curves: store.read_lane::<ornis_animation::SpineCurves>(),
-            globals: store.read_lane::<GlobalTransform>(),
-            transforms: store.read_lane::<TransformDesc>(),
+            skeletons: store
+                .read_lane::<Skeleton>()
+                .filter(|lane| !lane.is_empty()),
+            joint_poses: store
+                .read_lane::<JointPose>()
+                .filter(|lane| !lane.is_empty()),
+            stacks: store.read_lane::<IkStack>().filter(|lane| !lane.is_empty()),
+            poses: store
+                .read_lane::<IkLocalPose>()
+                .filter(|lane| !lane.is_empty()),
+            ragdolls: store
+                .read_lane::<ornis_animation::RagdollBlend>()
+                .filter(|lane| !lane.is_empty()),
+            limits: store
+                .read_lane::<ornis_animation::JointLimits>()
+                .filter(|lane| !lane.is_empty()),
+            curves: store
+                .read_lane::<ornis_animation::SpineCurves>()
+                .filter(|lane| !lane.is_empty()),
+            globals: store
+                .read_lane::<GlobalTransform>()
+                .filter(|lane| !lane.is_empty()),
+            transforms: store
+                .read_lane::<TransformDesc>()
+                .filter(|lane| !lane.is_empty()),
         }
+    }
+
+    /// Whether `mesh`'s skeleton lanes are ready for a GPU palette at all:
+    /// skeleton present and valid, pose fresh, every joint index inside it.
+    /// Returns the validated skeleton so the caller does not look it up
+    /// again.
+    ///
+    /// Same verdict as [`super::skinning::palette_ready`] without re-locking
+    /// the lanes the extraction walk already holds.
+    pub(super) fn palette_ready(&self, mesh: &SkinnedMesh) -> Option<&Skeleton> {
+        let skeleton = self.skeletons.as_ref()?.get(mesh.skeleton)?;
+        let count = skeleton.validate().ok()?;
+        let pose = self.joint_poses.as_ref()?.get(mesh.skeleton)?;
+        if pose.matrices.len() != count {
+            return None;
+        }
+        if mesh
+            .joints
+            .iter()
+            .flatten()
+            .any(|index| (*index as usize) >= count)
+        {
+            return None;
+        }
+        Some(skeleton)
     }
 
     /// Drops cached entries whose skeleton root no longer exists.
@@ -68,15 +150,26 @@ impl<'a> SampledLanes<'a> {
             tick.set(next);
             next % PRUNE_EVERY == 0
         });
-        if !due && CACHE.with(|cache| cache.borrow().len()) <= live {
+        if !due && CACHE.with(|cache| cache.borrow().live) <= live {
             return;
         }
         CACHE.with(|cache| {
-            cache.borrow_mut().retain(|root, _| {
-                self.skeletons
-                    .as_ref()
-                    .is_some_and(|lane| lane.get(*root).is_some())
-            });
+            let mut cache = cache.borrow_mut();
+            let mut alive = 0;
+            for slot in cache.slots.iter_mut() {
+                if let Some((root, _)) = slot {
+                    if self
+                        .skeletons
+                        .as_ref()
+                        .is_some_and(|lane| lane.get(*root).is_some())
+                    {
+                        alive += 1;
+                    } else {
+                        *slot = None;
+                    }
+                }
+            }
+            cache.live = alive;
         });
     }
 }
@@ -87,10 +180,10 @@ impl<'a> SampledLanes<'a> {
 /// frame's local words and only the sample offset is written.
 pub(super) fn reuse_sampled(
     lanes: &SampledLanes<'_>,
+    skeleton: &Skeleton,
     root: Entity,
     joint_offset: u32,
 ) -> Option<crate::ik::Shared<crate::ik::IkEntry>> {
-    let skeleton = lanes.skeletons.as_ref()?.get(root)?;
     let empty = IkStack {
         effectors: Vec::new(),
         base: None,
@@ -125,7 +218,7 @@ pub(super) fn reuse_sampled(
     }
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let shared = cache.get_mut(&root)?;
+        let shared = cache.get_mut(root)?;
         {
             let entry = crate::ik::Shared::make_mut(shared);
             if !skeleton_matches(entry, skeleton)
@@ -153,7 +246,7 @@ pub(super) fn stamp_sample(root: Entity, joint_offset: u32) {
 fn stamp_cached(root: Entity, joint_offset: u32) {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let Some(shared) = cache.get_mut(&root) else {
+        let Some(shared) = cache.get_mut(root) else {
             return;
         };
         let entry = crate::ik::Shared::make_mut(shared);
@@ -180,7 +273,7 @@ pub(super) fn reuse_static(
     }
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let shared = cache.get_mut(&root)?;
+        let shared = cache.get_mut(root)?;
         {
             let entry = crate::ik::Shared::make_mut(shared);
             if !skeleton_matches(entry, skeleton)
@@ -206,7 +299,7 @@ pub(super) fn reuse_static(
 pub(super) fn remember(root: Entity, entry: &crate::ik::Shared<crate::ik::IkEntry>) {
     if !entry.effectors.is_empty() || !entry.nodes.is_empty() || !entry.ragdoll.is_empty() {
         CACHE.with(|cache| {
-            cache.borrow_mut().remove(&root);
+            cache.borrow_mut().remove(root);
         });
         return;
     }
@@ -217,16 +310,20 @@ pub(super) fn remember(root: Entity, entry: &crate::ik::Shared<crate::ik::IkEntr
     });
 }
 
-fn skeleton_matches(entry: &crate::ik::IkEntry, skeleton: &Skeleton) -> bool {
+fn skeleton_matches(entry: &mut crate::ik::IkEntry, skeleton: &Skeleton) -> bool {
     let joints = skeleton.joint_count();
     let stride = IK_SKELETON_JOINT_WORDS as usize;
-    if entry.skeleton.len() != joints.saturating_mul(stride)
-        || skeleton.parents.len() != joints
-        || skeleton.inverse_bind.len() != joints
-    {
+    if entry.skeleton.len() != joints.saturating_mul(stride) {
         return false;
     }
-    skeleton
+    let key = crate::ik::SkeletonKey::of(skeleton);
+    if entry.skeleton_key == key {
+        return true;
+    }
+    if skeleton.parents.len() != joints || skeleton.inverse_bind.len() != joints {
+        return false;
+    }
+    let matches = skeleton
         .parents
         .iter()
         .zip(skeleton.inverse_bind.iter())
@@ -242,7 +339,11 @@ fn skeleton_matches(entry: &crate::ik::IkEntry, skeleton: &Skeleton) -> bool {
                 .iter()
                 .zip(columns)
                 .all(|(word, value)| *word == value.to_bits())
-        })
+        });
+    if matches {
+        entry.skeleton_key = key;
+    }
+    matches
 }
 
 fn refresh_locals(entry: &mut crate::ik::IkEntry, pose: &IkLocalPose) {

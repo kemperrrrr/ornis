@@ -1,7 +1,12 @@
 //! Reused GPU buffers for the clip sample pass.
 //!
-//! The five storage buffers grow when a frame needs more words. Clip
-//! tables are rewritten only when they differ from the previous upload.
+//! The five storage buffers grow when a frame needs more words. Root records
+//! carry this frame's playback cursors, so the roots buffer is written whole
+//! once per frame; the library is written only when its table allocation
+//! changed, which keeps the clip tables and rest poses on the GPU across
+//! cursor-only frames.
+
+use std::sync::Arc;
 
 /// Reused sample buffers. Grown when a frame needs more words, never
 /// recreated just because another frame arrived.
@@ -12,8 +17,41 @@ pub(crate) struct SampleUploadCache {
     scratch: Option<(wgpu::Buffer, u32)>,
     locals: Option<(wgpu::Buffer, u32)>,
     anim: Option<(wgpu::Buffer, u32)>,
-    /// Clip-table words last written into `library`, excluding the header.
-    clips: Vec<u32>,
+    /// Library table last written into `library`. The scene shares the same
+    /// handle across cursor-only frames, so a pointer match means the GPU
+    /// already holds these tables.
+    library_written: Option<Arc<[u32]>>,
+    /// Cached bind group keyed by the five buffer handles.
+    bind: Option<(SampleBindKey, wgpu::BindGroup)>,
+}
+
+/// Buffer handles a cached sample bind group was created for.
+struct SampleBindKey {
+    roots: wgpu::Buffer,
+    library: wgpu::Buffer,
+    scratch: wgpu::Buffer,
+    locals: wgpu::Buffer,
+    anim: wgpu::Buffer,
+}
+
+impl SampleBindKey {
+    fn new(buffers: &crate::sample::SampleBuffers) -> Self {
+        Self {
+            roots: buffers.roots.clone(),
+            library: buffers.library.clone(),
+            scratch: buffers.scratch.clone(),
+            locals: buffers.locals.clone(),
+            anim: buffers.anim.clone(),
+        }
+    }
+
+    fn matches(&self, buffers: &crate::sample::SampleBuffers) -> bool {
+        self.roots == buffers.roots
+            && self.library == buffers.library
+            && self.scratch == buffers.scratch
+            && self.locals == buffers.locals
+            && self.anim == buffers.anim
+    }
 }
 
 /// Uploads `scene` into reused buffers.
@@ -26,14 +64,7 @@ pub(crate) fn upload_cached(
     if scene.roots.is_empty() {
         return None;
     }
-    let roots = reuse_words(
-        device,
-        queue,
-        "sample roots",
-        &scene.roots,
-        false,
-        &mut cache.roots,
-    );
+    let roots = upload_roots(device, queue, scene, cache);
     let library = reuse_library(device, queue, scene, cache);
     let scratch = reuse_empty(
         device,
@@ -60,23 +91,38 @@ pub(crate) fn upload_cached(
         locals,
         anim,
         root_count: (scene.roots.len() as u32) / ornis_animation::SAMPLE_ROOT_WORDS,
-        slices: scene.slices.clone(),
+        slices: Arc::clone(&scene.slices),
     })
 }
 
-fn reuse_words(
+/// Returns the cached bind group for `buffers`, creating it on a new buffer set.
+pub(crate) fn bind_group_cached(
+    cache: &mut SampleUploadCache,
+    buffers: &crate::sample::SampleBuffers,
+    create: impl FnOnce() -> wgpu::BindGroup,
+) -> wgpu::BindGroup {
+    if let Some((key, bind)) = cache.bind.as_ref()
+        && key.matches(buffers)
+    {
+        return bind.clone();
+    }
+    let bind = create();
+    cache.bind = Some((SampleBindKey::new(buffers), bind.clone()));
+    bind
+}
+
+/// Writes the root records of this frame: their playback cursors change on
+/// every playing frame, so the whole block is one write instead of a scan
+/// for changed words across every record.
+fn upload_roots(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    label: &str,
-    words: &[u32],
-    readback: bool,
-    slot: &mut Option<(wgpu::Buffer, u32)>,
+    scene: &ornis_animation::SampleScene,
+    cache: &mut SampleUploadCache,
 ) -> wgpu::Buffer {
-    let need = words.len().max(1) as u32;
-    let buffer = cached_buffer(device, label, need, readback, slot);
-    if !words.is_empty() {
-        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(words));
-    }
+    let need = scene.roots.len().max(1) as u32;
+    let buffer = cached_buffer(device, "sample roots", need, false, &mut cache.roots);
+    queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&scene.roots));
     buffer
 }
 
@@ -106,8 +152,7 @@ fn cached_buffer(
     buffer
 }
 
-/// Writes the flattened library, skipping the clip tables when they match
-/// the previous upload.
+/// Writes the flattened library when this frame carries new tables.
 fn reuse_library(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -115,37 +160,23 @@ fn reuse_library(
     cache: &mut SampleUploadCache,
 ) -> wgpu::Buffer {
     let need = scene.library.len().max(1) as u32;
-    // A grown buffer is empty. Clip tables must be rewritten even when the
+    // A grown buffer is empty. Every table must be rewritten even when the
     // clip set itself did not change, or every root samples a zero pose.
     let grew = cache
         .library
         .as_ref()
         .is_none_or(|(_, capacity)| *capacity < need);
     let buffer = cached_buffer(device, "sample library", need, false, &mut cache.library);
-    let header = ornis_animation::SAMPLE_LIB_HEADER_WORDS as usize;
-    let clip_end = (scene.clip_words as usize).min(scene.library.len());
-    let clips = if clip_end > header {
-        &scene.library[header..clip_end]
-    } else {
-        &[]
-    };
-    if grew || cache.clips != clips {
+    let current = !grew
+        && cache
+            .library_written
+            .as_ref()
+            .is_some_and(|written| Arc::ptr_eq(written, &scene.library));
+    if !current {
         if !scene.library.is_empty() {
             queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&scene.library));
         }
-        cache.clips = clips.to_vec();
-        return buffer;
-    }
-    if scene.library.len() >= header {
-        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&scene.library[..header]));
-    }
-    if clip_end < scene.library.len() {
-        let tail = &scene.library[clip_end..];
-        queue.write_buffer(
-            &buffer,
-            u64::from(scene.clip_words) * WORD_BYTES,
-            bytemuck::cast_slice(tail),
-        );
+        cache.library_written = Some(Arc::clone(&scene.library));
     }
     buffer
 }

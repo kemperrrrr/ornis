@@ -25,8 +25,10 @@ pub(super) struct CrowdState {
     /// Capacities of the previous pack, reused so a steady crowd does not
     /// grow its word blocks every frame.
     pack_capacity: PackedCapacity,
-    /// Last frame's skeleton, effector and side words. A steady crowd keeps
-    /// them instead of concatenating the same blocks again.
+    /// Last frame's root, skeleton, effector, side and scratch words. A
+    /// steady crowd keeps them instead of concatenating the same blocks
+    /// again; the upload writes only the blocks that changed.
+    prev_roots: Vec<u32>,
     prev_skeleton: Vec<u32>,
     prev_effectors: Vec<u32>,
     prev_side: Vec<u32>,
@@ -117,15 +119,13 @@ impl IkBufferCache {
     /// and [`Self::upload_crowd`] writes the shared buffers once.
     pub fn begin_frame(&mut self) {
         self.crowd.defer = true;
-        self.crowd.pack = Packed::with_capacity(self.crowd.pack_capacity);
-        self.crowd.pack.reuse_static(
-            std::mem::take(&mut self.crowd.prev_skeleton),
-            std::mem::take(&mut self.crowd.prev_effectors),
-            std::mem::take(&mut self.crowd.prev_side),
-        );
-        self.crowd
-            .pack
-            .reuse_scratch(std::mem::take(&mut self.crowd.prev_scratch));
+        let capacity = self.crowd.pack_capacity;
+        let roots = std::mem::take(&mut self.crowd.prev_roots);
+        let skeleton = std::mem::take(&mut self.crowd.prev_skeleton);
+        let effectors = std::mem::take(&mut self.crowd.prev_effectors);
+        let side = std::mem::take(&mut self.crowd.prev_side);
+        let scratch = std::mem::take(&mut self.crowd.prev_scratch);
+        self.crowd.pack = Packed::resuming(capacity, roots, skeleton, effectors, side, scratch);
         self.crowd.live = None;
     }
 
@@ -140,6 +140,7 @@ impl IkBufferCache {
         self.crowd.pack_capacity = packed.capacity();
         let packed = packed.finish();
         let crowd = self.crowd.buffers.upload(device, queue, &packed);
+        self.crowd.prev_roots = packed.roots;
         self.crowd.prev_skeleton = packed.skeleton;
         self.crowd.prev_effectors = packed.effectors;
         self.crowd.prev_side = packed.side;

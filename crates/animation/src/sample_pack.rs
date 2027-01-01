@@ -4,6 +4,8 @@
 //! This module walks admitted roots and builds that block; a root that
 //! cannot pack stays off the GPU scene and the CPU sampler keeps it.
 
+use std::sync::Arc;
+
 use ornis_core::{Entity, SmartStore};
 
 use crate::sample_gpu::{SampleGpuRequest, SampleMode, ragdoll_gpu, ragdoll_live};
@@ -24,12 +26,17 @@ pub struct SampleRootSlice {
 }
 
 /// Packed GPU-sample scene of one frame.
+///
+/// The three word tables are shared handles: a cursor-only frame reuses the
+/// cached scene and only rewrites the playback cursor words in place, so
+/// handing the scene to the sample pass and to extraction is a handle bump
+/// instead of a copy of every root record.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SampleScene {
     /// Root playback records.
-    pub roots: Vec<u32>,
+    pub roots: Arc<[u32]>,
     /// Flattened library plus playback tables.
-    pub library: Vec<u32>,
+    pub library: Arc<[u32]>,
     /// Scratch words (`joints · 12` per scratch slot).
     pub scratch_words: u32,
     /// Locals output words.
@@ -37,7 +44,7 @@ pub struct SampleScene {
     /// `anim_rotations` output words (`joints · 4`).
     pub anim_words: u32,
     /// Per-root output slices, in dispatch order.
-    pub slices: Vec<SampleRootSlice>,
+    pub slices: Arc<[SampleRootSlice]>,
     /// Words of [`Self::library`] that are the clip tables, including the
     /// header. The playback tail after this prefix changes every frame;
     /// the clip tables change only when a clip changes.
@@ -87,6 +94,34 @@ pub(crate) fn sample_gpu_skips_cpu_held(
     store
         .read_lane::<crate::SampleGpuReady>()
         .is_some_and(|lane| lane.contains(root))
+}
+
+/// Same skip verdict as [`sample_gpu_skips_cpu_held`] with the packed-root
+/// lookup and the ready lane already borrowed by the caller.
+pub(crate) fn sample_gpu_skips_cpu_packed(
+    store: &SmartStore,
+    root: Entity,
+    blend: Option<&RagdollBlend>,
+    inertia: Option<&SkelInertia>,
+    packed: Option<&crate::sample_frame::PackedRoots>,
+    ready: Option<&ornis_core::ComponentStore<crate::SampleGpuReady>>,
+) -> bool {
+    let packs = match packed {
+        Some(packed) => packed.contains(root),
+        None => crate::sample_scene::sample_root_packs_held(store, root, blend, inertia),
+    };
+    if !packs {
+        return false;
+    }
+    if !ragdoll_live(blend) {
+        return true;
+    }
+    match ready {
+        Some(lane) => lane.contains(root),
+        None => store
+            .read_lane::<crate::SampleGpuReady>()
+            .is_some_and(|lane| lane.contains(root)),
+    }
 }
 
 /// Whether `root` asked for GPU sample and admission accepts it.

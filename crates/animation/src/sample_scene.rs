@@ -40,12 +40,14 @@ pub fn pack_sample_scene_for_extract(store: &SmartStore) -> SampleScene {
 
 // qual:allow(iosp) reason: "a cursor-only frame reuses the cached library, otherwise the scene is packed and remembered"
 pub(crate) fn pack_sample_scene_uncached(store: &SmartStore) -> SampleScene {
-    if let Some(scene) = crate::sample_scene_cache::reuse(store) {
-        return scene;
+    match crate::sample_scene_cache::reuse(store) {
+        crate::sample_scene_cache::Reused::Scene(scene) => scene,
+        crate::sample_scene_cache::Reused::Miss(keys) => {
+            let scene = PackSink::pack_sample_scene_fresh(store);
+            crate::sample_scene_cache::remember(store, keys, &scene);
+            scene
+        }
     }
-    let scene = PackSink::pack_sample_scene_fresh(store);
-    crate::sample_scene_cache::remember(store, &scene);
-    scene
 }
 
 impl PackSink<'_> {
@@ -60,6 +62,7 @@ impl PackSink<'_> {
         let mut library = SampleClipLibrary::default();
         let mut clip_index: HashMap<Entity, u32> = HashMap::new();
         let mut playback = SamplePlayback::default();
+        let mut slices: Vec<SampleRootSlice> = Vec::new();
         let mut joint_cursor = 0u32;
         let mut scratch_cursor = 0u32;
         let blends = store.read_lane::<crate::RagdollBlend>();
@@ -85,7 +88,7 @@ impl PackSink<'_> {
             let Some(slots) = packed else {
                 continue;
             };
-            scene.slices.push(SampleRootSlice {
+            slices.push(SampleRootSlice {
                 root,
                 joint_offset: joint_cursor,
                 joints,
@@ -93,19 +96,79 @@ impl PackSink<'_> {
             joint_cursor += joints;
             scratch_cursor += slots * joints;
         }
-        scene.library = flatten_sample_library(&library, &playback);
-        scene.clip_words = scene
-            .library
+        dedupe_rest(&mut playback);
+        let library = flatten_sample_library(&library, &playback);
+        scene.clip_words = library
             .get(crate::SAMPLE_LIB_REST_BASE)
             .copied()
             .unwrap_or(0);
-        scene.roots = playback.roots;
+        scene.library = library.into();
+        scene.roots = playback.roots.into();
+        scene.slices = slices.into();
         scene.scratch_words = scratch_cursor * SAMPLE_JOINT_WORDS;
         scene.locals_words = joint_cursor * SAMPLE_JOINT_WORDS;
         scene.anim_words = joint_cursor * SAMPLE_ANIM_WORDS;
         let _ = SAMPLE_ROOT_WORDS;
         scene
     }
+}
+
+/// Shares one rest block between roots whose rest poses are identical.
+///
+/// Every packed root appends its rest table to `playback.rest`, so a crowd
+/// built from copies of one skeleton would upload the same table once per
+/// root. Root records address the rest table by joint offset, so equal
+/// blocks can share the first copy. The comparison is exact words, not a
+/// pointer: two separately allocated skeletons with equal rest words share
+/// one block, and changed rest words never share.
+fn dedupe_rest(playback: &mut SamplePlayback) {
+    let stride = SAMPLE_JOINT_WORDS as usize;
+    let root_words = SAMPLE_ROOT_WORDS as usize;
+    let roots = &mut playback.roots;
+    let rest = &playback.rest;
+    let mut unique: Vec<u32> = Vec::new();
+    let mut seen: HashMap<u64, Vec<u32>> = HashMap::new();
+    for record in roots.chunks_exact_mut(root_words) {
+        let joints = record[0] as usize;
+        let old = record[1] as usize;
+        let start = old * stride;
+        let len = joints * stride;
+        let Some(words) = rest.get(start..start + len) else {
+            continue;
+        };
+        let hash = rest_hash(words);
+        let candidate = seen.get(&hash).and_then(|offsets| {
+            offsets.iter().copied().find(|&offset| {
+                let at = offset as usize * stride;
+                unique.get(at..at + len) == Some(words)
+            })
+        });
+        let offset = match candidate {
+            Some(offset) => offset,
+            None => {
+                let offset = (unique.len() / stride) as u32;
+                unique.extend_from_slice(words);
+                seen.entry(hash).or_default().push(offset);
+                offset
+            }
+        };
+        record[1] = offset;
+    }
+    playback.rest = unique;
+}
+
+/// FNV-1a 64-bit offset basis.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// FNV-1a hash of one rest block's words.
+fn rest_hash(words: &[u32]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for &word in words {
+        hash = (hash ^ u64::from(word)).wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 /// Whether `root` lands in this frame's sample scene.
@@ -248,5 +311,37 @@ impl PackSink<'_> {
         let packed = pack_sample_clip(def, self.library).index;
         self.clip_index.insert(clip.0, packed);
         packed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dedupe_rest;
+    use crate::{SAMPLE_JOINT_WORDS, SAMPLE_ROOT_WORDS, SamplePlayback};
+
+    #[test]
+    fn identical_rest_blocks_share_one_offset() {
+        let stride = SAMPLE_JOINT_WORDS as usize;
+        let block_a: Vec<u32> = (0..stride as u32).collect();
+        let block_b: Vec<u32> = (0..stride as u32).map(|word| word + 100).collect();
+        let mut playback = SamplePlayback::default();
+        playback.rest.extend_from_slice(&block_a);
+        playback.rest.extend_from_slice(&block_a);
+        playback.rest.extend_from_slice(&block_b);
+        for rest_offset in [0u32, 1, 2] {
+            let mut record = vec![0u32; SAMPLE_ROOT_WORDS as usize];
+            record[0] = 1;
+            record[1] = rest_offset;
+            playback.roots.extend_from_slice(&record);
+        }
+        dedupe_rest(&mut playback);
+        let offsets: Vec<u32> = playback
+            .roots
+            .chunks_exact(SAMPLE_ROOT_WORDS as usize)
+            .map(|record| record[1])
+            .collect();
+        assert_eq!(offsets, [0, 0, 1]);
+        assert_eq!(playback.rest.len(), 2 * stride);
+        assert_eq!(&playback.rest[stride..], block_b.as_slice());
     }
 }

@@ -4,102 +4,129 @@
 //! later frame keeps it while those clips stay the same.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
-use ornis_core::{Entity, SmartStore};
+use ornis_core::{ColdComponentStore, ComponentStore, Entity, SmartStore};
 
 use crate::{
     ClipId, IkLocalPose, IkNodeTrack, SkelClip, SkelFade, SkelLayerStack, SkelPlayer, SkelTree,
     SkelTreePlayer, Skeleton, TreeNodeDef,
 };
 
+/// Cached clip key of one root: the entity generation, the joint count and
+/// the clips that shaped its rest pose. Indexed by entity slot, so the check
+/// is O(1).
+type ClipEntry = Option<(u32, u32, Vec<ClipId>)>;
+
 thread_local! {
-    static POSE_CLIPS: RefCell<HashMap<Entity, Vec<ClipId>>> = RefCell::new(HashMap::new());
+    static POSE_CLIPS: RefCell<Vec<ClipEntry>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Whether `root` still plays the clips recorded when its rest pose was filled.
-pub(crate) fn cached_clips_unchanged(store: &SmartStore, root: Entity) -> bool {
-    let clips = playback_clip_key(store, root);
-    POSE_CLIPS.with(|cache| cache.borrow().get(&root).is_some_and(|seen| *seen == clips))
+/// Lanes the per-root pose cache reads, borrowed once per sample pass.
+pub(crate) struct PoseCacheLanes<'a> {
+    pub(crate) skeletons: &'a ComponentStore<Skeleton>,
+    pub(crate) players: Option<&'a ComponentStore<SkelPlayer>>,
+    pub(crate) fades: Option<&'a ComponentStore<SkelFade>>,
+    pub(crate) layers: Option<&'a ComponentStore<SkelLayerStack>>,
+    pub(crate) tree_players: Option<&'a ComponentStore<SkelTreePlayer>>,
+    pub(crate) trees: Option<&'a ColdComponentStore<SkelTree>>,
+    pub(crate) clips: Option<&'a ColdComponentStore<SkelClip>>,
 }
 
-/// Records the clips that shaped the rest pose just published for `root`.
-pub(crate) fn remember_pose_clips(store: &SmartStore, root: Entity) {
-    let clips = playback_clip_key(store, root);
-    POSE_CLIPS.with(|cache| {
-        cache.borrow_mut().insert(root, clips);
-    });
-}
+impl PoseCacheLanes<'_> {
+    /// Whether `root`'s published rest pose still matches `joints` and the
+    /// clips it was filled from.
+    fn pose_matches(&self, root: Entity, joints: usize) -> bool {
+        let is_tree = self
+            .tree_players
+            .is_some_and(|lane| lane.get(root).is_some());
+        POSE_CLIPS.with(|cache| {
+            let cache = cache.borrow();
+            let Some((generation, seen_joints, seen)) = cache
+                .get(root.entity_id().index())
+                .and_then(|entry| entry.as_ref())
+            else {
+                return false;
+            };
+            if *generation != root.generation() || *seen_joints as usize != joints {
+                return false;
+            }
+            if is_tree {
+                return *seen == self.clip_ids(root);
+            }
+            let mut index = 0usize;
+            let mut same = |clip: ClipId| {
+                let ok = seen.get(index) == Some(&clip);
+                index += 1;
+                ok
+            };
+            if let Some(player) = self.players.and_then(|lane| lane.get(root))
+                && !same(player.clip)
+            {
+                return false;
+            }
+            if let Some(fade) = self.fades.and_then(|lane| lane.get(root))
+                && !same(fade.from.clip)
+            {
+                return false;
+            }
+            if let Some(stack) = self.layers.and_then(|lane| lane.get(root)) {
+                for layer in &stack.layers {
+                    if !same(layer.player.clip) {
+                        return false;
+                    }
+                }
+            }
+            index == seen.len()
+        })
+    }
 
-/// Clip key checked every frame: the base clip, or every tree leaf.
-fn playback_clip_key(store: &SmartStore, root: Entity) -> Vec<ClipId> {
-    if store
-        .read_lane::<SkelTreePlayer>()
-        .is_some_and(|lane| lane.get(root).is_some())
-    {
-        return root_clip_ids(store, root);
+    /// Records the clips that shaped the rest pose just published for `root`.
+    fn remember(&self, root: Entity, joints: usize) {
+        let clips = self.clip_ids(root);
+        POSE_CLIPS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let index = root.entity_id().index();
+            if cache.len() <= index {
+                cache.resize_with(index + 1, || None);
+            }
+            cache[index] = Some((root.generation(), joints as u32, clips));
+        });
     }
-    let mut clips = Vec::new();
-    if let Some(player) = store
-        .read_lane::<SkelPlayer>()
-        .as_ref()
-        .and_then(|lane| lane.get(root))
-    {
-        clips.push(player.clip);
-    }
-    if let Some(fade) = store
-        .read_lane::<SkelFade>()
-        .as_ref()
-        .and_then(|lane| lane.get(root))
-    {
-        clips.push(fade.from.clip);
-    }
-    if let Some(stack) = store
-        .read_lane::<SkelLayerStack>()
-        .as_ref()
-        .and_then(|lane| lane.get(root))
-    {
-        for layer in &stack.layers {
-            clips.push(layer.player.clip);
-        }
-    }
-    clips
-}
 
-/// Clip ids that shape `root` this frame.
-fn root_clip_ids(store: &SmartStore, root: Entity) -> Vec<ClipId> {
-    let mut clip_ids = Vec::new();
-    let trees = store.read_cold_lane::<SkelTree>();
-    if let Some(tree) = trees.as_ref().and_then(|lane| lane.get(root)) {
-        for node in &tree.nodes {
-            if let TreeNodeDef::Clip { clip } = node {
-                clip_ids.push(*clip);
+    /// Clip ids that shape `root` this frame.
+    fn clip_ids(&self, root: Entity) -> Vec<ClipId> {
+        let mut clip_ids = Vec::new();
+        if self
+            .tree_players
+            .is_some_and(|lane| lane.get(root).is_some())
+        {
+            if let Some(tree) = self.trees.and_then(|lane| lane.get(root)) {
+                for node in &tree.nodes {
+                    if let TreeNodeDef::Clip { clip } = node {
+                        clip_ids.push(*clip);
+                    }
+                }
+            } else if let Some(player) = self.players.and_then(|lane| lane.get(root)) {
+                clip_ids.push(player.clip);
+                if let Some(fade) = self.fades.and_then(|lane| lane.get(root)) {
+                    clip_ids.push(fade.from.clip);
+                }
+            }
+        } else {
+            if let Some(player) = self.players.and_then(|lane| lane.get(root)) {
+                clip_ids.push(player.clip);
+            }
+            if let Some(fade) = self.fades.and_then(|lane| lane.get(root)) {
+                clip_ids.push(fade.from.clip);
             }
         }
-    } else if let Some(player) = store
-        .read_lane::<SkelPlayer>()
-        .as_ref()
-        .and_then(|lane| lane.get(root))
-    {
-        clip_ids.push(player.clip);
-        if let Some(fade) = store
-            .read_lane::<SkelFade>()
-            .as_ref()
-            .and_then(|lane| lane.get(root))
-        {
-            clip_ids.push(fade.from.clip);
+        if let Some(stack) = self.layers.and_then(|lane| lane.get(root)) {
+            for layer in &stack.layers {
+                clip_ids.push(layer.player.clip);
+            }
         }
+        clip_ids
     }
-    if let Some(stack) = store
-        .read_lane::<SkelLayerStack>()
-        .as_ref()
-        .and_then(|lane| lane.get(root))
-    {
-        for layer in &stack.layers {
-            clip_ids.push(layer.player.clip);
-        }
-    }
-    clip_ids
 }
 
 /// Publishes the node-track metadata of an admitted GPU-sample root.
@@ -118,19 +145,47 @@ pub fn publish_gpu_sample_pose(store: &SmartStore, root: Entity) {
 pub(crate) fn fill_gpu_sample_pose(
     store: &SmartStore,
     root: Entity,
-    poses: &mut ornis_core::ComponentStore<IkLocalPose>,
+    poses: &mut ComponentStore<IkLocalPose>,
 ) {
     let Some(skeletons) = store.read_lane::<Skeleton>() else {
         return;
     };
-    let Some(skeleton) = skeletons.get(root) else {
+    let players = store.read_lane::<SkelPlayer>();
+    let fades = store.read_lane::<SkelFade>();
+    let layers = store.read_lane::<SkelLayerStack>();
+    let tree_players = store.read_lane::<SkelTreePlayer>();
+    let trees = store.read_cold_lane::<SkelTree>();
+    let clips = store.read_cold_lane::<SkelClip>();
+    let lanes = PoseCacheLanes {
+        skeletons: &skeletons,
+        players: players.as_deref().filter(|lane| !lane.is_empty()),
+        fades: fades.as_deref().filter(|lane| !lane.is_empty()),
+        layers: layers.as_deref().filter(|lane| !lane.is_empty()),
+        tree_players: tree_players.as_deref().filter(|lane| !lane.is_empty()),
+        trees: trees.as_deref().filter(|lane| !lane.is_empty()),
+        clips: clips.as_deref().filter(|lane| !lane.is_empty()),
+    };
+    fill_gpu_sample_pose_with(&lanes, root, poses);
+}
+
+/// Same publication as [`fill_gpu_sample_pose`] with every lane borrowed
+/// once by the sample pass.
+pub(crate) fn fill_gpu_sample_pose_with(
+    lanes: &PoseCacheLanes<'_>,
+    root: Entity,
+    poses: &mut ComponentStore<IkLocalPose>,
+) {
+    let Some(skeleton) = lanes.skeletons.get(root) else {
         return;
     };
+    let joints = skeleton.joint_count();
     // The GPU sample writes the live pose. The host pose stays at rest, so a
-    // later frame keeps it while the root's clips stay the same.
-    if poses.get(root).is_some_and(|pose| {
-        pose.locals.len() == skeleton.joint_count() && pose.nodes.is_empty() && !pose.node_tracks
-    }) && cached_clips_unchanged(store, root)
+    // later frame keeps it while the root's joints and clips stay the same.
+    if let Some(pose) = poses.get(root)
+        && pose.locals.len() == joints
+        && pose.nodes.is_empty()
+        && !pose.node_tracks
+        && lanes.pose_matches(root, joints)
     {
         return;
     }
@@ -143,13 +198,13 @@ pub(crate) fn fill_gpu_sample_pose(
     pose.locals.clear();
     pose.locals.extend(skeleton.rest.iter().copied());
     pose.nodes.clear();
-    let Some(clips) = store.read_cold_lane::<SkelClip>() else {
+    let Some(clips) = lanes.clips else {
         pose.node_tracks = false;
-        remember_pose_clips(store, root);
+        lanes.remember(root, joints);
         return;
     };
-    let clip_ids = root_clip_ids(store, root);
-    let mut painted = vec![false; skeleton.joint_count()];
+    let clip_ids = lanes.clip_ids(root);
+    let mut painted = vec![false; joints];
     for clip in clip_ids {
         let Some(def) = clips.get(clip.0) else {
             continue;
@@ -176,5 +231,5 @@ pub(crate) fn fill_gpu_sample_pose(
         }
     }
     pose.node_tracks = !pose.nodes.is_empty();
-    remember_pose_clips(store, root);
+    lanes.remember(root, joints);
 }
