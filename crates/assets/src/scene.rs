@@ -1404,6 +1404,13 @@ pub struct FogDesc {
     /// Henyey–Greenstein phase asymmetry `g` in `(-1, 1)`.
     #[serde(default = "default_inscatter_anisotropy")]
     pub inscatter_anisotropy: f32,
+    /// When `true` the fog comes from the froxel grid instead of the
+    /// analytic integral (#165, phase 2).
+    ///
+    /// The froxel volume carries the sun shadows, so the fog it produces is
+    /// not the analytic one. Off by default.
+    #[serde(default)]
+    pub volumetric: bool,
 }
 
 impl Default for FogDesc {
@@ -1418,6 +1425,7 @@ impl Default for FogDesc {
             use_sky_color: default_use_sky_color(),
             inscatter_intensity: 0.0,
             inscatter_anisotropy: default_inscatter_anisotropy(),
+            volumetric: false,
         }
     }
 }

@@ -193,6 +193,47 @@ pub struct FogUniform {
     pub sun_color: [f32; 4],
 }
 
+/// Per-frame parameters of the froxel grid.
+///
+/// The tile counts follow the render resolution, so they cannot be compile
+/// time constants; the slice distribution is fixed in the shader crate.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
+#[wgsl(name = "FroxelParams")]
+pub struct FroxelUniform {
+    /// Froxel tiles along x: the width of the render target in tiles.
+    pub tiles_x: u32,
+    /// Froxel tiles along y: the height of the render target in tiles.
+    pub tiles_y: u32,
+    /// `1` while the cascades are rendered, so the froxels carry shadows.
+    pub csm_enabled: u32,
+    /// Trailing word, reserved for the next grid parameter.
+    pub reserved: u32,
+}
+
+impl FroxelUniform {
+    /// The grid of `width` by `height` pixels, cut into tiles of
+    /// `tile_pixels` pixels.
+    pub fn new(width: u32, height: u32, tile_pixels: u32, csm_enabled: bool) -> Self {
+        let tiles_x = width.div_ceil(tile_pixels).max(1);
+        let tiles_y = height.div_ceil(tile_pixels).max(1);
+        Self::from_tiles(tiles_x, tiles_y, csm_enabled)
+    }
+
+    /// The grid of `tiles_x` by `tiles_y` tiles.
+    ///
+    /// The counts come from the render target, so the host knows them before
+    /// the grid is built and does not have to go through the pixel size.
+    pub fn from_tiles(tiles_x: u32, tiles_y: u32, csm_enabled: bool) -> Self {
+        Self {
+            tiles_x,
+            tiles_y,
+            csm_enabled: if csm_enabled { 1 } else { 0 },
+            reserved: 0,
+        }
+    }
+}
+
 impl FogUniform {
     /// Packs classic uniform distance fog (zero height falloff, no sun
     /// inscattering).

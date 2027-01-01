@@ -238,7 +238,8 @@ pub fn fog_state_from_desc(
             desc.inscatter_intensity,
             desc.inscatter_anisotropy,
         )
-        .with_sky_color(desc.use_sky_color);
+        .with_sky_color(desc.use_sky_color)
+        .with_volumetric(desc.volumetric);
     FogState::Enabled(settings)
 }
 

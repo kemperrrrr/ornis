@@ -4313,7 +4313,24 @@ dependencies = [
 name = "ornis-gpu-fog"
 version = "0.1.0"
 dependencies = [
+ "ornis-gpu-froxel-grid",
  "ornis-gpu-quad",
+ "ornis-gpu-shader",
+]
+
+[[package]]
+name = "ornis-gpu-froxel"
+version = "0.1.0"
+dependencies = [
+ "ornis-gpu-froxel-grid",
+ "ornis-gpu-pbr",
+ "ornis-gpu-shader",
+]
+
+[[package]]
+name = "ornis-gpu-froxel-grid"
+version = "0.1.0"
+dependencies = [
  "ornis-gpu-shader",
 ]
 
@@ -4755,6 +4772,7 @@ dependencies = [
  "ornis-gpu-abi",
  "ornis-gpu-cluster",
  "ornis-gpu-cluster-lod",
+ "ornis-gpu-froxel-grid",
  "ornis-gpu-gbuffer",
  "ornis-gpu-ik",
  "ornis-gpu-meshlet-cull",

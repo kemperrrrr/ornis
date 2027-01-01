@@ -341,7 +341,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 ));
             }
             let index = self.operand(out, &args[3])?;
-            let global = self.builders.uniform_global(group, binding, len);
+            let global = self.builders.uniform_global(group, binding, len)?;
             return load_uniform(&mut self.func, out, global, index);
         }
         if symbol::imported(callee) == sym::STORAGE_LEN_F32 {

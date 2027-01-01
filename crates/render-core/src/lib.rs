@@ -32,7 +32,7 @@ pub use texture_types::{AnisotropyLevel, GpuTexture, SamplerKind, TextureHandle}
 pub use tonemap::aces_tonemap;
 pub use uniforms::{
     AaUniform, AoMethod, AoUniform, BloomUniform, CameraUniform, ClusterParams, ClusterSpan,
-    CsmBlock, CsmVp, FogUniform, GpuLight, LightingUniform, PerObjectGpu,
+    CsmBlock, CsmVp, FogUniform, FroxelUniform, GpuLight, LightingUniform, PerObjectGpu,
 };
 
 /// Sample count used when MSAA is enabled.

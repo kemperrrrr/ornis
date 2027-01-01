@@ -10,11 +10,24 @@ pub(crate) const X_LANE: usize = 0;
 pub(crate) const Y_LANE: usize = 1;
 pub(crate) const Z_LANE: usize = 2;
 const LAST_COLUMN: usize = 3;
-const FOG_PARAMS: usize = 0;
-const HEIGHT_PARAMS: usize = 1;
-const SUN_DIR: usize = 2;
-const SUN_COLOR: usize = 3;
-const DENSITY_LANE: usize = 3;
+/// Slot of the fog colour and the base density.
+pub const FOG_PARAMS: usize = 0;
+/// Slot of the height falloff, the base height and the inscattering.
+pub const HEIGHT_PARAMS: usize = 1;
+/// Slot of the direction to the sun.
+pub const SUN_DIR: usize = 2;
+/// Slot of the colour of the sun.
+pub const SUN_COLOR: usize = 3;
+/// Lane of the base density in the colour slot.
+pub const DENSITY_LANE: usize = 3;
+/// Lane of the height falloff in the height slot.
+pub const FALLOFF_LANE: usize = 0;
+/// Lane of the base height in the height slot.
+pub const BASE_HEIGHT_LANE: usize = 1;
+/// Lane of the inscattering intensity in the height slot.
+pub const INSCATTER_LANE: usize = 2;
+/// Lane of the inscattering anisotropy in the height slot.
+pub const ANISOTROPY_LANE: usize = 3;
 const REVERSE_Z_W: f32 = 0.5;
 const REVERSE_Z_FAR_STANDIN: f32 = 1.0e-4;
 const MAX_EXPONENT: f32 = 80.0;
@@ -62,8 +75,14 @@ pub(crate) fn aces_lane(value: f32) -> f32 {
         / (value * (ACES_FIT_C * value + ACES_FIT_D) + ACES_FIT_E)
 }
 
+/// The optical depth of the height fog between the camera and a point.
+///
+/// The density falls off exponentially with the height, so the depth along a
+/// straight ray has a closed form. `dist` is the distance to the point and
+/// `world_y` its height; the depth over a sub-segment of the ray is the
+/// difference of two of these.
 #[inline(always)]
-fn height_optical_depth(
+pub fn height_optical_depth(
     cam_y: f32,
     world_y: f32,
     dist: f32,
@@ -91,8 +110,12 @@ fn height_optical_depth(
     )
 }
 
+/// The Henyey–Greenstein phase of the sun inscattering.
+///
+/// `cos_theta` is the cosine of the angle between the view ray and the sun
+/// direction; `anisotropy` is the phase's `g`.
 #[inline(always)]
-fn henyey_greenstein(cos_theta: f32, anisotropy: f32) -> f32 {
+pub fn henyey_greenstein(cos_theta: f32, anisotropy: f32) -> f32 {
     let g = clamp(anisotropy, -MAX_ANISOTROPY, MAX_ANISOTROPY);
     let g2 = g * g;
     let c = clamp(cos_theta, -1.0, 1.0);
@@ -108,14 +131,18 @@ fn view_lane<const LANE: usize>(camera: &Uniform<Camera, 0, 3>, x: f32, y: f32, 
         + camera.vec4_lane::<{ INV_VIEW_PROJ + LAST_COLUMN }, { LANE }>()
 }
 
+/// The depth behind the pixel `(u, v)` and the NDC coordinates of its ray.
+///
+/// The depth buffer is reverse-Z on some paths, so a zero depth means the
+/// background; the unprojection then divides by a stand-in value.
+// qual:allow(test_quality, untested) reason: "shader helper; it runs only on wasm32 and the GPU fog parity gate runs the generated artifact"
 #[inline(always)]
-pub(crate) fn evaluate_fog(
+pub(crate) fn ray_inputs(
     u: f32,
     v: f32,
     depth_tex: &DepthTexture2d<0, 2>,
     camera: &Uniform<Camera, 0, 3>,
-    fog_params: &Uniform<FogParams, 0, 4>,
-) -> (f32, f32, f32, f32) {
+) -> (f32, f32, f32) {
     let depth = depth_tex.load(
         (u * depth_tex.width() as f32) as u32,
         (v * depth_tex.height() as f32) as u32,
@@ -128,6 +155,18 @@ pub(crate) fn evaluate_fog(
     };
     let ndc_x = u * 2.0 - 1.0;
     let ndc_y = 1.0 - v * 2.0;
+    (sample_z, ndc_x, ndc_y)
+}
+
+#[inline(always)]
+pub(crate) fn evaluate_fog(
+    u: f32,
+    v: f32,
+    depth_tex: &DepthTexture2d<0, 2>,
+    camera: &Uniform<Camera, 0, 3>,
+    fog_params: &Uniform<FogParams, 0, 4>,
+) -> (f32, f32, f32, f32) {
+    let (sample_z, ndc_x, ndc_y) = ray_inputs(u, v, depth_tex, camera);
     let w = view_lane::<W_LANE>(camera, ndc_x, ndc_y, sample_z);
     let cam_x = camera.vec4_lane::<CAMERA_POS, X_LANE>();
     let cam_y = camera.vec4_lane::<CAMERA_POS, Y_LANE>();

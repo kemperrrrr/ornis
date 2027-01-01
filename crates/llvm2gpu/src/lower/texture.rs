@@ -116,7 +116,7 @@ pub(crate) struct TextureBinding {
     pub(crate) handle: naga::Handle<naga::GlobalVariable>,
 }
 
-/// Which `texture_*` binding a load addresses.
+/// Which `texture_*` binding an image operation addresses.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextureKind {
     /// `texture_depth_2d`. `textureLoad` returns `f32`.
@@ -126,6 +126,8 @@ pub(crate) enum TextureKind {
     /// `texture_2d<u32>`. `textureLoad` returns `vec4<u32>`; lane 0 is the
     /// packed word a `R16Uint`-style target carries.
     Unsigned,
+    /// Write-only `texture_storage_3d<rgba16float, write>`.
+    Storage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -151,6 +153,10 @@ pub(crate) fn image_class(kind: TextureKind, multisampled: bool) -> naga::ImageC
         TextureKind::Unsigned => naga::ImageClass::Sampled {
             kind: naga::ScalarKind::Uint,
             multi: multisampled,
+        },
+        TextureKind::Storage => naga::ImageClass::Storage {
+            format: naga::StorageFormat::Rgba16Float,
+            access: naga::StorageAccess::STORE,
         },
     }
 }

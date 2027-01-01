@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Distance-fog pass (depth linearization + exponential mix) on the llvm2gpu SDK"
 
 [dependencies]
+ornis-gpu-froxel-grid = { path = "../gpu-froxel-grid", version = "0.1.0" }
 ornis-gpu-quad = { path = "../gpu-quad", version = "0.1.0" }
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
 

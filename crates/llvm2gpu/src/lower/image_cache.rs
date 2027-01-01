@@ -3,10 +3,14 @@
 //! Shaders read a texel one lane at a time: `sample_lane::<0>` through
 //! `sample_lane::<3>` are four imports of the same sample, and each import
 //! used to lower to its own `textureSample` (each axis its own
-//! `textureDimensions`), so the GPU evaluated the same fetch four times. The
-//! subset has no `textureStore`, image queries are pure, and a second request
-//! with equal operands is the same expression: the cache returns the first
-//! handle and the lane is an `AccessIndex` on it.
+//! `textureDimensions`), so the GPU evaluated the same fetch four times. A
+//! second request with equal operands is the same expression: the cache returns
+//! the first handle and the lane is an `AccessIndex` on it.
+//!
+//! Storage textures are currently write-only, and a binding cannot be both
+//! sampled and storage in one module. Therefore no cached read or sample can
+//! cross an `ImageStore` barrier. Read/write storage textures must invalidate
+//! these entries when that support is added.
 
 use std::collections::HashMap;
 

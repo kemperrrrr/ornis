@@ -8,10 +8,15 @@
 pub mod aa_edge_generated;
 pub mod aa_taa_generated;
 pub mod ao_generated;
+/// Shared artifact-vs-resource-table check, used by the generated modules.
+#[cfg(test)]
+mod binding_table;
 pub mod bloom_generated;
 pub use ornis_render_postfx::composite_generated;
 pub mod decal_generated;
 pub mod fog_generated;
+pub mod froxel_inject_generated;
+pub mod froxel_integrate_generated;
 pub mod gbuffer_generated;
 pub mod hdr_composite_generated;
 pub mod helpers;
@@ -25,6 +30,7 @@ pub mod quad_vertex_generated;
 pub use ornis_render_sky::sky_bake_generated;
 pub mod sky_generated;
 pub mod texture_3d_generated;
+pub mod texture_3d_store_generated;
 
 /// Splice a derived [`WgslStruct`](ornis_macros::WgslStruct) declaration into
 /// assembled WGSL, terminated the way the former handwritten references

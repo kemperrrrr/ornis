@@ -1334,6 +1334,13 @@ pub struct FogSettings {
     /// When `true` and an active sky (#157) is bound on the renderer, derive
     /// the base fog colour from the sky's horizon radiance.
     pub use_sky_color: bool,
+    /// When `true` the fog comes from the froxel grid instead of the
+    /// analytic integral (#165, phase 2).
+    ///
+    /// The froxel volume carries the sun shadows the analytic fog cannot, so
+    /// the two do not agree pixel by pixel. Off by default: with the flag
+    /// down the frame is bit-identical to the analytic fog.
+    pub volumetric: bool,
 }
 
 impl FogSettings {
@@ -1349,6 +1356,7 @@ impl FogSettings {
             inscatter_intensity: 0.0,
             inscatter_anisotropy: 0.7,
             use_sky_color: false,
+            volumetric: false,
         }
     }
 
@@ -1411,6 +1419,18 @@ impl FogSettings {
     #[must_use]
     pub const fn with_sky_color(mut self, use_sky_color: bool) -> Self {
         self.use_sky_color = use_sky_color;
+        self
+    }
+
+    /// Enables or disables the froxel grid as the source of the fog
+    /// (#165, phase 2).
+    ///
+    /// With the flag down the fog is the analytic integral and the frame is
+    /// bit-identical to it; with the flag up the fog comes from the froxel
+    /// volume, which carries the sun shadows.
+    #[must_use]
+    pub const fn with_volumetric(mut self, volumetric: bool) -> Self {
+        self.volumetric = volumetric;
         self
     }
 }

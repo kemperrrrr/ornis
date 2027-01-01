@@ -588,6 +588,12 @@ pub const TEXTURE_SAMPLE_LEVEL_3D_F32X4: &str = "texture_sample_level_3d_f32x4";
 /// `textureLoad` of a `texture_3d<f32>`: one lane of the texel at `vec3<i32>`.
 pub const TEXTURE_LOAD_3D_F32X4: &str = "texture_load_3d_f32x4";
 
+/// `textureStore` of a write-only `texture_storage_3d<rgba16float, write>`.
+///
+/// Operands are the binding pair, the `vec3<i32>` texel coordinate, and the
+/// four `f32` lanes of the texel value.
+pub const TEXTURE_STORE_3D_F32X4: &str = "texture_store_3d_f32x4";
+
 /// Width of a `texture_3d<f32>` (x axis).
 pub const TEXTURE_WIDTH_3D_F32X4: &str = "texture_width_3d_f32x4";
 

@@ -49,6 +49,8 @@ pub mod fog;
 /// wgpu executor mapping plan slots to textures and running passes.
 pub mod frame_exec;
 pub mod frame_passes;
+/// The froxel grid and the CPU reference of the volumetric fog (#165).
+pub mod froxel;
 /// Shared golden-frame helpers of the in-crate 2D pixel gates.
 #[cfg(test)]
 mod golden_test;
@@ -372,7 +374,7 @@ pub use render_backend::{
 pub use renderer::{
     AoBlurInputs, AoRawInputs, BlendMode, CameraUniform, CompositeInputs, CompositePass,
     CullDisengaged, CustomGbufferDraw, EdgeInputs, FogInputs, ForwardPass, FrameCullStats,
-    FrameCulling, GBufferTextures, GbufferTargets, InstanceData, LightingPass,
+    FrameCulling, FroxelFogInputs, GBufferTextures, GbufferTargets, InstanceData, LightingPass,
     MIN_CULLED_TRIANGLES, MSAA_SAMPLE_COUNT, MaterialIdx, MeshletDrawStatus, PerObjectGpu,
     Renderer3D, SINGLE_SAMPLE_COUNT, ShadingDebug, StagedCustomMesh, TaaInputs, TransparencyError,
     TransparencyOptions, TriangleCulling, ViewCullCounts, custom_draw_items, forward_blend_state,
