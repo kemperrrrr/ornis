@@ -37,6 +37,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -106,7 +107,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -132,9 +133,9 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "anyhow"
-version = "1.0.105"
+version = "1.0.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+checksum = "a5b13bfb3f64e9155c470b8d0b16e1dd2d18bb800d6733af3e0eb9815c32edc2"
 
 [[package]]
 name = "arrayref"
@@ -193,9 +194,9 @@ dependencies = [
 
 [[package]]
 name = "async-trait"
-version = "0.1.95"
+version = "0.1.96"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
+checksum = "6491e096401d419d2abba99a285e935e36e791093ff7cb9ce1fc2f45ee595ae6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -544,9 +545,9 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cc"
-version = "1.16.0"
+version = "1.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
+checksum = "355a626255fbe048b67062f9259b69c73477cf818a1e6a2d106bc5a02759bf6d"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -616,9 +617,9 @@ dependencies = [
 
 [[package]]
 name = "chunked_transfer"
-version = "1.6.0"
+version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca88cad621b9f8599c2654cdff6ac6b9bf737c51afbc9170b2c5be8665ba7658"
+checksum = "d610f154469c3cda045f655af8c39921860a2ec6bcc09d7c25ea14945ceeb241"
 
 [[package]]
 name = "ciborium"
@@ -1041,7 +1042,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.15",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1229,7 +1230,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "percent-encoding",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "tokio",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1314,7 +1315,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subsecond",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "tracing",
  "tungstenite 0.28.0",
 ]
@@ -1394,7 +1395,7 @@ dependencies = [
  "serde_json",
  "serde_qs",
  "serde_urlencoded",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "tokio-util",
  "tracing",
  "tungstenite 0.27.0",
@@ -1429,7 +1430,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "tokio",
  "tracing",
 ]
@@ -1745,7 +1746,7 @@ dependencies = [
  "ornis-input",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "tiny_http",
  "tungstenite 0.30.0",
 ]
@@ -1756,7 +1757,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -1823,7 +1824,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1882,9 +1883,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.18"
+version = "0.1.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+checksum = "0d1b9ec354a411fa7d951de8ee54c378126d56a67bb89840242de8472ee9322c"
 
 [[package]]
 name = "fixedbitset"
@@ -2199,7 +2200,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2392,7 +2393,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "windows",
 ]
 
@@ -2937,7 +2938,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "windows-link 0.100.0",
 ]
 
@@ -3411,7 +3412,7 @@ dependencies = [
  "petgraph",
  "rustc-hash 1.1.0",
  "spirv",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "unicode-ident",
 ]
 
@@ -3576,7 +3577,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.15",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4048,7 +4049,7 @@ dependencies = [
  "ornis-core",
  "ornis-gameplay",
  "ornis-render",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4070,7 +4071,7 @@ dependencies = [
  "ornis-render",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4090,7 +4091,7 @@ dependencies = [
  "rustix 1.1.7",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4104,7 +4105,7 @@ dependencies = [
  "ornis-core",
  "ornis-gameplay",
  "symphonia",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -4127,7 +4128,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4138,7 +4139,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4149,7 +4150,7 @@ dependencies = [
  "ornis-assets",
  "ornis-core",
  "serde",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4190,7 +4191,7 @@ dependencies = [
  "ornis-core",
  "ornis-texture",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4573,7 +4574,7 @@ dependencies = [
  "quick-xml 0.43.0",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4582,7 +4583,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "manifold-rust",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4640,7 +4641,7 @@ dependencies = [
  "pollster",
  "rayon",
  "rustc-hash 2.1.5",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4653,7 +4654,7 @@ dependencies = [
  "ornis-gpu-abi",
  "ornis-physics-gpu-avbd",
  "rustc-hash 2.1.5",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4668,7 +4669,7 @@ dependencies = [
  "ornis-macros",
  "ornis-wgpu-backend",
  "pollster",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4788,7 +4789,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4798,7 +4799,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "ornis-render-core",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4816,7 +4817,7 @@ dependencies = [
  "ornis-render-core",
  "ornis-render-shaders",
  "ornis-wasm2gpu-testkit",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4861,7 +4862,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4877,7 +4878,7 @@ dependencies = [
  "ornis-render-core",
  "ornis-wasm2gpu-testkit",
  "serde",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4889,7 +4890,7 @@ dependencies = [
  "mp4",
  "openh264",
  "ornis-render-core",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4935,7 +4936,7 @@ dependencies = [
  "ornis-core",
  "ornis-render-core",
  "ornis-texture",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4972,7 +4973,7 @@ dependencies = [
  "ornis-assets",
  "ornis-render-core",
  "ornis-texture",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -4999,7 +5000,7 @@ version = "0.1.0"
 dependencies = [
  "fixedbitset",
  "rayon",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -5022,7 +5023,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
  "winit",
  "wry",
@@ -5040,7 +5041,7 @@ dependencies = [
  "proptest",
  "ruzstd",
  "texture2ddecoder",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -5053,7 +5054,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -5124,7 +5125,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu",
 ]
 
@@ -5564,7 +5565,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "rustls",
  "socket2",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "tokio",
  "tracing",
  "web-time",
@@ -5586,7 +5587,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "tinyvec",
  "tracing",
  "web-time",
@@ -5603,7 +5604,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5778,7 +5779,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -6133,7 +6134,7 @@ checksum = "f3faaf9e727533a19351a43cc5a8de957372163c7d35cc48c90b75cdda13c352"
 dependencies = [
  "percent-encoding",
  "serde",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -6442,7 +6443,7 @@ dependencies = [
  "memmap2",
  "serde",
  "subsecond-types",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -6678,10 +6679,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.7",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6722,11 +6723,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.29"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1dfcc3ba68cfafb6c61ba4d65260ba1bc77fc3491e9f6f29de85a9f48131259"
+checksum = "9e8694ddce8283bcba300341399ee0ec1700ca7765170f9b03f85e5ec829a35c"
 dependencies = [
- "thiserror-impl 2.0.29",
+ "thiserror-impl 2.0.32",
 ]
 
 [[package]]
@@ -6742,9 +6743,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.29"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eadf10195abdb4749cc4199321ffc9da4ec62c481aa6d067817aa9ae5b730a15"
+checksum = "dfb610aeb9fc84e5366be6490386efb0ea1525a3a194ddb143c6b2bfe6478a79"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6818,9 +6819,9 @@ dependencies = [
 
 [[package]]
 name = "tiny_http"
-version = "0.12.2"
+version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22826deb6e42ee87fd85d2a0a786edcfe5038beadc483f9ad4b5c51dba37e215"
+checksum = "43984401e1b794837b9259a01c421ab24dfc3b82dddd90f12909c64773e2bdef"
 dependencies = [
  "ascii",
  "chunked_transfer",
@@ -7084,7 +7085,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1 0.10.7",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "utf-8",
 ]
 
@@ -7101,7 +7102,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1 0.10.7",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "utf-8",
 ]
 
@@ -7118,7 +7119,7 @@ dependencies = [
  "log",
  "rand 0.10.5",
  "sha1 0.11.0",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -7636,7 +7637,7 @@ version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b3a07132775117d6065853d9d1178157b8c90e228de47129d6bce2c7edebedfb"
 dependencies = [
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "windows",
  "windows-core",
 ]
@@ -7695,7 +7696,7 @@ dependencies = [
  "rustc-hash 1.1.0",
  "scopeguard",
  "smallvec",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-linux-android-bsd",
@@ -7784,7 +7785,7 @@ dependencies = [
  "scopeguard",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
@@ -7868,7 +7869,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8279,7 +8280,7 @@ dependencies = [
  "sha2",
  "soup3",
  "tao-macros",
- "thiserror 2.0.29",
+ "thiserror 2.0.32",
  "url",
  "webkit2gtk",
  "webkit2gtk-sys",
