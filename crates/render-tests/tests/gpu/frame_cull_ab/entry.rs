@@ -29,9 +29,9 @@
 //! 78.7 ms for 54 016 per-meshlet draws (`meshlet − cull`, 1.46 µs each —
 //! the net is a lower bound of the draws' gross cost, which also carries the
 //! rasterization the meshlet arm saves); on llvmpipe the culling is 76.9 ms
-//! and the meshlet arm is 119.9 ms *faster* than `whole`. Six runs spread
-//! the culling's magnitude by 1.8× and its share over sixteen points
-//! (66.8–82.5 %), so what repeats is the ordering (culling over the net
+//! and the meshlet arm is 119.9 ms *faster* than `whole`. Seven runs spread
+//! the culling's magnitude by 1.8× and its share over seventeen points
+//! (66.8–84.3 %), so what repeats is the ordering (culling over the net
 //! draws on that runner, the meshlet arm winning on llvmpipe), not any
 //! number. The scene only reports; the custom-entry meshlet draw stays
 //! opt-in and off by default.
