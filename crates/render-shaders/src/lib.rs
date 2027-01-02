@@ -282,6 +282,9 @@ pub fn octahedral_decode_rust(p: glam::Vec2) -> glam::Vec3 {
 /// Generated WGSL source for the GPU inverse-kinematics compute pass.
 pub const IK_GENERATED_WGSL: &str = include_str!("ik_generated.wgsl");
 
+/// Generated WGSL source for the GPU clip / layer / tree sample pass.
+pub const SAMPLE_GENERATED_WGSL: &str = include_str!("sample_generated.wgsl");
+
 /// Generated WGSL source for the GPU morph-target compute pass.
 pub const MORPH_GENERATED_WGSL: &str = include_str!("morph_generated.wgsl");
 

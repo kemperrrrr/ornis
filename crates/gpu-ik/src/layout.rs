@@ -29,7 +29,7 @@ pub const SCRATCH: u32 = 4;
 pub const PALETTES: u32 = 5;
 /// Binding 6: side data (read-only): the palette slot list of the root's
 /// meshes, then the ragdoll blend records (`RAGDOLL_JOINT_WORDS` each) at
-/// `slot_count`.
+/// `slot_list_offset + slot_count`.
 pub const SLOTS: u32 = 6;
 /// Binding 7: per-object records (read-write): the node stage patches the
 /// model/normal matrices of objects attached to solved nodes in place.

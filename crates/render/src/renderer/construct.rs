@@ -270,6 +270,8 @@ impl Renderer3D {
             plain_geometry: std::sync::Mutex::default(),
             morph_compute: crate::morph::MorphCompute::new(device),
             ik_compute: crate::ik::IkCompute::new(device),
+            sample_compute: crate::sample::SampleCompute::new(device),
+            sample_buffers: std::sync::Mutex::new(None),
             ik_buffer_cache: std::sync::Mutex::new(crate::ik::IkBufferCache::default()),
             max_palettes: std::sync::atomic::AtomicU32::new(1),
             palette_count: std::sync::atomic::AtomicU32::new(0),

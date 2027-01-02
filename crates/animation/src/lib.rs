@@ -111,6 +111,31 @@ pub use ik_gpu::{
 };
 pub use ik_limits::{ConeLimit, HingeLimit, JointLimits, SwingTwistLimit, apply_joint_limits};
 
+mod sample_frame;
+mod sample_gpu;
+mod sample_pack;
+mod sample_pose_cache;
+mod sample_root;
+mod sample_scene;
+mod sample_scene_cache;
+mod sample_tables;
+mod sample_tree_pack;
+pub use sample_gpu::{
+    PackedClip, SAMPLE_ANIM_WORDS, SAMPLE_CHILD_WORDS, SAMPLE_CLIP_NONE, SAMPLE_CLIP_WORDS,
+    SAMPLE_FLAG_FADE, SAMPLE_FLAG_INERTIA, SAMPLE_FLAG_LAYERS, SAMPLE_FLAG_TREE,
+    SAMPLE_INTERP_CUBIC, SAMPLE_INTERP_LINEAR, SAMPLE_INTERP_STEP, SAMPLE_JOINT_WORDS,
+    SAMPLE_LAYER_WORDS, SAMPLE_LIB_HEADER_WORDS, SAMPLE_LIB_REST_BASE, SAMPLE_MAX_LAYERS,
+    SAMPLE_MAX_NODES, SAMPLE_NODE_BLEND1D, SAMPLE_NODE_BLEND2D, SAMPLE_NODE_CLIP,
+    SAMPLE_NODE_FREEFORM, SAMPLE_NODE_MACHINE, SAMPLE_NODE_SWITCH, SAMPLE_NODE_WORDS,
+    SAMPLE_QUAT_KEY_WORDS, SAMPLE_ROOT_USED_WORDS, SAMPLE_ROOT_WORDS, SAMPLE_TRACK_WORDS,
+    SAMPLE_VEC3_KEY_WORDS, SampleClipLibrary, SampleGpuFallback, SampleGpuPlan, SampleGpuReady,
+    SampleGpuRequest, SampleMode, SamplePlayback, SampleRootPack, flatten_sample_library,
+    pack_sample_clip, pack_sample_rest, pack_sample_root, ragdoll_gpu, ragdoll_live,
+};
+pub use sample_pack::{SampleRootSlice, SampleScene, sample_gpu_admitted, sample_gpu_skips_cpu};
+pub use sample_pose_cache::publish_gpu_sample_pose;
+pub use sample_scene::{pack_sample_scene, pack_sample_scene_for_extract};
+
 mod retarget;
 pub use retarget::RetargetMap;
 
@@ -2277,10 +2302,13 @@ impl System for SkelSampleSystem {
             .reads_lane::<SkelTree>()
             .reads_lane::<IkStack>()
             .reads_lane::<IkMode>()
+            .reads_lane::<SampleMode>()
+            .reads_lane::<SampleGpuReady>()
             .reads_lane::<JointLimits>()
             .reads_lane::<SpineCurves>()
             .reads_lane::<SpineLut>()
             .reads_lane::<RetargetMap>()
+            .reads_lane::<RagdollCompute>()
             .writes_lane::<SkelPlayer>()
             .writes_lane::<SkelLayerStack>()
             .writes_lane::<SkelTreePlayer>()
@@ -2317,7 +2345,12 @@ pub fn run_skel_sample(resources: &Resources) -> SkelSampleStats {
         return SkelSampleStats::default();
     };
     advance_skel_players(store, time.delta_seconds());
-    publish_poses(store)
+    // One pack for the whole sample pass. Each root's skip then looks up
+    // this scene instead of packing the root again.
+    crate::sample_frame::remember_sample_scene(store);
+    let stats = publish_poses(store);
+    crate::sample_frame::finish_sample_scene(store);
+    stats
 }
 
 /// Advances playing [`SkelPlayer`] cursors, overlay layers and crossfade
@@ -2450,11 +2483,12 @@ fn advance_base_players(store: &SmartStore, dt: f32) {
         );
         // The fade pass mixes this full incoming delta with the outgoing
         // one. The component stays opt-in: a root without a record is not
-        // given one (design §8.4).
-        let delta = src.delta(*entity, player.clip, Some(cursor), player.weight.get());
-        if let Some(slot) = motion.as_deref_mut().and_then(|lane| lane.get_mut(*entity)) {
-            *slot = delta;
-        }
+        // given one (design §8.4), and only a recorded root pays for the
+        // motion lookup.
+        let Some(slot) = motion.as_deref_mut().and_then(|lane| lane.get_mut(*entity)) else {
+            continue;
+        };
+        *slot = src.delta(*entity, player.clip, Some(cursor), player.weight.get());
     }
 }
 
@@ -2577,6 +2611,16 @@ fn advance_tree_players(store: &SmartStore, dt: f32, scratch: &mut AnimScratch) 
         );
         let mut folded = RootMotionDelta::IDENTITY;
         let mut total = 0.0;
+        // Only a recorded root folds motion; a bad-skin root publishes no
+        // pose and must not let a later layer overlay invent motion.
+        let slot = if posed {
+            motion.as_deref_mut().and_then(|lane| lane.get_mut(*entity))
+        } else {
+            None
+        };
+        if !posed {
+            scratch.motion_hold.push(*entity);
+        }
         for (index, leaf) in player.leaves.iter_mut().enumerate() {
             let share = weights.get(index).copied().unwrap_or(0.0);
             let cursor = step_player(leaf, &clips, dt);
@@ -2589,21 +2633,15 @@ fn advance_tree_players(store: &SmartStore, dt: f32, scratch: &mut AnimScratch) 
                     cursor.scaled(share),
                 );
             }
-            if posed {
+            if slot.is_some() {
                 let delta = cursor.map_or(RootMotionDelta::IDENTITY, |cursor| {
                     src.delta(*entity, leaf.clip, Some(cursor), leaf.weight.get())
                 });
                 folded.fold(delta, share, &mut total);
             }
         }
-        if posed {
-            if let Some(slot) = motion.as_deref_mut().and_then(|lane| lane.get_mut(*entity)) {
-                *slot = folded;
-            }
-        } else {
-            // Bad skin publishes no pose; keep the reset identity and don't
-            // let a later layer overlay invent motion for this root.
-            scratch.motion_hold.push(*entity);
+        if let Some(slot) = slot {
+            *slot = folded;
         }
         step_machines(
             player,
@@ -2963,6 +3001,7 @@ struct SampleLanes<'a> {
     tree_players: Option<&'a ComponentStore<SkelTreePlayer>>,
     ik: Option<&'a ComponentStore<IkStack>>,
     ik_mode: Option<&'a ComponentStore<IkMode>>,
+    sample_mode: Option<&'a ComponentStore<crate::SampleMode>>,
     limits: Option<&'a ComponentStore<JointLimits>>,
     curves: Option<&'a ComponentStore<SpineCurves>>,
     lut: Option<&'a ComponentStore<SpineLut>>,
@@ -2992,15 +3031,41 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
     let tree_players = store.read_lane::<SkelTreePlayer>();
     let ik = store.read_lane::<IkStack>();
     let ik_mode = store.read_lane::<IkMode>();
+    let sample_mode = store.read_lane::<crate::SampleMode>();
     let limits = store.read_lane::<JointLimits>();
     let curves = store.read_lane::<SpineCurves>();
     let lut = store.read_lane::<SpineLut>();
     let retarget = store.read_cold_lane::<RetargetMap>();
     // Blend lane: per-entity writes (drive targets of §4.2); a second lane guard never nests on the same lock.
-    let mut ragdolls = store.write_lane::<RagdollBlend>();
-    let mut inertias = store.write_lane::<SkelInertia>();
+    // An empty lane has no record for any root: treat it as absent so the
+    // per-root walk skips the lookup.
+    let mut ragdolls = store
+        .write_lane::<RagdollBlend>()
+        .filter(|lane| !lane.is_empty());
+    let mut inertias = store
+        .write_lane::<SkelInertia>()
+        .filter(|lane| !lane.is_empty());
     let mut poses = store.write_lane::<JointPose>();
     let mut ik_poses = store.write_lane::<IkLocalPose>();
+    // Skip-check inputs borrowed once for the whole walk: the packed roots
+    // of this pass, the live-ragdoll ready lane and the pose-cache lanes.
+    let packed = crate::sample_frame::frame_packed(store);
+    let ready = store.read_lane::<crate::SampleGpuReady>();
+    let pose_lanes = crate::sample_pose_cache::PoseCacheLanes {
+        skeletons: &skeletons,
+        players: (!players.is_empty()).then_some(&players),
+        fades: fades.as_deref().filter(|lane| !lane.is_empty()),
+        layers: layers.as_deref().filter(|lane| !lane.is_empty()),
+        tree_players: tree_players.as_deref().filter(|lane| !lane.is_empty()),
+        trees: trees.as_deref().filter(|lane| !lane.is_empty()),
+        clips: Some(&clips),
+    };
+    let skip = GpuSkip {
+        store,
+        packed: packed.as_deref(),
+        ready: ready.as_deref(),
+        pose_lanes: &pose_lanes,
+    };
     let lanes = SampleLanes {
         clips: &clips,
         skeletons: &skeletons,
@@ -3013,18 +3078,21 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         tree_players: tree_players.as_deref(),
         ik: ik.as_deref(),
         ik_mode: ik_mode.as_deref(),
+        sample_mode: sample_mode.as_deref(),
         limits: limits.as_deref(),
         curves: curves.as_deref(),
         lut: lut.as_deref(),
         retarget: retarget.as_deref(),
     };
+    let has_tree_players = lanes.tree_players.is_some_and(|lane| !lane.is_empty());
     for (entity, player) in players.entities.iter().zip(players.data.iter()) {
         if !player.playing {
             continue;
         }
-        if lanes
-            .tree_players
-            .is_some_and(|lane| lane.contains(*entity))
+        if has_tree_players
+            && lanes
+                .tree_players
+                .is_some_and(|lane| lane.contains(*entity))
         {
             continue;
         }
@@ -3034,6 +3102,17 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         let inertia = inertias
             .as_deref_mut()
             .and_then(|lane| lane.get_mut(*entity));
+        if skip.skips(*entity, blend.as_deref(), inertia.as_deref()) {
+            if let Some(poses) = ik_poses.as_deref_mut() {
+                crate::sample_pose_cache::fill_gpu_sample_pose_with(
+                    skip.pose_lanes,
+                    *entity,
+                    poses,
+                );
+            }
+            stats.sampled += 1;
+            continue;
+        }
         match sample_entity(
             *entity,
             player,
@@ -3058,9 +3137,36 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
             scratch,
             ragdolls.as_deref_mut(),
             ik_poses.as_deref_mut(),
+            &skip,
         );
         stats.sampled += sampled;
         stats.skipped_bad_skin += skipped;
+    }
+}
+
+/// Skip verdict and GPU pose publication shared by the whole sample pass.
+struct GpuSkip<'a> {
+    store: &'a SmartStore,
+    packed: Option<&'a crate::sample_frame::PackedRoots>,
+    ready: Option<&'a ComponentStore<SampleGpuReady>>,
+    pose_lanes: &'a crate::sample_pose_cache::PoseCacheLanes<'a>,
+}
+
+impl GpuSkip<'_> {
+    fn skips(
+        &self,
+        root: Entity,
+        blend: Option<&RagdollBlend>,
+        inertia: Option<&SkelInertia>,
+    ) -> bool {
+        crate::sample_pack::sample_gpu_skips_cpu_packed(
+            self.store,
+            root,
+            blend,
+            inertia,
+            self.packed,
+            self.ready,
+        )
     }
 }
 
@@ -3075,6 +3181,7 @@ fn sample_tree_roots(
     scratch: &mut AnimScratch,
     mut ragdolls: Option<&mut ComponentStore<RagdollBlend>>,
     mut ik_poses: Option<&mut ComponentStore<IkLocalPose>>,
+    skip: &GpuSkip<'_>,
 ) -> (u32, u32) {
     let mut sampled = 0;
     let mut skipped = 0;
@@ -3082,6 +3189,17 @@ fn sample_tree_roots(
         let blend = ragdolls
             .as_deref_mut()
             .and_then(|lane| lane.get_mut(*entity));
+        if skip.skips(*entity, blend.as_deref(), None) {
+            if let Some(poses) = ik_poses.as_deref_mut() {
+                crate::sample_pose_cache::fill_gpu_sample_pose_with(
+                    skip.pose_lanes,
+                    *entity,
+                    poses,
+                );
+            }
+            sampled += 1;
+            continue;
+        }
         match sample_tree_entity(
             *entity,
             player,
@@ -3250,7 +3368,15 @@ fn publish_ik_local_pose(
         .ik_mode
         .and_then(|lane| lane.get(entity))
         .is_some_and(|mode| mode.is_gpu());
-    if !gpu || lanes.ik.and_then(|lane| lane.get(entity)).is_none() {
+    // A GPU-sample root with no `IkStack` still publishes its pre-IK
+    // locals: the render pass builds the skinning palette from them.
+    // The default CPU path has no sample mode and no stack, so it still
+    // returns here and stays bit-exact with the previous publication.
+    let sample_gpu = lanes
+        .sample_mode
+        .and_then(|lane| lane.get(entity))
+        .is_some_and(|mode| mode.is_gpu());
+    if !gpu || (lanes.ik.and_then(|lane| lane.get(entity)).is_none() && !sample_gpu) {
         return;
     }
     let Some(pose) = ik_pose.and_then(|lane| lane.get_mut(entity)) else {

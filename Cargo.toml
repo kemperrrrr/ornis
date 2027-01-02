@@ -30,6 +30,7 @@ members = [
     "crates/gpu-gbuffer",
     "crates/gpu-skinning",
     "crates/gpu-ik",
+    "crates/gpu-sample",
     "crates/gpu-morph",
     "crates/gpu-openpbr",
     "crates/gpu-cluster",

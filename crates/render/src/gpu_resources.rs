@@ -999,6 +999,11 @@ pub fn install_gpu_resources(
     let _ = engine.world_mut().insert(WindowFrame::default());
     let _ = engine.world_mut().insert(FogFrameCache::default());
     install_render_mesh(engine, mesh);
+    if let Some(store) = engine.world_mut().store_mut() {
+        store.register::<ornis_animation::SampleGpuReady>();
+        #[cfg(not(target_arch = "wasm32"))]
+        store.register::<crate::sample::SampleAnimSource>();
+    }
     engine.schedule_mut().add_system(RenderSubmit);
     engine.schedule_mut().add_system(RenderPresent);
     engine.schedule_mut().add_system(RenderFlush);
@@ -1481,12 +1486,15 @@ impl System for RenderSubmit {
         // its IK entry. Native-only: wgpu handles are `!Send` on wasm, so the
         // lane cannot be declared there (and is never read there either).
         #[cfg(not(target_arch = "wasm32"))]
-        let access = access.reads_lane::<crate::ik::RagdollPoseSource>();
+        let access = access
+            .reads_lane::<crate::ik::RagdollPoseSource>()
+            .writes_lane::<crate::sample::SampleAnimSource>()
+            .writes_lane::<ornis_animation::SampleGpuReady>();
         access
     }
 
     // qual:allow(complexity, max_cognitive=22) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
-    // qual:allow(complexity, max_function_lines=244) reason: "the submit orchestrates extract, textured table, uploads and staging in frame order; splitting would hide that order"
+    // qual:allow(complexity, max_function_lines=252) reason: "the submit orchestrates extract, textured table, uploads and staging in frame order; splitting would hide that order"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {
             return;
@@ -1695,6 +1703,17 @@ impl System for RenderSubmit {
         // their candidates now; the prepare stages them.
         fs.renderer
             .stage_entry_candidates(&extracted.custom_meshes, &staged);
+        fs.renderer
+            .stage_sample_scene(&device.0, &queue.0, &extracted.sample);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let buffers = fs
+                .renderer
+                .sample_buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::sample::publish_sample_anim(store, buffers.as_ref());
+        }
         // Mesh LOD of the static customs (#126): one color level per entry.
         fs.renderer.select_custom_lods(&view_proj, &mut staged);
         let mut instances = Vec::with_capacity(extracted.instances.len() + staged.len());

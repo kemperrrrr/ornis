@@ -104,6 +104,8 @@ pub mod mesh_upload;
 pub mod meshlet_cull;
 /// Morph targets ("blend shapes"): staging + GPU layout (morphs before skinning).
 pub use ornis_render_animation::morph;
+/// GPU clip / layer / tree sample compute pass (issue #636).
+pub use ornis_render_animation::sample;
 /// Deferred MSAA edge mask (covered samples only; clear normal is not +Z-shaded).
 pub mod msaa_edge;
 /// Tangent-space normals: MikkTSpace tangents, normal-map decode, occlusion.

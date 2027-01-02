@@ -95,7 +95,12 @@ fn skinned_scene() -> (Vec<CustomMeshEntry>, ClusterDag) {
     );
     let (vertices, indices) = custom_vertices(&positions, &indices).expect("valid sphere soup");
     let (vertices, indices): (Arc<[_]>, Arc<[u32]>) = (vertices.into(), indices.into());
-    let entry_joints: Vec<[u32; 4]> = joints.iter().map(|joint| joint.map(u32::from)).collect();
+    let entry_joints: Arc<[[u32; 4]]> = joints
+        .iter()
+        .map(|joint| joint.map(u32::from))
+        .collect::<Vec<_>>()
+        .into();
+    let entry_weights: Arc<[[f32; 4]]> = weights.into();
     let palette = vec![glam::Mat4::IDENTITY.to_cols_array_2d(); 2];
     let entries = grid(ENTRY_COUNT, 1.0)
         .into_iter()
@@ -110,8 +115,8 @@ fn skinned_scene() -> (Vec<CustomMeshEntry>, ClusterDag) {
             joint_palette: Some(palette.clone()),
             ik: None,
             pose: MeshPose::Bind(SkinInfluences {
-                joints: entry_joints.clone(),
-                weights: weights.clone(),
+                joints: Arc::clone(&entry_joints),
+                weights: Arc::clone(&entry_weights),
             }),
             morph_targets: Vec::new().into(),
             morph_stage: None,

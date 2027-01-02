@@ -37,6 +37,21 @@ start:
 "#;
 
 #[test]
+fn usub_sat_lowers_to_compare_and_select() {
+    let ir = r#"
+declare i32 @llvm.usub.sat.i32(i32, i32)
+define dso_local float @cs_main(i32 %id) {
+start:
+  %sat = call i32 @llvm.usub.sat.i32(i32 %id, i32 1)
+  %out = uitofp i32 %sat to float
+  ret float %out
+}
+"#;
+    let translated = translate(ir).expect("usub.sat lowers");
+    assert!(translated.wgsl.contains("select("), "{}", translated.wgsl);
+}
+
+#[test]
 fn loop_value_used_after_exit_and_umin_lower() {
     let ir = r#"
 declare i32 @llvm.umin.i32(i32, i32)

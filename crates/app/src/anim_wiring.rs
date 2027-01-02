@@ -18,9 +18,9 @@ use ornis_animation::{
     AnimClip, AnimEvent, AnimFade, AnimPlayer, AnimTrack, Animator, AnimatorError, BasePull,
     ClipEvents, ClipId, ClipSyncMarks, ControlRig, Effector, FREEFORM_MAX_POINTS, IkLocalPose,
     IkMode, IkStack, JointId, JointMask, JointPose, JointTrack, JointTrs, Key, KeyTrack,
-    MachineCursor, MaskId, MorphTarget, MorphTargets, MorphWeights, RetargetMap, SkelClip,
-    SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree, SkelTreePlayer, Skeleton,
-    SkinnedMesh, SwitchCursor, SyncMark, TreeChild, TreeChild2d, TreeNodeDef, TreeParam,
+    MachineCursor, MaskId, MorphTarget, MorphTargets, MorphWeights, RetargetMap, SampleMode,
+    SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree, SkelTreePlayer,
+    Skeleton, SkinnedMesh, SwitchCursor, SyncMark, TreeChild, TreeChild2d, TreeNodeDef, TreeParam,
     TreeTransition, fade_in_flight, freeform_cache, switch_selection, try_animator,
 };
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
@@ -766,6 +766,29 @@ pub fn set_skel_ik_mode(store: &mut SmartStore, root: Entity, mode: IkMode) -> b
     } else if let Some(mut poses) = store.write_lane::<IkLocalPose>() {
         poses.remove(root);
     }
+    true
+}
+
+/// Selects how `root`'s clip, layer and tree sample runs (issue #636): on
+/// the host ([`SampleMode::Cpu`], the reference and the default) or in the
+/// render-side compute pass that writes the pre-IK pose and
+/// `anim_rotations` ([`SampleMode::Gpu`]).
+///
+/// GPU mode is a **request**, not a promise: admission keeps the root on
+/// the CPU path when any condition fails (CPU IK, retarget, a live ragdoll
+/// without GPU compute, an over-limit skeleton). Switching back to CPU
+/// leaves the rest of the root untouched. Returns whether `root` carries a
+/// [`Skeleton`] (nothing is written without one).
+pub fn set_skel_sample_mode(store: &mut SmartStore, root: Entity, mode: SampleMode) -> bool {
+    if store
+        .read_lane::<Skeleton>()
+        .is_none_or(|skeletons| skeletons.get(root).is_none())
+    {
+        return false;
+    }
+    store.register::<SampleMode>();
+    store.register::<ornis_animation::SampleGpuReady>();
+    store.insert(root, mode);
     true
 }
 

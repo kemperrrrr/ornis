@@ -659,6 +659,7 @@ impl Renderer3D {
             });
             groups[position].1.push((index, slot.get()));
         }
+        self.begin_ik_crowd();
         let mut ik_draws: Vec<Option<crate::ik::Shared<crate::ik::IkDraw>>> =
             (0..entries.len()).map(|_| None).collect();
         let palettes = attach_palettes(entries, entry_slots);
@@ -717,6 +718,7 @@ impl Renderer3D {
                 ik_draws[index] = Some(crate::ik::Shared::clone(&draw));
             }
         }
+        self.finish_ik_crowd(device, queue);
         // A palette the attach pass patches but no IK draw publishes still has
         // GPU history when the object was attached last frame: the prepass
         // copies its patched palette back into the previous-palette buffer.
@@ -1119,8 +1121,8 @@ impl Renderer3D {
         }
         Ok(RefreshedPose {
             palette: palette.to_vec(),
-            joints: influences.joints.clone(),
-            weights: influences.weights.clone(),
+            joints: influences.joints.to_vec(),
+            weights: influences.weights.to_vec(),
             positions: entry
                 .vertices
                 .iter()

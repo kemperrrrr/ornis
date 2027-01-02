@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=320) reason: "one GPU chain owner: staging, the fixed-plan step and the pose hand-off share one runtime record; the device tests live in ragdoll_gpu/tests.rs"
+// qual:allow(srp, file_length=351) reason: "one GPU chain owner: staging, the fixed-plan step and the pose hand-off share one runtime record; the device tests live in ragdoll_gpu/tests.rs"
 //! GPU ABA chain owner on the fixed plan (`docs/ragdoll-design.md` §8.7):
 //! one device-resident chain per ragdoll root that opted into
 //! [`RagdollCompute::Gpu`], stepped next to the CPU chain, and its pose
@@ -26,13 +26,18 @@ use ornis_core::{
     ComponentStore, Engine, Entity, FixedTime, Resources, SmartStore, System, SystemAccess,
 };
 use ornis_physics::gpu::{
-    GpuAbaChain, GpuDriveBone, GpuDriveTick, GpuPoseBinding, GpuPoseInput, WgpuAbaSolver,
+    AnimCopyBatch, GpuAbaChain, GpuDriveBone, GpuDriveTick, GpuPoseBinding, GpuPoseInput,
+    WgpuAbaSolver,
 };
 use ornis_render::gpu_resources::{GpuDevice, GpuQueue};
 use ornis_render::ik::RagdollPoseSource;
 
 use crate::ragdoll_runtime::RagdollRuntime;
 use crate::ragdoll_sync::DRIVE_STIFFNESS;
+
+#[path = "ragdoll_gpu_sample.rs"]
+mod sample_drive;
+use sample_drive::{dispatch_stepped, sample_anim_source};
 
 /// Identity of the CPU chain and skeleton a device chain was built from:
 /// a reinstall (new chain `Arc`) or a skeleton swap makes the staged records
@@ -146,26 +151,38 @@ impl GpuRagdollChain {
         })
     }
 
-    /// Stages one tick of drive input from the live blend (`anim_rotations`
-    /// and weights are indexed by joint, the kernel by link) and dispatches
-    /// the chain step without waiting.
-    fn tick(&mut self, blend: &RagdollBlend, dt: f32) {
-        for (link, joint) in self.joint_of.iter().enumerate() {
-            self.anim[link] = blend
-                .anim_rotations
-                .get(*joint)
-                .copied()
-                .unwrap_or(Quat::IDENTITY);
-            self.weights[link] = blend.weights.get(*joint).map_or(0.0, |weight| weight.get());
-        }
+    /// Stages one tick of drive input. A GPU sample source skips the host
+    /// `anim_rotations` upload; the copy is recorded separately.
+    fn stage_tick(
+        &mut self,
+        blend: &RagdollBlend,
+        anim: Option<&ornis_render::sample::SampleAnimSource>,
+    ) {
+        self.stage_drive_weights(blend);
+        self.stage_host_anim(blend, anim.is_none());
         let drive = GpuDriveTick {
             anim_rotations: &self.anim,
             weights: &self.weights,
             bones: &self.bones,
         };
         self.staged.set_drive(&drive);
-        self.solver.upload_drive(&self.staged);
+    }
+
+    /// Uploads the staged drive and dispatches the chain step.
+    fn dispatch_tick(&self, dt: f32, from_sample: bool) {
+        if from_sample {
+            self.solver.upload_drive_weights(&self.staged);
+        } else {
+            self.solver.upload_drive(&self.staged);
+        }
         self.solver.submit(dt);
+    }
+
+    /// Copies blend weights into the link order the kernel drives.
+    fn stage_drive_weights(&mut self, blend: &RagdollBlend) {
+        for (link, joint) in self.joint_of.iter().enumerate() {
+            self.weights[link] = blend.weights.get(*joint).map_or(0.0, |weight| weight.get());
+        }
     }
 
     /// The pose hand-off of this chain: the device buffer the render pass
@@ -332,6 +349,7 @@ impl System for GpuRagdollSync {
             .reads_lane::<RagdollCompute>()
             .reads_lane::<RagdollRuntime>()
             .reads_lane::<Skeleton>()
+            .reads_lane::<ornis_render::sample::SampleAnimSource>()
             .writes_lane::<RagdollPoseSource>()
             .writes::<Mutex<GpuRagdollChains>>()
     }
@@ -354,6 +372,7 @@ impl System for GpuRagdollSync {
         };
         let computes = store.read_lane::<RagdollCompute>();
         let blends = store.read_lane::<RagdollBlend>();
+        let sample_anims = store.read_lane::<ornis_render::sample::SampleAnimSource>();
         let skeletons = store.read_lane::<Skeleton>();
         let descs = store.read_cold_lane::<RagdollDesc>();
         let mut poses = store.write_lane::<RagdollPoseSource>();
@@ -364,6 +383,8 @@ impl System for GpuRagdollSync {
             poses.as_deref_mut(),
         );
         let dt = time.delta_seconds();
+        let mut copies: Option<AnimCopyBatch> = None;
+        let mut stepped: Vec<Entity> = Vec::new();
         for &root in &runtimes.entities {
             if !gpu_placed(root, computes.as_deref()) {
                 continue;
@@ -374,8 +395,6 @@ impl System for GpuRagdollSync {
             let Some(skeleton) = skeletons.as_ref().and_then(|lane| lane.get(root)) else {
                 continue;
             };
-            // A reinstall or a skeleton swap replaces the records the device
-            // chain was built from: drop it (and its pose) and rebuild below.
             retire_stale(
                 &mut chains.chains,
                 poses.as_deref_mut(),
@@ -386,11 +405,6 @@ impl System for GpuRagdollSync {
             let Some(blend) = blends.as_ref().and_then(|lane| lane.get(root)) else {
                 continue;
             };
-            // Only a live weight dispatches. Without one (Animated settled,
-            // or every pin at zero) the last pose is stale: drop the hand-off
-            // instead of letting the IK pass blend it. A fade or a pin keeps
-            // its decaying weight live, so the blend follows it down instead
-            // of snapping at the end.
             if !blend.weights.iter().any(|weight| weight.get() > 0.0) {
                 if let Some(poses) = poses.as_deref_mut() {
                     poses.remove(root);
@@ -410,11 +424,23 @@ impl System for GpuRagdollSync {
             let Some(chain) = chains.chains.get_mut(&root) else {
                 continue;
             };
-            chain.tick(blend, dt);
-            if let Some(poses) = poses.as_deref_mut() {
-                poses.insert(root, chain.pose_source());
+            let sample_anim = sample_anim_source(sample_anims.as_deref(), skeleton, root);
+            chain.stage_tick(blend, sample_anim);
+            if let Some(source) = sample_anim {
+                let batch = copies.get_or_insert_with(|| chain.begin_anim_copies());
+                chain.record_sample_anim(batch, source);
             }
+            stepped.push(root);
         }
+        dispatch_stepped(
+            &chains.chains,
+            &stepped,
+            copies,
+            sample_anims.as_deref(),
+            skeletons.as_deref(),
+            poses.as_deref_mut(),
+            dt,
+        );
     }
 }
 

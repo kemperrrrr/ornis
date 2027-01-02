@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=405) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass, the ragdoll hand-off and the attach motion history are the whole contract"
+// qual:allow(srp, file_length=448) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache, the compute pass, the ragdoll hand-off and the attach motion history are the whole contract"
 //! GPU IK → FK → joint palette on the render path (issue #381).
 //!
 //! The CPU reference is [`ornis_animation`]'s `apply_ik_stack` →
@@ -32,6 +32,11 @@
 //! given.
 
 mod attach;
+mod batch;
+mod crowd;
+mod crowd_blocks;
+mod crowd_pack;
+mod crowd_upload;
 mod entry;
 mod history;
 mod pose;
@@ -41,8 +46,9 @@ pub use attach::{
     AttachPalette, AttachStage, copy_attach_previous_models, copy_attach_previous_palettes,
     publish_attach_models, publish_attach_palettes,
 };
-pub use entry::IkEntry;
+pub use crowd::IkCrowd;
 use entry::stage_roots;
+pub use entry::{IkEntry, SkeletonKey};
 pub use history::HistoryAlignment;
 pub use history::{
     HISTORY_MODELS_BINDING, HISTORY_SLOT_NONE, HISTORY_SOURCE_BINDING, HISTORY_SOURCE_COUNT,
@@ -158,12 +164,17 @@ pub fn wgsl_source() -> String {
     ornis_render_shaders::IK_GENERATED_WGSL.to_string()
 }
 
-/// Per-root buffer cache of the IK pre-pass: one [`IkBuffers`] per skeleton
-/// root, reused while the frame's data fits.
+/// Buffer cache of the IK pre-pass.
+///
+/// Single-draw tests keep one [`IkBuffers`] per skeleton root. A frame that
+/// calls [`Self::begin_frame`] stages every root into one [`IkCrowd`] instead:
+/// shared palette, locals, skeleton, effector, scratch and side-data buffers,
+/// reused while the packed words fit.
 #[derive(Default)]
-pub struct IkBufferCache(
-    std::collections::HashMap<ornis_core::Entity, crate::ik::Shared<IkBuffers>>,
-);
+pub struct IkBufferCache {
+    roots: std::collections::HashMap<ornis_core::Entity, crate::ik::Shared<IkBuffers>>,
+    crowd: crowd::CrowdState,
+}
 
 impl IkBufferCache {
     /// Stages one root group: patches the record's slot list, uploads the
@@ -223,22 +234,38 @@ impl IkBufferCache {
             history,
             attach_targets,
         } = stage;
-        let roots = stage_roots(entry, slots);
-        let nodes = patched_nodes(nodes, &roots, &attach_targets);
-        let buffers = self.upload(
-            device,
-            queue,
-            entry,
-            StagedWords {
-                roots: &roots,
-                nodes: &nodes,
-                slots,
-            },
-        );
+        let palette_attaches = attach_targets.iter().any(|target| target.palette.is_some());
+        let buffers = if self.crowd.defer {
+            let patched;
+            let node_words = if nodes.is_empty() && attach_targets.is_empty() {
+                nodes
+            } else {
+                patched = patched_nodes(nodes, &entry.roots, &attach_targets);
+                &patched
+            };
+            self.crowd
+                .stage(device, entry, node_words, slots, palette_attaches)
+        } else {
+            let roots = stage_roots(entry, slots);
+            let nodes = patched_nodes(nodes, &roots, &attach_targets);
+            self.upload(
+                device,
+                queue,
+                entry,
+                StagedWords {
+                    roots: &roots,
+                    nodes: &nodes,
+                    slots,
+                },
+            )
+        };
         IkDraw {
             buffers,
+            root: entry.root,
+            sample_from_gpu: entry.sample_from_gpu,
+            sample_joint_offset: entry.sample_joint_offset,
             root_count: entry.root_count,
-            palette_slots: slots.to_vec(),
+            palette_slots: PaletteSlots::from_slice(slots),
             ragdoll_words: entry.ragdoll.len() as u64,
             ragdoll_pose: entry.ragdoll_pose.clone(),
             history,
@@ -247,7 +274,7 @@ impl IkBufferCache {
                 .iter()
                 .filter_map(|target| target.palette.map(|palette| (target.entity, palette.slot)))
                 .collect(),
-            palette_attaches: attach_targets.iter().any(|target| target.palette.is_some()),
+            palette_attaches,
         }
     }
 
@@ -275,7 +302,7 @@ impl IkBufferCache {
             ((slots.len() + entry.ragdoll.len()) as u64) * WORD_BYTES,
         ];
         let buffers = self
-            .0
+            .roots
             .entry(entry.root)
             .or_insert_with(|| crate::ik::Shared::new(IkBuffers::with_sizes(device, &bytes)));
         if !buffers.fits(&bytes) {
@@ -290,7 +317,9 @@ impl IkBufferCache {
             }
         };
         write(&buffers.roots, roots);
-        write(&buffers.locals, &entry.locals);
+        if !entry.sample_from_gpu {
+            write(&buffers.locals, &entry.locals);
+        }
         write(&buffers.skeleton, &entry.skeleton);
         write(&buffers.effectors, &entry.effectors);
         // Palette slot list, then the ragdoll records: one side-data buffer
@@ -315,10 +344,16 @@ impl IkBufferCache {
 pub struct IkDraw {
     /// The root's cached buffers.
     pub buffers: Shared<IkBuffers>,
+    /// Skeleton root this draw solves.
+    pub root: ornis_core::Entity,
+    /// Whether the sample pass writes this root's locals.
+    pub sample_from_gpu: bool,
+    /// Joint offset of this root in the sample locals buffer.
+    pub sample_joint_offset: u32,
     /// Root records to dispatch.
     pub root_count: u32,
     /// Palette slots the solve writes, in slot order.
-    pub palette_slots: Vec<u32>,
+    pub palette_slots: PaletteSlots,
     /// Ragdoll pose words staged in the side-data buffer
     /// (`IkEntry::ragdoll.len()`): the region [`Self::record_ragdoll_pose`]
     /// can fill from the device.
@@ -354,6 +389,71 @@ impl IkDraw {
     }
 }
 
+/// Palette slots a solve writes, in slot order.
+///
+/// A root usually owns one or two palette slots; those live inline so
+/// staging a crowd does not allocate a vector per root. Larger groups spill
+/// to a heap slice. Derefs to the slot slice.
+#[derive(Clone, Debug, Default)]
+pub struct PaletteSlots {
+    inline: [u32; INLINE_PALETTE_SLOTS],
+    len: usize,
+    spilled: Vec<u32>,
+}
+
+/// Palette slots kept inline before spilling to the heap.
+const INLINE_PALETTE_SLOTS: usize = 2;
+
+impl PaletteSlots {
+    /// Slots of one staged group, in slot order.
+    pub fn from_slice(slots: &[u32]) -> Self {
+        if slots.len() <= INLINE_PALETTE_SLOTS {
+            let mut inline = [0u32; INLINE_PALETTE_SLOTS];
+            inline[..slots.len()].copy_from_slice(slots);
+            Self {
+                inline,
+                len: slots.len(),
+                spilled: Vec::new(),
+            }
+        } else {
+            Self {
+                inline: [0u32; INLINE_PALETTE_SLOTS],
+                len: slots.len(),
+                spilled: slots.to_vec(),
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for PaletteSlots {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        if self.spilled.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spilled
+        }
+    }
+}
+
+impl PartialEq for PaletteSlots {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for PaletteSlots {}
+
+impl<'a> IntoIterator for &'a PaletteSlots {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// Storage-buffer binding type of the pass.
 fn storage(read_only: bool) -> wgpu::BindingType {
     wgpu::BindingType::Buffer {
@@ -381,6 +481,8 @@ pub struct IkCompute {
     /// The per-object model history pass (`cs_main_history_*`, #563).
     history: history::HistoryCompute,
     layout: wgpu::BindGroupLayout,
+    /// Last crowd bind group, reused while its buffers stay the same.
+    crowd_bind: batch::CrowdBindCache,
 }
 
 impl IkCompute {
@@ -431,6 +533,7 @@ impl IkCompute {
             attach_pipeline,
             history: history::HistoryCompute::new(device, &shader),
             layout,
+            crowd_bind: batch::CrowdBindCache::default(),
         }
     }
 
@@ -536,23 +639,7 @@ impl IkCompute {
         palette: &wgpu::Buffer,
         per_object: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ik pre-pass bind group"),
-            layout: &self.layout,
-            entries: &[
-                bind_entry(ROOTS_BINDING, draw.buffers.roots.as_entire_binding()),
-                bind_entry(LOCALS_BINDING, draw.buffers.locals.as_entire_binding()),
-                bind_entry(SKELETON_BINDING, draw.buffers.skeleton.as_entire_binding()),
-                bind_entry(
-                    EFFECTORS_BINDING,
-                    draw.buffers.effectors.as_entire_binding(),
-                ),
-                bind_entry(SCRATCH_BINDING, draw.buffers.scratch.as_entire_binding()),
-                bind_entry(PALETTES_BINDING, palette.as_entire_binding()),
-                bind_entry(SLOTS_BINDING, draw.buffers.slots.as_entire_binding()),
-                bind_entry(PER_OBJECTS_BINDING, per_object.as_entire_binding()),
-            ],
-        })
+        self.bind_buffers(device, &draw.buffers, palette, per_object)
     }
 }
 

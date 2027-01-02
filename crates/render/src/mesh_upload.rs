@@ -321,6 +321,12 @@ impl SoupCache {
         self.misses = 0;
     }
 
+    /// Reserves room for `capacity` distinct soups; called on the first
+    /// custom soup of a frame so a skinned-only frame allocates nothing.
+    pub fn reserve(&mut self, capacity: usize) {
+        self.map.reserve(capacity);
+    }
+
     /// Convert `positions`/`indices` once per distinct soup, cloning the
     /// stored result on repeats (see [`custom_vertices_cached`]).
     ///

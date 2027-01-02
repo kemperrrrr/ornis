@@ -211,12 +211,12 @@ fn skinned_primitive_extracts_world_vertices_with_identity() {
         panic!("gpu entry must carry bind influences");
     };
     assert_eq!(
-        influences.joints,
-        vec![[1, 0, 0, 0], [0, 0, 0, 0], [0, 1, 0, 0]]
+        influences.joints.as_ref(),
+        [[1, 0, 0, 0], [0, 0, 0, 0], [0, 1, 0, 0]]
     );
     assert_eq!(
-        influences.weights,
-        vec![
+        influences.weights.as_ref(),
+        [
             [1.0, 0.0, 0.0, 0.0],
             [1.0, 0.0, 0.0, 0.0],
             [0.5, 0.5, 0.0, 0.0]

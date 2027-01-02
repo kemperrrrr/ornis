@@ -18,8 +18,7 @@ use ornis_animation::{
 use ornis_assets::scene::TransformDesc;
 use ornis_core::{Entity, SmartStore};
 
-/// Packs one root's GPU-IK inputs, or [`None`] when the root stays on the CPU
-/// path (mode off, failed admission, missing lanes, packing refusal).
+/// Packs one root's GPU-IK inputs, or [`None`] when the root stays on the CPU path.
 ///
 /// `palette_fits` is the [`palette_ready`](super::skinning::palette_ready) verdict of the same entry: the
 /// issue's first admission condition (its meshes can render through the GPU
@@ -31,7 +30,8 @@ pub(super) fn gpu_ik_entry(
     store: &SmartStore,
     skin: &SkinnedMesh,
     palette_fits: bool,
-) -> Option<crate::ik::IkEntry> {
+    sampled: bool,
+) -> Option<crate::ik::Shared<crate::ik::IkEntry>> {
     let skeletons = store.read_lane::<Skeleton>()?;
     let skeleton = skeletons.get(skin.skeleton)?;
     let mode = store
@@ -42,7 +42,18 @@ pub(super) fn gpu_ik_entry(
         return None;
     }
     let stacks = store.read_lane::<IkStack>();
-    let stack = stacks.as_ref().and_then(|lane| lane.get(skin.skeleton));
+    let stored_stack = stacks.as_ref().and_then(|lane| lane.get(skin.skeleton));
+    // A crowd root has no `IkStack`. GPU sample still needs a palette, so
+    // an admitted sample root is staged as an effector-less FK solve.
+    let empty_stack = IkStack {
+        effectors: Vec::new(),
+        base: None,
+    };
+    let stack = match stored_stack {
+        Some(stack) => Some(stack),
+        None if sampled => Some(&empty_stack),
+        None => None,
+    };
     let poses = store.read_lane::<IkLocalPose>();
     let pose = poses.as_ref().and_then(|lane| lane.get(skin.skeleton));
     // A live `RagdollBlend` may only leave the CPU path when the root also
@@ -75,9 +86,15 @@ pub(super) fn gpu_ik_entry(
     let plan = request.admit().ok()?;
     let stack = stack?;
     let pose = pose?;
+    if let Some(entry) =
+        super::ik_reuse::reuse_static(store, skin.skeleton, skeleton, stack, pose, ragdoll_gpu)
+    {
+        return Some(entry);
+    }
     let mut entry = crate::ik::IkEntry::default();
     pack_ik_joint_locals(&pose.locals, &mut entry.locals);
     pack_ik_skeleton(skeleton, &mut entry.skeleton).ok()?;
+    entry.skeleton_key = crate::ik::SkeletonKey::of(skeleton);
     let effector_count = pack_effector_stream(store, skin.skeleton, stack, &mut entry.effectors);
     let globals = store.read_lane::<ornis_core::GlobalTransform>();
     let transforms = store.read_lane::<TransformDesc>();
@@ -187,6 +204,8 @@ pub(super) fn gpu_ik_entry(
     entry.scratch_words = node_offset + entry.nodes.len() as u32;
     entry.root_count = 1;
     entry.root = skin.skeleton;
+    let entry = crate::ik::Shared::new(entry);
+    super::ik_reuse::remember(skin.skeleton, &entry);
     Some(entry)
 }
 
@@ -277,6 +296,6 @@ mod tests {
             vec![[0.0, 0.0]],
             vec![0, 0, 0],
         );
-        assert!(gpu_ik_entry(store, &mesh, true).is_none());
+        assert!(gpu_ik_entry(store, &mesh, true, false).is_none());
     }
 }

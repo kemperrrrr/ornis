@@ -106,6 +106,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if let Some(signed) = scmp(callee) {
             return self.scmp(out, signed, args);
         }
+        if symbol::imported(callee).starts_with("llvm.usub.sat") {
+            return self.usub_sat(out, args);
+        }
         if let Some(fun) = min_max(callee) {
             if args.len() != 2 {
                 return Err(TranslateError::unsupported());
@@ -614,5 +617,26 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let zero = self.u32_literal(out, 0);
         let negative = self.select_expr(out, less, minus_one, zero);
         Ok(self.select_expr(out, greater, one, negative))
+    }
+
+    /// `llvm.usub.sat.i32(a, b)` → `a < b ? 0 : a - b`.
+    ///
+    /// rustc folds `if x > 0 { x - 1 }` into this intrinsic; WGSL has no
+    /// saturating subtract, so the translator emits the compare and select.
+    fn usub_sat(
+        &mut self,
+        out: &mut naga::Block,
+        args: &[Operand],
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        // qual:allow(dry, fragment) reason: "every binary lowering rejects a non-pair argument list the same way"
+        if args.len() != 2 {
+            return Err(TranslateError::unsupported());
+        }
+        let left = self.operand(out, &args[0])?;
+        let right = self.operand(out, &args[1])?;
+        let below = self.binary(out, naga::BinaryOperator::Less, left, right);
+        let diff = self.binary(out, naga::BinaryOperator::Subtract, left, right);
+        let zero = self.u32_literal(out, 0);
+        Ok(self.select_expr(out, below, zero, diff))
     }
 }

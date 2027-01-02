@@ -491,6 +491,7 @@ impl Renderer3D {
         role: PrepassRole,
     ) {
         self.render_morph_prepass(device, encoder, customs);
+        self.render_sample_prepass(device, encoder, customs);
         self.render_ik_prepass(device, encoder, customs, role);
         self.record_triangle_cull(device, encoder, customs);
     }
@@ -507,6 +508,59 @@ impl Renderer3D {
         draws.sort_unstable_by_key(|ik| *ik as *const crate::ik::IkDraw);
         draws.dedup_by_key(|ik| *ik as *const crate::ik::IkDraw);
         draws
+    }
+
+    /// Stages the packed sample scene for this frame.
+    pub fn stage_sample_scene(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &ornis_animation::SampleScene,
+    ) {
+        let buffers = self.sample_compute.upload(device, queue, scene);
+        *self
+            .sample_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = buffers;
+    }
+
+    /// Records the clip sample pass and copies its locals into the IK crowd.
+    fn render_sample_prepass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        customs: &[CustomGbufferDraw<'_>],
+    ) {
+        let Some(buffers) = self.staged_sample_buffers() else {
+            return;
+        };
+        self.sample_compute.record(device, encoder, &buffers);
+        self.copy_sample_locals(encoder, customs, &buffers);
+    }
+
+    /// Staged sample buffers for this frame, if the pass admitted any root.
+    fn staged_sample_buffers(&self) -> Option<crate::sample::SampleBuffers> {
+        self.sample_buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Copies the sample locals of the whole scene into the shared IK locals.
+    fn copy_sample_locals(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        _customs: &[CustomGbufferDraw<'_>],
+        buffers: &crate::sample::SampleBuffers,
+    ) {
+        let crowd = self
+            .ik_buffer_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .crowd();
+        if let Some(crowd) = crowd {
+            crowd.copy_sample_locals(encoder, &buffers.locals);
+        }
     }
 
     /// Records every entry's IK compute pre-pass into `encoder` (issue
@@ -554,19 +608,41 @@ impl Renderer3D {
         // ragdoll chain runs on the device first copies its pose GPU→GPU
         // into the side-data region, so the solve blends it without a CPU
         // round-trip.
-        for ik in &draws {
-            ik.record_ragdoll_source(encoder);
+        self.record_staged_ik(device, encoder, &draws, &palette, &per_object);
+        self.record_solved_history(device, encoder, &draws, &palette, &per_object, role);
+    }
+
+    /// Records the crowd solve when this frame uploaded one, otherwise the
+    /// per-draw solve and attach passes used by the single-draw tests.
+    fn record_staged_ik(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        draws: &[&crate::ik::IkDraw],
+        palette: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
+    ) {
+        let crowd = self
+            .ik_buffer_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .crowd();
+        if let Some(crowd) = crowd {
+            crowd.record_ragdoll(encoder);
             self.ik_compute
-                .record(device, encoder, ik, &palette, &per_object);
+                .record_crowd(device, encoder, &crowd, palette, per_object);
+            return;
         }
+        for ik in draws {
+            ik.record_ragdoll_source(encoder);
+        }
+        self.ik_compute
+            .record_solves(device, encoder, draws, palette, per_object);
         // Compose the skinned attached objects' node deltas into their
         // palettes, after every solve (the target palette's root may be any
         // record of the dispatch). The normal matrix follows the patched skin.
-        for ik in &draws {
-            self.ik_compute
-                .record_attach(device, encoder, ik, &palette, &per_object);
-        }
-        self.record_solved_history(device, encoder, &draws, &palette, &per_object, role);
+        self.ik_compute
+            .record_attaches(device, encoder, draws, palette, per_object);
     }
 
     /// Pass 1: every history read, before any solve writes.
