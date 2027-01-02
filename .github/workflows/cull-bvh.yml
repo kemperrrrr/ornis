@@ -82,6 +82,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: cull-bvh-iai
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install matching gungraun-runner
         shell: bash
@@ -130,6 +131,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: cull-bvh-wall-clock
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Wall-clock series
         shell: bash
@@ -203,6 +205,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: frame-ab-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Frame A/B (Off / Linear / Auto / Auto+indirect / +meshlets / +triangle stream / +LOD / +cluster DAG / +Hi-Z / Bvh, Off with the full upload)
         shell: bash

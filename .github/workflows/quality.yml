@@ -178,6 +178,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: quality
+          # Read-only: `test` is the single writer for `shared-key: quality`.
+          save-if: "false"
           workspaces: |
             . -> target
             third_party/rustqual -> target
@@ -271,6 +273,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: quality
+          # Read-only: `test` is the single writer for `shared-key: quality`.
+          save-if: "false"
 
       - name: Quality gate (clippy shard)
         id: gate
@@ -328,6 +332,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: quality
+          # Read-only: `test` is the single writer for `shared-key: quality`.
+          save-if: "false"
 
       - name: Quality gate (wasm clippy shard)
         id: gate
@@ -404,6 +410,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: quality
+          # Save only on master (one Linux job + macOS + Windows) so PRs
+          # read without racing on the key or evicting master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # Diagnostics for the SIGSEGV of #410: the crash is in the native
       # Vulkan stack (Mesa lavapipe), so it leaves no Rust panic or
@@ -540,6 +549,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: quality
+          # Read-only: `test` is the single writer for `shared-key: quality`.
+          save-if: "false"
 
       - name: Quality gate (gpu shard)
         id: gate
@@ -624,6 +635,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: quality
+          # Read-only: `test` is the single writer for `shared-key: quality`.
+          save-if: "false"
 
       - name: Quality gate (docs shard)
         id: gate
@@ -678,6 +691,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: macos
+          # Save only on master (one Linux job + macOS + Windows) so PRs
+          # read without racing on the key or evicting master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # One stage id per command so a failure names the exact step in the
       # merged digest: clippy (which is `cargo check` + lints), then the
@@ -720,6 +736,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: windows
+          # Save only on master (one Linux job + macOS + Windows) so PRs
+          # read without racing on the key or evicting master's cache.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # Deliberately conservative (issue #439): this is the first Windows
       # gate, so it proves the whole workspace *compiles* for the Windows

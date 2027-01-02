@@ -60,6 +60,7 @@ jobs:
           # Own key: the bench builds a different feature/profile set than the
           # quality shards and must not evict theirs.
           shared-key: avbd-bench
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Measure full AVBD engine step on Linux/Vulkan
         shell: bash
