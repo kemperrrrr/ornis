@@ -1034,6 +1034,9 @@ fn extract_with_stats(
     // `custom_meshes` amortizes its pushes the same way.
     /// Cap on per-frame Custom soup cache entries (amortized staging).
     const SOUP_CACHE_CAP: usize = 4096;
+    /// Cap on reserved custom-mesh upload slots per frame: `posed_entities`
+    /// includes joints, instances and entities without a mesh.
+    const CUSTOM_MESH_RESERVE: usize = 256;
     let lane_len = order.len();
     let mut soup_cache = SoupCache::new();
     let mut soup_reserved = false;
@@ -1063,9 +1066,11 @@ fn extract_with_stats(
         }
     }
     let mut pending_attaches: Vec<PendingAttach> = Vec::new();
-    // Every renderable entity pushes at most one custom entry: reserve the
-    // walk length once instead of growing through a handful of reallocs.
-    extracted.custom_meshes.reserve(lane_len);
+    // Bound the reserve: most posed entities are joints, instances or
+    // entities without a custom mesh, and `FrameUpload` is rebuilt each frame.
+    extracted
+        .custom_meshes
+        .reserve(lane_len.min(CUSTOM_MESH_RESERVE));
     // Pack before the mesh walk so each IK entry is marked once, instead of
     // scanning every mesh again after the walk.
     extracted.sample = ornis_animation::pack_sample_scene_for_extract(store);
@@ -1876,6 +1881,25 @@ mod tests {
         let (upload, changes) = extract_render_data_with_changes(&store);
         assert!(changes.exhaustive);
         assert_eq!(upload.material_images, vec![Some(images)]);
+    }
+
+    #[test]
+    fn custom_mesh_reserve_is_capped_for_posed_entities() {
+        let mut store = SmartStore::new();
+        let entity = store.create_entity();
+        store.insert(entity, TransformDesc::IDENTITY);
+        store.insert(entity, test_sphere());
+        store.insert(entity, test_material());
+        for _ in 0..512 {
+            let posed = store.create_entity();
+            store.insert(posed, TransformDesc::IDENTITY);
+        }
+        let extracted = extract_render_data(&store);
+        assert_eq!(extracted.instances.len(), 1);
+        assert!(
+            extracted.custom_meshes.capacity() <= 256,
+            "the reserve must not scale with posed entities that have no custom mesh"
+        );
     }
 
     #[test]

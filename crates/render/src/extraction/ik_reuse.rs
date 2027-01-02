@@ -372,3 +372,103 @@ fn write_root_matrix(roots: &mut [u32], model: glam::Mat4) {
         roots[..words.len()].copy_from_slice(words);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ornis_animation::{JointId, JointTrs, pack_ik_skeleton};
+
+    fn changed_bind() -> glam::Mat4 {
+        glam::Mat4::from_translation(glam::Vec3::Y)
+    }
+
+    fn sample_skeleton(inverse_bind: glam::Mat4) -> Skeleton {
+        Skeleton::new(
+            vec![None, Some(JointId::from_raw(0))],
+            vec![glam::Mat4::IDENTITY, inverse_bind],
+            vec!["root".to_string(), "child".to_string()],
+        )
+        .with_rest(vec![JointTrs::IDENTITY; 2])
+    }
+
+    fn remember_packed(root: Entity, skeleton: &Skeleton) {
+        let mut entry = crate::ik::IkEntry::default();
+        pack_ik_skeleton(skeleton, &mut entry.skeleton).expect("skeleton");
+        entry.skeleton_key = crate::ik::SkeletonKey::of(skeleton);
+        remember(root, &crate::ik::Shared::new(entry));
+    }
+
+    /// Seeds two cached roots whose original skeleton is then dropped.
+    fn seeded() -> (SmartStore, Entity, Entity) {
+        let mut store = SmartStore::new();
+        let static_root = store.create_entity();
+        let sampled_root = store.create_entity();
+        let skeleton = sample_skeleton(glam::Mat4::IDENTITY);
+        for root in [static_root, sampled_root] {
+            store.insert(root, skeleton.clone());
+            store.insert(root, IkLocalPose::default());
+            remember_packed(root, &skeleton);
+        }
+        (store, static_root, sampled_root)
+    }
+
+    fn empty_stack() -> IkStack {
+        IkStack {
+            effectors: Vec::new(),
+            base: None,
+        }
+    }
+
+    /// Dropping the original skeleton before replacing it must not let a
+    /// reused array address keep stale packed skeleton words in either cache.
+    #[test]
+    fn dropped_skeleton_repacks_static_and_sampled_entries() {
+        let (mut store, static_root, sampled_root) = seeded();
+        let stack = empty_stack();
+        let pose = IkLocalPose::default();
+        let replacement = sample_skeleton(changed_bind());
+        store.insert(static_root, replacement.clone());
+        store.insert(sampled_root, replacement.clone());
+        assert!(
+            reuse_static(&store, static_root, &replacement, &stack, &pose, false).is_none(),
+            "static reuse must repack a replaced skeleton"
+        );
+        let lanes = SampledLanes::read(&store);
+        assert!(
+            reuse_sampled(&lanes, &replacement, sampled_root, 0).is_none(),
+            "sampled reuse must repack a replaced skeleton"
+        );
+    }
+
+    /// `Arc::make_mut` on a unique skeleton array must also invalidate both
+    /// caches instead of mutating behind the skeleton key's back.
+    #[test]
+    fn in_place_make_mut_repacks_static_and_sampled_entries() {
+        let (store, static_root, sampled_root) = seeded();
+        let stack = empty_stack();
+        let pose = IkLocalPose::default();
+        for root in [static_root, sampled_root] {
+            let mut lane = store.write_lane::<Skeleton>().expect("skeleton lane");
+            let stored = lane.get_mut(root).expect("skeleton");
+            std::sync::Arc::make_mut(&mut stored.inverse_bind)[1] = changed_bind();
+        }
+        let lanes = SampledLanes::read(&store);
+        for root in [static_root, sampled_root] {
+            let skeleton = lanes
+                .skeletons
+                .as_ref()
+                .expect("skeleton lane")
+                .get(root)
+                .expect("skeleton")
+                .clone();
+            assert!(
+                reuse_static(&store, root, &skeleton, &stack, &pose, false).is_none(),
+                "static reuse must repack an in-place mutated skeleton"
+            );
+            assert!(
+                reuse_sampled(&lanes, &skeleton, root, 0).is_none(),
+                "sampled reuse must repack an in-place mutated skeleton"
+            );
+        }
+    }
+}
