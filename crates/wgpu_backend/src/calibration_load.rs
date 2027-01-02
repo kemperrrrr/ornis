@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=315) reason: "one load-probe module by design: the platform backends, own-CPU subtraction and the sliding baseline history are all the same responsibility"
 //! System load probes used to postpone calibration on a busy machine.
 //!
 //! The probe reports the fraction of logical CPUs busy with work other than
@@ -13,6 +14,11 @@ use std::time::Duration;
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 /// Shortest baseline window that yields a meaningful own-CPU fraction.
 const MIN_OWN_WINDOW_SECONDS: f64 = 0.05;
+/// Longest interval accepted for own-CPU subtraction on an averaged
+/// (`loadavg`) probe. The system load average is a trailing ~one-minute mean;
+/// an older checkpoint spans unrelated idle or gameplay time and is discarded
+/// rather than averaged into the current decision.
+const MAX_OWN_WINDOW_SECONDS: f64 = 60.0;
 /// Tick window of one instantaneous system-busy sample.
 #[cfg(any(target_os = "linux", windows))]
 const SAMPLE_WINDOW: Duration = Duration::from_millis(50);
@@ -22,6 +28,19 @@ const PROC_STAT_FIELDS: usize = 8;
 /// Bit position of the high word of a Windows `FILETIME`.
 #[cfg(windows)]
 const FILETIME_HIGH_SHIFT: u32 = 32;
+/// One Windows `FILETIME` tick is 100 nanoseconds.
+#[cfg(any(windows, test))]
+const FILETIME_TICK_NANOS: u64 = 100;
+
+/// Converts Windows `FILETIME` ticks (100 ns intervals) into a [`Duration`].
+///
+/// The conversion lives outside the `windows` platform module so the unit
+/// translation is tested on every host; `saturating_mul` keeps a corrupt or
+/// maximal counter from overflowing the nanosecond argument.
+#[cfg(any(windows, test))]
+pub(crate) fn filetime_ticks_to_duration(ticks: u64) -> Duration {
+    Duration::from_nanos(ticks.saturating_mul(FILETIME_TICK_NANOS))
+}
 
 /// Source of system load measurements.
 pub trait SystemLoadSource: Send + Sync {
@@ -33,10 +52,53 @@ pub trait SystemLoadSource: Send + Sync {
     fn source(&self) -> &'static str;
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct Baseline {
     at: Stamp,
     own: Duration,
+}
+
+/// Sliding own-process CPU history for averaged (`loadavg`) probes.
+///
+/// `anchor` starts the cumulative accounting window; `previous` is the
+/// checkpoint of the prior sample. When the anchor ages past the load-average
+/// window it rolls to `previous` instead of the current instant, so the
+/// subtraction interval never collapses to zero at a rollover while a
+/// calibration pass is already running.
+#[derive(Debug)]
+struct OwnLoadHistory {
+    anchor: Baseline,
+    previous: Option<Baseline>,
+}
+
+/// Chooses the wall-window length (seconds) over which this process's CPU
+/// share is subtracted from an averaged load reading.
+///
+/// `anchor_age` is the age of the window-start checkpoint and
+/// `previous_age` the age of the previous sample checkpoint. A fresh anchor
+/// uses its own age; an aged anchor rolls to the previous sample; a missing or
+/// too-short/too-long interval yields `0.0` (no subtraction for this sample).
+pub(super) fn averaged_window_seconds(anchor_age: f64, previous_age: Option<f64>) -> f64 {
+    if (MIN_OWN_WINDOW_SECONDS..=MAX_OWN_WINDOW_SECONDS).contains(&anchor_age) {
+        return anchor_age;
+    }
+    if anchor_age > MAX_OWN_WINDOW_SECONDS
+        && let Some(previous_age) = previous_age
+        && (MIN_OWN_WINDOW_SECONDS..=MAX_OWN_WINDOW_SECONDS).contains(&previous_age)
+    {
+        return previous_age;
+    }
+    0.0
+}
+
+/// Own-process CPU fraction (`0.0..=1.0` of total machine capacity) consumed
+/// over `window_seconds` across `cpus` logical processors.
+pub(super) fn own_cpu_fraction(own_cpu_seconds: f64, window_seconds: f64, cpus: f64) -> f64 {
+    if window_seconds > MIN_OWN_WINDOW_SECONDS && window_seconds <= MAX_OWN_WINDOW_SECONDS {
+        (own_cpu_seconds / window_seconds / cpus).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Default platform probe with own-process CPU subtraction.
@@ -44,21 +106,23 @@ struct Baseline {
 /// Platforms that report an instantaneous busy fraction (`/proc/stat`,
 /// `GetSystemTimes`) subtract the process CPU time spent during the sample
 /// window. Platforms that report a load average subtract the process CPU
-/// fraction averaged over the load-average window, because a single spinning
+/// fraction over a sliding recent window, because a single spinning
 /// calibration thread is visible there as one runnable task.
 #[derive(Debug)]
 pub struct PlatformLoad {
-    baseline: Mutex<Baseline>,
+    history: Mutex<OwnLoadHistory>,
     cpus: f64,
 }
 
 impl PlatformLoad {
     /// Capture the process CPU baseline for later own-work subtraction.
     pub fn new() -> Self {
+        let now = Stamp::now();
+        let own = own_cpu_time();
         Self {
-            baseline: Mutex::new(Baseline {
-                at: Stamp::now(),
-                own: own_cpu_time(),
+            history: Mutex::new(OwnLoadHistory {
+                anchor: Baseline { at: now, own },
+                previous: None,
             }),
             cpus: f64::from(std::thread::available_parallelism().map_or(1, |n| n.get() as u32)),
         }
@@ -71,35 +135,76 @@ impl Default for PlatformLoad {
     }
 }
 
-impl SystemLoadSource for PlatformLoad {
-    fn sample(&self) -> Option<f64> {
-        let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+impl PlatformLoad {
+    /// Load-average platforms (`vm.loadavg`, `getloadavg`): the system value
+    /// is a trailing mean, so own CPU is subtracted over a sliding recent
+    /// window kept in [`OwnLoadHistory`].
+    fn sample_averaged(&self) -> Option<f64> {
+        let system = platform::system_busy_fraction()?;
         let now = Stamp::now();
-        if now.since_ns(baseline.at) > platform::WINDOW.as_secs_f64() * NANOS_PER_SECOND {
-            *baseline = Baseline {
-                at: now,
-                own: own_cpu_time(),
+        let own_now = own_cpu_time();
+
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let anchor_age = now.since_ns(history.anchor.at) / NANOS_PER_SECOND;
+        let previous_age = history
+            .previous
+            .map(|previous| now.since_ns(previous.at) / NANOS_PER_SECOND);
+        let window = averaged_window_seconds(anchor_age, previous_age);
+        let own_seconds = if window > 0.0 {
+            // The window starts at the anchor while it is fresh, or at the
+            // previous sample checkpoint after an anchor rollover.
+            let start = if window == anchor_age {
+                history.anchor
+            } else {
+                history.previous.unwrap_or(history.anchor)
             };
+            own_now.saturating_sub(start.own).as_secs_f64()
+        } else {
+            0.0
+        };
+        // Roll the sliding history before releasing the lock: an aged anchor
+        // moves to the previous sample, never to the current instant, so the
+        // next subtraction still spans a real interval.
+        if anchor_age > MAX_OWN_WINDOW_SECONDS {
+            if let Some(previous) = history.previous {
+                history.anchor = previous;
+            } else {
+                history.anchor = Baseline {
+                    at: now,
+                    own: own_now,
+                };
+            }
         }
+        history.previous = Some(Baseline {
+            at: now,
+            own: own_now,
+        });
+        let own_fraction = own_cpu_fraction(own_seconds, window, self.cpus);
+        Some((system - own_fraction).clamp(0.0, 1.0))
+    }
+
+    /// Instantaneous-counter platforms (`/proc/stat`, `GetSystemTimes`): the
+    /// platform call itself blocks for a short sample window, so process CPU
+    /// is measured around that same call.
+    fn sample_instant(&self) -> Option<f64> {
         let before = own_cpu_time();
         let started = Stamp::now();
         let system = platform::system_busy_fraction()?;
         let after = own_cpu_time();
         let elapsed = (started.elapsed_ns() / NANOS_PER_SECOND).max(f64::MIN_POSITIVE);
-        let (own, window) = if platform::AVERAGED {
-            (
-                after.saturating_sub(baseline.own).as_secs_f64(),
-                (now.since_ns(baseline.at) / NANOS_PER_SECOND).max(f64::MIN_POSITIVE),
-            )
-        } else {
-            (after.saturating_sub(before).as_secs_f64(), elapsed)
-        };
-        let own_fraction = if window > MIN_OWN_WINDOW_SECONDS {
-            own / window / self.cpus
-        } else {
-            0.0
-        };
+        let own = after.saturating_sub(before).as_secs_f64();
+        let own_fraction = own_cpu_fraction(own, elapsed, self.cpus);
         Some((system - own_fraction).clamp(0.0, 1.0))
+    }
+}
+
+impl SystemLoadSource for PlatformLoad {
+    fn sample(&self) -> Option<f64> {
+        if platform::AVERAGED {
+            self.sample_averaged()
+        } else {
+            self.sample_instant()
+        }
     }
 
     fn source(&self) -> &'static str {
@@ -181,11 +286,9 @@ fn unix_own_cpu_time() -> Option<Duration> {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::Duration;
     use super::PROC_STAT_FIELDS;
 
     pub(super) const NAME: &str = "linux-procstat";
-    pub(super) const WINDOW: Duration = Duration::from_millis(200);
     pub(super) const AVERAGED: bool = false;
 
     /// System busy fraction over a short `/proc/stat` interval.
@@ -212,10 +315,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::Duration;
-
     pub(super) const NAME: &str = "macos-loadavg";
-    pub(super) const WINDOW: Duration = Duration::from_secs(60);
     pub(super) const AVERAGED: bool = true;
 
     /// One-minute load average divided by the number of logical CPUs.
@@ -235,10 +335,7 @@ mod platform {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
 mod platform {
-    use super::Duration;
-
     pub(super) const NAME: &str = "unix-getloadavg";
-    pub(super) const WINDOW: Duration = Duration::from_secs(60);
     pub(super) const AVERAGED: bool = true;
 
     /// One-minute load average divided by the number of logical CPUs.
@@ -261,7 +358,6 @@ mod platform {
     use super::{Duration, FILETIME_HIGH_SHIFT};
 
     pub(super) const NAME: &str = "windows-system-times";
-    pub(super) const WINDOW: Duration = Duration::from_millis(200);
     pub(super) const AVERAGED: bool = false;
 
     #[repr(C)]
@@ -325,16 +421,15 @@ mod platform {
                 &mut user,
             )
         };
-        (ok != 0).then(|| Duration::from_nanos(kernel.ticks().saturating_add(user.ticks())))
+        // `FILETIME` counts 100 ns intervals; treating ticks as nanoseconds
+        // would under-report this process's CPU time by a factor of 100.
+        (ok != 0).then(|| filetime_ticks_to_duration(kernel.ticks().saturating_add(user.ticks())))
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod platform {
-    use super::Duration;
-
     pub(super) const NAME: &str = "unknown";
-    pub(super) const WINDOW: Duration = Duration::from_secs(60);
     pub(super) const AVERAGED: bool = false;
 
     pub(super) fn system_busy_fraction() -> Option<f64> {

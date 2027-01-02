@@ -434,6 +434,49 @@ impl Engine {
         self.collapse_to_single(kind, gravity);
     }
 
+    /// Attaches adaptive CPU/GPU broadphase pair discovery to the AVBD solver
+    /// and selects its calibrated `Auto` mode (#675/#698).
+    ///
+    /// The device pair generator is built from the host's render device with
+    /// fixed body/pair capacities; a scene past those capacities safely falls
+    /// back to the CPU reference with an observable counter. Returns an error
+    /// when the active solver is not AVBD (the game keeps SI selectable through
+    /// [`SolverKind`]) or the device cannot provide the required buffers.
+    #[cfg(feature = "gpu")]
+    pub fn enable_adaptive_gpu_pair_discovery(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        max_bodies: usize,
+        max_pairs: usize,
+    ) -> Result<(), String> {
+        let EngineInner::Avbd(avbd) = &mut self.inner else {
+            return Err(
+                "adaptive GPU pair discovery is available only on the AVBD solver".to_owned(),
+            );
+        };
+        let solver = ornis_physics_gpu_avbd::GpuPairDiscovery::new(
+            std::sync::Arc::new(device.clone()),
+            std::sync::Arc::new(queue.clone()),
+            max_bodies,
+            max_pairs,
+        )
+        .map_err(|error| error.to_string())?;
+        avbd.set_adaptive_gpu_pair_discovery(std::sync::Arc::new(solver));
+        Ok(())
+    }
+
+    /// Diagnostics of the attached adaptive pair discovery, or `None` on a
+    /// non-AVBD solver or before attachment.
+    #[cfg(feature = "gpu")]
+    #[must_use]
+    pub fn gpu_pair_discovery_stats(&self) -> Option<ornis_physics_avbd::GpuPairDiscoveryStats> {
+        match &self.inner {
+            EngineInner::Avbd(avbd) => Some(avbd.gpu_pair_stats()),
+            _ => None,
+        }
+    }
+
     /// Switch the routing policy. `Single` collapses any live split
     /// registry into the current [`Engine::kind`] engine; `Islands`
     /// builds the registry from the current single engine (bodies in

@@ -80,18 +80,111 @@ pub struct PhysicsRuntime {
     soft_bindings: HashMap<Entity, SoftHandle>,
     gravity: Vec3,
     changed: bool,
+    /// Whether the adaptive GPU pair generator is attached to the AVBD solver.
+    /// Only ever set under the `gpu` feature; the flag itself stays ungated so
+    /// the constructor and tests share one shape.
+    gpu_pairs_attached: bool,
+    /// A device/limit error already reported: attachment is not retried every
+    /// fixed tick (such failures are deterministic for this device).
+    #[cfg(feature = "gpu")]
+    gpu_pairs_attach_failed: bool,
 }
 
+/// Rigid-body solver the game physics uses until the AVBD GPU path is the
+/// validated default.
+///
+/// The calibrated CPU/GPU broadphase `Auto` mode (#675/#698) exists only on
+/// the AVBD solver, so the game now runs AVBD. To roll the whole game physics
+/// (including GPU broadphase) back to the previous sequential-impulse solver,
+/// change this one constant to [`SolverKind::SequentialImpulse`].
+pub const GAME_SOLVER_KIND: SolverKind = SolverKind::Avbd;
+
+/// Pair-generator body capacity attached to the game solver. Scenes past it
+/// safely fall back to the CPU broadphase.
+#[cfg(feature = "gpu")]
+const GPU_PAIR_MAX_BODIES: usize = 4_096;
+/// Pair-record capacity attached to the game solver (about 16 records per body
+/// for the dense game scenes; the readback buffer is sized from this).
+#[cfg(feature = "gpu")]
+const GPU_PAIR_MAX_PAIRS: usize = 65_536;
+
 impl PhysicsRuntime {
-    /// Creates a physics runtime with world-space gravity.
+    /// Creates a physics runtime with world-space gravity using the game's
+    /// default solver ([`GAME_SOLVER_KIND`]).
     pub fn new(gravity: Vec3) -> Self {
+        Self::with_solver_kind(GAME_SOLVER_KIND, gravity)
+    }
+
+    /// Creates a physics runtime on an explicit solver. Tests and the
+    /// one-line SI rollback use this; production goes through [`Self::new`].
+    pub fn with_solver_kind(kind: SolverKind, gravity: Vec3) -> Self {
         Self {
-            solver: ornis_physics::Engine::new(SolverKind::SequentialImpulse, gravity),
+            solver: ornis_physics::Engine::new(kind, gravity),
             bindings: HashMap::new(),
             soft_bindings: HashMap::new(),
             gravity,
             changed: false,
+            gpu_pairs_attached: false,
+            #[cfg(feature = "gpu")]
+            gpu_pairs_attach_failed: false,
         }
+    }
+
+    /// Attaches the calibrated adaptive GPU pair generator to the AVBD game
+    /// solver once the render device is available.
+    ///
+    /// Called by the app's GPU attachment system with the renderer's
+    /// `GpuDevice`/`GpuQueue`; headless hosts and the SI rollback simply do
+    /// nothing. The subsystem registers with the global calibration manager
+    /// on attachment, so a cached result is picked up by the first AVBD step and
+    /// a missing one is measured on the next loading screen. Returns `true`
+    /// when this call performed the attachment.
+    #[cfg(feature = "gpu")]
+    pub fn ensure_gpu_pair_discovery(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<bool, String> {
+        if self.gpu_pairs_attached
+            || self.gpu_pairs_attach_failed
+            || self.solver.kind() != SolverKind::Avbd
+        {
+            return Ok(false);
+        }
+        if let Err(error) = self.solver.enable_adaptive_gpu_pair_discovery(
+            device,
+            queue,
+            GPU_PAIR_MAX_BODIES,
+            GPU_PAIR_MAX_PAIRS,
+        ) {
+            self.gpu_pairs_attach_failed = true;
+            return Err(error);
+        }
+        self.gpu_pairs_attached = true;
+        Ok(true)
+    }
+
+    /// Diagnostics of the game's adaptive pair discovery, for tests and the
+    /// frame overlay. `None` on the SI rollback or before device attachment.
+    #[cfg(feature = "gpu")]
+    #[must_use]
+    pub fn gpu_pair_discovery_stats(&self) -> Option<ornis_physics::avbd::GpuPairDiscoveryStats> {
+        self.solver.gpu_pair_discovery_stats()
+    }
+
+    /// Whether the adaptive GPU pair generator is attached.
+    // qual:api — observability seam for hosts, diagnostics and the app test.
+    #[must_use]
+    pub fn gpu_pairs_attached(&self) -> bool {
+        self.gpu_pairs_attached
+    }
+
+    /// Active rigid-body solver kind (the one-line SI/AVBD rollback switch is
+    /// [`GAME_SOLVER_KIND`]).
+    // qual:api — hosts and tests read the active solver for diagnostics.
+    #[must_use]
+    pub fn solver_kind(&self) -> SolverKind {
+        self.solver.kind()
     }
 
     /// Solver handle bound to `entity`, or `None` while unbound.
@@ -544,9 +637,18 @@ impl PhysicsRuntime {
 /// variable-rate schedule (including render extraction) runs after all fixed
 /// updates for the frame.
 pub fn install_physics(engine: &mut Engine, gravity: Vec3) {
+    install_physics_with_solver(engine, gravity, GAME_SOLVER_KIND);
+}
+
+/// Installs the physics runtime on an explicit solver. Production and the
+/// game default use [`install_physics`] ([`GAME_SOLVER_KIND`]); tests that
+/// exercise a solver-specific readback channel (for example the SI-only
+/// contact-impulse accumulation used by the ABA ragdoll coupling) select it
+/// here without changing the game default.
+pub fn install_physics_with_solver(engine: &mut Engine, gravity: Vec3, kind: SolverKind) {
     let _ = engine
         .world_mut()
-        .insert(Mutex::new(PhysicsRuntime::new(gravity)));
+        .insert(Mutex::new(PhysicsRuntime::with_solver_kind(kind, gravity)));
     // One world gravity value for every consumer: the solver above and the
     // render particle pass, which reads it as the default particle gravity.
     let _ = engine.world_mut().insert(ornis_core::Gravity(gravity));
@@ -567,6 +669,10 @@ pub fn install_physics(engine: &mut Engine, gravity: Vec3) {
         .prepend_system(PhysicsSyncIn);
     // Last prepend runs first: world poses exist before sync-in reads them.
     ornis_core::install_fixed_transform_propagation(engine);
+
+    // GPU broadphase Auto attachment (no-op without a renderer device).
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    crate::physics_gpu_pairs::install(engine);
 }
 
 /// ECS → physics synchronization system.
@@ -1062,6 +1168,18 @@ mod tests {
 
     fn transform(position: Vec3) -> TransformDesc {
         TransformDesc::from_translation(position)
+    }
+
+    #[test]
+    fn default_game_solver_is_avbd_and_si_rollback_is_one_call() {
+        let runtime = PhysicsRuntime::new(Vec3::new(0.0, -9.81, 0.0));
+        assert_eq!(runtime.solver_kind(), GAME_SOLVER_KIND);
+        assert_eq!(runtime.solver_kind(), SolverKind::Avbd);
+
+        let rollback = PhysicsRuntime::with_solver_kind(SolverKind::SequentialImpulse, Vec3::ZERO);
+        assert_eq!(rollback.solver_kind(), SolverKind::SequentialImpulse);
+        // SI does not host the AVBD-only adaptive pair generator.
+        assert!(!rollback.gpu_pairs_attached());
     }
 
     #[test]

@@ -27,6 +27,21 @@ fn workgroups(lanes: u32) -> u32 {
     lanes.div_ceil(WORKGROUP)
 }
 
+/// Median of a non-empty slice (sorts in place), or `None` when empty.
+/// Used for the outlier-robust typical body radius that sizes grid cells.
+fn median_f32(values: &mut [f32]) -> Option<f32> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = values.len() / 2;
+    Some(if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    })
+}
+
 impl GpuPairDiscovery {
     pub(super) fn ensure_pin_edges(
         &self,
@@ -97,12 +112,14 @@ impl GpuPairDiscovery {
             .staging
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if staging.upload.len() != layout.ro_total as usize {
+        let upload_words = (layout.ro_total / WORD_BYTES) as usize;
+        if staging.upload.len() != upload_words {
             staging.upload.clear();
-            staging.upload.resize(layout.ro_total as usize, 0);
+            staging.upload.resize(upload_words, 0);
         }
-        let bodies_start = layout.bodies as usize;
-        let bodies_end = bodies_start + input.bodies.len() * BODY_WORDS as usize * 4;
+        // Layout offsets are bytes; the word staging buffer indexes u32 words.
+        let bodies_start = (layout.bodies / WORD_BYTES) as usize;
+        let bodies_end = bodies_start + input.bodies.len() * BODY_WORDS as usize;
         let mut lo0 = 3.4e38f32;
         let mut lo1 = 3.4e38f32;
         let mut lo2 = 3.4e38f32;
@@ -110,6 +127,11 @@ impl GpuPairDiscovery {
         let mut hi1 = -3.4e38f32;
         let mut hi2 = -3.4e38f32;
         let mut max_reach = 0.0f32;
+        // Every staged radius, used for the robust *typical* cell size below.
+        // A single oversized static collider (a floor/wall) must not inflate
+        // the grid cell width to its own reach and collapse the whole scene
+        // into one capacity-bounded cell.
+        let mut reaches: Vec<f32> = Vec::with_capacity(input.bodies.len());
         if !input.bodies.is_empty() {
             let body_words: &mut [f32] =
                 bytemuck::cast_slice_mut(&mut staging.upload[bodies_start..bodies_end]);
@@ -129,16 +151,23 @@ impl GpuPairDiscovery {
                 hi1 = hi1.max(p.y);
                 hi2 = hi2.max(p.z);
                 max_reach = max_reach.max(body.bound_radius);
+                reaches.push(body.bound_radius);
             }
         }
+        // Median body reach: robust to the one giant floor/wall outlier. The
+        // grid is sized for the typical body; the true `max_reach` still drives
+        // the conservative narrow-phase scan span (passed as a uniform).
+        let typical_reach = median_f32(&mut reaches)
+            .unwrap_or(max_reach)
+            .max(GEN_MARGIN);
         // Grid descriptor from the same pass that stages the bodies: 3D
         // origin, cell width and per-axis cell counts. Every spatial query
         // (binning, candidate scan, narrowphase) stays on the device.
         let max_cells = u64::from(self.layout.cells);
-        let min_width = (2.0f32 * max_reach + GEN_MARGIN).max(GEN_MARGIN);
-        let origin_x = lo0 - max_reach - GEN_MARGIN;
-        let origin_y = lo1 - max_reach - GEN_MARGIN;
-        let origin_z = lo2 - max_reach - GEN_MARGIN;
+        let min_width = (2.0f32 * typical_reach + GEN_MARGIN).max(GEN_MARGIN);
+        let origin_x = lo0 - typical_reach - GEN_MARGIN;
+        let origin_y = lo1 - typical_reach - GEN_MARGIN;
+        let origin_z = lo2 - typical_reach - GEN_MARGIN;
         let mut width = min_width;
         let (mut dim_x, mut dim_y, mut dim_z) = (1u32, 1u32, 1u32);
         // A reach-sized cell keeps every candidate query inside a 3x3x3 cell
@@ -190,10 +219,10 @@ impl GpuPairDiscovery {
         uniforms[P_DIM_X] = dim_x;
         uniforms[P_DIM_Y] = dim_y;
         uniforms[P_DIM_Z] = dim_z;
-        staging.upload[..UNIFORM_WORDS as usize * 4]
-            .copy_from_slice(bytemuck::cast_slice(&uniforms));
+        staging.upload[..UNIFORM_WORDS as usize].copy_from_slice(&uniforms);
+        let prefix_bytes: &[u8] = bytemuck::cast_slice(&staging.upload[..bodies_end]);
         self.queue
-            .write_buffer(&self.resources.ro_buf, 0, &staging.upload[..bodies_end]);
+            .write_buffer(&self.resources.ro_buf, 0, prefix_bytes);
         staging.pin_words.clear();
         staging
             .pin_words
@@ -209,17 +238,16 @@ impl GpuPairDiscovery {
         let existing_clean =
             input.existing.is_empty() && staging.existing_clean == Some(table_words);
         if !existing_clean {
-            let existing_start = layout.existing as usize;
-            let existing_len = table_words as usize * EXISTING_WORDS as usize * 4;
-            let existing_words: &mut [f32] = bytemuck::cast_slice_mut(
-                &mut staging.upload[existing_start..existing_start + existing_len],
-            );
-            pack_existing_table(&input.existing, table_words, existing_words)?;
-            self.queue.write_buffer(
-                &self.resources.ro_buf,
-                layout.existing,
-                &staging.upload[existing_start..existing_start + existing_len],
-            );
+            let existing_start = (layout.existing / WORD_BYTES) as usize;
+            let existing_word_count = table_words as usize * EXISTING_WORDS as usize;
+            let existing_end = existing_start + existing_word_count;
+            let existing_floats: &mut [f32] =
+                bytemuck::cast_slice_mut(&mut staging.upload[existing_start..existing_end]);
+            pack_existing_table(&input.existing, table_words, existing_floats)?;
+            let existing_bytes: &[u8] =
+                bytemuck::cast_slice(&staging.upload[existing_start..existing_end]);
+            self.queue
+                .write_buffer(&self.resources.ro_buf, layout.existing, existing_bytes);
             staging.existing_clean = input.existing.is_empty().then_some(table_words);
         }
 

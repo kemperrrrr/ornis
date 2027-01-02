@@ -349,10 +349,14 @@ fn repeated_load_refusals_do_not_consume_recalibration_limit() {
     manager.allow_calibration();
     let calibration = ready(&sub.request(1).unwrap());
     assert!(runs.load(Ordering::SeqCst) > 0);
-    assert_eq!(calibration.metadata.recalibrations, 2);
+    // The retry produced a stable result, so the uncertainty counter resets:
+    // a later drift episode gets its own full budget instead of inheriting the
+    // one consumed by the earlier unstable measurement.
+    assert!(!calibration.metadata.needs_recalibration);
+    assert_eq!(calibration.metadata.recalibrations, 0);
     assert_eq!(calibration.metadata.load_before, Some(0.10));
     let stored = temp.cache().load(&key).unwrap();
-    assert_eq!(stored.metadata.recalibrations, 2);
+    assert_eq!(stored.metadata.recalibrations, 0);
     assert_eq!(stored.metadata.load_before, Some(0.10));
 }
 
@@ -465,6 +469,54 @@ fn threshold_is_configurable_and_clamped() {
     assert_eq!(manager.load_threshold(), 0.0);
     manager.set_load_threshold(f64::NAN);
     assert_eq!(manager.load_threshold(), DEFAULT_LOAD_THRESHOLD);
+}
+
+#[test]
+fn filetime_ticks_convert_at_100_nanoseconds_per_tick() {
+    use super::load::filetime_ticks_to_duration;
+    // One FILETIME tick is 100 ns; the old `from_nanos(ticks)` under-reported
+    // process CPU time by a factor of 100.
+    assert_eq!(filetime_ticks_to_duration(1), Duration::from_nanos(100));
+    assert_eq!(
+        filetime_ticks_to_duration(10_000_000),
+        Duration::from_secs(1)
+    );
+    // Maximal counters saturate instead of overflowing.
+    assert_eq!(
+        filetime_ticks_to_duration(u64::MAX),
+        Duration::from_nanos(u64::MAX)
+    );
+}
+
+#[test]
+fn averaged_window_keeps_a_real_interval_across_an_anchor_rollover() {
+    use super::load::averaged_window_seconds;
+    // Fresh anchor: its own age is the window.
+    assert!((averaged_window_seconds(1.0, None) - 1.0).abs() < 1e-9);
+    // Too-short windows are ignored (timer noise).
+    assert_eq!(averaged_window_seconds(0.01, None), 0.0);
+    // The regression: the anchor aged past the load-average window while a
+    // calibration is running. The previous sample is recent, so the window
+    // rolls to that inter-sample interval instead of collapsing to zero.
+    let rolled = averaged_window_seconds(61.0, Some(2.0));
+    assert!((rolled - 2.0).abs() < 1e-9, "got {rolled}");
+    // A stale anchor with no recent checkpoint contributes no subtraction
+    // for this sample (the next in-measurement sample has a fresh interval).
+    assert_eq!(averaged_window_seconds(120.0, None), 0.0);
+    assert_eq!(averaged_window_seconds(120.0, Some(90.0)), 0.0);
+}
+
+#[test]
+fn own_cpu_fraction_divides_by_window_and_cpus_and_clamps() {
+    use super::load::own_cpu_fraction;
+    // One fully busy thread for one second on 8 logical CPUs = 1/8.
+    assert!((own_cpu_fraction(1.0, 1.0, 8.0) - 0.125).abs() < 1e-9);
+    // A zero-length window never produces a fraction.
+    assert_eq!(own_cpu_fraction(1.0, 0.0, 8.0), 0.0);
+    // A window longer than the load-average horizon is rejected.
+    assert_eq!(own_cpu_fraction(60.0, 120.0, 8.0), 0.0);
+    // Saturating CPU counters cannot push the fraction above 1.
+    assert_eq!(own_cpu_fraction(10_000.0, 1.0, 1.0), 1.0);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

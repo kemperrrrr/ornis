@@ -329,6 +329,13 @@ impl SteppedJob {
     }
 
     pub(crate) fn step(&mut self) -> StepResult {
+        // One shared lock with background jobs and other managers: a stepped
+        // pass must never share the process-global pass context with a
+        // concurrent measurement. The guard lives only for this synchronous
+        // step, so the host can still yield to its event loop between steps.
+        let _measure_guard = super::MEASURE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match self.phase {
             Phase::Start => self.start(),
             Phase::NextSample => self.next_sample(),
@@ -477,11 +484,18 @@ impl SteppedJob {
             .values()
             .flat_map(|c| &c.samples)
             .any(CalibrationSample::needs_recalibration);
+        // Reset the uncertainty-retry counter once the result is stable so a
+        // later drift episode starts with its own full budget (native parity).
+        let recalibrations = if needs_recalibration {
+            self.recalibrations
+        } else {
+            0
+        };
         let metadata = CalibrationMetadata {
             duration_ns,
             needs_recalibration,
             online_corrections: 0,
-            recalibrations: self.recalibrations,
+            recalibrations,
             load_before: self.load_before,
             load_after,
             load_threshold: threshold,

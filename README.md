@@ -74,6 +74,32 @@ cargo xtask editor        # или: cargo editor
 вызывается из `viewport.js` до `start_renderer`), результат сохраняется в
 `localStorage`, после перезагрузки страницы берётся сохранённый.
 
+Подключение к игре (#698): нативный `ornis` создаёт физический рантайм на
+AVBD — `PhysicsRuntime::new` использует `GAME_SOLVER_KIND = SolverKind::Avbd`;
+прежний sequential-impulse остаётся за `SolverKind::SequentialImpulse`
+(`PhysicsRuntime::with_solver_kind`, откат одной константой). После появления
+рендер-устройства система `physics_gpu_pairs` лениво создаёт `GpuPairDiscovery`
+от `GpuDevice`/`GpuQueue` и вешает его на AVBD в режиме `Auto`; подсистема
+`physics.pair_discovery` регистрируется в глобальном менеджере, поэтому шаги
+AVBD используют готовый кэш, а при его отсутствии — замер загрузочного экрана.
+Ширина ячейки broadphase-сетки считается по **медианному** радиусу тел, а не по
+максимальному: один гигантский статический коллайдер (пол) больше не
+раздувает ячейку до размера сцены и не вызывает переполнение слотов с откатом
+на CPU; регрессия «пол + 100 боксов» держит `fallback_steps == 0`.
+
+Сравнение шага физики SI / AVBD CPU / AVBD+`Auto` на одной сцене «пол + сетка
+боксов»:
+
+```bash
+cargo bench -p ornis-physics --features gpu --bench game_step_auto
+# ORNIS_GAME_STEP_BODIES=1000 ORNIS_GAME_STEP_STEPS=240 ...
+```
+
+Ограничение: readback контактных импульсов для ABA-цепочки ragdoll (§8.5
+`drain_contact_impulses` → `apply_contact_impulse`) реализован только в SI;
+соответствующие два интеграционных теста явно выбирают SI. G5-ragdoll владеет
+контактами в мировом солвере и работает на AVBD.
+
 ## Качество
 
 Единая точка входа — `cargo xtask quality`:

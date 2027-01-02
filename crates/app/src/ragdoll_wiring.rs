@@ -340,7 +340,7 @@ mod tests {
     use ornis_physics::engine::PhysicsEngine;
     use ornis_physics::joint::JointKind;
 
-    use crate::physics_runtime::install_physics;
+    use crate::physics_runtime::{GAME_SOLVER_KIND, install_physics_with_solver};
     use crate::ragdoll_runtime::{FULL_EDGE, hinge_joint};
 
     /// Three-joint chain `0 <- 1 <- 2`, one metre apart at rest.
@@ -1545,6 +1545,7 @@ mod tests {
     /// (rustqual DRY-001 keeps the rig in one place).
     fn rigged_rig_at(
         root_pose: GlobalTransform,
+        solver: ornis_physics::SolverKind,
         install: impl FnOnce(&mut SmartStore, Entity),
     ) -> (Engine, Entity) {
         let gravity = Vec3::new(0.0, DROP_GRAVITY_Y, 0.0);
@@ -1561,21 +1562,33 @@ mod tests {
             set_ragdoll_mode(store, root, RagdollMode::Physical).unwrap();
             root
         };
-        install_physics(&mut engine, gravity);
+        install_physics_with_solver(&mut engine, gravity, solver);
         crate::install_skeletal_animation(&mut engine);
         (engine, root)
     }
 
-    /// [`rigged_rig_at`] with the ABA chain (§8.5, the coupling tests).
+    /// [`rigged_rig_at`] with the ABA chain (§8.5, the coupling tests) on the
+    /// game's default solver.
     fn coupled_rig_at(root_pose: GlobalTransform) -> (Engine, Entity) {
-        rigged_rig_at(root_pose, |store, root| {
+        coupled_rig_on(root_pose, GAME_SOLVER_KIND)
+    }
+
+    /// [`coupled_rig_at`] on an explicit solver. The floor-catch tests select
+    /// the sequential-impulse solver because the §8.5 contact-impulse readback
+    /// (`drain_contact_impulses`) is currently implemented only there; AVBD
+    /// reports no per-contact impulses yet.
+    fn coupled_rig_on(
+        root_pose: GlobalTransform,
+        solver: ornis_physics::SolverKind,
+    ) -> (Engine, Entity) {
+        rigged_rig_at(root_pose, solver, |store, root| {
             set_ragdoll(store, root, desc(), Vec3::new(0.0, DROP_GRAVITY_Y, 0.0)).unwrap();
         })
     }
 
     /// [`rigged_rig_at`] with the G5 world ragdoll (§11).
     fn g5_rig_at(root_pose: GlobalTransform) -> (Engine, Entity) {
-        rigged_rig_at(root_pose, |store, root| {
+        rigged_rig_at(root_pose, GAME_SOLVER_KIND, |store, root| {
             set_ragdoll_g5(store, root, desc()).unwrap();
         })
     }
@@ -1639,7 +1652,13 @@ mod tests {
     /// the drained-impulse channel working (proxies → `apply_impulse`).
     #[test]
     fn world_floor_catches_a_falling_chain() {
-        let (engine, root) = coupled_drop(LANDING_TICKS);
+        // SI-only: the ABA coupling is driven by the contact-impulse readback
+        // that AVBD does not accumulate yet.
+        let (mut engine, root) = coupled_rig_on(
+            GlobalTransform::IDENTITY,
+            ornis_physics::SolverKind::SequentialImpulse,
+        );
+        run_fixed(&mut engine, LANDING_TICKS);
         for (link, position) in chain_positions(&engine, root).iter().enumerate() {
             assert!(
                 position.y > SINK_LINE_Y,
@@ -1655,12 +1674,17 @@ mod tests {
     /// not model-silent.
     #[test]
     fn world_floor_catches_a_shifted_yawed_root() {
+        // SI-only for the same contact-impulse readback reason as
+        // `world_floor_catches_a_falling_chain`.
         let yaw = UnitQuat::normalize(Quat::from_rotation_y(0.7)).expect("unit yaw");
-        let (mut engine, root) = coupled_rig_at(GlobalTransform {
-            translation: Vec3::new(2.5, 6.0, -1.5),
-            rotation: yaw,
-            scale: Vec3::ONE,
-        });
+        let (mut engine, root) = coupled_rig_on(
+            GlobalTransform {
+                translation: Vec3::new(2.5, 6.0, -1.5),
+                rotation: yaw,
+                scale: Vec3::ONE,
+            },
+            ornis_physics::SolverKind::SequentialImpulse,
+        );
         run_fixed(&mut engine, LANDING_TICKS);
         for (link, position) in world_positions(&engine, root).iter().enumerate() {
             assert!(

@@ -61,6 +61,33 @@ pub fn shutdown() {
     shutdown_on(&global_calibration_manager());
 }
 
+/// Number of live [`GameWorld`](crate::GameWorld) values in this process.
+///
+/// The calibration manager and its window are process-global, while the app can
+/// create temporary or secondary worlds (previews, editor sessions, replica
+/// rebuilds). Shutting the global window down from every world's `Drop` would
+/// cancel a loading-screen calibration owned by another, still-live world, so
+/// only the last world performs the real shutdown.
+#[cfg(not(target_arch = "wasm32"))]
+static LIVE_WORLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records construction of one [`GameWorld`](crate::GameWorld). Pairs with
+/// [`world_dropped`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn world_created() {
+    LIVE_WORLDS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Records destruction of one [`GameWorld`](crate::GameWorld) and shuts the
+/// global calibration down only when this was the last live world.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn world_dropped() {
+    let previous = LIVE_WORLDS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    if previous <= 1 {
+        shutdown();
+    }
+}
+
 /// One-line human-readable summary of a calibration status, for command-line
 /// tools and logs.
 pub fn describe_status(status: &CalibrationStatus) -> String {

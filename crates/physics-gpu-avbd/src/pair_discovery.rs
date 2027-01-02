@@ -50,10 +50,12 @@ pub(super) struct PinEdgesState {
 /// Reusable host-side staging buffers for one discovery call.
 #[derive(Debug, Default)]
 pub(super) struct Staging {
-    /// Mirror of the read-only buffer: every section lives at its
-    /// [`DiscoveryLayout`] offset, so the per-call refresh is one contiguous
-    /// `queue.write_buffer` over the uniform/bodies prefix.
-    pub(super) upload: Vec<u8>,
+    /// Mirror of the read-only buffer as aligned words: every section lives at
+    /// its [`DiscoveryLayout`] byte offset divided by four, so the per-call
+    /// refresh is one contiguous `queue.write_buffer` over the
+    /// uniform/bodies prefix. `u32` storage guarantees the four-byte alignment
+    /// `bytemuck` needs when the body/existing regions are viewed as `f32`.
+    pub(super) upload: Vec<u32>,
     /// Reusable pin-edge words staged for the narrowphase kernel.
     pub(super) pin_words: Vec<u32>,
     /// Discovered-pair count observed on the previous call, used to size the

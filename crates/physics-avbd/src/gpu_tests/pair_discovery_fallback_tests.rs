@@ -8,7 +8,7 @@ use ornis_physics_core::body::{BodyHandle, RigidBody};
 use ornis_physics_core::engine::PhysicsEngine;
 use ornis_physics_gpu_avbd::GpuPairDiscovery;
 
-use super::pair_discovery_tests::{build_dense_lattice, device};
+use super::pair_discovery_tests::{assert_pair_parity, build_dense_lattice, device};
 use crate::{AvbdEngine, GpuPairFallbackReason, PairDiscoveryChoice as C};
 
 struct Scene {
@@ -149,4 +149,64 @@ fn check_fallback_resets_hysteresis() {
     scene.pass(C::HysteresisCpu, "record restored dense lattice");
     scene.pass(C::DenseDevice, "upper threshold restores device");
     assert_eq!(scene.auto.gpu_pair_stats().fallback_steps, 1);
+}
+
+/// Review blocker: one giant static floor must not collapse the 3D grid into a
+/// single capacity-bounded cell.
+///
+/// A floor with half-extents `(50, 0.5, 50)` has a bounding radius of about
+/// 70 m; deriving the cell width from that maximum reach made every cell
+/// ~141 m wide, so the floor and 100 boxes all shared one cell and overflowed
+/// the 16-slot cap from the 17th body. The cell width is now sized from the
+/// *median* body radius (the floor is a single outlier), while the true max
+/// reach still drives the conservative narrow-phase scan. The distributed
+/// boxes therefore bin into many sparse cells and the device pass runs with
+/// zero CPU fallbacks, matching the CPU pair set.
+#[test]
+fn large_static_floor_with_one_hundred_boxes_never_overflows_grid() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut engine = AvbdEngine::new(Vec3::ZERO);
+    // Wide thin static floor whose top surface is y = 0.
+    engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(50.0, 0.5, 50.0),
+        0.0,
+    ));
+    // 100 unit boxes in a 10x10 spaced grid resting on the floor.
+    for iz in 0..10 {
+        for ix in 0..10 {
+            let x = (ix as f32 - 4.5) * 4.0;
+            let z = (iz as f32 - 4.5) * 4.0;
+            engine.add_body(RigidBody::new_box(
+                Vec3::new(x, 0.5, z),
+                Vec3::splat(0.5),
+                1.0,
+            ));
+        }
+    }
+    engine.ensure_scratch();
+    let solver =
+        Arc::new(GpuPairDiscovery::new(device, queue, 256, 8_192).expect("pair discovery solver"));
+
+    // Exact device/CPU pair parity on the initial scene. A grid overflow makes
+    // `discover` return an error, failing this expectation.
+    assert_pair_parity(&mut engine, solver.as_ref(), "floor + 100 boxes");
+
+    // The real engine steps in forced-device mode: an overflow would increment
+    // the fallback counter and run the CPU reference instead.
+    engine.set_gpu_pair_discovery(Some(solver));
+    for _ in 0..3 {
+        engine.step(1.0 / 60.0);
+    }
+    let stats = engine.gpu_pair_stats();
+    assert_eq!(
+        stats.fallback_steps, 0,
+        "giant floor + 100 boxes must not overflow the grid: {stats:?}"
+    );
+    assert!(
+        stats.device_steps >= 3,
+        "expected device pair steps, got {stats:?}"
+    );
 }

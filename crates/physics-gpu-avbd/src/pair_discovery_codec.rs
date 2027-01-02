@@ -62,7 +62,9 @@ pub(super) fn pack_existing_table(
         let hash = key.wrapping_mul(HASH_MULTIPLIER) ^ (key >> HASH_SHIFT);
         let mut placed = false;
         for probe in 0..EXISTING_PROBES {
-            let slot = ((hash + probe as u32) & (table_words - 1)) as usize;
+            // Wrapping add matches the shader's hash probing; a debug build
+            // must not panic when `hash + probe` crosses `u32::MAX`.
+            let slot = (hash.wrapping_add(probe as u32) & (table_words - 1)) as usize;
             let at = slot * EXISTING_WORDS as usize;
             if words[at + EXISTING_A as usize].to_bits() == u32::MAX {
                 words[at + EXISTING_A as usize] = f32::from_bits(pair.a);

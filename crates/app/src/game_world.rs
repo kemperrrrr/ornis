@@ -424,9 +424,11 @@ impl GameWorld<Replica> {
 #[cfg(not(target_arch = "wasm32"))]
 impl<Role: SceneRole> Drop for GameWorld<Role> {
     fn drop(&mut self) {
-        // Application exit: close the calibration window and flush queued
-        // corrections so nothing stays only in memory.
-        crate::calibration_boot::shutdown();
+        // Only the last live world closes the process-global calibration
+        // window and flushes: dropping a temporary/preview/editor world while
+        // another world (and its loading screen) is alive must not cancel an
+        // in-progress calibration or block on its running pass.
+        crate::calibration_boot::world_dropped();
     }
 }
 
@@ -435,7 +437,10 @@ impl<Role: SceneRole> GameWorld<Role> {
         // Cache-first startup: load reusable calibration results into memory
         // before the first frame. Game steps read them without touching disk.
         #[cfg(not(target_arch = "wasm32"))]
-        crate::calibration_boot::begin_session();
+        {
+            crate::calibration_boot::begin_session();
+            crate::calibration_boot::world_created();
+        }
         Self {
             engine: Engine::new(),
             entities: SceneEntities::new(),

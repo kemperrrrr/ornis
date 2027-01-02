@@ -296,7 +296,7 @@ fn stepped_calibration_outside_window_is_deferred_without_measuring() {
     // A job queued while the window is open is dropped when the host closes
     // the window before the next step.
     manager.allow_calibration();
-    let handle = sub.request_stepped(2);
+    let handle = sub.request_stepped(1);
     assert_eq!(manager.pending_steps(), 1);
     assert!(matches!(
         manager.step_calibration(),

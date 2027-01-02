@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=529) reason: "one calibration runtime: manager facade, background job execution, stepped job state machine and cache fallback share the generation and window invariants"
+// qual:allow(srp, file_length=531) reason: "one calibration runtime: manager facade, background job execution, stepped job state machine, the shared measurement lock and cache fallback share the generation and window invariants"
 use super::BTreeMap;
 use super::cache::CalibrationCache;
 use super::load::{PlatformLoad, SharedLoadSource, SystemLoadSource};
@@ -154,9 +154,20 @@ struct PassContext {
 }
 
 /// Context of the single calibration job that is allowed to measure.
-/// Calibration jobs are serialized, so one global slot is enough and it is
-/// visible to the rayon workers that run the measured closure.
+/// Calibration jobs are serialized by [`MEASURE_LOCK`], so one global slot is
+/// enough and it is visible to the rayon workers that run the measured closure.
 static PASS_CONTEXT: Mutex<Option<PassContext>> = Mutex::new(None);
+
+/// Thread count a stepped calibration can truthfully be keyed to: the host
+/// drives one synchronous step at a time and no worker pool is entered.
+pub(crate) const STEPPED_EXECUTION_THREADS: usize = 1;
+
+/// Serializes every calibration measurement across background jobs, explicitly
+/// stepped jobs and managers. Besides avoiding timing distortion, this keeps
+/// the process-global [`PASS_CONTEXT`] from being overwritten or cleared by a
+/// second measurement running on another thread. The stepped driver takes it
+/// for one step; a background job holds it for its whole measurement.
+pub(crate) static MEASURE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Keeps the current pass counted until it finishes.
 pub(crate) struct PassGuard {
@@ -835,6 +846,23 @@ impl CalibratedSubsystem {
     /// or a handle deferred until the next allowed window.
     pub fn request_stepped(&self, threads: usize) -> CalibrationHandle {
         let threads = threads.max(1);
+        // Stepped jobs execute one kernel pass per host call on the driving
+        // thread and never enter a worker pool (`CalibrationKernel` may be
+        // `!Send` on wasm), so they cannot honor a larger rayon pool. Reject a
+        // mismatched count instead of measuring on the host and storing the
+        // result under the requested pool size. The browser host is single
+        // threaded and always requests one thread.
+        if threads != STEPPED_EXECUTION_THREADS {
+            let handle = CalibrationHandle::new(self.manager.inner.schedule.window());
+            handle.finish(CalibrationStatus::Failed(format!(
+                "stepped calibration runs on the single host thread; requested {threads} threads"
+            )));
+            self.local
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(threads, handle.clone());
+            return handle;
+        }
         let handle = if self.manager.inner.schedule.is_allowed() {
             self.start_with(threads, false, false, true)
         } else {
@@ -981,10 +1009,9 @@ impl CalibratedSubsystem {
 #[cfg(not(target_arch = "wasm32"))]
 impl Job {
     fn execute(self) -> Result<Calibration, JobError> {
-        // Serialize measurements so concurrent calibrations do not distort
-        // each other's timings.
-        static BENCH_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = BENCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Serialize against other background jobs and stepped measurements
+        // (the shared lock also protects the global pass context).
+        let _guard = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !self.schedule.is_allowed() || self.schedule.generation() != self.generation {
             return Err(JobError::Cancelled);
         }
@@ -1089,6 +1116,14 @@ impl Job {
             .values()
             .flat_map(|c| &c.samples)
             .any(CalibrationSample::needs_recalibration);
+        // The counter caps consecutive *uncertain* measurements. A stable
+        // result ends the episode and resets it, so later drift signals get a
+        // fresh budget instead of sharing the uncertainty retries.
+        let recalibrations = if needs_recalibration {
+            recalibrations
+        } else {
+            0
+        };
         let metadata = CalibrationMetadata {
             duration_ns,
             needs_recalibration,
