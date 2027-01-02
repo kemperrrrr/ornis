@@ -4,6 +4,8 @@
 //! compute pass itself is gated in `ornis-render`; this file pins the
 //! host-side half: what is published, when, and what is not.
 
+// qual:allow(srp, file_length=540) reason: "one host-side sample/IK contract file: admission, published locals, cache invalidation and the many-clip stamp test share one fixture"
+
 use glam::{Mat4, Vec3};
 use ornis_animation::{
     BasePull, Effector, IkLocalPose, IkMode, IkStack, JointId, JointPose, JointTrack, JointTrs,
@@ -429,6 +431,61 @@ fn clip_value_change_invalidates_sample_scene_cache() {
     assert_ne!(
         second.library, first.library,
         "new key values must rewrite the cached clip table"
+    );
+}
+
+/// A crowd with many distinct clips stamps each clip once per walk and
+/// notices when any one clip's keys change.
+#[test]
+fn many_distinct_clips_stamp_and_invalidate_the_cached_library() {
+    const CLIPS: usize = 256;
+    let mut store = ornis_core::SmartStore::new();
+    let mut clip_ids = Vec::new();
+    for index in 0..CLIPS {
+        let clip = store.create_entity();
+        store.insert_cold(
+            clip,
+            SkelClip {
+                name: format!("clip{index}"),
+                duration: 10.0,
+                tracks: vec![translate(0, Vec3::new(index as f32 * 0.01, 0.0, 0.0), None)],
+            },
+        );
+        let root = store.create_entity();
+        store.insert(root, chain(2));
+        store.insert(
+            root,
+            SkelPlayer {
+                clip: ornis_animation::ClipId(clip),
+                time: Seconds::ZERO,
+                speed: Seconds::new(1.0),
+                weight: Clamped01::ONE,
+                playing: true,
+                looping: true,
+            },
+        );
+        store.insert(root, ornis_animation::SampleMode::Gpu);
+        store.insert(root, IkMode::Gpu);
+        clip_ids.push(clip);
+    }
+    let first = ornis_animation::pack_sample_scene(&store);
+    assert_eq!(first.slices.len(), CLIPS);
+    let second = ornis_animation::pack_sample_scene(&store);
+    assert_eq!(
+        second.library, first.library,
+        "cursor-only frame reuses the library"
+    );
+    let mut clip = store
+        .read_cold_lane::<SkelClip>()
+        .and_then(|lane| lane.get(clip_ids[CLIPS - 1]).cloned())
+        .expect("clip");
+    clip.tracks[0].translation.keys[0].value = Vec3::new(3.0, 0.0, 0.0);
+    store.insert_cold(clip_ids[CLIPS - 1], clip);
+    let third = ornis_animation::pack_sample_scene(&store);
+    assert_eq!(third.slices.len(), CLIPS);
+    assert_ne!(
+        third.library, first.library,
+        "changing one of many clips must rewrite the library"
     );
 }
 

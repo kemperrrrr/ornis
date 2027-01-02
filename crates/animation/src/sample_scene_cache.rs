@@ -161,7 +161,7 @@ impl CachedScene {
         let has_fades = fades.as_ref().is_some_and(|lane| !lane.is_empty());
         let has_inertias = inertias.as_ref().is_some_and(|lane| !lane.is_empty());
         let has_blends = blends.as_ref().is_some_and(|lane| !lane.is_empty());
-        let mut stamps: Vec<(ClipId, u64)> = Vec::new();
+        let mut stamps: std::collections::HashMap<ClipId, u64> = std::collections::HashMap::new();
         for (&root, skeleton) in skeletons.entities.iter().zip(skeletons.data.iter()) {
             let gpu = modes
                 .as_deref()
@@ -233,14 +233,14 @@ impl CachedScene {
     // qual:allow(iosp) reason: "the stamp cache lookup and the first-time clip hash share one slot per distinct clip"
     fn stamp_of(
         clips: &ornis_core::ColdComponentStore<SkelClip>,
-        stamps: &mut Vec<(ClipId, u64)>,
+        stamps: &mut std::collections::HashMap<ClipId, u64>,
         clip: ClipId,
     ) -> Option<u64> {
-        if let Some((_, stamp)) = stamps.iter().find(|(seen, _)| *seen == clip) {
-            return Some(*stamp);
+        if let Some(&stamp) = stamps.get(&clip) {
+            return Some(stamp);
         }
         let stamp = Self::clip_stamp(clips.get(clip.0)?);
-        stamps.push((clip, stamp));
+        stamps.insert(clip, stamp);
         Some(stamp)
     }
 
