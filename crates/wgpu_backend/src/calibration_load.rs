@@ -423,7 +423,8 @@ mod platform {
         };
         // `FILETIME` counts 100 ns intervals; treating ticks as nanoseconds
         // would under-report this process's CPU time by a factor of 100.
-        (ok != 0).then(|| filetime_ticks_to_duration(kernel.ticks().saturating_add(user.ticks())))
+        (ok != 0)
+            .then(|| super::filetime_ticks_to_duration(kernel.ticks().saturating_add(user.ticks())))
     }
 }
 

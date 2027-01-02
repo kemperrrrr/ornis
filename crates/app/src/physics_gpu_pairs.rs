@@ -1,7 +1,9 @@
 //! Lazy attachment of calibrated adaptive GPU broadphase pair discovery.
 //!
-//! The render context owns the game's [`GpuDevice`]/[`GpuQueue`] ECS resources
-//! and is built after the [`PhysicsRuntime`], so the pair generator cannot be
+//! The render context owns the game's
+//! [`ornis_render::gpu_resources::GpuDevice`]/[`ornis_render::gpu_resources::GpuQueue`]
+//! ECS resources and is built after the
+//! [`crate::physics_runtime::PhysicsRuntime`], so the pair generator cannot be
 //! attached at world construction. This fixed-plan system mirrors
 //! [`crate::ragdoll_gpu`]: once the device resources exist it builds the
 //! `GpuPairDiscovery` on the AVBD solver in calibrated `Auto` mode. The
