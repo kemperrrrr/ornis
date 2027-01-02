@@ -1,7 +1,8 @@
 // Smoke: slow alpha puffs drifting upward above the fire.
 //
 // The alpha blend turns on the far-to-near sort for the frame list. Weak
-// buoyancy carries the puffs, a slow low-frequency curl field rolls them.
+// buoyancy carries the puffs, a slow low-frequency curl field rolls them;
+// its zero centre is anchored to the referencing entity's world origin.
 (
     emitters: [
         (

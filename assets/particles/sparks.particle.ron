@@ -1,8 +1,8 @@
-// Sparks: fast, short-lived instances of the frame's shared mesh.
+// Sparks: fast, short-lived additive billboards.
 //
-// Mesh-style particles draw one instance of the frame mesh per particle,
-// transformed by the particle record; earth gravity pulls them back down
-// after the pop.
+// Billboard size is in world units (unlike mesh-style particles, which scale
+// the frame's shared mesh); downward gravity (-6.0) pulls them back after
+// the pop.
 (
     emitters: [
         (
@@ -16,11 +16,11 @@
                 angular_speed: (0.0, 0.0),
                 direction: (0.0, 1.0, 0.0),
                 spread_degrees: 70.0,
-                size: (0.08, 0.02),
+                size: (0.06, 0.02),
                 color_start: (1.0, 0.9, 0.5, 1.0),
                 color_end: (1.0, 0.3, 0.0, 0.0),
                 blend: Additive,
-                style: Mesh,
+                style: Billboard,
                 seed: 51,
                 max_particles: 384,
                 enabled: true,

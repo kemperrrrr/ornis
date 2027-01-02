@@ -1,9 +1,9 @@
 // Fire: a warm additive plume rising from a small ball.
 //
 // Buoyant gravity lifts the flames, curl-noise turbulence (a high
-// frequency, fast evolution) adds the flicker. Position-independent: the
-// turbulence centre only shifts the noise lattice, the emitter offset is
-// relative to the referencing entity.
+// frequency, fast evolution) adds the flicker. The zero turbulence centre
+// is anchored to the referencing entity's world origin at extraction, so
+// the field keeps full strength around the emitter wherever it is placed.
 (
     emitters: [
         (

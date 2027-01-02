@@ -305,29 +305,23 @@ pub(crate) fn ensure_inside_sandbox(roots: &SceneRoots, path: &Path) -> Result<(
 }
 
 /// Boxes one parsed [`ParticleEffect`] as a registry payload for
-/// [`insert_parsed_components`]: the same parse seam a scene file uses, so
-/// the runtime loader inserts the resolved effect exactly like an authored
-/// component.
+/// [`insert_parsed_components`]: the already-parsed component goes straight
+/// into the store, matching how the editor inserts it.
 ///
 /// # Errors
 ///
 /// [`SceneLoadError`] when the effect component is not registered (a
-/// startup-order bug, never a scene fault), the effect cannot be serialized
-/// or the registry schema rejects it (a bug in the writer, never in a
-/// scene).
+/// startup-order bug, never a scene fault).
 pub(crate) fn parse_effect_payload(
-    effect: &ParticleEffect,
+    effect: ParticleEffect,
 ) -> Result<Box<dyn std::any::Any>, SceneLoadError> {
-    let meta = REGISTRY.by_name(ParticleEffect::NAME).ok_or_else(|| {
-        SceneLoadError::new(format!(
+    if REGISTRY.by_name(ParticleEffect::NAME).is_none() {
+        return Err(SceneLoadError::new(format!(
             "particle effect: component '{}' is not registered",
             ParticleEffect::NAME
-        ))
-    })?;
-    let value = serde_json::to_value(effect)
-        .map_err(|error| SceneLoadError::new(format!("particle effect: {error}")))?;
-    meta.parse_json(&value)
-        .map_err(|error| SceneLoadError::new(format!("particle effect: {error}")))
+        )));
+    }
+    Ok(Box::new(effect))
 }
 
 /// Inserts the render view of one entity only for lanes the component map

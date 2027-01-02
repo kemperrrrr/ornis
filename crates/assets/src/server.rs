@@ -706,8 +706,8 @@ mod tests {
         assert_eq!(scene.name, "demo_showcase");
         assert_eq!(
             scene.scene_entity_count(),
-            7,
-            "authored entities; the environment is materialized separately"
+            11,
+            "7 showcase entities + 4 particle effects; the environment is materialized separately"
         );
         let names: Vec<&str> = scene
             .entities
@@ -728,30 +728,31 @@ mod tests {
         let entities = server
             .instantiate(&mut engine, id)
             .expect("showcase instantiates");
-        // The seven authored entities: environment entities are not
-        // renderable assets and are skipped by `instantiate`.
-        assert_eq!(entities.len(), 7);
+        // The eleven authored entities (7 showcase + 4 particle effects):
+        // environment entities are not renderable assets and are skipped by
+        // `instantiate`.
+        assert_eq!(entities.len(), 11);
         let store = engine.world().store().expect("store");
         assert_eq!(
             store
                 .read_lane::<crate::scene::TransformDesc>()
                 .expect("lane")
                 .len(),
-            7
+            11
         );
         assert_eq!(
             store
                 .read_lane::<crate::scene::MeshDesc>()
                 .expect("lane")
                 .len(),
-            7
+            11
         );
         assert_eq!(
             store
                 .read_lane::<crate::scene::MaterialDesc>()
                 .expect("lane")
                 .len(),
-            7
+            11
         );
     }
 

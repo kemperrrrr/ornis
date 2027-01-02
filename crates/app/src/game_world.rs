@@ -977,15 +977,28 @@ fn resolve_particle_effect_refs(
         return Ok(());
     }
     let roots = SceneRoots::workspace_defaults();
-    for ((desc, _id), parsed) in scene.entities.iter().zip(ids).zip(prepared.iter_mut()) {
+    let mut cache = std::collections::HashMap::<String, ParticleEffect>::new();
+    for ((desc, id), parsed) in scene.entities.iter().zip(ids).zip(prepared.iter_mut()) {
         let Some(reference) = crate::components::component_from_json::<ParticleEffectRef>(
             &desc.components,
             ParticleEffectRef::NAME,
         ) else {
             continue;
         };
-        let (effect, _source) = crate::components::load_particle_effect(&roots, &reference.path)?;
-        let payload = crate::components::parse_effect_payload(&effect)?;
+        let effect = match cache.get(&reference.path) {
+            Some(effect) => effect.clone(),
+            None => {
+                let (effect, _source) =
+                    crate::components::load_particle_effect(&roots, &reference.path).map_err(
+                        |error| {
+                            ornis_assets::SceneLoadError::new(format!("entity '{id}': {error}"))
+                        },
+                    )?;
+                cache.insert(reference.path.clone(), effect.clone());
+                effect
+            }
+        };
+        let payload = crate::components::parse_effect_payload(effect)?;
         parsed.push((ParticleEffect::NAME.to_owned(), payload));
     }
     Ok(())
@@ -2591,59 +2604,175 @@ mod tests {
         assert_eq!(upload.emitters.len(), 1, "the effect's emitters extract");
         assert_eq!(upload.emitters[0].emitter, expected.emitters[0].emitter);
         assert_eq!(
-            upload.particle_forces,
+            upload.emitters[0].forces,
             Some(expected.forces),
-            "the effect's forces become the frame's"
+            "the effect's forces travel with its emitter"
         );
     }
 
-    /// A `ParticleEffectRef` that escapes the sandbox or points at a missing
-    /// file fails the load before any entity exists: no silent no-op
-    /// reference, the world stays untouched.
+    /// A turbulence asset with a zero centre keeps full field strength around
+    /// the referencing entity wherever the scene places it, because the
+    /// extracted forces anchor the centre to the emitter's world origin.
+    #[test]
+    fn effect_turbulence_center_follows_entity_origin() {
+        let mut scene = effect_reference_scene("assets/particles/fire.particle.ron");
+        scene.entities[0].transform.translation = Vec3::new(3.0, 2.0, -1.0);
+        let world = GameWorld::from_scene(&scene);
+        let store = world.engine().world().store().expect("store");
+        let upload = extract_render_data(store);
+        let forces = upload.emitters[0].forces.expect("effect forces");
+        assert_eq!(
+            forces.field,
+            ornis_render::particles::ParticleField::Turbulence {
+                center: Vec3::new(3.0, 2.0, -1.0),
+                strength: 2.0,
+                frequency: 1.4,
+                octaves: 3,
+                evolution: 0.4,
+            },
+            "the field centre is anchored to the entity, not the world origin"
+        );
+    }
+
+    /// A broken reference — outside the sandbox, a `..` escape out of the
+    /// workspace, a missing file, or invalid RON — fails with a typed error
+    /// naming the entity, leaving an already populated world untouched.
     #[test]
     fn runtime_scene_rejects_broken_effect_refs() {
-        for path in ["Cargo.toml", "assets/particles/missing.particle.ron"] {
-            let mut world = GameWorld::new();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let malformed = root.join("assets/particles/malformed-test-effect.particle.ron");
+        std::fs::write(&malformed, "(emitters: [").expect("malformed fixture");
+        let cases = [
+            ("Cargo.toml", "Cargo.toml", "sandbox"),
+            (
+                "assets/particles/../../../../etc/passwd",
+                "assets/particles/../../../../etc/passwd",
+                "escapes the workspace sandbox",
+            ),
+            (
+                "assets/particles/missing.particle.ron",
+                "assets/particles/missing.particle.ron",
+                "missing.particle.ron",
+            ),
+            (
+                "assets/particles/malformed-test-effect.particle.ron",
+                "malformed-test-effect.particle.ron",
+                "particle effect",
+            ),
+        ];
+        for (path, needle, reason) in cases {
+            let mut world = GameWorld::from_scene(&two_sphere_scene());
+            let before = world.entities().to_vec();
+            assert_eq!(before.len(), 2, "the world starts populated");
             let error = world
                 .try_replace_scene(&effect_reference_scene(path))
                 .expect_err("the broken reference rejects the scene");
-            assert!(error.to_string().contains(path), "{error}");
-            assert_eq!(world.entity_count(), 0, "the world stays untouched");
+            let message = error.to_string();
+            assert!(
+                message.contains("entity 'fire'"),
+                "the error names the entity: {message}"
+            );
+            assert!(message.contains(needle), "{reason}: {message}");
+            assert_eq!(
+                world.entities().to_vec(),
+                before,
+                "the existing world stays untouched"
+            );
         }
+        let _ = std::fs::remove_file(&malformed);
     }
 
-    /// The checked-in demo scene (the unified runtime's startup scene) loads
-    /// through the pure runtime path: every one of its `ParticleEffectRef`
-    /// entities resolves to the sanitized parse of the referenced asset,
-    /// proving the demo effects are not editor-only.
+    /// Both the normal showcase scene (`assets/demo_scene.ron`, opened by
+    /// `cargo run`) and the editor scene load every `ParticleEffectRef`
+    /// through the runtime loader, extract four emitters at their authored
+    /// positions with distinct forces, and simulate the rain drop with its
+    /// own -9.81 gravity rather than the fire's buoyancy.
     #[test]
-    fn editor_demo_scene_loads_through_the_runtime_loader() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let scene_path = root.join("editor/scene.ron");
-        let mut world = GameWorld::new();
-        let handle: ornis_assets::Handle<Scene> =
-            world.assets_mut().load(&scene_path).expect("demo loads");
-        world.spawn_scene(&handle).expect("demo spawns");
-        assert_eq!(
-            mesh_entities(&world).len(),
-            5,
-            "the five spheres stay meshes"
-        );
+    fn demo_scenes_load_and_extract_distinct_effect_forces() {
+        use ornis_render::particles::reference::{self, SimParticle, StepEnv};
 
-        let store = world.engine().world().store().expect("store");
-        let effects = store
-            .read_lane::<ParticleEffect>()
-            .expect("effect lane")
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(effects.len(), 4, "one parsed effect per reference");
-        for (name, effect) in ["fire", "smoke", "sparks", "rain"].iter().zip(&effects) {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let origins = [
+            Vec3::new(0.0, 0.9, 0.0),
+            Vec3::new(0.0, 1.3, 0.0),
+            Vec3::new(2.8, 1.2, 0.0),
+            Vec3::new(0.0, 5.0, 0.0),
+        ];
+        let expected_forces = ["fire", "smoke", "sparks", "rain"].map(|name| {
             let text =
                 std::fs::read_to_string(root.join(format!("assets/particles/{name}.particle.ron")))
                     .expect("asset file");
-            let expected = ParticleEffect::from_ron(&text).expect("asset parses");
-            assert_eq!(effect, &expected, "{name} resolves to its asset");
+            ParticleEffect::from_ron(&text)
+                .expect("asset parses")
+                .forces
+                .sanitized()
+        });
+        for scene_path in ["assets/demo_scene.ron", "editor/scene.ron"] {
+            let mut world = GameWorld::new();
+            let handle: ornis_assets::Handle<Scene> = world
+                .assets_mut()
+                .load(root.join(scene_path))
+                .expect("scene loads");
+            world.spawn_scene(&handle).expect("scene spawns");
+            let store = world.engine().world().store().expect("store");
+            let effects = store
+                .read_lane::<ParticleEffect>()
+                .expect("effect lane")
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(effects.len(), 4, "{scene_path}: one parsed effect per ref");
+            for (name, effect) in ["fire", "smoke", "sparks", "rain"].iter().zip(&effects) {
+                let text = std::fs::read_to_string(
+                    root.join(format!("assets/particles/{name}.particle.ron")),
+                )
+                .expect("asset file");
+                assert_eq!(
+                    *effect,
+                    ParticleEffect::from_ron(&text).expect("asset parses"),
+                    "{scene_path}: {name} resolves to its asset"
+                );
+            }
+            let upload = extract_render_data(store);
+            assert_eq!(
+                upload.emitters.len(),
+                4,
+                "{scene_path}: all four effects extract"
+            );
+            for (index, (emitter, origin)) in upload.emitters.iter().zip(origins).enumerate() {
+                assert_eq!(
+                    emitter.origin, origin,
+                    "{scene_path}: emitter {index} origin"
+                );
+                let expected = expected_forces[index];
+                let mut anchored = expected;
+                anchored.field = expected.field.anchored(origin);
+                assert_eq!(
+                    emitter.forces,
+                    Some(anchored),
+                    "{scene_path}: emitter {index} forces"
+                );
+            }
+            // A rain drop released downward at y = 5 with speed 8 reaches
+            // about -1.39 in 0.6 s under its own -9.81 gravity and 0.1 drag;
+            // under the fire forces it would still be above 1.0.
+            let rain = &upload.emitters[3];
+            let forces = rain.forces.expect("rain forces");
+            let settings = forces.settings(1.0 / 60.0);
+            let mut env = StepEnv::new(settings, Vec3::ZERO, Vec3::NEG_Z);
+            let mut particle = SimParticle::sentinel();
+            particle.position = Vec3::new(0.0, 5.0, 0.0);
+            particle.velocity = Vec3::new(0.0, -8.0, 0.0);
+            particle.lifetime = 1.0;
+            for _ in 0..36 {
+                reference::integrate(&mut particle, &env);
+                env.time += env.dt;
+            }
+            assert!(
+                (-1.6..=-1.2).contains(&particle.position.y),
+                "{scene_path}: rain drop y = {}, expected about -1.39",
+                particle.position.y
+            );
         }
     }
 
