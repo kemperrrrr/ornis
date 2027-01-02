@@ -947,6 +947,11 @@ impl Renderer3D {
         motion: bool,
     ) {
         let culled = self.culled_frame(depth.texture());
+        // Whether the frame draws the entries' recorded meshlets: a frame
+        // A/B arm records the culling and skips only the per-meshlet
+        // draws, so the entries fall through to the whole draw below and
+        // both arms rasterize the same geometry (#385).
+        let kept_drawn = self.entry_meshlet_draws_on();
         for (index, custom) in customs.iter().enumerate() {
             match custom.draw {
                 SkinnedDraw::Cpu => {
@@ -976,9 +981,13 @@ impl Renderer3D {
                     {
                         continue;
                     }
-                    // The entry's kept meshlets (#385), when the
-                    // meshlet culling recorded them this frame.
-                    if let Some(draws) = entry.get(index).and_then(|draw| draw.as_ref()) {
+                    // The entry's kept meshlets (#385), when the frame
+                    // draws them: with the draws switched off (a frame A/B
+                    // arm) the entry falls through to the whole draw below,
+                    // so both arms rasterize the same geometry and differ
+                    // only in the culling's cost.
+                    let kept = entry.get(index).and_then(|draw| draw.as_ref());
+                    if let Some(draws) = kept.filter(|_| kept_drawn) {
                         self.draw_entry_meshlets(device, rpass, custom, handle, draws, motion);
                         continue;
                     }

@@ -13,7 +13,10 @@ impl Renderer3D {
     /// `per_objects` the entry's one-record copy (the template's
     /// `instance_index` 0 reads it), the meshlet draws indexing
     /// into the entry's list slice. A draws value without the copy
-    /// (never recorded here) draws nothing.
+    /// (never recorded here) draws nothing. The caller decides whether
+    /// the frame draws the meshlets at all: with them switched off (a
+    /// frame A/B arm) it records the culling here and draws the entry
+    /// whole instead.
     pub(crate) fn draw_entry_meshlets(
         &self,
         device: &wgpu::Device,
@@ -57,7 +60,19 @@ impl Renderer3D {
         });
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.set_vertex_buffer(0, custom.mesh.vertex_buffer.slice(..));
+        // The readback below takes the state lock per entry, so it is
+        // compiled in with `test-util` only: an ordinary build never pays
+        // it (the frame A/B, which builds with `test-util` and reads the
+        // counter, does).
+        #[cfg(feature = "test-util")]
+        let drawn = draws.drawn();
         draws.draw(rpass);
+        #[cfg(feature = "test-util")]
+        {
+            let mut state = self.meshlet_state();
+            let issued = state.entry.issued;
+            state.entry.issued = issued.saturating_add(drawn);
+        }
     }
 
     /// Entry meshlet draws the last g-buffer record recorded: the
@@ -77,5 +92,54 @@ impl Renderer3D {
     #[doc(hidden)]
     pub fn posed_meshlet_uploads(&self) -> u32 {
         self.meshlet_state().entry.posed_uploads
+    }
+
+    /// Entry meshlet draws the last g-buffer pass issued, over all entries:
+    /// the per-meshlet draws actually recorded into the pass, so an arm that
+    /// lists the meshlets and draws the entries whole reports `0` whatever
+    /// it listed (test readback; the frame A/B's proof that its `cull` arm
+    /// really skipped the draws).
+    // qual:api — the frame A/B (a separate crate root) reads it; hidden test-util surface like `entry_meshlet_draws_recorded`.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn entry_meshlets_drawn(&self) -> u32 {
+        self.meshlet_state().entry.issued
+    }
+
+    /// Entry meshlets the last g-buffer record listed, over all entries:
+    /// the per-meshlet draws the frame's `meshlet` arm issues, and the
+    /// number a `cull` arm (which lists the same meshlets and draws none
+    /// of them) still reports (`0` while the culling is off). The
+    /// denominator of the frame A/B's per-draw cost.
+    // qual:api — the frame A/B (a separate crate root) reads it; hidden test-util surface like `entry_meshlet_draws_recorded`.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn entry_meshlets_listed(&self) -> u32 {
+        self.meshlet_state().entry.listed
+    }
+
+    /// Switches the g-buffer pass between the entries' recorded meshlets
+    /// and each entry drawn whole. Passing [`false`] still stages and
+    /// records the culling (its compute passes, the per-object copies, the
+    /// list groups) and draws each entry **whole** instead of through its
+    /// meshlets, so a frame's cost splits into "the culling" and "the
+    /// per-meshlet draws": the frame A/B's arm for the draw-side overhead
+    /// on a backend where one indirect draw per meshlet may be the whole
+    /// bill. Default on; a measurement aid, never a shipping mode.
+    // qual:api — test-util bench seam; the frame A/B (a separate crate root) switches it.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn set_entry_meshlet_draws(&self, enabled: bool) {
+        self.meshlet_state().entry.draws_off = !enabled;
+    }
+
+    /// Whether the g-buffer pass draws the entries' recorded meshlets, i.e.
+    /// `Renderer3D::set_entry_meshlet_draws` read back for the pass of the
+    /// same frame (not linked: the setter is a `test-util` surface, and the
+    /// pass asks this in every build): the g-buffer asks it before taking
+    /// the meshlet path, and a frame with the draws off draws each entry
+    /// whole instead (#385).
+    pub(crate) fn entry_meshlet_draws_on(&self) -> bool {
+        !self.meshlet_state().entry.draws_off
     }
 }

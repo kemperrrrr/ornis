@@ -3,23 +3,38 @@
 //! each staged mesh and registered per entity, through the production
 //! staging of the custom-entry meshlet draw (`stage_custom_meshes_at`,
 //! `stage_entry_candidates`, and the g-buffer with the recorded entry
-//! meshlets). Two arms interleave: `whole` (the meshlet culling off:
-//! every entry drawn whole) and `meshlet` (the culling on: every entry
-//! through its meshlets, the back-facing and off-screen clusters
-//! dropped and the DAG cut drawn). The palettes are static identities,
-//! so the staging refresh poses each shared DAG once and the arms
-//! measure the draw, not the deformation. The `triangles` lines give
-//! the drawn level-0 triangles and the entry meshlets recorded by the
-//! block's last frame.
+//! meshlets). Three arms interleave: `whole` (the meshlet culling off:
+//! every entry drawn whole), `cull` (the culling on: every entry staged
+//! and recorded through its clusters, then drawn whole — the culling's
+//! cost without the per-meshlet draws) and `meshlet` (the culling on and
+//! drawn: the back-facing and off-screen clusters dropped and the DAG cut
+//! drawn). All three stage the same scene; `whole` and `cull` rasterize
+//! the entries' full level-0 geometry, so `cull − whole` is the culling's
+//! cost; the `meshlet` arm rasterizes only the DAG cut, so `meshlet −
+//! cull` is the per-meshlet draws **net** of the rasterization they save
+//! (negative where the cut is much cheaper than the whole draw, as on a
+//! CPU rasterizer), not the draws' gross cost. The palettes are static
+//! identities, so the staging refresh poses each shared DAG once and the
+//! arms measure the draw, not the deformation. The `triangles` lines give
+//! the drawn level-0 triangles and the entry culls recorded by the block's
+//! last frame; the `meshlets` lines give the meshlets listed (the draws a
+//! per-meshlet pass would issue) and the draws the pass **issued** — `0`
+//! in the `whole` and `cull` arms, which is what says the switch took
+//! effect.
 //!
-//! Measured on the CI runners (medians; triangles equal in both
-//! arms, recorded 256 vs 0): on ubuntu/lavapipe the meshlet arm
-//! wins (gbuffer 191.7 ms vs whole 312.1 ms); on macos-latest
-//! (Apple Paravirtual Metal) it loses badly (gbuffer 272.9 ms vs
-//! whole 11.0 ms, cpu 52.2 ms vs 27.2 ms) — one indirect draw and
-//! bind group per meshlet/entry costs far more there than the
-//! whole draw's multi-draw. The scene only reports; the
-//! custom-entry meshlet draw stays opt-in and off by default.
+//! Measured on the CI runners with the three arms (the table, the six runs
+//! and their spread are `docs/quality/cluster-dag-entry-metal.md`): on
+//! macos-latest (Apple Paravirtual Metal) the culling costs 180.4 ms of the
+//! arm's 259.0 ms extra (`cull − whole`, 0.70 ms per entry) against a net
+//! 78.7 ms for 54 016 per-meshlet draws (`meshlet − cull`, 1.46 µs each —
+//! the net is a lower bound of the draws' gross cost, which also carries the
+//! rasterization the meshlet arm saves); on llvmpipe the culling is 76.9 ms
+//! and the meshlet arm is 119.9 ms *faster* than `whole`. Seven runs spread
+//! the culling's magnitude by 1.8× and its share over seventeen points
+//! (66.8–84.3 %), so what repeats is the ordering (culling over the net
+//! draws on that runner, the meshlet arm winning on llvmpipe), not any
+//! number. The scene only reports; the custom-entry meshlet draw stays
+//! opt-in and off by default.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -42,12 +57,21 @@ use super::{BLOCK_FRAMES, ROUNDS, WARM_FRAMES};
 const ENTRY_COUNT: usize = 256;
 /// Sectors and stacks of the entry sphere (radius 1, scaled to the
 /// grid's 0.5 by each instance): the posed gates' tessellation, whose
-/// DAG holds ~140 clusters per entry.
+/// DAG holds ~210 clusters per entry (the scene reports the exact count).
 const ENTRY_TESSELLATION: (u32, u32) = (64, 48);
 /// Camera far plane (m): past the farthest grid corner.
 const ENTRY_FAR: f32 = 400.0;
-/// The arms: name and whether the meshlet culling is on.
-const ENTRY_ARMS: [(&str, bool); 2] = [("whole", false), ("meshlet", true)];
+/// The arms: name, whether the meshlet culling is on, and whether the
+/// g-buffer draws the kept meshlets. The `cull` arm stages and records the
+/// culling, then draws each entry whole — the same geometry `whole` draws —
+/// so `cull − whole` is the culling's cost; `meshlet` draws only the DAG
+/// cut, so `meshlet − cull` is the per-meshlet draws net of the
+/// rasterization they save.
+const ENTRY_ARMS: [(&str, bool, bool); 3] = [
+    ("whole", false, true),
+    ("cull", true, false),
+    ("meshlet", true, true),
+];
 
 /// GPU objects and scene state of the entry A/B.
 struct EntryBench {
@@ -57,9 +81,12 @@ struct EntryBench {
     entries: Vec<CustomMeshEntry>,
     view_proj: glam::Mat4,
     stamps: Option<Stamps>,
-    /// Triangles and recorded entry meshlets of the latest frame.
+    /// Triangles, recorded entry culls, listed entry meshlets and the
+    /// per-meshlet draws actually issued in the latest frame.
     triangles: usize,
     recorded: u32,
+    listed: u32,
+    drawn: u32,
 }
 
 /// The scene's entries and their shared cluster DAG: one GPU-skinned
@@ -150,6 +177,8 @@ impl EntryBench {
             view_proj,
             triangles: 0,
             recorded: 0,
+            listed: 0,
+            drawn: 0,
         }
     }
 
@@ -187,13 +216,16 @@ impl EntryBench {
             .map(|entry| entry.color_level().triangles() as usize)
             .sum();
         self.recorded = renderer.entry_meshlet_draws_recorded();
+        self.listed = renderer.entry_meshlets_listed();
+        self.drawn = renderer.entry_meshlets_drawn();
         sample
     }
 
     /// A block of [`BLOCK_FRAMES`] frames under `arm`, the warm-up (the
     /// first posing of every shared DAG) left out.
-    fn block(&mut self, (_, culling): (&str, bool), series: &mut Series) {
+    fn block(&mut self, (_, culling, draws): (&str, bool, bool), series: &mut Series) {
         self.renderer.set_meshlet_culling(culling);
+        self.renderer.set_entry_meshlet_draws(draws);
         for index in 0..BLOCK_FRAMES {
             let sample = self.frame();
             if index >= WARM_FRAMES {
@@ -207,39 +239,55 @@ impl EntryBench {
 pub(super) fn run_entry(device: wgpu::Device, queue: wgpu::Queue) {
     let mut bench = EntryBench::new(device, queue);
     let mut series: [Series; ENTRY_ARMS.len()] = std::array::from_fn(|_| Series::default());
-    let mut last = [(0, 0); ENTRY_ARMS.len()];
+    let mut last = [(0, 0, 0, 0); ENTRY_ARMS.len()];
     for round in 0..ROUNDS {
         for slot in 0..ENTRY_ARMS.len() {
-            // Alternate the order per round: neither end always runs first.
+            // Rotate the arms per round, mirroring the odd rounds: no arm
+            // keeps one position across rounds, and neither end always runs
+            // first.
+            let rotated = (slot + round) % ENTRY_ARMS.len();
             let index = match round.is_multiple_of(2) {
-                true => slot,
-                false => ENTRY_ARMS.len() - 1 - slot,
+                true => rotated,
+                false => ENTRY_ARMS.len() - 1 - rotated,
             };
             bench.block(ENTRY_ARMS[index], &mut series[index]);
-            last[index] = (bench.triangles, bench.recorded);
+            last[index] = (bench.triangles, bench.recorded, bench.listed, bench.drawn);
         }
     }
     for (&(name, ..), series) in ENTRY_ARMS.iter().zip(&series) {
         assert!(series.occlusion.is_none());
         println!("{}", report("entry", name, series));
     }
-    for (&(name, ..), (triangles, recorded)) in ENTRY_ARMS.iter().zip(last) {
+    for (&(name, ..), (triangles, recorded, listed, drawn)) in ENTRY_ARMS.iter().zip(last) {
         println!("frame ab entry {name} triangles: camera {triangles} recorded {recorded}");
+        println!("frame ab entry {name} meshlets: listed {listed} drawn {drawn}");
     }
     assert_entry(last);
 }
 
-/// Panics unless the whole arm drew no entry meshlets, the meshlet arm
-/// recorded one per entry, and both staged the same triangles.
-fn assert_entry([whole, meshlet]: [(usize, u32); ENTRY_ARMS.len()]) {
+/// Panics unless only the meshlet arms record an entry per entry, both
+/// list the same entry meshlets, only the `meshlet` arm draws them (the
+/// switch's own gate: `listed` alone cannot tell `cull` from `meshlet`),
+/// and every arm stages the same level-0 triangles.
+fn assert_entry([whole, cull, meshlet]: [(usize, u32, u32, u32); ENTRY_ARMS.len()]) {
     assert_eq!(whole.1, 0, "the whole draw records no entry meshlets");
+    assert_eq!(whole.2, 0, "the whole arm lists no entry meshlets");
+    assert_eq!(whole.3, 0, "the whole arm draws no entry meshlets");
     assert_eq!(
-        meshlet.1, ENTRY_COUNT as u32,
-        "every entry took the meshlet path"
+        cull.1, ENTRY_COUNT as u32,
+        "the cull arm recorded every entry"
     );
     assert_eq!(
-        whole.0, meshlet.0,
-        "both arms stage the same level-0 triangles"
+        meshlet.1, ENTRY_COUNT as u32,
+        "the meshlet arm recorded every entry"
+    );
+    assert!(cull.2 > 0, "the cull arm lists entry meshlets");
+    assert_eq!(cull.2, meshlet.2, "the arms list the same meshlets");
+    assert_eq!(cull.3, 0, "the cull arm draws the entries whole");
+    assert_eq!(meshlet.3, meshlet.2, "the meshlet arm draws what it lists");
+    assert!(
+        whole.0 == cull.0 && whole.0 == meshlet.0,
+        "the arms stage one scene"
     );
     assert!(whole.0 > 0, "the entries draw triangles");
 }
