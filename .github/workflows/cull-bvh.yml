@@ -44,19 +44,15 @@ name: Cull BVH
 
 on:
   pull_request:
-    paths:
-      - 'crates/render/**'
-      - 'Cargo.lock'
-      - '.github/workflows/cull-bvh.yml'
-      - '.github/scripts/cull-bvh-iai-check.py'
-      - '.github/scripts/cull-bvh-wall-check.py'
-      - '.github/scripts/frame-cull-ab-check.py'
+    branches: [master]
   push:
     branches: [master]
-    paths:
-      - 'crates/render/**'
-      - 'Cargo.lock'
   workflow_dispatch:
+
+# Cancel superseded PR runs; master pushes are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -65,7 +61,30 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+
+      - name: Detect changes in transitive renderer dependencies
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: python3 .github/scripts/cull-bvh-should-run.py
+
   iai:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -118,6 +137,8 @@ jobs:
           exit "$status"
 
   wall-clock:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -173,6 +194,8 @@ jobs:
           exit "$status"
 
   frame-ab:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     name: frame-ab (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
