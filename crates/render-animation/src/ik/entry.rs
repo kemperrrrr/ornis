@@ -78,22 +78,35 @@ pub struct IkEntry {
 /// buffers are the same allocations with the same joint count; the packed
 /// skeleton words are then unchanged. A different allocation falls back to
 /// comparing the packed words, so a rebuilt skeleton with equal words still
-/// matches.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// matches. The source `Arc`s stay alive in the key: their addresses cannot
+/// be reused by a replacement skeleton, and `Arc::make_mut` clones instead
+/// of mutating the arrays behind the cache's back.
+#[derive(Debug, Clone, Default)]
 pub struct SkeletonKey {
-    parents: usize,
-    inverse_bind: usize,
-    rest: usize,
+    parents: std::sync::Arc<[Option<ornis_animation::JointId>]>,
+    inverse_bind: std::sync::Arc<[glam::Mat4]>,
+    rest: std::sync::Arc<[ornis_animation::JointTrs]>,
     joints: usize,
 }
+
+impl PartialEq for SkeletonKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.joints == other.joints
+            && std::sync::Arc::ptr_eq(&self.parents, &other.parents)
+            && std::sync::Arc::ptr_eq(&self.inverse_bind, &other.inverse_bind)
+            && std::sync::Arc::ptr_eq(&self.rest, &other.rest)
+    }
+}
+
+impl Eq for SkeletonKey {}
 
 impl SkeletonKey {
     /// Key of `skeleton`.
     pub fn of(skeleton: &ornis_animation::Skeleton) -> Self {
         Self {
-            parents: skeleton.parents.as_ptr() as usize,
-            inverse_bind: skeleton.inverse_bind.as_ptr() as usize,
-            rest: skeleton.rest.as_ptr() as usize,
+            parents: std::sync::Arc::clone(&skeleton.parents),
+            inverse_bind: std::sync::Arc::clone(&skeleton.inverse_bind),
+            rest: std::sync::Arc::clone(&skeleton.rest),
             joints: skeleton.parents.len(),
         }
     }
@@ -225,5 +238,47 @@ pub(super) fn stage_roots_in_place(roots: &mut [u32], slots: &[u32]) {
         if let Some(slot) = roots.get_mut(META_PALETTE_SLOT as usize) {
             *slot = *first;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ornis_animation::{JointId, JointTrs, Skeleton};
+
+    fn sample_skeleton() -> Skeleton {
+        Skeleton::new(
+            vec![None, Some(JointId::from_raw(0))],
+            vec![glam::Mat4::IDENTITY; 2],
+            vec!["root".to_string(), "child".to_string()],
+        )
+        .with_rest(vec![JointTrs::IDENTITY; 2])
+    }
+
+    #[test]
+    fn skeleton_key_keeps_source_allocations_alive_after_drop() {
+        let skeleton = sample_skeleton();
+        let key = SkeletonKey::of(&skeleton);
+        let parents = std::sync::Arc::as_ptr(&skeleton.parents);
+        let inverse_bind = std::sync::Arc::as_ptr(&skeleton.inverse_bind);
+        let rest = std::sync::Arc::as_ptr(&skeleton.rest);
+        drop(skeleton);
+        let replacement = sample_skeleton();
+        assert_ne!(key, SkeletonKey::of(&replacement));
+        assert_ne!(std::sync::Arc::as_ptr(&replacement.parents), parents);
+        assert_ne!(
+            std::sync::Arc::as_ptr(&replacement.inverse_bind),
+            inverse_bind
+        );
+        assert_ne!(std::sync::Arc::as_ptr(&replacement.rest), rest);
+    }
+
+    #[test]
+    fn skeleton_key_detects_arc_make_mut_mutation() {
+        let mut skeleton = sample_skeleton();
+        let key = SkeletonKey::of(&skeleton);
+        std::sync::Arc::make_mut(&mut skeleton.inverse_bind)[1] =
+            glam::Mat4::from_translation(glam::Vec3::Y);
+        assert_ne!(key, SkeletonKey::of(&skeleton));
     }
 }
