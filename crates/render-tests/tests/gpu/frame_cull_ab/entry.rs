@@ -8,9 +8,9 @@
 //! and recorded through its clusters, then drawn whole — the culling's
 //! cost without the per-meshlet draws) and `meshlet` (the culling on and
 //! drawn: the back-facing and off-screen clusters dropped and the DAG cut
-//! drawn). All three stage the same scene and rasterize the entries'
-//! full level-0 geometry, so `cull − whole` is the culling's cost; the
-//! `meshlet` arm, however, rasterizes only the DAG cut, so `meshlet −
+//! drawn). All three stage the same scene; `whole` and `cull` rasterize
+//! the entries' full level-0 geometry, so `cull − whole` is the culling's
+//! cost; the `meshlet` arm rasterizes only the DAG cut, so `meshlet −
 //! cull` is the per-meshlet draws **net** of the rasterization they save
 //! (negative where the cut is much cheaper than the whole draw, as on a
 //! CPU rasterizer), not the draws' gross cost. The palettes are static
@@ -22,17 +22,18 @@
 //! in the `whole` and `cull` arms, which is what says the switch took
 //! effect.
 //!
-//! Measured on the CI runners with the three arms (the table and its
-//! caveats are `docs/quality/cluster-dag-entry-metal.md`): on macos-latest
-//! (Apple Paravirtual Metal) the culling costs 257.0 ms of the arm's
-//! 311.4 ms extra (`cull − whole`, 1.00 ms per entry) against a net
-//! 54.4 ms for 54 016 per-meshlet draws (`meshlet − cull`, 1.01 µs each
-//! at most — the draws' gross cost is the net plus the rasterization they
-//! save); on llvmpipe the culling is 39.5 ms and the meshlet arm is
-//! 30.6 ms *faster* than `whole`. Three runs put the culling's share at
-//! 76–82 %, so it is the proportion, not the milliseconds, that holds.
-//! The scene only reports; the custom-entry meshlet draw stays opt-in and
-//! off by default.
+//! Measured on the CI runners with the three arms (the table, the four runs
+//! and their spread are `docs/quality/cluster-dag-entry-metal.md`): on
+//! macos-latest (Apple Paravirtual Metal) the culling costs 180.4 ms of the
+//! arm's 258.0 ms extra (`cull − whole`, 0.70 ms per entry) against a net
+//! 78.7 ms for 54 016 per-meshlet draws (`meshlet − cull`, 1.46 µs each at
+//! most — the draws' gross cost is the net plus the rasterization they
+//! save); on llvmpipe the culling is 76.9 ms and the meshlet arm is
+//! 119.9 ms *faster* than `whole`. Four runs spread the culling's magnitude
+//! by 1.8× and its share by twelve points, so what repeats is the ordering
+//! (culling over the net draws on that runner, the meshlet arm winning on
+//! llvmpipe), not any number. The scene only reports; the custom-entry
+//! meshlet draw stays opt-in and off by default.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -61,9 +62,10 @@ const ENTRY_TESSELLATION: (u32, u32) = (64, 48);
 const ENTRY_FAR: f32 = 400.0;
 /// The arms: name, whether the meshlet culling is on, and whether the
 /// g-buffer draws the kept meshlets. The `cull` arm stages and records the
-/// culling, then draws each entry whole, so `cull − whole` is the culling's
-/// cost; `meshlet` draws only the DAG cut, so `meshlet − cull` is the
-/// per-meshlet draws net of the rasterization they save.
+/// culling, then draws each entry whole — the same geometry `whole` draws —
+/// so `cull − whole` is the culling's cost; `meshlet` draws only the DAG
+/// cut, so `meshlet − cull` is the per-meshlet draws net of the
+/// rasterization they save.
 const ENTRY_ARMS: [(&str, bool, bool); 3] = [
     ("whole", false, true),
     ("cull", true, false),

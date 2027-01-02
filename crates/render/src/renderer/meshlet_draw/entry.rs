@@ -397,7 +397,10 @@ impl Renderer3D {
             let mut state = self.meshlet_state();
             state.entry.recorded = 0;
             state.entry.listed = 0;
-            state.entry.issued = 0;
+            #[cfg(feature = "test-util")]
+            {
+                state.entry.issued = 0;
+            }
             for (index, custom) in customs.iter().enumerate() {
                 if !matches!(custom.draw, SkinnedDraw::Gpu(_)) {
                     continue;

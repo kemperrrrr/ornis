@@ -60,11 +60,18 @@ impl Renderer3D {
         });
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.set_vertex_buffer(0, custom.mesh.vertex_buffer.slice(..));
+        // The readback below takes the state lock per entry: it exists for
+        // the frame A/B's assertions only and must stay out of the frame
+        // the A/B itself times, so it is compiled in with `test-util`.
+        #[cfg(feature = "test-util")]
         let drawn = draws.drawn();
         draws.draw(rpass);
-        let mut state = self.meshlet_state();
-        let issued = state.entry.issued;
-        state.entry.issued = issued.saturating_add(drawn);
+        #[cfg(feature = "test-util")]
+        {
+            let mut state = self.meshlet_state();
+            let issued = state.entry.issued;
+            state.entry.issued = issued.saturating_add(drawn);
+        }
     }
 
     /// Entry meshlet draws the last g-buffer record recorded: the
