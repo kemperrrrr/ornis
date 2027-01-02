@@ -173,7 +173,7 @@ jobs:
           exit "$status"
 
   frame-ab:
-    name: frame-ab (${{ matrix.os }})
+    name: frame-ab (${{ matrix.os }}, ${{ matrix.group }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -181,9 +181,25 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            scenes: cpu,vertex,cluster,occluded,dense,dag,dag_large,dag_fine,custom,entry
+            group: gated
+            scenes: cpu,vertex,cluster,occluded,dense
+            run_write_cost: true
+            run_mannequin: false
+          - os: macos-latest
+            group: reported
+            scenes: dag,dag_large,dag_fine,custom,entry
+            run_write_cost: false
+            run_mannequin: true
           - os: ubuntu-latest
-            scenes: cpu,cluster,dag,dag_large,dag_fine,custom,entry
+            group: gated
+            scenes: cpu,cluster
+            run_write_cost: true
+            run_mannequin: false
+          - os: ubuntu-latest
+            group: reported
+            scenes: dag,dag_large,dag_fine,custom,entry
+            run_write_cost: false
+            run_mannequin: false
     env:
       # A missing adapter fails the job instead of skipping the A/B.
       ORNIS_REQUIRE_GPU: "1"
@@ -203,6 +219,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: frame-ab-${{ matrix.os }}
+          save-if: ${{ matrix.group == 'gated' && github.ref == 'refs/heads/master' }}
 
       - name: Frame A/B (Off / Linear / Auto / Auto+indirect / +meshlets / +triangle stream / +LOD / +cluster DAG / +Hi-Z / Bvh, Off with the full upload)
         shell: bash
@@ -213,6 +230,7 @@ jobs:
             --include-ignored --nocapture --test-threads=1 2>&1 | tee target/frame-ab.log
 
       - name: write_buffer cost model (reported)
+        if: matrix.run_write_cost
         shell: bash
         run: |
           set -o pipefail
@@ -223,7 +241,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          python3 .github/scripts/frame-cull-ab-check.py target/frame-ab.log "frame A/B ${{ matrix.os }}" | tee target/frame-ab.md
+          python3 .github/scripts/frame-cull-ab-check.py target/frame-ab.log "frame A/B ${{ matrix.os }} (${{ matrix.group }})" | tee target/frame-ab.md
           status=${PIPESTATUS[0]}
           {
             grep -E '^(\||#)' target/frame-ab.md
@@ -237,7 +255,7 @@ jobs:
       # same Apple runner when one is available; the adapter info must say
       # what hardware actually ran (macos-latest is not a fixed model).
       - name: Static mannequin LOD oracle (macOS)
-        if: runner.os == 'macOS'
+        if: matrix.run_mannequin
         shell: bash
         env:
           ORNIS_MANNEQUIN_CAPTURE_DIR: ${{ github.workspace }}/target/mannequin-apple
@@ -251,7 +269,7 @@ jobs:
           printf '::notice title=Mannequin Apple timings::%s\n' "$(paste -sd ';' target/mannequin-apple/lod-oracle-summary.csv)"
 
       - name: Upload static mannequin Apple results
-        if: always() && runner.os == 'macOS'
+        if: always() && matrix.run_mannequin
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mannequin-apple-results
