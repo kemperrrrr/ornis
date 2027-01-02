@@ -60,9 +60,10 @@ impl Renderer3D {
         });
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.set_vertex_buffer(0, custom.mesh.vertex_buffer.slice(..));
-        // The readback below takes the state lock per entry: it exists for
-        // the frame A/B's assertions only and must stay out of the frame
-        // the A/B itself times, so it is compiled in with `test-util`.
+        // The readback below takes the state lock per entry, so it is
+        // compiled in with `test-util` only: an ordinary build never pays
+        // it (the frame A/B, which builds with `test-util` and reads the
+        // counter, does).
         #[cfg(feature = "test-util")]
         let drawn = draws.drawn();
         draws.draw(rpass);

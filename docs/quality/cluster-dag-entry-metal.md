@@ -39,27 +39,29 @@ that makes the switch itself testable: the line `meshlets: listed N drawn M`
 reads 0/0 for `whole`, 54 016 drawn **0** for `cull`, and 54 016/54 016 for
 `meshlet` on macOS (54 528 on llvmpipe).
 
-Five runs of this code, macOS g-buffer medians and the two differences they
-imply:
+Six runs of this code, macOS g-buffer medians and the two differences they
+imply (the share is the culling's part of `meshlet − whole`, i.e. of
+`cull − whole` plus `meshlet − cull`):
 
 | run | commit | `whole` / `cull` / `meshlet` | culling | net draws | culling share |
 |---|---|---|---|---|---|
-| `53034726980` | `43603bad` | 7.408 / 150.677 / 190.916 ms | 143.3 ms | 40.2 ms | 78 % |
-| `53037346369` | `405df64b` | 9.985 / 220.769 / 288.465 ms | 210.8 ms | 67.7 ms | 76 % |
-| `53143348514` | `61dc8503` | 11.337 / 268.380 / 322.753 ms | 257.0 ms | 54.4 ms | 82 % |
-| `53147849274` | `1626b41f` | 10.097 / 190.485 / 269.137 ms | 180.4 ms | 78.7 ms | 70 % |
-| `53272288654` | `ab40b027` | 8.933 / 165.706 / 232.729 ms | 156.8 ms | 67.0 ms | 68 % |
+| `53034726980` | `43603bad` | 7.408 / 150.677 / 190.916 ms | 143.3 ms | 40.2 ms | 78.1 % |
+| `53037346369` | `405df64b` | 9.985 / 220.769 / 288.465 ms | 210.8 ms | 67.7 ms | 75.7 % |
+| `53143348514` | `61dc8503` | 11.337 / 268.380 / 322.753 ms | 257.0 ms | 54.4 ms | 82.5 % |
+| `53147849274` | `1626b41f` | 10.097 / 190.485 / 269.137 ms | 180.4 ms | 78.7 ms | 69.6 % |
+| `53272288654` | `ab40b027` | 8.933 / 165.706 / 232.729 ms | 156.8 ms | 67.0 ms | 70.1 % |
+| `53275778858` | `2f94a196` | 10.487 / 190.273 / 279.701 ms | 179.8 ms | 89.4 ms | 66.8 % |
 
-The spread is the honest part of this note: the culling's magnitude moves by
-1.8× (143–257 ms) and its share by fourteen points (68–82 %) between runs of
-the same code — the last row is the reviewed head `ab40b027`, the four above
-it earlier heads — so no share is a constant and this note does not quote
-one.
+The spread is the honest part of this note: across these six runs of the same
+code the culling's magnitude moves by 1.8× (143.3–257.0 ms) and its share by
+sixteen points (66.8–82.5 %), so no share is a constant and this note does
+not quote one — the range is scoped to the rows above, and the newest run of
+this list already sits at the bottom of it.
 
 What holds in **every** run is the ordering — on the paravirtual runner the
 culling costs more than the net per-meshlet draws — and the llvmpipe side
-(where the meshlet arm wins `whole` in all five: at the head 189.2 against
-315.5 ms, with the culling 65.3 ms). The first two runs also
+(where the meshlet arm wins `whole` in all six: at `2f94a196` 142.7 against
+163.4 ms, with the culling 55.1 ms). The first two runs also
 predate the arms rotating through the round, which is one more reason to
 quote them per run id rather than as "the" cost of an arm.
 
@@ -100,9 +102,9 @@ And on lavapipe (llvmpipe, a CPU rasterizer) in the same run:
   cost.
 
 The ordering is therefore backend-dependent in a way worth stating plainly:
-on the paravirtual Metal runner the culling is 70 % of the path's 258.0 ms
-extra in this run (68–82 % across the five) and the net draws the rest; on a
-CPU rasterizer the same structure *wins*, by 120 ms here.
+on the paravirtual Metal runner the culling is 69.6 % of the path's 259.0 ms
+extra in this run (66.8–82.5 % across the six) and the net draws the rest; on
+a CPU rasterizer the same structure *wins*, by 120 ms here.
 
 An earlier version of this note quoted three runs of the arm **before** it
 was fixed: the switch then skipped the entries' whole draw as well, so the
@@ -116,14 +118,14 @@ their per-arm differences do not decompose anything.
 ## What that refutes and what it confirms
 
 The note this one replaces ranked five hypotheses. The split settles some of
-them and leaves one open (percentages of the 258.0 ms extra in the run of the
-table; across the five runs the culling is 68–82 % of it):
+them and leaves one open (percentages of the 259.0 ms extra in the run of the
+table; across the six runs the culling is 66.8–82.5 % of it):
 
 | # | hypothesis | verdict |
 |---|---|---|
-| H1 | per-meshlet indirect draws dominate | **not the dominant term**: the net is 78.7 ms, 30 % of the extra in this run (18–32 % across the five). Not "refuted" outright — the gross cost is higher than the net by the rasterization the meshlet arm saves, and this arm does not separate them |
+| H1 | per-meshlet indirect draws dominate | **not the dominant term**: the net is 78.7 ms, 30.4 % of the extra in this run (17.5–33.2 % across the six). Not "refuted" outright — the gross cost is higher than the net by the rasterization the meshlet arm saves, and this arm does not separate them |
 | H2 | the per-meshlet `set_bind_group` dominates | **not the dominant term**: it sits inside the same net 1.46 µs pair, while the `cull` arm rebinds nothing and still pays 180.4 ms |
-| H3 | the per-entry culling dominates | **confirmed for the path as a whole**: 180.4 ms, 70 % of the extra in this run (68–82 % across the five). The arm does not apportion that between the 256 pass boundaries and the useful culling work (54 016 clusters, the staging writes, the per-object copies, the list groups), so 180.4 ms is the **upper bound** of what batching could win |
+| H3 | the per-entry culling dominates | **confirmed for the path as a whole**: 180.4 ms, 69.6 % of the extra in this run (66.8–82.5 % across the six). The arm does not apportion that between the 256 pass boundaries and the useful culling work (54 016 clusters, the staging writes, the per-object copies, the list groups), so 180.4 ms is the **upper bound** of what batching could win |
 | H4 | `create_bind_group` per entry per frame | **not measured**: `whole` and `cull` create one per entry on the classic skinned path and `meshlet` one in `draw_entry_meshlets`, so the cost is in all three arms and cancels in every difference |
 | H5 | the pose refresh | **excluded by design**: static palettes, one posed upload per entry; `posed_meshlet_uploads()` would have shown otherwise |
 
@@ -131,7 +133,7 @@ So the arm is not slow because it draws per meshlet; it is slow because it
 **culls per entry**. The earlier reading of the same numbers ("one indirect
 draw and bind group per meshlet/entry costs far more there than the whole
 draw's multi-draw") was a guess the decomposition does not support: the
-multi-draw form would win back ~79 ms of the 258, the culling batch ~180 ms.
+multi-draw form would win back ~79 ms of the 259, the culling batch ~180 ms.
 
 That also reshapes the fix order:
 
@@ -140,8 +142,9 @@ That also reshapes the fix order:
    most the 180.4 ms, since the arm bounds the whole culling path rather than
    its pass overhead alone;
 2. **one multi-draw over the combined lists** instead of a draw per meshlet
-   — worth the draws' gross cost, which this arm only bounds from above by
-   the 78.7 ms net.
+   — worth the draws' gross cost, which this arm only bounds from **below**
+   by the 78.7 ms net (the net is the gross minus the rasterization the cut
+   saves).
 
 Both land on the same requirement: the skinned vertex stage must read its
 per-object record from the *list*, exactly as `vs_main_indirect` does for
@@ -221,7 +224,7 @@ Partly, and measurably:
 
 * the per-entry culling is 2.3× more expensive on the paravirtual runner
   than on llvmpipe in this run (0.70 vs 0.30 ms per entry; 2.3–6.5× across
-  the five), which is what per-command virtualization looks like: every
+  the six), which is what per-command virtualization looks like: every
   dispatch, bind and encoder boundary is marshalled into the host;
 * the per-meshlet draws net 1.46 µs each against a CPU rasterizer that
   cannot isolate them at all (there the same draws *save* 119.9 ms by
@@ -286,9 +289,11 @@ lines are in the log.
 ## What must not be concluded yet
 
 That the custom-entry path is a bad design, or that meshlets lose on Metal.
-The comparison as measured is "one cull and one multipass draw per entry"
-versus "one multi-draw for the whole scene"; the shared `dense`/`dag` scenes
-in the same run show the multi-draw form costs a few ms on the same runner,
-so the arm's loss is the per-entry structure, not cluster-level culling. The
-measurement that decides is the batched form of the same arm, which is the
-work above.
+What the arms measured is **256 per-entry culls plus 256 per-entry whole
+draws** (`whole`/`cull`) against **the same 256 culls plus per-meshlet draws
+over the cut** (`meshlet`) — not "multi-draw versus per-meshlet draws", since
+no arm here draws the entries with one multi-draw. The shared batch's path,
+which does exactly that, is what the `dense`/`dag` scenes in the same run
+measure (a few ms on the same runner), and that path is the one the entry
+side should converge to. The measurement that decides is the batched form of
+the same arm, which is the work above.

@@ -22,18 +22,19 @@
 //! in the `whole` and `cull` arms, which is what says the switch took
 //! effect.
 //!
-//! Measured on the CI runners with the three arms (the table, the four runs
+//! Measured on the CI runners with the three arms (the table, the six runs
 //! and their spread are `docs/quality/cluster-dag-entry-metal.md`): on
 //! macos-latest (Apple Paravirtual Metal) the culling costs 180.4 ms of the
-//! arm's 258.0 ms extra (`cull − whole`, 0.70 ms per entry) against a net
-//! 78.7 ms for 54 016 per-meshlet draws (`meshlet − cull`, 1.46 µs each at
-//! most — the draws' gross cost is the net plus the rasterization they
-//! save); on llvmpipe the culling is 76.9 ms and the meshlet arm is
-//! 119.9 ms *faster* than `whole`. Four runs spread the culling's magnitude
-//! by 1.8× and its share by twelve points, so what repeats is the ordering
-//! (culling over the net draws on that runner, the meshlet arm winning on
-//! llvmpipe), not any number. The scene only reports; the custom-entry
-//! meshlet draw stays opt-in and off by default.
+//! arm's 259.0 ms extra (`cull − whole`, 0.70 ms per entry) against a net
+//! 78.7 ms for 54 016 per-meshlet draws (`meshlet − cull`, 1.46 µs each —
+//! the net is a lower bound of the draws' gross cost, which also carries the
+//! rasterization the meshlet arm saves); on llvmpipe the culling is 76.9 ms
+//! and the meshlet arm is 119.9 ms *faster* than `whole`. Six runs spread
+//! the culling's magnitude by 1.8× and its share over sixteen points
+//! (66.8–82.5 %), so what repeats is the ordering (culling over the net
+//! draws on that runner, the meshlet arm winning on llvmpipe), not any
+//! number. The scene only reports; the custom-entry meshlet draw stays
+//! opt-in and off by default.
 
 use std::sync::Arc;
 use std::time::Instant;
