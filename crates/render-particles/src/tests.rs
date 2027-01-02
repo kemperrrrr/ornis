@@ -1989,9 +1989,67 @@ fn an_effect_places_its_emitters_under_slots_after_the_component() {
     )];
     effect.extend_instances(entity, Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY, &mut out);
     assert_eq!(out.len(), 3);
+    assert_eq!(
+        out[0].forces, None,
+        "the component emitter keeps frame forces"
+    );
     assert_eq!(out[1].slot, 1);
     assert_eq!(out[2].slot, 2);
     assert_eq!(out[2].origin, Vec3::new(1.0, 2.0, 0.0));
+    assert_eq!(out[1].forces, Some(effect.forces));
+    assert_eq!(out[2].forces, Some(effect.forces));
+}
+
+/// Distinct effective forces get distinct simulation states, while emitters
+/// sharing one force set share a state; an empty frame clears the pass.
+#[test]
+fn particle_states_group_emitters_by_forces() {
+    use crate::gpu::ParticleStates;
+
+    let emitter = |slot: u32| {
+        EmitterInstance::placed(
+            Entity::new(slot),
+            ParticleEmitter::default(),
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        )
+        .with_forces(ParticleForces {
+            gravity: Vec3::new(0.0, -1.0 - slot as f32, 0.0),
+            ..Default::default()
+        })
+    };
+    let fire = ParticleForces {
+        gravity: Vec3::Y,
+        ..Default::default()
+    };
+    let rain = ParticleForces {
+        gravity: Vec3::NEG_Y * 9.81,
+        ..Default::default()
+    };
+    let mut states = ParticleStates::default();
+    assert!(states.is_empty());
+
+    states.update(
+        &[
+            (vec![emitter(0), emitter(1)], fire),
+            (vec![emitter(2)], rain),
+        ],
+        1.0 / 60.0,
+    );
+    assert_eq!(
+        states.groups_for_test(),
+        vec![(fire, 2), (rain, 1)],
+        "same forces share one list, different forces separate"
+    );
+    // Reordering the groups keeps each state's emitter count (continuity).
+    states.update(
+        &[(vec![emitter(2)], rain), (vec![emitter(0)], fire)],
+        1.0 / 60.0,
+    );
+    assert_eq!(states.groups_for_test(), vec![(rain, 1), (fire, 1)]);
+    states.update(&[], 1.0 / 60.0);
+    assert!(states.is_empty());
+    assert!(states.groups_for_test().is_empty());
 }
 
 /// A reference particle with a non-trivial look and `age`/`lifetime`.

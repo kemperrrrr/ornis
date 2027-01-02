@@ -1,0 +1,38 @@
+// Rain: a wide flat box raining downward over the scene.
+//
+// Earth gravity and a narrow cone give the streaks their fall; the alpha
+// blend keeps the drops soft against the geometry.
+(
+    emitters: [
+        (
+            emitter: (
+                shape: Box,
+                shape_extent: (4.0, 0.1, 4.0),
+                spawn_rate: 800.0,
+                burst: 0,
+                lifetime: (0.6, 1.0),
+                speed: (5.0, 8.0),
+                angular_speed: (0.0, 0.0),
+                direction: (0.0, -1.0, 0.0),
+                spread_degrees: 3.0,
+                size: (0.03, 0.02),
+                color_start: (0.55, 0.7, 0.9, 0.6),
+                color_end: (0.4, 0.5, 0.7, 0.1),
+                blend: Alpha,
+                style: Billboard,
+                seed: 68,
+                max_particles: 1024,
+                enabled: true,
+            ),
+            offset: (0.0, 0.0, 0.0),
+        ),
+    ],
+    forces: (
+        gravity: (0.0, -9.81, 0.0),
+        wind: (0.0, 0.0, 0.0),
+        drag: 0.1,
+        soft_distance: 0.1,
+        collision: None,
+        field: None,
+    ),
+)

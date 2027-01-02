@@ -197,6 +197,7 @@ mod tests;
 pub use gpu::ParticleCamera;
 pub use gpu::ParticleLayer;
 pub use gpu::ParticleState;
+pub use gpu::ParticleStates;
 
 pub use colliders::ParticleCollider;
 pub use colliders::ParticleColliderShape;
@@ -501,6 +502,30 @@ impl ParticleField {
                 evolution: finite_scalar(evolution)
                     .clamp(-MAX_FIELD_EVOLUTION, MAX_FIELD_EVOLUTION),
             },
+        }
+    }
+
+    /// Translates a turbulence centre by `origin`, so an asset with a zero
+    /// centre keeps full field strength around the entity that references it
+    /// (the kernel damping depends on the distance to the centre). `Attractor`
+    /// and `None` keep their explicit world-space meaning.
+    #[must_use]
+    pub fn anchored(self, origin: Vec3) -> Self {
+        match self {
+            Self::Turbulence {
+                center,
+                strength,
+                frequency,
+                octaves,
+                evolution,
+            } => Self::Turbulence {
+                center: center + origin,
+                strength,
+                frequency,
+                octaves,
+                evolution,
+            },
+            other => other,
         }
     }
 
@@ -1161,6 +1186,13 @@ pub struct EmitterInstance {
     pub direction: Vec3,
     /// World rotation of the entity: a sub-emitter places its child with it.
     pub rotation: Quat,
+    /// Force set of the [`ParticleEffect`] this emitter came from, if any.
+    ///
+    /// `None` uses the frame's forces (an explicit [`ParticleForces`]
+    /// resource, otherwise the physics gravity default). Submit groups
+    /// emitters by their effective forces so several effects simulate with
+    /// their own gravity, drag and field.
+    pub forces: Option<ParticleForces>,
 }
 
 impl EmitterInstance {
@@ -1175,6 +1207,7 @@ impl EmitterInstance {
             origin,
             direction,
             rotation,
+            forces: None,
         }
     }
 
@@ -1183,6 +1216,13 @@ impl EmitterInstance {
     #[must_use]
     pub fn with_slot(mut self, slot: u32) -> Self {
         self.slot = slot;
+        self
+    }
+
+    /// Attaches the effect's sanitized force set to this emitter.
+    #[must_use]
+    pub fn with_forces(mut self, forces: ParticleForces) -> Self {
+        self.forces = Some(forces);
         self
     }
 }
@@ -1417,7 +1457,9 @@ impl ParticleEffectEmitter {
 /// The asset file is RON ([`Self::from_ron`] / [`Self::to_ron`]). A scene
 /// references it with [`ParticleEffectRef`]; the loader parses the file into
 /// this value as a component of the referencing entity, and extraction
-/// expands its emitters next to the entity's own [`ParticleEmitter`].
+/// expands its emitters next to the entity's own [`ParticleEmitter`]. The
+/// forces are sanitized and anchored to the referencing entity's world origin
+/// on extraction, so assets are position-independent.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ParticleEffect {
     /// Emitters of the effect, in spawn order.
@@ -1480,6 +1522,9 @@ impl ornis_core::RegisterComponent for ParticleEffect {
 }
 
 impl ParticleEffect {
+    /// Registry name of the component (matches the derive attribute).
+    pub const NAME: &str = "ParticleEffect";
+
     /// A copy with every emitter sanitized and every force value finite.
     #[must_use]
     pub fn sanitized(&self) -> Self {
@@ -1521,8 +1566,10 @@ impl ParticleEffect {
     /// under slots `1..=emitters.len()`: slot `0` is the entity's own
     /// [`ParticleEmitter`], so the two paths never share spawn accounting.
     ///
-    /// The effect's [`ParticleEffect::forces`] are frame-level (like the
-    /// [`ParticleForces`] resource) and are not carried per emitter.
+    /// Each instance carries the effect's sanitized [`Self::forces`] with a
+    /// turbulence centre anchored to its placed origin, so the submit can
+    /// group emitters by force set instead of applying one frame's forces
+    /// to every effect.
     pub fn extend_instances(
         &self,
         entity: Entity,
@@ -1530,9 +1577,15 @@ impl ParticleEffect {
         rotation: Quat,
         out: &mut Vec<EmitterInstance>,
     ) {
+        let forces = self.forces.sanitized();
         for (index, effect_emitter) in self.emitters.iter().enumerate() {
             let slot = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            out.push(effect_emitter.placed(entity, slot, origin, rotation));
+            let instance = effect_emitter.placed(entity, slot, origin, rotation);
+            let anchored = ParticleForces {
+                field: forces.field.anchored(instance.origin),
+                ..forces
+            };
+            out.push(instance.with_forces(anchored));
         }
     }
 }

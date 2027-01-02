@@ -450,7 +450,7 @@ pub struct Renderer3D {
     /// Deferred decal pipeline, storage buffer and the frame's instances.
     decal_state: std::sync::RwLock<crate::renderer::decal::DecalState>,
     /// GPU particle emitters, their spawn accounting and the simulation lists.
-    pub(crate) particle_state: std::sync::RwLock<crate::particles::ParticleState>,
+    pub(crate) particle_state: std::sync::RwLock<crate::particles::ParticleStates>,
     /// Transparency mode of the forward pipeline (see
     /// [`TransparencyOptions`]); default off (golden-pinned `REPLACE`).
     transparency: TransparencyOptions,

@@ -47,7 +47,6 @@ use crate::mesh_upload::UploadCache;
 use crate::particles::EmitterInstance;
 use crate::particles::ParticleEffect;
 use crate::particles::ParticleEmitter;
-use crate::particles::ParticleForces;
 use crate::renderer::InstanceData;
 
 mod cull;
@@ -147,15 +146,11 @@ pub struct FrameUpload {
     pub decals: Vec<DecalInstance>,
     /// Particle emitters of this frame placed in the world, in lane order.
     ///
-    /// Empty when the scene has none, which keeps the particle pass a no-op
-    /// (the frame stays bit-identical to one without it).
+    /// Each emitter carries its [`ParticleEffect`]'s forces, if any; the
+    /// submit groups emitters by effective force set. Empty when the scene
+    /// has none, which keeps the particle pass a no-op (the frame stays
+    /// bit-identical to one without it).
     pub emitters: Vec<EmitterInstance>,
-    /// Forces authored by this frame's [`ParticleEffect`]s, if any.
-    ///
-    /// Frame-level: the simulation reads one force set per frame. With
-    /// several effects the first in extraction order wins (deterministic lane
-    /// order); an explicit [`ParticleForces`] resource still wins over it.
-    pub particle_forces: Option<ParticleForces>,
 }
 /// Tessellation floor when no complete renderable entity asks for more
 /// (the `FrameUpload::default` `mesh_params`).
@@ -172,7 +167,6 @@ impl Default for FrameUpload {
             custom_meshes: Vec::new(),
             decals: Vec::new(),
             emitters: Vec::new(),
-            particle_forces: None,
         }
     }
 }
@@ -477,9 +471,6 @@ fn extract_emitters(store: &SmartStore, extracted: &mut FrameUpload) {
         if !translation.is_finite() {
             continue;
         }
-        extracted
-            .particle_forces
-            .get_or_insert_with(|| effect.forces.sanitized());
         effect.extend_instances(entity, translation, rotation, &mut extracted.emitters);
     }
 }
@@ -2642,9 +2633,18 @@ mod tests {
             "the effect emitter offset follows the entity origin"
         );
         assert_eq!(
-            upload.particle_forces,
+            upload.emitters[0].forces, None,
+            "the component emitter keeps the frame forces"
+        );
+        assert_eq!(
+            upload.emitters[1].forces,
             Some(forces),
-            "the effect's forces reach the frame"
+            "the effect's forces travel with its emitters"
+        );
+        assert_eq!(
+            upload.emitters[2].forces,
+            Some(forces),
+            "all emitters of one effect share its forces"
         );
     }
 

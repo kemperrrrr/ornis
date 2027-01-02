@@ -1901,25 +1901,6 @@ struct PreparedScene {
     instances: Vec<(String, ornis_assets::InstanceDesc)>,
 }
 
-/// Reads one [`ParticleEffectRef`] asset through the scene sandbox.
-///
-/// The path is workspace-relative (like a scene) and re-checked on the
-/// canonical path before the read. Returns the parsed effect and the
-/// resolved file so the caller can add it to the hot-reload watch list.
-fn load_particle_effect(
-    roots: &SceneRoots,
-    path: &str,
-) -> Result<(ParticleEffect, PathBuf), SceneLoadError> {
-    let describe = |error: &dyn std::fmt::Display| {
-        SceneLoadError::new(format!("particle effect '{path}': {error}"))
-    };
-    let resolved = ScenePath::resolve(roots, path).map_err(|error| describe(&error))?;
-    ensure_inside_sandbox(roots, resolved.as_path())?;
-    let text = std::fs::read_to_string(resolved.as_path()).map_err(|error| describe(&error))?;
-    let effect = ParticleEffect::from_ron(&text).map_err(|error| describe(&error))?;
-    Ok((effect, resolved.as_path().to_path_buf()))
-}
-
 /// Spawn one entity from a normalized scene description. Components are
 /// inserted through the registry (the same seam as `set_component`), so the
 /// file and `/api/scene` cannot disagree about what an entity owns. The
@@ -1964,7 +1945,8 @@ fn spawn_scene_entity(
     if let Some(reference) =
         component_from_json::<ParticleEffectRef>(&desc.components, ParticleEffectRef::NAME)
     {
-        let (effect, source) = load_particle_effect(&session.scene_roots, &reference.path)?;
+        let (effect, source) =
+            crate::components::load_particle_effect(&session.scene_roots, &reference.path)?;
         if let Some(store) = session.store_mut() {
             store.insert(entity, effect);
         }
@@ -2235,7 +2217,11 @@ fn entity_desc_from(
     }
     let transform = component_from_json(&components, "Transform").unwrap_or_else(default_transform);
     let mesh = component_from_json(&components, "Mesh").unwrap_or_else(default_mesh);
-    let material = component_from_json(&components, "Material").unwrap_or_else(default_material);
+    // The format default, not the editor's spawn grey: an entity without a
+    // Material component (a particle effect, say) must stay "not authored"
+    // in the view — `out` skips the default and a save → load round trip
+    // reproduces the same world instead of materializing a material.
+    let material = component_from_json(&components, "Material").unwrap_or_default();
     let mesh_attributes = components
         .get("MeshAttributes")
         .cloned()
@@ -3102,7 +3088,7 @@ fn reload_particle_effect(world: &mut EditorSession, entity: Entity) {
         }
         return;
     };
-    match load_particle_effect(&world.scene_roots, &reference.path) {
+    match crate::components::load_particle_effect(&world.scene_roots, &reference.path) {
         Ok((effect, source)) => {
             if let Some(store) = world.store_mut() {
                 store.insert(entity, effect);
@@ -3290,43 +3276,6 @@ fn check_reference_path(roots: &SceneRoots, kind: &str, path: &str) -> Result<()
     ScenePath::resolve(roots, path)
         .map_err(|error| SceneLoadError::new(format!("{kind} '{path}': {error}")))?;
     Ok(())
-}
-
-/// Re-checks containment on the canonical path before it is read.
-///
-/// [`ScenePath::resolve`] is the lexical verdict and canonicalizes the
-/// nearest existing ancestor; a symlink may still appear between this
-/// check and the read (the window is narrowed, **not closed**). The threat
-/// model is a local editor, and the sandbox allows symlinks inside the
-/// workspace. A missing file keeps the lexical verdict (the read then fails
-/// with its own error).
-fn ensure_inside_sandbox(roots: &SceneRoots, path: &Path) -> Result<(), SceneLoadError> {
-    // A root that cannot be canonicalized means the check cannot run: that is
-    // an error, not a pass (fail closed).
-    let root = roots
-        .root()
-        .canonicalize()
-        .map_err(|error| SceneLoadError::new(format!("workspace sandbox root: {error}")))?;
-    let canonical = match path.canonicalize() {
-        Ok(canonical) => canonical,
-        // Missing file: `ScenePath::resolve` was the lexical verdict and the
-        // read reports its own error.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(SceneLoadError::new(format!(
-                "path '{}': {error}",
-                path.display()
-            )));
-        }
-    };
-    if canonical.starts_with(&root) {
-        Ok(())
-    } else {
-        Err(SceneLoadError::new(format!(
-            "path '{}' escapes the workspace sandbox",
-            path.display()
-        )))
-    }
 }
 
 /// Scene-load error naming the referenced prefab/model file.
@@ -3961,6 +3910,45 @@ fn scene_file_path() -> PathBuf {
     workspace_root().join("editor/scene.ron")
 }
 
+/// A format-0 scene for the legacy-migration tests. The checked-in
+/// `editor/scene.ron` is the current format now (it carries particle
+/// effects), so the migration path needs its own dated fixture.
+#[cfg(test)]
+const LEGACY_SCENE_FIXTURE: &str = r#"Scene(
+    name: "legacy",
+    entities: [
+        (
+            name: "Sphere",
+            transform: (
+                translation: (0.0, 0.0, 0.0),
+                rotation: (0.0, 0.0, 0.0, 1.0),
+                scale: (1.0, 1.0, 1.0),
+            ),
+            mesh: Sphere(radius: 1.0, segments: 32, rings: 24),
+            material: Dielectric(
+                base_color: (0.8, 0.2, 0.2),
+                roughness: 0.5,
+            ),
+        ),
+    ],
+    lights: [
+        Directional(
+            direction: (1.0, 1.0, 1.0),
+            intensity: 0.6,
+            color: (1.0, 1.0, 1.0),
+        ),
+    ],
+    camera: (
+        position: (0.0, 2.5, 9.0),
+        target: (0.0, 0.0, 0.0),
+        up: (0.0, 1.0, 0.0),
+        fov: 60.0,
+        near: 0.1,
+        far: 100.0,
+    ),
+    ambient: (0.1, 0.1, 0.15),
+)"#;
+
 /// Backup file of a scene: `<name>.bak` next to it (written once before a
 /// legacy → current-format migration).
 fn backup_path(path: &Path) -> PathBuf {
@@ -4568,11 +4556,25 @@ mod tests {
     /// Temp sandbox workspace (`<dir>/editor`, `<dir>/assets`) plus a
     /// session rooted at it: scene I/O tests never touch the real
     /// workspace trees. Returns the session and the dir (for cleanup).
+    ///
+    /// The checked-in particle effect assets are copied into the sandbox so
+    /// a sandboxed copy of the startup scene resolves its
+    /// `ParticleEffectRef`s exactly like the real workspace does.
     pub(crate) fn sandboxed_session(tag: &str) -> (EditorSession, PathBuf) {
         let dir = std::env::temp_dir().join(format!("ornis-sandbox-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("editor")).expect("sandbox editor");
         fs::create_dir_all(dir.join("assets")).expect("sandbox assets");
+        let particles = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/particles");
+        let sandbox_particles = dir.join("assets/particles");
+        fs::create_dir_all(&sandbox_particles).expect("sandbox particle assets");
+        for asset in fs::read_dir(&particles).expect("particle assets") {
+            let asset = asset.expect("particle asset").path();
+            if asset.is_file() {
+                let name = asset.file_name().expect("asset name");
+                fs::copy(&asset, sandbox_particles.join(name)).expect("copy particle asset");
+            }
+        }
         let world = EditorSession::with_roots(SceneRoots::new(&dir));
         (world, dir)
     }
@@ -6235,7 +6237,7 @@ mod tests {
         let (ev_tx, ev_rx) = unbounded();
         let (mut world, dir) = sandboxed_session("migration");
         let path = world.scene_path("editor/scene.ron").expect("sandboxed");
-        let legacy = fs::read_to_string(scene_file_path()).expect("editor/scene.ron readable");
+        let legacy = LEGACY_SCENE_FIXTURE;
         fs::write(path.as_path(), legacy).expect("write legacy scene");
         world.load_scene_file(&path).expect("legacy loads");
         while ev_rx.try_recv().is_ok() {}
@@ -6611,8 +6613,8 @@ mod tests {
     fn legacy_migration_keeps_a_backup() {
         let (mut world, dir) = sandboxed_session("migration-backup");
         let path = world.scene_path("editor/scene.ron").expect("sandboxed");
-        let legacy = fs::read_to_string(scene_file_path()).expect("editor/scene.ron readable");
-        fs::write(path.as_path(), &legacy).expect("write legacy");
+        let legacy = LEGACY_SCENE_FIXTURE;
+        fs::write(path.as_path(), legacy).expect("write legacy");
         world.load_scene_file(&path).expect("loads");
         world.save_scene_file(&path).expect("save");
         let backup = dir.join("editor/scene.ron.bak");

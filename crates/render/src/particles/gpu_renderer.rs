@@ -16,13 +16,25 @@ impl Renderer3D {
     /// Replaces the frame's particle emitters and advances their spawn
     /// accounting by the renderer's measured frame delta
     /// ([`Renderer3D::set_frame_time`]).
-    /// Call once per frame, after [`Renderer3D::set_camera`] (the pass reads
-    /// the camera uniform for billboarding and depth sorting). An empty list
-    /// disables the pass for the frame, which then records nothing.
+    ///
+    /// `forces` applies to all emitters. To give different effects their own
+    /// forces, use [`Self::set_particle_groups`]. Call once per frame, after
+    /// [`Renderer3D::set_camera`] (the pass reads the camera uniform for
+    /// billboarding and depth sorting). An empty list disables the pass for
+    /// the frame, which then records nothing.
     pub fn set_particles(&self, emitters: &[EmitterInstance], forces: ParticleForces) {
-        let settings = forces.settings(self.frame_dt_seconds());
-        let mut state = write_lock(&self.particle_state);
-        state.update(emitters, settings);
+        self.set_particle_groups(&[(emitters.to_vec(), forces)]);
+    }
+
+    /// Replaces the frame's particle emitters with one simulation group per
+    /// distinct force set, advancing their spawn accounting by the renderer's
+    /// measured frame delta ([`Renderer3D::set_frame_time`]).
+    ///
+    /// Emitters in the same group share one simulation list and one force
+    /// uniform; an empty group list disables the pass for the frame.
+    pub fn set_particle_groups(&self, groups: &[(Vec<EmitterInstance>, ParticleForces)]) {
+        let dt = self.frame_dt_seconds();
+        write_lock(&self.particle_state).update(groups, dt);
     }
 
     /// Replaces the analytic physics colliders the particle simulation tests.
@@ -67,7 +79,7 @@ impl Renderer3D {
     /// ECS submit builds the atlas from the frame's material table and calls
     /// this once per frame; hosts without a material table leave it unset.
     pub fn set_particle_sprite_atlas(&self, atlas: Option<ParticleSpriteAtlas>) {
-        write_lock(&self.particle_state).atlas = atlas;
+        write_lock(&self.particle_state).set_atlas(atlas);
     }
 
     /// Slot map currently installed in the renderer, for submit tests.
@@ -75,10 +87,7 @@ impl Renderer3D {
     pub(crate) fn particle_sprite_atlas_slot_map(
         &self,
     ) -> Option<std::collections::HashMap<crate::renderer::MaterialIdx, u32>> {
-        read_lock(&self.particle_state)
-            .atlas
-            .as_ref()
-            .map(|atlas| atlas.slot_map.clone())
+        read_lock(&self.particle_state).sprite_atlas_slot_map()
     }
 
     /// Records one frame of the particle pass into `encoder` for the

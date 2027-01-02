@@ -40,6 +40,7 @@ use super::ParticleBlend;
 use super::ParticleColliderStats;
 use super::ParticleColliders;
 use super::ParticleField;
+use super::ParticleForces;
 use super::ParticleParams;
 use super::ParticleSettings;
 use super::ParticleStyle;
@@ -232,6 +233,7 @@ pub(crate) const IDENTITY_TILE: super::SpriteTile = [0.0, 0.0, 1.0, 1.0];
 /// for each slot (`0` is the frame-level [`ParticleTexture`](super::ParticleTexture)
 /// or its white fallback), while `slot_map` pins each material to a stable slot
 /// so live particles keep sampling their own texture across atlas rebuilds.
+#[derive(Clone)]
 pub struct ParticleSpriteAtlas {
     /// Atlas texture view the particle draw binds.
     pub view: wgpu::TextureView,
@@ -1183,6 +1185,148 @@ impl ParticleState {
             mesh,
             plan,
         );
+    }
+}
+
+/// Frame particle states grouped by force set.
+///
+/// One [`ParticleState`] owns a single simulation list and a single force
+/// uniform. Emitters with different effective forces therefore get separate
+/// states (and separate simulation/draw passes), so four effects in one frame
+/// really follow their own gravity, drag and field while a frame with one
+/// force set behaves exactly as before. States are matched by force set
+/// across frames to keep spawn accounting and live particles continuous.
+#[derive(Default)]
+pub struct ParticleStates {
+    /// One state per distinct force set of the current frame.
+    groups: Vec<(ParticleForces, ParticleState)>,
+    /// Shared sprite base-colour view, applied to every state.
+    texture: Option<wgpu::TextureView>,
+    /// Shared sampler of [`Self::texture`].
+    sampler: Option<wgpu::Sampler>,
+    /// Shared packed sprite atlas, applied to every state.
+    atlas: Option<ParticleSpriteAtlas>,
+    /// Shared analytic physics colliders, applied to every state.
+    colliders: ParticleColliders,
+}
+
+impl ParticleStates {
+    /// Replaces the frame's emitters and advances their spawn accounting,
+    /// grouping them by the force set each group carries.
+    ///
+    /// States with equal [`ParticleForces`] share one simulation list; an
+    /// empty group list clears the pass, leaving the frame bit-identical to
+    /// one without particles.
+    pub fn update(&mut self, groups: &[(Vec<EmitterInstance>, ParticleForces)], dt: f32) {
+        let mut previous = std::mem::take(&mut self.groups);
+        let mut next = Vec::with_capacity(groups.len());
+        for (emitters, forces) in groups {
+            let mut state = match previous
+                .iter()
+                .position(|(installed, _)| installed == forces)
+            {
+                Some(index) => previous.remove(index).1,
+                None => ParticleState::default(),
+            };
+            state.set_texture(self.texture.clone(), self.sampler.clone());
+            state.atlas = self.atlas.clone();
+            state.set_colliders(self.colliders.clone());
+            state.update(emitters, forces.settings(dt));
+            next.push((*forces, state));
+        }
+        self.groups = next;
+    }
+
+    /// Whether no group records any work.
+    pub fn is_empty(&self) -> bool {
+        self.groups.iter().all(|(_, state)| state.is_empty())
+    }
+
+    /// Records every group's simulation and indirect draws.
+    // qual:allow(srp, max_parameters=9) reason: "the frame's inputs: device, queue, encoder, camera, depth, target, sample count, layer and the shared mesh"
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &ParticleCamera,
+        depth: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        sample_count: u32,
+        layer: ParticleLayer,
+        mesh: Option<MeshSlice<'_>>,
+    ) {
+        for (_, state) in &mut self.groups {
+            state.record(
+                device,
+                queue,
+                encoder,
+                camera,
+                depth,
+                target,
+                sample_count,
+                layer,
+                mesh,
+            );
+        }
+    }
+
+    /// Sets the sprite base-colour texture and sampler of every state.
+    pub fn set_texture(
+        &mut self,
+        texture: Option<wgpu::TextureView>,
+        sampler: Option<wgpu::Sampler>,
+    ) {
+        self.texture = texture.clone();
+        self.sampler = sampler.clone();
+        for (_, state) in &mut self.groups {
+            state.set_texture(texture.clone(), sampler.clone());
+        }
+    }
+
+    /// Sets the packed sprite atlas of every state.
+    pub fn set_atlas(&mut self, atlas: Option<ParticleSpriteAtlas>) {
+        self.atlas = atlas.clone();
+        for (_, state) in &mut self.groups {
+            state.atlas = atlas.clone();
+        }
+    }
+
+    /// Replaces the analytic colliders of every state.
+    pub fn set_colliders(&mut self, colliders: ParticleColliders) {
+        self.colliders = colliders.clone();
+        for (_, state) in &mut self.groups {
+            state.set_colliders(colliders.clone());
+        }
+    }
+
+    /// Bounded collider work summed over the groups of the last recording.
+    pub fn collider_stats(&self) -> ParticleColliderStats {
+        let mut total = ParticleColliderStats::default();
+        for (_, state) in &self.groups {
+            let stats = state.collider_stats();
+            total.colliders += stats.colliders;
+            total.dropped += stats.dropped;
+            total.upload_bytes += stats.upload_bytes;
+            total.query_budget += stats.query_budget;
+        }
+        total
+    }
+
+    /// Slot map of the installed sprite atlas, for submit tests.
+    #[doc(hidden)]
+    pub fn sprite_atlas_slot_map(&self) -> Option<std::collections::HashMap<MaterialIdx, u32>> {
+        self.atlas.as_ref().map(|atlas| atlas.slot_map.clone())
+    }
+
+    /// Force sets and emitter counts of the current groups, for tests.
+    #[cfg(test)]
+    pub(crate) fn groups_for_test(&self) -> Vec<(ParticleForces, usize)> {
+        self.groups
+            .iter()
+            .map(|(forces, state)| (*forces, state.emitters.len()))
+            .collect()
     }
 }
 

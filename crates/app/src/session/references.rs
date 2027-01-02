@@ -22,11 +22,11 @@ use ornis_assets::scene::{CameraDesc, DEFAULT_AMBIENT, Scene};
 use ornis_core::Entity;
 use ornis_core::hierarchy::set_parent;
 
-use crate::components::component_from_json;
+use crate::components::{component_from_json, ensure_inside_sandbox};
 
 use super::{
-    EditorSession, check_reference_path, ensure_inside_sandbox, instance_error, spawn_handle,
-    spawn_scene_entity, subtree_entities,
+    EditorSession, check_reference_path, instance_error, spawn_handle, spawn_scene_entity,
+    subtree_entities,
 };
 
 /// Expands the `instance` and `Model` references of the loaded scene and

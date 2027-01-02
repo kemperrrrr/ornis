@@ -3957,7 +3957,21 @@ Scene(
                     ron::de::from_str(&ron::ser::to_string(light).expect("ser")).expect("legacy")
                 })
                 .collect();
-            let source: Vec<legacy::Light> = scene_lights_legacy(text);
+            // Format 2 carries lights in components rather than a root
+            // `lights` list, so the legacy untyped mirror applies only to
+            // the older shipped files.
+            let source: Vec<legacy::Light> = if scene.format >= SCENE_FORMAT_V2 {
+                scene
+                    .lights
+                    .iter()
+                    .map(|light| {
+                        let ron = ron::ser::to_string(light).expect("ser");
+                        ron::de::from_str(&ron).expect("legacy")
+                    })
+                    .collect()
+            } else {
+                scene_lights_legacy(text)
+            };
             assert_eq!(legacy.len(), source.len());
             for (typed, raw) in legacy.iter().zip(&source) {
                 match (typed, raw) {

@@ -1340,29 +1340,28 @@ fn resolve_particle_texture(
     }
 }
 
-/// Hands the frame's particle emitters, forces and analytic colliders to the
-/// renderer.
+/// Hands the frame's particle emitters, grouped by effective forces, and its
+/// analytic colliders to the renderer.
 ///
 /// Forces: an explicit [`ParticleForces`](crate::particles::ParticleForces)
-/// resource wins over the effect's, then the physics world's gravity fills
-/// the default. Colliders are the bounded set the physics sync-out published
-/// (absent without a physics domain), cloned out of its lock before the
-/// particle state locks.
+/// resource wins over every effect's, each effect's forces apply to its own
+/// emitters, and the physics world's gravity fills the default for emitters
+/// without an effect. Emitters with equal effective forces share one
+/// simulation group, so a frame with a single force set keeps the same path.
+/// Colliders are the bounded set the physics sync-out published (absent
+/// without a physics domain), cloned out of its lock before the particle
+/// state locks.
 fn submit_particles(
     resources: &Resources,
     renderer: &crate::renderer::Renderer3D,
     emitters: &[crate::particles::EmitterInstance],
-    effect_forces: Option<crate::particles::ParticleForces>,
 ) {
     let explicit_forces = resources.get::<crate::particles::ParticleForces>().copied();
     let physics_gravity = resources
         .get::<ornis_core::Gravity>()
         .map(|gravity| gravity.get());
-    let forces = crate::particles::ParticleForces::resolved(
-        explicit_forces.or(effect_forces),
-        physics_gravity,
-    );
-    renderer.set_particles(emitters, forces);
+    let groups = group_particle_emitters(emitters, explicit_forces, physics_gravity);
+    renderer.set_particle_groups(&groups);
     // Always publish: without the resource (or a physics domain) the empty set
     // clears the previous frame's colliders instead of keeping them stale.
     let colliders = resources
@@ -1370,6 +1369,38 @@ fn submit_particles(
         .map(|colliders| colliders.lock().unwrap_or_else(|e| e.into_inner()).clone())
         .unwrap_or_default();
     renderer.set_particle_colliders(&colliders);
+}
+
+/// Groups the frame's emitters by their effective force set.
+///
+/// An explicit [`ParticleForces`](crate::particles::ParticleForces) resource
+/// overrides every effect's forces; otherwise each emitter uses its own
+/// effect's forces, or the physics gravity default when it has none.
+fn group_particle_emitters(
+    emitters: &[crate::particles::EmitterInstance],
+    explicit_forces: Option<crate::particles::ParticleForces>,
+    physics_gravity: Option<Vec3>,
+) -> Vec<(
+    Vec<crate::particles::EmitterInstance>,
+    crate::particles::ParticleForces,
+)> {
+    let mut groups: Vec<(
+        Vec<crate::particles::EmitterInstance>,
+        crate::particles::ParticleForces,
+    )> = Vec::new();
+    for emitter in emitters {
+        let forces = crate::particles::ParticleForces::resolved(
+            explicit_forces.or(emitter.forces),
+            physics_gravity,
+        )
+        .sanitized();
+        if let Some((group, _)) = groups.iter_mut().find(|(_, f)| *f == forces) {
+            group.push(emitter.clone());
+        } else {
+            groups.push((vec![emitter.clone()], forces));
+        }
+    }
+    groups
 }
 
 /// Installs the frame-level particle sprite (from the optional
@@ -1625,12 +1656,7 @@ impl System for RenderSubmit {
         // Particle emitters extracted this frame advance their spawn
         // accounting once per submit; the forces and the bounded physics
         // collider set are optional resources (see [`submit_particles`]).
-        submit_particles(
-            resources,
-            &fs.renderer,
-            &extracted.emitters,
-            extracted.particle_forces,
-        );
+        submit_particles(resources, &fs.renderer, &extracted.emitters);
         submit_csm(&fs.renderer, &view, &extracted);
         // Typed `Color` / `Lux` stay on the resource. Raw floats exist only
         // in this upload: linear RGB here, renderer exposure inside
@@ -2242,6 +2268,59 @@ mod tests {
     use ornis_core::Engine;
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    /// Per-effect forces split emitters into groups; an explicit
+    /// `ParticleForces` resource overrides all of them, and emitters without
+    /// an effect follow the physics gravity default.
+    #[test]
+    fn particle_emitters_group_by_effective_forces() {
+        use crate::particles::{EmitterInstance, ParticleEmitter, ParticleForces};
+        use ornis_core::Entity;
+
+        let emitter = |id: u32, forces: Option<ParticleForces>| {
+            let mut instance = EmitterInstance::placed(
+                Entity::new(id),
+                ParticleEmitter::default(),
+                Vec3::ZERO,
+                glam::Quat::IDENTITY,
+            );
+            instance.forces = forces;
+            instance
+        };
+        let fire = ParticleForces {
+            gravity: Vec3::Y * 1.6,
+            ..Default::default()
+        };
+        let rain = ParticleForces {
+            gravity: Vec3::NEG_Y * 9.81,
+            ..Default::default()
+        };
+        let emitters = vec![
+            emitter(1, Some(fire)),
+            emitter(2, None),
+            emitter(3, Some(rain)),
+            emitter(4, Some(fire)),
+        ];
+        let groups = group_particle_emitters(&emitters, None, Some(Vec3::NEG_Y * 3.0));
+        assert_eq!(groups.len(), 3, "fire, physics gravity and rain");
+        assert_eq!(groups[0].1, fire);
+        assert_eq!(groups[0].0.len(), 2, "both fire emitters share a group");
+        assert_eq!(groups[1].1.gravity, Vec3::NEG_Y * 3.0);
+        assert_eq!(groups[2].1, rain);
+
+        let override_forces = ParticleForces {
+            gravity: Vec3::X,
+            ..Default::default()
+        };
+        let groups = group_particle_emitters(&emitters, Some(override_forces), None);
+        assert_eq!(
+            groups.len(),
+            1,
+            "the explicit resource wins over all effects"
+        );
+        assert_eq!(groups[0].1, override_forces);
+        assert_eq!(groups[0].0.len(), 4);
+    }
 
     /// Surface configuration the headless textured gates render against.
     pub(crate) fn surface_config(size: u32) -> wgpu::SurfaceConfiguration {
