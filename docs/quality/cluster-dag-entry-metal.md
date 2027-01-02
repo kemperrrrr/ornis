@@ -39,7 +39,7 @@ that makes the switch itself testable: the line `meshlets: listed N drawn M`
 reads 0/0 for `whole`, 54 016 drawn **0** for `cull`, and 54 016/54 016 for
 `meshlet` on macOS (54 528 on llvmpipe).
 
-Four runs of this code, macOS g-buffer medians and the two differences they
+Five runs of this code, macOS g-buffer medians and the two differences they
 imply:
 
 | run | commit | `whole` / `cull` / `meshlet` | culling | net draws | culling share |
@@ -48,13 +48,18 @@ imply:
 | `53037346369` | `405df64b` | 9.985 / 220.769 / 288.465 ms | 210.8 ms | 67.7 ms | 76 % |
 | `53143348514` | `61dc8503` | 11.337 / 268.380 / 322.753 ms | 257.0 ms | 54.4 ms | 82 % |
 | `53147849274` | `1626b41f` | 10.097 / 190.485 / 269.137 ms | 180.4 ms | 78.7 ms | 70 % |
+| `53272288654` | `ab40b027` | 8.933 / 165.706 / 232.729 ms | 156.8 ms | 67.0 ms | 68 % |
 
 The spread is the honest part of this note: the culling's magnitude moves by
-1.8× (143–257 ms) and its share by twelve points (70–82 %) between runs of
-the same code, so no share is a constant and this note does not quote one.
+1.8× (143–257 ms) and its share by fourteen points (68–82 %) between runs of
+the same code — the last row is the reviewed head `ab40b027`, the four above
+it earlier heads — so no share is a constant and this note does not quote
+one.
+
 What holds in **every** run is the ordering — on the paravirtual runner the
 culling costs more than the net per-meshlet draws — and the llvmpipe side
-(where the meshlet arm wins `whole` in all four). The first two runs also
+(where the meshlet arm wins `whole` in all five: at the head 189.2 against
+315.5 ms, with the culling 65.3 ms). The first two runs also
 predate the arms rotating through the round, which is one more reason to
 quote them per run id rather than as "the" cost of an arm.
 
@@ -86,7 +91,7 @@ And on lavapipe (llvmpipe, a CPU rasterizer) in the same run:
 
 * the per-entry culling is **76.9 ms** (`cull − whole`), 0.30 ms per entry —
   **2.3× cheaper** than on the paravirtual runner in this run (the ratio
-  ranged 2.3–6.5× across the four), which is where that runner's per-command
+  ranged 2.3–6.5× across the five), which is where that runner's per-command
   marshalling shows;
 * the meshlet arm is **119.9 ms faster** than `whole` (193.7 vs 313.5 ms):
   there the per-meshlet draws plus their culling cost less than rasterizing
@@ -96,7 +101,7 @@ And on lavapipe (llvmpipe, a CPU rasterizer) in the same run:
 
 The ordering is therefore backend-dependent in a way worth stating plainly:
 on the paravirtual Metal runner the culling is 70 % of the path's 258.0 ms
-extra in this run (70–82 % across the four) and the net draws the rest; on a
+extra in this run (68–82 % across the five) and the net draws the rest; on a
 CPU rasterizer the same structure *wins*, by 120 ms here.
 
 An earlier version of this note quoted three runs of the arm **before** it
@@ -112,13 +117,13 @@ their per-arm differences do not decompose anything.
 
 The note this one replaces ranked five hypotheses. The split settles some of
 them and leaves one open (percentages of the 258.0 ms extra in the run of the
-table; across the four runs the culling is 70–82 % of it):
+table; across the five runs the culling is 68–82 % of it):
 
 | # | hypothesis | verdict |
 |---|---|---|
-| H1 | per-meshlet indirect draws dominate | **not the dominant term**: the net is 78.7 ms, 30 % of the extra in this run (18–30 % across the four). Not "refuted" outright — the gross cost is higher than the net by the rasterization the meshlet arm saves, and this arm does not separate them |
+| H1 | per-meshlet indirect draws dominate | **not the dominant term**: the net is 78.7 ms, 30 % of the extra in this run (18–32 % across the five). Not "refuted" outright — the gross cost is higher than the net by the rasterization the meshlet arm saves, and this arm does not separate them |
 | H2 | the per-meshlet `set_bind_group` dominates | **not the dominant term**: it sits inside the same net 1.46 µs pair, while the `cull` arm rebinds nothing and still pays 180.4 ms |
-| H3 | the per-entry culling dominates | **confirmed for the path as a whole**: 180.4 ms, 70 % of the extra in this run (70–82 % across the four). The arm does not apportion that between the 256 pass boundaries and the useful culling work (54 016 clusters, the staging writes, the per-object copies, the list groups), so 180.4 ms is the **upper bound** of what batching could win |
+| H3 | the per-entry culling dominates | **confirmed for the path as a whole**: 180.4 ms, 70 % of the extra in this run (68–82 % across the five). The arm does not apportion that between the 256 pass boundaries and the useful culling work (54 016 clusters, the staging writes, the per-object copies, the list groups), so 180.4 ms is the **upper bound** of what batching could win |
 | H4 | `create_bind_group` per entry per frame | **not measured**: `whole` and `cull` create one per entry on the classic skinned path and `meshlet` one in `draw_entry_meshlets`, so the cost is in all three arms and cancels in every difference |
 | H5 | the pose refresh | **excluded by design**: static palettes, one posed upload per entry; `posed_meshlet_uploads()` would have shown otherwise |
 
@@ -216,7 +221,7 @@ Partly, and measurably:
 
 * the per-entry culling is 2.3× more expensive on the paravirtual runner
   than on llvmpipe in this run (0.70 vs 0.30 ms per entry; 2.3–6.5× across
-  the four), which is what per-command virtualization looks like: every
+  the five), which is what per-command virtualization looks like: every
   dispatch, bind and encoder boundary is marshalled into the host;
 * the per-meshlet draws net 1.46 µs each against a CPU rasterizer that
   cannot isolate them at all (there the same draws *save* 119.9 ms by
