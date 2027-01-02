@@ -63,6 +63,43 @@ cargo xtask editor        # или: cargo editor
 неизвестным значением тоже откатывается к умолчанию (или
 `ORNIS_DETAIL_CULLING`).
 
+Калибровка CPU/GPU для физики: при старте всегда сначала читается кэш
+`profiler_config.json` (ключ по устройству и версии калибровки). Если
+пригодного результата нет, нативный бинарник до открытия окна выполняет
+отдельный чистый замер на свежем headless-устройстве — `ornis calibrate`
+(повторный замер даже при сохранённом результате и с обходом порога нагрузки:
+`ornis calibrate --force`); игра только читает результат. Если отдельный замер
+не запускался, калибровка идёт на загрузочном экране. В браузере (WASM)
+калибровка идёт только на загрузочном экране пошагово (`calibrate_loading`
+вызывается из `viewport.js` до `start_renderer`), результат сохраняется в
+`localStorage`, после перезагрузки страницы берётся сохранённый.
+
+Подключение к игре (#698): нативный `ornis` создаёт физический рантайм на
+AVBD — `PhysicsRuntime::new` использует `GAME_SOLVER_KIND = SolverKind::Avbd`;
+прежний sequential-impulse остаётся за `SolverKind::SequentialImpulse`
+(`PhysicsRuntime::with_solver_kind`, откат одной константой). После появления
+рендер-устройства система `physics_gpu_pairs` лениво создаёт `GpuPairDiscovery`
+от `GpuDevice`/`GpuQueue` и вешает его на AVBD в режиме `Auto`; подсистема
+`physics.pair_discovery` регистрируется в глобальном менеджере, поэтому шаги
+AVBD используют готовый кэш, а при его отсутствии — замер загрузочного экрана.
+Ширина ячейки broadphase-сетки считается по **медианному** радиусу тел, а не по
+максимальному: один гигантский статический коллайдер (пол) больше не
+раздувает ячейку до размера сцены и не вызывает переполнение слотов с откатом
+на CPU; регрессия «пол + 100 боксов» держит `fallback_steps == 0`.
+
+Сравнение шага физики SI / AVBD CPU / AVBD+`Auto` на одной сцене «пол + сетка
+боксов»:
+
+```bash
+cargo bench -p ornis-physics --features gpu --bench game_step_auto
+# ORNIS_GAME_STEP_BODIES=1000 ORNIS_GAME_STEP_STEPS=240 ...
+```
+
+Ограничение: readback контактных импульсов для ABA-цепочки ragdoll (§8.5
+`drain_contact_impulses` → `apply_contact_impulse`) реализован только в SI;
+соответствующие два интеграционных теста явно выбирают SI. G5-ragdoll владеет
+контактами в мировом солвере и работает на AVBD.
+
 ## Качество
 
 Единая точка входа — `cargo xtask quality`:
@@ -262,7 +299,7 @@ cargo xtask quality            # регресс-гейт: падает толь�
 |---|---|---|
 | Аудио-база: `AudioSource`/`AudioListener`, декодер (symphonia), бэкенды cpal / Web Audio | ✅ | `crates/audio/`; в настоящий момент файл активно дорабатывается |
 | DSP на GPU, процедурный звук | ❌ | |
-| `PhysicsEngine` trait + встроенный движок (Sweep-and-Prune, импульсный солвер, collision layers/masks, triggers, точный raycast, SIMD-wide батч-солвер G7) | ✅ | `crates/physics/`; `RigidBody` поддерживает взаимную фильтрацию layer/mask, trigger bodies дают deterministic enter/exit events без импульсов, raycast точно пересекает sphere/OBB/capsule, а angular CCD имеет bounded box/capsule sweep; G7: `wide.rs` (SIMD-wide CPU), `gpu/` (GPU, feature `gpu`; ядра написаны на Rust и транслируются в WGSL через LLVM IR — `crates/gpu-si`/`crates/gpu-avbd` → checked-in артефакты в `crates/physics/src/gpu/`, проверены naga и lavapipe-тестами в quality-гейте; изотропная строка — `contact_math.rs` как CPU-референс, `gpu_contact_row_matches_cpu_kernels` — согласие с транслированным ядром по slip); GPU SI решает контакты волнами (в волне тела попарно дизъюнктны) — без гонок между workgroup'ами, диспатч детерминирован между прогонами, position-стадия покрывает и GPU-контакты, стек 8×20 держится (issue #286); второй impl — `AvbdEngine` (`avbd/`, AVBD M1 ✅ 2026-09-12 + остатки M2 ✅ 2026-09-15: стек боксов, Ball/Revolute/Prismatic/Fixed/Distance/Rope/Spring/Wheel/Gear/SixDof + limits/motors (пружина подвески, spin-мотор, per-axis лимиты, обобщённый `JointMotor` velocity/position/servo + `set_joint_motor`), анизотропный/rolling/torsion friction, триггеры/contact-события, raycast-паритет, детерминизм (канон-снапшот + Strong-Confluence 1-vs-32), Engine-уровень fracture, sleep/wake с impact/overlap-гейтами, linear TOI, tall sphere-tower (6 сфер drop-settle), GPU-ядро rung-1/rung-2/rung-3 (`crates/gpu-avbd`: `Mat3`-эквивалент, фикс-массивы, `helpers` в Rust; rung-3 — `cs_main_multi`/`cs_main_scene_dual`, все 11 типов суставов, анизотропное/rolling/torsion-трение и GPU-деформируемые тела #350 M0–M4, opt-in `set_gpu_multi_solver`, default off); intra-engine опции — M3 ✅ 2026-09-16 (`RoutingKind::Islands`: общий реестр + острова по AABB/связям джойнтов + rebuild с mass-restore + гистерезис сна, тесты `solver_split`/`solver_lifecycle`/`solver_split_invariants`, метрика `SplitMetrics`; hardening PR #12 ✅ closed 2026-09-17); второй удар после баунса 30 м/с закрыт (per-body центры патча + no-collide pin-джойнтов); CPU-deformables в AVBD (#348): StVK-ткань с двугранным изгибом и Neo-Hookean тетраэдры шагают в общем цикле (`avbd/deform/`, пины hard, XPBD-путь soft не тронут); контакты деформируемых (#349): self-collision (particle–particle, vertex–triangle, edge–edge) и particle–rigid через AVBD-ряды с трением, warm start и пространственным хэшем (`avbd/deform/contact/`); третий impl — `XpbdEngine` (`xpbd.rs`, standalone, Small-Steps 20×1, rigid-контакты + Ball/Distance/Rope/Spring/Fixed/Revolute/Prismatic, 2026-09-21; deformables-сущности пока нет — план PLAN B2/D1) P8 ✅ 2026-10-03: contact-force пороги (opt-in per-body `contact_force_threshold`, событие `ContactForceEvent{a,b,force,point}`, сила = степ-пик impulse/sub_dt, drain в каноническом порядке) + версионированный RON-снапшот мира (`WorldSnapshot` v1, тела/джойнты/warm/sleep/тюнинг, to_ron/from_ron, бит-идентичное продолжение на SI/Single; AVBD/XPBD/Islands — громкий Unsupported, follow-up) |
+| `PhysicsEngine` trait + встроенный движок (Sweep-and-Prune, импульсный солвер, collision layers/masks, triggers, точный raycast, SIMD-wide батч-солвер G7) | ✅ | `crates/physics/`; `RigidBody` поддерживает взаимную фильтрацию layer/mask, trigger bodies дают deterministic enter/exit events без импульсов, raycast точно пересекает sphere/OBB/capsule, а angular CCD имеет bounded box/capsule sweep; G7: `wide.rs` (SIMD-wide CPU), `gpu/` (GPU, feature `gpu`; ядра написаны на Rust и транслируются в WGSL через LLVM IR — `crates/gpu-si`/`crates/gpu-avbd` → checked-in артефакты в `crates/physics/src/gpu/`, проверены naga и lavapipe-тестами в quality-гейте; изотропная строка — `contact_math.rs` как CPU-референс, `gpu_contact_row_matches_cpu_kernels` — согласие с транслированным ядром по slip); GPU SI решает контакты волнами (в волне тела попарно дизъюнктны) — без гонок между workgroup'ами, диспатч детерминирован между прогонами, position-стадия покрывает и GPU-контакты, стек 8×20 держится (issue #286); второй impl — `AvbdEngine` (`avbd/`, AVBD M1 ✅ 2026-09-12 + остатки M2 ✅ 2026-09-15: стек боксов, Ball/Revolute/Prismatic/Fixed/Distance/Rope/Spring/Wheel/Gear/SixDof + limits/motors (пружина подвески, spin-мотор, per-axis лимиты, обобщённый `JointMotor` velocity/position/servo + `set_joint_motor`), анизотропный/rolling/torsion friction, триггеры/contact-события, raycast-паритет, детерминизм (канон-снапшот + Strong-Confluence 1-vs-32), Engine-уровень fracture, sleep/wake с impact/overlap-гейтами, linear TOI, tall sphere-tower (6 сфер drop-settle), GPU-ядро rung-1/rung-2/rung-3 (`crates/gpu-avbd`: `Mat3`-эквивалент, фикс-массивы, `helpers` в Rust; rung-3 — `cs_main_multi`/`cs_main_scene_dual`, все 11 типов суставов, анизотропное/rolling/torsion-трение и GPU-деформируемые тела #350 M0–M4, opt-in `set_gpu_multi_solver`, default off; **GPU broadphase/narrowphase pair discovery (часть #621, в работе)** (`ornis-gpu-avbd::broadphase` + `GpuPairDiscovery`, opt-in `set_gpu_pair_discovery`, default off: три кернела одной compute-цепочкой — clear → insert в 3D-сетку → fused narrow (скан 3×3×3 ячеек + точный narrowphase + contact-манифолды), один readback и каноническая сортировка пар на хосте; Sphere/Box-сцены, parity-тесты со стопками, смешанной сценой на 180 шагов и плотной 3D-решёткой; фолбэк на CPU наблюдаем через `gpu_pair_stats().fallback_steps`/`gpu_pair_stats().last_fallback_reason`, нефинитные координаты — через `cpu_exhaustive_broadphase_steps`; A/B на M1 (медиана, 1000/4096/10648 тел): плотные 3D-сцены — GPU быстрее CPU в 1.7–13.5× (сферы) и 2.4–6.2× (mixed на 4k/10k), разреженная цепочка и mixed на 1k — CPU быстрее (0.4–0.6×), device-resident merge/CSR/coloring вынесены в продолжение #621); intra-engine опции — M3 ✅ 2026-09-16 (`RoutingKind::Islands`: общий реестр + острова по AABB/связям джойнтов + rebuild с mass-restore + гистерезис сна, тесты `solver_split`/`solver_lifecycle`/`solver_split_invariants`, метрика `SplitMetrics`; hardening PR #12 ✅ closed 2026-09-17); второй удар после баунса 30 м/с закрыт (per-body центры патча + no-collide pin-джойнтов); CPU-deformables в AVBD (#348): StVK-ткань с двугранным изгибом и Neo-Hookean тетраэдры шагают в общем цикле (`avbd/deform/`, пины hard, XPBD-путь soft не тронут); контакты деформируемых (#349): self-collision (particle–particle, vertex–triangle, edge–edge) и particle–rigid через AVBD-ряды с трением, warm start и пространственным хэшем (`avbd/deform/contact/`); третий impl — `XpbdEngine` (`xpbd.rs`, standalone, Small-Steps 20×1, rigid-контакты + Ball/Distance/Rope/Spring/Fixed/Revolute/Prismatic, 2026-09-21; deformables-сущности пока нет — план PLAN B2/D1) P8 ✅ 2026-10-03: contact-force пороги (opt-in per-body `contact_force_threshold`, событие `ContactForceEvent{a,b,force,point}`, сила = степ-пик impulse/sub_dt, drain в каноническом порядке) + версионированный RON-снапшот мира (`WorldSnapshot` v1, тела/джойнты/warm/sleep/тюнинг, to_ron/from_ron, бит-идентичное продолжение на SI/Single; AVBD/XPBD/Islands — громкий Unsupported, follow-up) |
 | Подключение Rapier/Jolt через трейт | ❌ | трейт есть, адаптеров нет |
 
 **Physics hardening (2026-09-17, PR #12 — ✅ closed):** AVBD angular locks now keep

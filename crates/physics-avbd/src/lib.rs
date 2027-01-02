@@ -135,11 +135,20 @@
 
 mod assembly;
 mod deform;
+#[cfg(feature = "gpu")]
+mod gpu_pairs;
 mod joints_ext;
 mod pair_csr;
 mod parity;
 mod rows;
 mod sleep;
+
+#[cfg(feature = "gpu")]
+pub use gpu_pairs::{
+    GpuPairDiscoveryMode, GpuPairDiscoveryStats, GpuPairFallbackReason,
+    PAIR_DISCOVERY_CALIBRATION_VERSION, PairDiscoveryChoice, measure_pair_discovery,
+    pair_discovery_calibration_key,
+};
 
 pub use deform::{ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc};
 use deform::{ContactCsr, SoftContact};
@@ -150,6 +159,13 @@ pub use parity::{ParityChannel, ParityError, ParityLimits, ParityViolation};
 mod gpu_tests {
     mod avbd_deform_tests;
     mod avbd_tests;
+    mod frame_background_tests;
+    mod pair_discovery_adaptive_tests;
+    mod pair_discovery_breakdown;
+    mod pair_discovery_calibration_tests;
+    mod pair_discovery_edge_tests;
+    mod pair_discovery_fallback_tests;
+    mod pair_discovery_tests;
 }
 #[cfg(test)]
 mod contact_tests;
@@ -458,16 +474,16 @@ struct AvbdJoint {
 /// sequential merge needs, nothing it writes. Discovery is a pure
 /// function of the step-top state, so the thread schedule cannot leak
 /// into the pairs (the M2 Strong-Confluence claim for AVBD).
-struct Discovered {
-    ia: usize,
-    ib: usize,
-    trigger: bool,
-    exists: bool,
-    normal: Vec3,
-    mu: [f32; 2],
-    signed: f32,
-    fresh: Vec<(Vec3, Vec3)>,
-    wake_vote: bool,
+pub(crate) struct Discovered {
+    pub(crate) ia: usize,
+    pub(crate) ib: usize,
+    pub(crate) trigger: bool,
+    pub(crate) exists: bool,
+    pub(crate) normal: Vec3,
+    pub(crate) mu: [f32; 2],
+    pub(crate) signed: f32,
+    pub(crate) fresh: Vec<(Vec3, Vec3)>,
+    pub(crate) wake_vote: bool,
 }
 /// Why the device sweep declined a step and used the CPU instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -689,6 +705,13 @@ pub struct AvbdEngine {
     /// through [`AvbdEngine::set_gpu_profile`]. Never a physics input.
     #[cfg(feature = "gpu")]
     gpu_profile: Option<ornis_physics_gpu_avbd::GpuStepProfile>,
+    /// Opt-in device-side broadphase/narrowphase pair generator, its
+    /// diagnostics and adaptive path selection; default off.
+    #[cfg(feature = "gpu")]
+    gpu_pair_state: gpu_pairs::GpuPairState,
+    /// Steps whose CPU sweep used the exhaustive O(n²) broadphase due to
+    /// non-finite coordinates; always observable, even without `gpu`.
+    cpu_exhaustive_broadphase_steps: u64,
 }
 
 impl AvbdEngine {
@@ -1703,6 +1726,9 @@ impl AvbdEngine {
         self.rope_impulse();
         self.snapshot_pre_velocities();
         let ccd_hits = self.run_ccd_clamp();
+        #[cfg(feature = "gpu")]
+        let trigger_now = self.generate_pairs_gpu_or_cpu();
+        #[cfg(not(feature = "gpu"))]
         let trigger_now = self.generate_pairs();
         self.wake_joint_motion();
         self.wake_fast_sleepers();
@@ -1712,12 +1738,7 @@ impl AvbdEngine {
         self.begin_deformables_and_soft_contacts();
         let gear_phase_on_device = self.run_solver_iterations();
         let pose_projected = self.project_sixdof_swing_locks();
-        if !gear_phase_on_device || pose_projected {
-            // CPU steps (and a device step whose final poses were touched by
-            // the host-side SixDof projection) advance the phase memory here,
-            // so the next step starts from the final poses of this one.
-            self.update_gear_mem();
-        }
+        self.maybe_update_gear_mem(gear_phase_on_device, pose_projected);
         self.finalize_bdf1_velocities();
         self.update_sleep_bookkeeping();
         self.finalize_step_events(emit, event_start, ccd_hits, trigger_now);
@@ -2175,6 +2196,9 @@ impl AvbdEngine {
             gpu_fallback_steps: 0,
             #[cfg(feature = "gpu")]
             gpu_profile: None,
+            #[cfg(feature = "gpu")]
+            gpu_pair_state: gpu_pairs::GpuPairState::default(),
+            cpu_exhaustive_broadphase_steps: 0,
         }
     }
 
@@ -3290,33 +3314,52 @@ impl AvbdEngine {
     /// CPU-only `step`, ignoring any attached GPU dispatch. Used as the
     /// non-recursive core `step` runs today, and as the explicit reference
     /// kernel; **not** a GPU fallback in GPU-only mode.
-    pub fn step_cpu(&mut self, dt: f32) {
-        let count = compute_substep_count(&mut self.time_debt, dt);
-        if count == 0 {
-            return;
+    fn maybe_update_gear_mem(&mut self, gear_phase_on_device: bool, pose_projected: bool) {
+        if !gear_phase_on_device || pose_projected {
+            // CPU steps (and a device step whose final poses were touched by
+            // the host-side SixDof projection) advance the phase memory here,
+            // so the next step starts from the final poses of this one.
+            self.update_gear_mem();
         }
+    }
+
+    pub fn step_cpu(&mut self, dt: f32) {
+        #[cfg(feature = "gpu")]
+        let _foreground = ornis_wgpu_backend::calibration::calibration_foreground();
+        let count = compute_substep_count(&mut self.time_debt, dt);
         self.run_substeps(count);
     }
 
     fn run_substeps(&mut self, count: usize) {
+        let fell_back = (0..count).fold(false, |acc, idx| {
+            acc | self.run_one_substep(idx + 1 == count)
+        });
+        self.record_gpu_step_fallback(fell_back);
+    }
+
+    fn run_one_substep(&mut self, last: bool) -> bool {
         #[cfg(feature = "gpu")]
-        let mut fell_back = false;
-        for idx in 0..count {
-            let last = idx + 1 == count;
-            #[cfg(feature = "gpu")]
-            {
-                self.gpu_step_fell_back = false;
-            }
-            self.step_inner(last);
-            #[cfg(feature = "gpu")]
-            {
-                fell_back |= self.gpu_step_fell_back;
-            }
+        {
+            self.gpu_step_fell_back = false;
         }
+        self.step_inner(last);
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_step_fell_back
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
+    fn record_gpu_step_fallback(&mut self, fell_back: bool) {
         #[cfg(feature = "gpu")]
         if fell_back {
             self.gpu_fallback_steps += 1;
         }
+        #[cfg(not(feature = "gpu"))]
+        let _ = fell_back;
     }
 
     fn push_joint(&mut self, joint: AvbdJoint) -> JointHandle {

@@ -42,6 +42,7 @@ ornis-render = { path = "../render", version = "0.1.0" }
 ornis-assets = { path = "../assets", version = "0.1.0" }
 ornis-core = { path = "../core", version = "0.1.0" }
 ornis-app = { path = "../app", version = "0.1.0" }
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0" }
 ornis-editor = { path = "../editor", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -50,6 +51,7 @@ raw-window-handle = "0.6"
 [dev-dependencies]
 ornis-render = { path = "../render", features = ["test-util"] }
 ornis-texture = { path = "../texture" }
+pollster = "1.0"
 
 [features]
 default = []

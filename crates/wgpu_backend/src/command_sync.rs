@@ -25,6 +25,9 @@ pub struct CommandSync {
 
 impl CommandSync {
     /// Creates an empty recorder bound to the given device and queue.
+    // On WebAssembly wgpu handles are `!Send`, so the shared recorder is
+    // single-threaded there and `Arc` is used only for cheap cloning.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let device = std::sync::Arc::new(device);
         let queue = std::sync::Arc::new(queue);

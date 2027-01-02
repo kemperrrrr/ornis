@@ -475,7 +475,7 @@ impl GpuSequentialImpulse {
     /// Across waves the updates are ordered, which is a block Gauss-Seidel
     /// sweep.
     ///
-    /// The pass list is chunked to [`PARAMS_CAP`] entries per submission, so
+    /// The pass list is chunked to `PARAMS_CAP` entries per submission, so
     /// a high-degree scene (many waves) or a large iteration budget costs
     /// extra uploads and waits, never dropped passes. Within a chunk the
     /// passes go into one command encoder as back-to-back compute passes:

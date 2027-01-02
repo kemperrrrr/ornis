@@ -27,10 +27,16 @@ pub use ornis_gameplay::{
 
 /// Pure `ornis-gltf` mirror → `ornis-animation` converters.
 pub mod anim_wiring;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod calibration_boot;
 mod components;
 pub mod game_world;
 /// Play/edit system-set gating off [`ornis_editor::EditorMode`] (E4).
 pub mod mode_gating;
+/// Lazy attachment of the calibrated adaptive GPU broadphase to the AVBD game
+/// solver (native GPU builds only).
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub mod physics_gpu_pairs;
 /// Sequential-impulse/XPBD physics runtime over the unified world.
 pub mod physics_runtime;
 pub mod ragdoll_g5;

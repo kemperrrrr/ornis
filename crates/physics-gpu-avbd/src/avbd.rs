@@ -672,7 +672,7 @@ pub struct GpuSweepProfile {
     pub readback_apply: std::time::Duration,
 }
 
-/// Wall-clock split of the device path inside [`crate::avbd::AvbdEngine::step`].
+/// Wall-clock split of the device path inside `crate::avbd::AvbdEngine::step`.
 ///
 /// Accumulated across the whole step call when profiling is enabled; divide by
 /// the step count for a per-step figure. Benchmarks only, not a production
@@ -1001,7 +1001,7 @@ pub const GPU_AVBD_SYSTEM_STRIDE: u64 = std::mem::size_of::<GpuAvbdSystem>() as 
 ///
 /// This is a linear-system device path, not an engine step: discovery,
 /// multi-row manifolds and iteration stay host-side (rung 3), so no
-/// [`AvbdEngine`] holds one. It is a **test-only reference kernel**:
+/// `AvbdEngine` holds one. It is a **test-only reference kernel**:
 /// engine stepping attaches [`WgpuAvbdMultiSolver`] instead. This solver's
 /// own [`WgpuAvbdSolver::runs_on_device`] returns `true`: it really
 /// dispatches, proven by the device round-trip test against
@@ -1230,7 +1230,7 @@ impl WgpuAvbdSolver {
     ///
     /// Fallible path: both `map_async` outcomes are awaited through a
     /// channel (same pattern as
-    /// [`GpuSequentialImpulse::try_download_bodies`](crate::GpuSequentialImpulse::try_download_bodies))
+    /// `GpuSequentialImpulse::try_download_bodies`)
     /// instead of fire-and-forget closures. If the second mapping fails after the
     /// first succeeded, the first buffer is unmapped before returning, so
     /// the persistent readback buffers stay reusable for the next download.

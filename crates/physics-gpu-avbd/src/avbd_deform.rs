@@ -12,8 +12,8 @@
 //!
 //! A particle row is linear-only, so the reference assembles just the
 //! top-left `3×3` the kernel solves and shares [`solve_3x3`] with it; the
-//! contact force projection ([`contact_force`]) and every element's
-//! gradient/Hessian ([`element_vertex`]) are the same functions the kernel
+//! contact force projection (`contact_force`) and every element's
+//! gradient/Hessian (`element_vertex`) are the same functions the kernel
 //! calls.
 //! Orientation is never integrated.
 //!

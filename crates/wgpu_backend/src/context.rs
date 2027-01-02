@@ -86,21 +86,8 @@ impl WgpuContext {
     pub async fn try_new_with_limits(
         required_limits: wgpu::Limits,
     ) -> Result<Self, WgpuContextError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: backends(),
-            flags: wgpu::InstanceFlags::empty(),
-            memory_budget_thresholds: Default::default(),
-            backend_options: Default::default(),
-            display: None,
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            })
-            .await?;
+        let instance = Self::instance();
+        let adapter = Self::request_adapter(&instance).await?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("ornis device"),
@@ -120,6 +107,46 @@ impl WgpuContext {
         })
     }
 
+    /// Identity of the adapter [`Self::try_new_with_limits`] would select,
+    /// without creating a device. Hosts check the calibration cache with it
+    /// before deciding whether a separate measurement is needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`wgpu::RequestAdapterError`] when no compatible adapter is
+    /// available.
+    pub async fn adapter_identity()
+    -> Result<crate::calibration::CalibrationAdapter, wgpu::RequestAdapterError> {
+        let instance = Self::instance();
+        let adapter = Self::request_adapter(&instance).await?;
+        Ok(crate::calibration::CalibrationAdapter::from_info(
+            adapter.get_info(),
+        ))
+    }
+
+    fn instance() -> wgpu::Instance {
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: backends(),
+            flags: wgpu::InstanceFlags::empty(),
+            memory_budget_thresholds: Default::default(),
+            backend_options: Default::default(),
+            display: None,
+        })
+    }
+
+    async fn request_adapter(
+        instance: &wgpu::Instance,
+    ) -> Result<wgpu::Adapter, wgpu::RequestAdapterError> {
+        instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+                apply_limit_buckets: false,
+            })
+            .await
+    }
+
     /// Initialize a test device, or report why the test is skipped.
     ///
     /// This is shared test infrastructure, not a production fallback policy.
@@ -132,6 +159,7 @@ impl WgpuContext {
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
     #[must_use]
+    // qual:allow(complexity, error_handling) reason: "a device from test_gpu implies the shared context; panicking on the invariant keeps the test infrastructure honest"
     pub fn for_tests_or_skip(required_limits: wgpu::Limits) -> Option<Self> {
         let (device, queue) =
             crate::test_gpu::for_tests_or_skip(wgpu::Features::empty(), required_limits)?;

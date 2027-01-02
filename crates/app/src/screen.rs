@@ -229,6 +229,8 @@ impl ScreenDirector {
         self.pending_next = None;
         self.queued = None;
         self.last_load_error = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::calibration_boot::end_loading();
         self.exit_active(world);
         self.enter_screen(world, screen);
         world.set_screen_fade(ScreenFade::OFF);
@@ -251,9 +253,13 @@ impl ScreenDirector {
                 self.exit_active(world);
                 if let Some(loading) = self.pending_loading.take() {
                     self.enter_screen(world, loading);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    crate::calibration_boot::begin_loading();
                 }
             }
             TransitionStep::PollLoader => {
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::calibration_boot::poll_loading();
                 let poll = self
                     .pending_loader
                     .as_mut()
@@ -261,12 +267,16 @@ impl ScreenDirector {
                 match poll {
                     LoadPoll::Pending => {}
                     LoadPoll::Ready(next) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        crate::calibration_boot::end_loading();
                         self.pending_loader = None;
                         self.machine.finish_loading();
                         self.exit_active(world);
                         self.enter_screen(world, next);
                     }
                     LoadPoll::Failed(reason) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        crate::calibration_boot::end_loading();
                         self.pending_loader = None;
                         self.machine.abort_loading();
                         eprintln!("screen loader failed: {reason}");

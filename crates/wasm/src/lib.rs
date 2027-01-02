@@ -36,6 +36,10 @@ use ornis_render::{
     read_orbit_camera,
 };
 
+// Public so the `qual:api` marker on the `calibrate_loading` wasm-bindgen
+// export is nameable from outside the crate (a private module makes it an
+// ORPHAN_SUPPRESSION finding).
+pub mod calibration;
 // Public so the `qual:api` marker on the `set_editor_mode` wasm-bindgen
 // export is nameable from outside the crate (a private module makes it an
 // ORPHAN_SUPPRESSION finding).

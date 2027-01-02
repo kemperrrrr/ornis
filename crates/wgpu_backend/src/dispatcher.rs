@@ -4,6 +4,9 @@
 //! resolves to a concrete [`Platform`] for a given workload size;
 //! [`DispatchConfig`] bundles the policy with the compute workgroup size
 //! and a debug label for GPU captures.
+//!
+//! This module keeps its original behavior. For a threshold measured on the
+//! current device with a subsystem's own workload, see [crate::calibration].
 
 /// Where a piece of work should run: forced CPU, forced GPU, or decided by
 /// workload size.

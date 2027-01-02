@@ -85,7 +85,7 @@ const FULL_IDS: [&str; 3] = ["coverage", "bench-compile", "hack-check"];
 /// Stages the `build-shaders` id reports: the id itself plus one per
 /// checked-in WGSL artifact. Kept next to [`CI_IDS`] because the denominator
 /// of the stage counter has to match the `check_shader_artifact` calls below.
-const SHADER_CHECKS: usize = 42;
+const SHADER_CHECKS: usize = 45;
 const BENCH_IDS: [&str; 1] = ["criterion"];
 const DEEP_IDS: [&str; 3] = ["mutants", "fuzz-scene", "fuzz-editor"];
 /// Depth flags for the quality gate.
@@ -1448,11 +1448,13 @@ fn level1(stages: &mut StageList<'_>) {
     stages.run(
         "test-physics",
         "test (physics gpu)",
-        "cargo test -p ornis-physics -p ornis-physics-tests --features gpu --no-fail-fast -- --test-threads=1",
+        "cargo test -p ornis-physics -p ornis-physics-avbd -p ornis-physics-tests --features gpu --no-fail-fast -- --test-threads=1",
         stages.cargo(&[
             "test",
             "-p",
             "ornis-physics",
+            "-p",
+            "ornis-physics-avbd",
             "-p",
             "ornis-physics-tests",
             "--features",
@@ -2497,6 +2499,27 @@ fn ci_stages(stages: &mut StageList<'_>) {
         Some("cs_main_scene_gear_phase"),
         "crates/physics-gpu-avbd/src/avbd_scene_gear_phase_generated.wgsl",
         "cargo xtask build-shaders --check (AVBD rung-3 gear phase WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-avbd"),
+        Some("cs_main_bp_clear"),
+        "crates/physics-gpu-avbd/src/avbd_broadphase_clear_generated.wgsl",
+        "cargo xtask build-shaders --check (AVBD broadphase clear WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-avbd"),
+        Some("cs_main_bp_insert"),
+        "crates/physics-gpu-avbd/src/avbd_broadphase_insert_generated.wgsl",
+        "cargo xtask build-shaders --check (AVBD broadphase insert WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-avbd"),
+        Some("cs_main_bp_narrow"),
+        "crates/physics-gpu-avbd/src/avbd_broadphase_narrow_generated.wgsl",
+        "cargo xtask build-shaders --check (AVBD broadphase narrowphase WGSL drift)",
     );
     check_shader_artifact(
         stages,
