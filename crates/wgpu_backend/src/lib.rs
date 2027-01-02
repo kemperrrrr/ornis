@@ -19,6 +19,8 @@
 pub mod auto_lane;
 /// Buffer creation helpers bridging [`ornis_core::ComponentStore`] and `wgpu`.
 pub mod buffer;
+/// Device-specific calibration shared by all subsystems.
+pub mod calibration;
 /// Mixed CPU/GPU command recording with a single flush point.
 pub mod command_sync;
 /// `wgpu` instance/adapter/device/queue setup.

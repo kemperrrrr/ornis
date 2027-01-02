@@ -13,6 +13,96 @@ use ornis_physics_core::distance::box_box_signed_gap;
 use rustc_hash::FxHashMap;
 use std::f32::consts::TAU;
 
+/// Hooks for timing the phases of CPU pair discovery.
+trait PairDiscoveryTimer {
+    type Output;
+
+    fn lap(&mut self);
+
+    /// Complete the pass and release the discovery scratch data.
+    fn finish<I, S>(
+        self,
+        triggers: BTreeSet<(usize, usize)>,
+        count: usize,
+        resources: (I, S),
+    ) -> Self::Output;
+}
+
+/// Normal CPU path: no timing.
+struct NoTimer;
+
+impl PairDiscoveryTimer for NoTimer {
+    type Output = (BTreeSet<(usize, usize)>, usize);
+
+    #[inline(always)]
+    fn lap(&mut self) {}
+
+    #[inline(always)]
+    fn finish<I, S>(
+        self,
+        triggers: BTreeSet<(usize, usize)>,
+        count: usize,
+        resources: (I, S),
+    ) -> Self::Output {
+        drop(resources);
+        (triggers, count)
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "gpu")]
+const DISCOVERY_PHASES: usize = 5;
+
+/// Benchmark path: records the time between successive phases.
+#[cfg(test)]
+#[cfg(feature = "gpu")]
+struct RecordingTimer<'a> {
+    whole: std::time::Instant,
+    start: std::time::Instant,
+    phases: std::slice::IterMut<'a, f64>,
+}
+
+#[cfg(test)]
+#[cfg(feature = "gpu")]
+impl RecordingTimer<'_> {
+    fn milliseconds(start: std::time::Instant) -> f64 {
+        start.elapsed().as_secs_f64() / std::time::Duration::from_millis(1).as_secs_f64()
+    }
+
+    fn record(&mut self, elapsed: f64) {
+        if let Some(slot) = self.phases.next() {
+            *slot = elapsed;
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "gpu")]
+impl PairDiscoveryTimer for RecordingTimer<'_> {
+    type Output = f64;
+
+    fn lap(&mut self) {
+        let elapsed = Self::milliseconds(self.start);
+        self.record(elapsed);
+        self.start = std::time::Instant::now();
+    }
+
+    fn finish<I, S>(
+        mut self,
+        triggers: BTreeSet<(usize, usize)>,
+        _count: usize,
+        resources: (I, S),
+    ) -> Self::Output {
+        let (pair_index, spans) = resources;
+        let cleanup = std::time::Instant::now();
+        drop(triggers);
+        drop(pair_index);
+        drop(spans);
+        self.record(Self::milliseconds(cleanup));
+        Self::milliseconds(self.whole)
+    }
+}
+
 /// Midpoint / half-extent scale.
 const HALF: f32 = 0.5;
 /// Number of spatial axes in a point or vector.
@@ -249,7 +339,35 @@ pub(super) fn mat3_vec(m: [[f32; 3]; 3], v: Vec3) -> Vec3 {
 
 /// Bounding radius for the O(n2) prefilter (exact for the G1-G4 shapes,
 /// conservative estimates elsewhere fall back to always-narrowphase).
+#[inline]
 fn bound_radius(shape: &Shape) -> f32 {
+    // Primitive shapes are the common case and are queried twice per sweep
+    // candidate. Return the same value as the general traversal below without
+    // allocating its traversal stack.
+    let primitive = match shape {
+        Shape::Sphere { radius } => Some(*radius),
+        Shape::Box { half_extents } => Some(half_extents.length()),
+        Shape::Capsule {
+            radius,
+            half_height,
+        } => Some(half_height + radius),
+        Shape::Cylinder {
+            radius,
+            half_height,
+        }
+        | Shape::Cone {
+            radius,
+            half_height,
+        } => Some((radius * radius + half_height * half_height).sqrt()),
+        _ => None,
+    };
+    if let Some(local) = primitive {
+        return 0.0f32.max(local);
+    }
+    compound_bound_radius(shape)
+}
+
+fn compound_bound_radius(shape: &Shape) -> f32 {
     let mut stack = vec![(shape, 0.0f32)];
     let mut best = 0.0f32;
     while let Some((cur, offset)) = stack.pop() {
@@ -565,7 +683,7 @@ impl AvbdEngine {
     /// stored order (not canonicalised) keeps every lookup bit-identical to
     /// the linear scans it replaces, including pairs whose endpoints were
     /// reordered by [`Self::remove_body`].
-    fn pair_index(&self) -> FxHashMap<(usize, usize), usize> {
+    pub(super) fn pair_index(&self) -> FxHashMap<(usize, usize), usize> {
         let mut index = FxHashMap::default();
         index.reserve(self.pairs.len());
         for (idx, pair) in self.pairs.iter().enumerate() {
@@ -644,12 +762,73 @@ impl AvbdEngine {
     /// of pair state. The sweep itself stays single-threaded
     /// (Gauss-Seidel order is load-bearing), so thread count cannot leak
     /// into the simulation anywhere: 1-vs-N threads is bit-identical.
+    #[inline]
     pub(super) fn generate_pairs(&mut self) -> BTreeSet<(usize, usize)> {
+        self.generate_pairs_counted().0
+    }
+
+    #[inline]
+    pub(super) fn generate_pairs_counted(&mut self) -> (BTreeSet<(usize, usize)>, usize) {
+        self.generate_pairs_with(NoTimer)
+    }
+
+    /// Shared CPU pipeline. The no-op timer is a zero-sized type, so the
+    /// normal path compiles without any timing code.
+    #[inline(always)]
+    fn generate_pairs_with<T: PairDiscoveryTimer>(&mut self, mut timer: T) -> T::Output {
+        let pair_index = self.pair_index();
+        let spans = self.sweep_spans();
+        if spans.is_none() {
+            self.cpu_exhaustive_broadphase_steps += 1;
+        }
+        timer.lap();
+        let mut discovered = self.collect_discovered_pairs(&pair_index, spans.as_deref());
+        timer.lap();
+        discovered.sort_by_key(|d| (d.ia, d.ib));
+        let count = discovered.len();
+        timer.lap();
+        let triggers = self.merge_discovered_pairs(discovered, &pair_index);
+        timer.lap();
+        timer.finish(triggers, count, (pair_index, spans))
+    }
+
+    /// Test-only timing: total wall time and the phases index + sweep,
+    /// discovery, sorting, merge and cleanup, all from the same pass (ms).
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    pub(super) fn generate_pairs_profiled(&mut self) -> (f64, [f64; DISCOVERY_PHASES]) {
+        let mut phases = [0.0; DISCOVERY_PHASES];
+        let now = std::time::Instant::now();
+        let total = self.generate_pairs_with(RecordingTimer {
+            whole: now,
+            start: now,
+            phases: phases.iter_mut(),
+        });
+        (total, phases)
+    }
+
+    /// Number of candidates emitted by the CPU sweep, counted outside timings.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    pub(super) fn cpu_sweep_candidates(&self) -> usize {
+        let spans = self.sweep_spans();
+        spans.map_or(0, |s| {
+            (0..s.len())
+                .map(|i| Self::sweep_neighbours(&s, i).count())
+                .sum()
+        })
+    }
+
+    /// Raw canonically ordered CPU discoveries, before the shared merge
+    /// applies stuck-point retention. Used by device parity tests.
+    #[cfg(test)]
+    #[cfg(feature = "gpu")]
+    pub(super) fn raw_discovered_pairs(&self) -> Vec<Discovered> {
         let pair_index = self.pair_index();
         let spans = self.sweep_spans();
         let mut discovered = self.collect_discovered_pairs(&pair_index, spans.as_deref());
         discovered.sort_by_key(|d| (d.ia, d.ib));
-        self.merge_discovered_pairs(discovered, &pair_index)
+        discovered
     }
 
     fn collect_discovered_pairs(
@@ -718,7 +897,7 @@ impl AvbdEngine {
             .collect()
     }
 
-    fn merge_discovered_pairs(
+    pub(super) fn merge_discovered_pairs(
         &mut self,
         discovered: Vec<Discovered>,
         pair_index: &FxHashMap<(usize, usize), usize>,
@@ -1014,7 +1193,10 @@ fn reject_box_prefilter(
         && signed > GEN_MARGIN + (b.velocity - a.velocity).length() * DT_STEP
 }
 
-fn query_pair_distance(a: &RigidBody, b: &RigidBody) -> ornis_physics_core::distance::Distance {
+pub(super) fn query_pair_distance(
+    a: &RigidBody,
+    b: &RigidBody,
+) -> ornis_physics_core::distance::Distance {
     shape_distance(
         ShapeRef {
             shape: &a.shape,
@@ -1153,13 +1335,13 @@ fn append_corners_from_list(
         if fresh.len() >= MAX_POINTS {
             break;
         }
-        let (pa, pb) = if is_a {
-            (world, world + normal * (planes.plane_b - normal.dot(world)))
+        let (ra_l, rb_l) = if is_a {
+            let pb = world + normal * (planes.plane_b - normal.dot(world));
+            (corner, inv_b * (pb - b.position))
         } else {
-            (world + normal * (planes.plane_a - normal.dot(world)), world)
+            let pa = world + normal * (planes.plane_a - normal.dot(world));
+            (inv_a * (pa - a.position), corner)
         };
-        let ra_l = inv_a * (pa - a.position);
-        let rb_l = inv_b * (pb - b.position);
         if !fresh.iter().any(|(ea, eb)| {
             (ea - ra_l).length() < POINT_MATCH_DIST && (eb - rb_l).length() < POINT_MATCH_DIST
         }) {

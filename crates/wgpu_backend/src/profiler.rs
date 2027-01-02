@@ -4,6 +4,9 @@
 //! workload sizes and derives the element count where the GPU starts to
 //! win. The resulting [`ProfilerConfig`] is persisted as JSON in the user
 //! config directory and reused on later runs until recalibration.
+//!
+//! The same file stores subsystem-specific measurements under calibrations;
+//! see [crate::calibration]. Writing either part preserves the other part.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -47,11 +50,26 @@ impl AutoProfiler {
     /// (`$CONFIG_DIR/ornis/profiler_config.json`), creating the parent
     /// directory if needed.
     pub fn config_path() -> PathBuf {
-        let mut p = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        p.push("ornis");
-        let _ = std::fs::create_dir_all(&p);
-        p.push("profiler_config.json");
-        p
+        Self::with_parent(Self::user_config_path())
+    }
+
+    fn with_parent(path: PathBuf) -> PathBuf {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        path
+    }
+
+    /// User configuration path without creating directories.
+    /// `ORNIS_PROFILER_CONFIG` overrides the default location.
+    pub fn user_config_path() -> PathBuf {
+        let default = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ornis")
+            .join("profiler_config.json");
+        std::env::var_os("ORNIS_PROFILER_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or(default)
     }
 
     /// Returns the persisted config when present and valid; otherwise runs
@@ -66,8 +84,16 @@ impl AutoProfiler {
         }
 
         let cfg = Self::calibrate(device, queue);
-        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-            let _ = std::fs::write(&path, json);
+        if let Ok(serde_json::Value::Object(legacy)) = serde_json::to_value(&cfg) {
+            let result = (|| {
+                let _guard = crate::calibration::cache::lock(&path)?;
+                let mut object = crate::calibration::cache::read_for_write(&path)?;
+                object.extend(legacy);
+                crate::calibration::cache::write_object(&path, &object)
+            })();
+            if let Err(error) = result {
+                eprintln!("ornis: cannot save profiler configuration: {error}");
+            }
         }
         cfg
     }
